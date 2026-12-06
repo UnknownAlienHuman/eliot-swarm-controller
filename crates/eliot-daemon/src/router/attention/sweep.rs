@@ -114,7 +114,7 @@ fn reserve_check(state: &Arc<Mutex<AttentionState>>, key: &AgentKey) -> bool {
     state.in_flight.len() < MAX_CHECKS_IN_FLIGHT && state.in_flight.insert(key.clone())
 }
 
-fn queue_check(state: &Arc<Mutex<AttentionState>>, key: AgentKey, trigger: Trigger) {
+pub(super) fn queue_check(state: &Arc<Mutex<AttentionState>>, key: AgentKey, trigger: Trigger) {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(pending) = state.pending_checks.get_mut(&key) {
         *pending = merge_trigger(*pending, trigger);

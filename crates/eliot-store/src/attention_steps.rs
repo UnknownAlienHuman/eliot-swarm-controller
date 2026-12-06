@@ -21,6 +21,31 @@ pub(super) fn insert_attention_step(
     )
 }
 
+fn attention_step_claimed_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    reaction: &AttentionStep,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM events
+            WHERE agent = ?1 AND generation = ?2 AND kind = ?3
+              AND json_extract(data, '$.incident_id') = ?4
+              AND json_extract(data, '$.step') = ?5
+        )",
+        params![
+            agent,
+            generation,
+            ATTENTION_STEP_KIND,
+            reaction.incident_id,
+            reaction.step
+        ],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 impl Store {
     /// Exact command-bound notify evidence; incident text alone is not a
     /// delivery receipt because recovery and incident notices share an id.
@@ -159,33 +184,77 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let current = load_agent_by_num(&tx, agent)?;
-            if !current.is_some_and(|current| current.generation == generation) {
-                return Ok(None);
-            }
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM events
-                        WHERE agent = ?1 AND generation = ?2 AND kind = ?3
-                          AND json_extract(data, '$.incident_id') = ?4
-                          AND json_extract(data, '$.step') = ?5
-                    )",
-                    params![
-                        agent,
-                        generation,
-                        ATTENTION_STEP_KIND,
-                        reaction.incident_id,
-                        reaction.step
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if exists {
+            if !current.is_some_and(|current| current.generation == generation)
+                || attention_step_claimed_tx(&tx, agent, generation, reaction)?
+            {
                 return Ok(None);
             }
             let event = insert_attention_step(&tx, agent, generation, reaction, now)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Some(event))
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    /// Admit a reaction's command and record its step in one transaction. A
+    /// refused or failed admission leaves no claim, so a later pass retries
+    /// with a fresh command; an existing claim or a superseded generation
+    /// returns `None` without admitting anything.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The admission and its claim keep their distinct inputs explicit."
+    )]
+    pub fn submit_claimed_attention_command(
+        &mut self,
+        principal: &str,
+        request: SubmitCommand,
+        preparation: Option<WorkspacePreparationInput>,
+        restart_send: Option<&str>,
+        agent: &str,
+        generation: i64,
+        reaction: &AttentionStep,
+        now: i64,
+    ) -> Result<Option<(Admission, Event)>> {
+        if generation < 1
+            || !reaction.is_bounded()
+            || reaction.command_id.as_deref() != Some(request.id.as_str())
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid monitoring reaction",
+            ));
+        }
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let agent = parse_agent_id(agent)?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let current = load_agent_by_num(&tx, agent)?;
+            if !current.is_some_and(|current| current.generation == generation)
+                || attention_step_claimed_tx(&tx, agent, generation, reaction)?
+            {
+                return Ok(None);
+            }
+            let admission = Store::submit_one_command_tx(
+                &tx,
+                self.hierarchy_limits,
+                self.capacity_policy.as_deref(),
+                self.remote_manager_policy.as_deref(),
+                principal,
+                request.into(),
+                preparation,
+                None,
+                None,
+                None,
+                restart_send,
+                now,
+            )?;
+            let event = insert_attention_step(&tx, agent, generation, reaction, now)?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(Some((admission, event)))
         })();
         self.fault_on_persistence_error(&result);
         result

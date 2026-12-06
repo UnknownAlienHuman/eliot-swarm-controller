@@ -1871,19 +1871,20 @@ fn project_handoffs(
                 json_extract(e.data,'$.reason'),
                 a.harness, a.profile,
                 CASE WHEN json_type(a.profile_snapshot,'$.account') = 'text'
-                    THEN json_extract(a.profile_snapshot,'$.account') END
+                    THEN json_extract(a.profile_snapshot,'$.account') END,
+                json_extract(e.data,'$.switch_command')
          FROM events e INDEXED BY events_kind
          JOIN agents a ON a.id = e.agent AND a.generation = e.generation
          WHERE e.kind = 'handoff.waiting' AND a.archived = 0
            AND NOT EXISTS(SELECT 1 FROM agent_successors s WHERE s.agent = a.id)
            AND ((json_extract(e.data,'$.withheld_routes_blocked') = 1 AND a.state IN ('idle','lost','failed','stopped'))
+                OR (a.state IN ('idle','stopped','lost','failed') AND EXISTS (
+                    SELECT 1 FROM commands sw WHERE sw.id=json_extract(e.data,'$.switch_command')
+                      AND sw.method='swarm.switch' AND sw.state IN ('rejected','failed','unknown')
+                      AND json_extract(sw.args,'$.from')='a' || a.id
+                      AND json_extract(sw.args,'$.from_generation')=a.generation))
                 OR (json_extract(e.data,'$.reason') = 'session_lost' AND a.state IN ('lost','failed'))
-                OR (json_extract(e.data,'$.reason') = 'provider_hold' AND a.state = 'idle'
-                    AND EXISTS(SELECT 1 FROM provider_holds h
-                        WHERE h.kind IN ('quota','rate_limit')
-                          AND h.scope = CASE WHEN json_type(a.profile_snapshot,'$.account') = 'text'
-                              THEN 'account:' || json_extract(a.profile_snapshot,'$.account') || '.' || a.harness
-                              ELSE 'profile:' || a.profile END))
+                OR (json_extract(e.data,'$.reason') = 'provider_hold' AND a.state = 'idle')
                 OR (json_extract(e.data,'$.reason') = 'provider_response_withheld'
                     AND a.state IN ('idle','lost','failed')
                     AND EXISTS(SELECT 1 FROM events withheld INDEXED BY events_agent
@@ -1928,7 +1929,8 @@ fn project_handoffs(
              AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.agent=a.id AND g.generation=a.generation
                AND json_extract(g.state,'$.status') IN ('active','blocked'))
            )
-           AND (json_extract(e.data,'$.reason') NOT IN ('provider_response_withheld','cyber_policy')
+           AND ((json_extract(e.data,'$.reason') NOT IN ('provider_response_withheld','cyber_policy')
+                    AND json_extract(e.data,'$.switch_command') IS NULL)
                 OR (NOT EXISTS(SELECT 1 FROM events newer_success INDEXED BY events_agent
                         WHERE newer_success.agent = a.id AND newer_success.generation = a.generation
                           AND newer_success.seq > e.seq
@@ -1953,12 +1955,21 @@ fn project_handoffs(
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (seq, since, agent, generation, message, reason, harness, profile, account) =
+        let (seq, since, agent, generation, message, reason, harness, profile, account, switch) =
             row.map_err(sql_error!())?;
+        if reason == "provider_hold" && switch.is_none() {
+            let Some(agent) = crate::load_agent_by_num(db, agent)? else {
+                continue;
+            };
+            if super::provider_holds::handoff_provider_holds(db, &agent)?.is_empty() {
+                continue;
+            }
+        }
         let inspect = action("inspect", "agent.get", json!({"id":format!("a{agent}")}));
         let review = action(
             "review_profiles",
@@ -3347,7 +3358,9 @@ fn project_task_owner_wait(
             row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
         )
     } else if let Some(ref current) = row.state_wait {
-        let mut wait = if row.status == TaskStatus::Held || current.hold_probe_active {
+        let mut wait = if (row.status == TaskStatus::Held && current.reason != "gate:claim")
+            || current.hold_probe_active
+        {
             let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
             wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
             wait

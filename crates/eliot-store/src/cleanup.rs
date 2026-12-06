@@ -4,6 +4,7 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use rusqlite::named_params;
+use std::sync::{Mutex, Weak};
 
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
@@ -21,6 +22,52 @@ const ACTIVE_ARTIFACT_LIMIT: i64 = 4_096;
 const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
+
+// This slot belongs to the sole writer. The blocking worker owns its token
+// through the last file handle, including if the awaiting task is cancelled.
+pub(super) type CacheWorkspaceSlot = Arc<Mutex<Weak<String>>>;
+
+pub(super) fn cache_workspace_slot(connection: &Connection) -> Result<CacheWorkspaceSlot> {
+    let slot: CacheWorkspaceSlot = Arc::default();
+    let read_slot = Arc::clone(&slot);
+    connection
+        .create_scalar_function(
+            "swarm_cache_workspace_busy",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY,
+            move |args| {
+                let path = args.get::<String>(0)?;
+                if !Path::new(&path).is_absolute() {
+                    return Ok(false);
+                }
+                let live = read_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .upgrade();
+                Ok(live.is_some_and(|root| workspace::workspace_paths_overlap(&root, &path)))
+            },
+        )
+        .map_err(sql_error!())?;
+    Ok(slot)
+}
+
+pub(super) fn require_cache_workspace_unreserved(
+    connection: &Connection,
+    path: &str,
+) -> Result<()> {
+    let busy: bool = connection
+        .query_row("SELECT swarm_cache_workspace_busy(?1)", [path], |row| {
+            row.get(0)
+        })
+        .map_err(sql_error!())?;
+    if busy {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "worktree cache cleanup is in progress",
+        ));
+    }
+    Ok(())
+}
 
 pub(super) fn latest_cleanup_sweep_decisions(db: &Connection) -> Result<Option<(i64, i64, Value)>> {
     let latest = db
@@ -126,6 +173,77 @@ pub fn cleanup_worktree_command_id(apply_id: &str, artifact_id: &str) -> Result<
 }
 
 impl Store {
+    /// Called under the Store lock after rechecking the exact workspace custody.
+    pub fn reserve_worktree_cache(
+        &self,
+        path: &str,
+        scope: &core::ExecutionScope,
+        expected_identity: &str,
+    ) -> Result<Option<Arc<String>>> {
+        self.ensure_writer_healthy()?;
+        if expected_identity.trim().is_empty()
+            || self.worktree_cache_identity(scope, path)?.as_deref() != Some(expected_identity)
+        {
+            return Ok(None);
+        }
+        if Arc::strong_count(&self.cleanup_attempts) > 1
+            || work_truth::checkpoint_restore_overlaps(&self.connection, path)?
+        {
+            return Ok(None);
+        }
+        let mut slot = self
+            .cache_workspace
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if slot.strong_count() != 0 {
+            return Ok(None);
+        }
+        let token = Arc::new(path.to_owned());
+        *slot = Arc::downgrade(&token);
+        Ok(Some(token))
+    }
+
+    /// Return only the durable identity captured by the exact workspace
+    /// creation custody. A directory found at the path is never its own proof.
+    pub fn worktree_cache_identity(
+        &self,
+        scope: &core::ExecutionScope,
+        path: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let identity = match scope {
+            core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => {
+                let Some(workspace) = self.get_workspace(agent_id)? else {
+                    return Ok(None);
+                };
+                let Some(agent) = self.get_agent(agent_id)? else {
+                    return Ok(None);
+                };
+                if workspace.target_generation != *generation
+                    || workspace.worktree_path != path
+                    || agent.generation != *generation
+                {
+                    return Ok(None);
+                }
+                workspace
+                    .outcome
+                    .as_ref()
+                    .and_then(|value| value.get("worktree_identity"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            core::ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            } => self.task_workspace_cache_identity(task_id, *r#gen, attempt_id, path)?,
+        };
+        Ok(identity.filter(|identity| !identity.trim().is_empty()))
+    }
+
     /// Exact managed-worktree custody gate for scratch-only reclamation. This
     /// keeps the source worktree and applies the same process/source, borrower,
     /// project-assignment, and generation checks as artifact retirement.
@@ -166,12 +284,112 @@ impl Store {
         if !self.cleanup_agent_quiescent(&artifact)? {
             return Ok(false);
         }
+        if self
+            .worktree_cache_identity(
+                &core::ExecutionScope::AgentGeneration {
+                    agent_id: preparation.agent.clone(),
+                    generation: preparation.target_generation,
+                },
+                &preparation.worktree_path,
+            )?
+            .is_none()
+        {
+            return Ok(false);
+        }
         Ok(self.cleanup_worktree_blocker(&artifact)?.is_none())
     }
 
     pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
         self.ensure_committed_reads()?;
         artifact_capacity(&self.connection)
+    }
+
+    /// Whether the exact current managed workspace of a terminal ordinary
+    /// Agent has no remaining runtime or assignment custody. Historical turns
+    /// alone do not retain the cache once all possible writers are settled.
+    pub fn agent_cache_workspace_quiescent(
+        &self,
+        preparation: &core::WorkspacePreparation,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let Some(workspace) = self.get_workspace(&preparation.agent)? else {
+            return Ok(false);
+        };
+        let Some(agent) = self.get_agent(&preparation.agent)? else {
+            return Ok(false);
+        };
+        if workspace != *preparation
+            || workspace.target_generation != agent.generation
+            || !matches!(
+                workspace.phase,
+                core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
+            )
+            || !matches!(
+                agent.state,
+                AgentState::Stopped | AgentState::Failed | AgentState::Lost
+            )
+            || agent.observe_only
+            || agent.active_turn.is_some()
+        {
+            return Ok(false);
+        }
+        let agent_num = parse_agent_id(&agent.id)?;
+        let held: bool = self.connection.query_row(
+            "SELECT capacity_generation IS NOT NULL
+                 OR EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
+                           (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
+                           AND state IN ('running','unknown'))
+                 OR EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
+                 OR EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                           AND source NOT IN ('daemon','os','git','workspace_process'))
+                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
+                 OR EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running')
+             FROM agents WHERE id=?1",
+            params![agent_num],
+            |row| row.get(0),
+        ).map_err(sql_error!())?;
+        Ok(!held
+            && !workspace::assignment_overlaps_workspace(
+                &self.connection,
+                &workspace.worktree_path,
+            )?
+            && !workspace::workspace_has_writers(
+                &self.connection,
+                Some(&agent.id),
+                &workspace.worktree_path,
+                workspace::workspace_paths_overlap,
+            )?)
+    }
+
+    /// Identifies the narrow case where a retained unknown turn from an older
+    /// generation is the only historical cleanup gate for a terminal worktree.
+    pub fn cleanup_has_retained_unknown_turn(&self, artifact: &ArtifactView) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        if artifact.kind != ArtifactKind::Worktree {
+            return Ok(false);
+        }
+        let Some(agent) = self.get_agent(&artifact.agent)? else {
+            return Ok(false);
+        };
+        let Some(workspace) = self.get_workspace(&artifact.agent)? else {
+            return Ok(false);
+        };
+        if !cleanup_terminal(agent.state)
+            || workspace.worktree_path != artifact.path
+            || !self.agent_cache_workspace_quiescent(&workspace)?
+        {
+            return Ok(false);
+        }
+        let agent_num = parse_agent_id(&agent.id)?;
+        let current_unknown: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND generation=?2 AND state='unknown')",
+            params![agent_num, agent.generation], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        let older_unknown: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND generation<?2 AND state='unknown')",
+            params![agent_num, agent.generation], |row| row.get(0),
+        ).map_err(sql_error!())?;
+        Ok(older_unknown && !current_unknown)
     }
 
     pub(super) fn prune_cleanup_metadata(&mut self, now: i64) -> Result<(i64, i64)> {
@@ -1864,6 +2082,7 @@ impl Store {
                     plan_id: request.plan_id.clone(),
                     created_at: 0,
                     items: Vec::new(),
+                    worktree_caches: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,
@@ -1980,6 +2199,9 @@ impl Store {
             ));
         }
         for (index, item) in plan.items.iter().enumerate() {
+            if attempted(item) {
+                require_cache_workspace_unreserved(&tx, &item.artifact.path)?;
+            }
             // A project registration belongs to settings, not to an Agent, so
             // Agent deletion never supersedes it.
             if item.artifact.kind == ArtifactKind::ProjectRegistration {
@@ -2112,7 +2334,11 @@ impl Store {
         if project_assignment::workspace_path_bound(&self.connection, &artifact.path)? {
             return Ok(Some(ErrorCode::AssignmentBound));
         }
-        if workspace::workspace_has_borrowers(&self.connection, &artifact.agent, &artifact.path)? {
+        if workspace::workspace_has_borrowers(
+            &self.connection,
+            Some(&artifact.agent),
+            &artifact.path,
+        )? {
             return Ok(Some(ErrorCode::WorkspaceBorrowed));
         }
         Ok(None)

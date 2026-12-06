@@ -183,7 +183,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
-| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, manager не дал допустимого плана до deadline | review, held |
+| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, analyst не дал вердикта или manager не дал допустимого плана до deadline | review, held |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец: task.resume | integrating, held |
@@ -455,7 +455,7 @@ A native block requires a committed Store decision and the original live callbac
 
 | Счётчик | Увеличение | Сброс / срок действия | Область |
 | --- | --- | --- | --- |
-| false\_done | result\_change без нового коммита, checks\_red после результата или cloud\_result класса missing один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
+| false\_done | result\_change без нового коммита, checks\_red после результата, cloud\_result класса missing или успешный завершённый ход текущего executor без принятой подачи результата и без ожидающего продолжения, один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
 | review\_rejects | review\_reject от текущего reviewer Attempt | При review\_accept и при gen+1 | подряд, Candidate/Task |
 | launch\_failures | launch\_failed класса other, claim\_ttl, runtime\_died в claimed, resume\_failed класса other | Успешный launch\_ok и infra\_fixed | подряд, executor Task; route/auth/quota Hold не увеличивает |
 | aux\_restarts | review\_ttl, aux\_died reviewer/analyst/manager | Вход в новый review/analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий auxiliary subject; предел 3 после increment |

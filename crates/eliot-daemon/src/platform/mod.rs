@@ -33,6 +33,13 @@ fn io_error(action: &str, error: std::io::Error) -> Error {
     Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }
 
+/// Hold the host awake as a turn starts, before the next power poll. A failed
+/// request never blocks the turn; the poll retries and records the failure.
+pub(crate) fn assert_turn_power() {
+    #[cfg(windows)]
+    let _ = windows::assert_turn_power();
+}
+
 pub fn binary_sha256(path: &Path) -> Result<String> {
     let file = std::fs::File::open(path).map_err(|error| {
         Error::new(

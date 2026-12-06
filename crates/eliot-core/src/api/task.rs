@@ -192,6 +192,10 @@ pub struct TaskAdoptResponse {
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_id: Option<String>,
+    /// Always serialized: the admitted encoding must stay identical to the
+    /// one current main writes, so control-log replay matches in both
+    /// directions. Pre-upgrade records without the field still decode via
+    /// the default; replay compares those by decoded outcome.
     #[serde(default)]
     pub state: TaskAdoptionState,
 }

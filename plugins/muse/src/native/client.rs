@@ -100,7 +100,7 @@ impl NativeStdioConfig for MuseStdioConfig {
                 .with_where(location)
                 .with_origin(
                     eliot_core::FailureOrigin::Harness,
-                    "MSP pre-admission refusal",
+                    format!("MSP pre-admission refusal (native code {})", error.code),
                 ))
         } else {
             Err(Error::new(

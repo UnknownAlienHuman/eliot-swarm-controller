@@ -538,17 +538,9 @@ struct OwedWork {
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
-    Ok(provider_holds::applicable_holds(tx, agent)?
-        .into_values()
-        .any(|hold| {
-            hold.held_since == held_since
-                && matches!(
-                    hold.kind,
-                    core::ProviderRestrictionKind::Quota
-                        | core::ProviderRestrictionKind::RateLimit
-                        | core::ProviderRestrictionKind::Outage
-                )
-        }))
+    Ok(provider_holds::handoff_provider_holds(tx, agent)?
+        .iter()
+        .any(|hold| hold.held_since == held_since))
 }
 
 /// The refused turn, while it is still the latest failed send of this generation.
@@ -910,8 +902,9 @@ impl Store {
             .transpose()
     }
 
-    /// Latest-turn cyber-policy refusals of idle or ended Agents. The daemon
-    /// decides the one allowed hop and records a waiting reason otherwise.
+    /// Latest-turn cyber-policy refusals of idle or ended project Agents
+    /// outside chats. The daemon decides the one allowed hop and records a
+    /// waiting reason otherwise.
     fn cyber_policy_handoff_candidates(
         &self,
         now: i64,
@@ -1024,6 +1017,7 @@ impl Store {
         now: i64,
         limit: usize,
         include_ordinary: bool,
+        held_after_id: &mut i64,
         lost_after_id: &mut i64,
     ) -> Result<Vec<AutomaticHandoff>> {
         self.ensure_committed_reads()?;
@@ -1175,29 +1169,33 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        let mut held = self
+        let mut agent_ids = self
             .connection
             .prepare_cached(
-                "SELECT a.id, h.kind, h.held_since
-                 FROM provider_holds h CROSS JOIN agents a
-                 WHERE h.kind IN ('quota','rate_limit','outage')
-                   AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
+                "SELECT a.id FROM agents a
+                 WHERE a.id > ?2 AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
-                   AND h.scope = CASE WHEN json_type(a.profile_snapshot, '$.account') = 'text'
-                       THEN 'account:' || json_extract(a.profile_snapshot, '$.account') || '.' || a.harness
-                       ELSE 'profile:' || a.profile END
-                 ORDER BY a.id LIMIT ?1",
+                   AND EXISTS(SELECT 1 FROM provider_holds
+                              WHERE kind IN (SELECT value FROM json_each(?1)))
+                 ORDER BY a.id LIMIT ?3",
             )
             .map_err(sql_error!())?;
-        let held = held
-            .query_map([HELD_SCAN_LIMIT], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    Some(row.get::<_, String>(1)?),
-                    Some(row.get::<_, i64>(2)?),
-                    HandoffReason::ProviderHold,
-                ))
-            })
+        let held = agent_ids
+            .query_map(
+                params![
+                    encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?,
+                    *held_after_id,
+                    HELD_SCAN_LIMIT
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        None,
+                        None,
+                        HandoffReason::ProviderHold,
+                    ))
+                },
+            )
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
@@ -1266,7 +1264,10 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
         let last_lost_id = lost.last().map(|row| row.0);
-        let last_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let last_lost_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let last_held_id = held.last().map(|row| row.0);
+        let last_held_page = held.len() < HELD_SCAN_LIMIT as usize;
+        let mut inspected_held_id = None;
         let mut inspected_lost_id = None;
         for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
             if candidates.len() == limit {
@@ -1275,11 +1276,25 @@ impl Store {
             if reason == HandoffReason::SessionLost {
                 inspected_lost_id = Some(id);
             }
+            if reason == HandoffReason::ProviderHold {
+                inspected_held_id = Some(id);
+            }
             if refused_agents.contains(&id) {
                 continue;
             }
             let Some(agent) = load_agent_by_num(&self.connection, id)? else {
                 continue;
+            };
+            let (kind, held_since) = if reason == HandoffReason::ProviderHold {
+                let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
+                    .into_iter()
+                    .min_by_key(|hold| hold.held_since)
+                else {
+                    continue;
+                };
+                (Some(hold.kind), Some(hold.held_since))
+            } else {
+                (kind, held_since)
             };
             if reason != HandoffReason::SessionBroken
                 && super::super::native_session_failure::is_broken(
@@ -1290,11 +1305,6 @@ impl Store {
             {
                 continue;
             }
-            let kind = match kind.as_deref() {
-                Some("quota") => Some(core::ProviderRestrictionKind::Quota),
-                Some("rate_limit") => Some(core::ProviderRestrictionKind::RateLimit),
-                _ => None,
-            };
             if agent.is_terminal()
                 && handoff::session_exit_blocker(&self.connection, &agent)?.is_some()
             {
@@ -1340,9 +1350,13 @@ impl Store {
                 });
             }
         }
-        // Advance past every inspected loss, even if it failed eligibility or
-        // retry checks. Keep the rest of a partially consumed page for next tick.
-        if last_page && inspected_lost_id == last_lost_id {
+        // Advance past ineligible rows too, but retain an unconsumed page tail.
+        if last_held_page && inspected_held_id == last_held_id {
+            *held_after_id = 0;
+        } else if let Some(id) = inspected_held_id {
+            *held_after_id = id;
+        }
+        if last_lost_page && inspected_lost_id == last_lost_id {
             *lost_after_id = 0;
         } else if let Some(id) = inspected_lost_id {
             *lost_after_id = id;
@@ -1465,7 +1479,8 @@ impl Store {
                     commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
-                let event = insert_daemon_event(
+                let message = core::bound_chars(&policy.redact_text(&error.message), 512);
+                let mut events = vec![insert_daemon_event(
                     &tx,
                     now,
                     HANDOFF_SETTLED,
@@ -1477,14 +1492,25 @@ impl Store {
                         "kind": candidate.kind,
                         "state": "refused",
                         "error": core::bound_chars(error.code.as_str(), 128),
-                        "message": core::bound_chars(&policy.redact_text(&error.message), 512),
+                        "message": message,
                     }),
-                )?;
+                )?];
+                if candidate.reason == HandoffReason::CyberPolicy {
+                    events.push(insert_daemon_event(
+                        &tx,
+                        now,
+                        HANDOFF_WAITING,
+                        "handoff",
+                        Some(num),
+                        Some(agent.generation),
+                        json!({"reason": candidate.reason, "message": message}),
+                    )?);
+                }
                 Self::record_automatic_handoff_refusal_tx(&tx, &agent, now)?;
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
                     value: None,
-                    events: vec![event],
+                    events,
                 });
             }
             let mut args = serde_json::to_value(&request)

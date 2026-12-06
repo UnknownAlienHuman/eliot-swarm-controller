@@ -32,7 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 use sweep::{
-    launch_check, launch_sweep, queue_startup_losses, request_full_reconcile, reserve_incident,
+    launch_check, launch_sweep, queue_check, queue_startup_losses, request_full_reconcile,
+    reserve_incident,
 };
 use tokio::{
     sync::{broadcast, oneshot, watch},
@@ -875,10 +876,26 @@ async fn inspect_lost_agent(
         return Ok(());
     };
     if loss_report_already_complete(router, &incident_id, loss_ts, &captured.agent).await? {
-        router
+        let resumed = router
             .resume_after_process_loss(agent_id, generation, event_seq, &incident_id)
-            .await?;
-        return Ok(());
+            .await;
+        if resumed.as_ref().is_err_and(|error| {
+            matches!(
+                error.code,
+                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld
+            )
+        }) {
+            // A retained notice can outlive the in-memory delivery retry.
+            queue_check(
+                &state,
+                AgentKey {
+                    agent: agent_id.to_owned(),
+                    generation,
+                },
+                Trigger::AgentLost { event_seq },
+            );
+        }
+        return resumed;
     }
     let key = IncidentKey {
         agent: agent_id.to_owned(),

@@ -131,26 +131,10 @@ pub(super) fn require_checkout_launch_tx(
     workspace: Option<&str>,
     audit_owner: Option<i64>,
 ) -> Result<()> {
-    let switch_parent: Option<(Option<String>, Option<String>)> = tx
-        .query_row(
-            "SELECT c.parent_command, p.state FROM commands c
-             LEFT JOIN commands p ON p.id = c.parent_command
-             WHERE c.id = ?1 AND c.link_kind = 'switch' AND c.ordinal = 0",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let parent = match switch_parent {
-        Some((Some(parent), Some(state))) if state == "dispatched" => Some(parent),
-        Some(_) => {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "switch launch requires its dispatched parent",
-            ));
-        }
-        None => None,
-    };
+    let parent = switch_launch_parent(tx, id)?;
+    if let Some(parent) = &parent {
+        require_retained_switch_source_exit(tx, parent)?;
+    }
     let Some(workspace) = workspace else {
         return Ok(());
     };
@@ -184,6 +168,27 @@ pub(super) fn require_checkout_launch_tx(
     }
     Ok(())
 }
+
+fn switch_launch_parent(tx: &Connection, id: &str) -> Result<Option<String>> {
+    let switch_parent: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT c.parent_command, p.state FROM commands c
+             LEFT JOIN commands p ON p.id = c.parent_command
+             WHERE c.id = ?1 AND c.link_kind = 'switch' AND c.ordinal = 0",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    match switch_parent {
+        Some((Some(parent), Some(state))) if state == "dispatched" => Ok(Some(parent)),
+        Some(_) => Err(Error::new(
+            ErrorCode::BadState,
+            "switch launch requires its dispatched parent",
+        )),
+        None => Ok(None),
+    }
+}
 const SOURCE_STOP_COMMAND: &str = "switch_source_stop_command";
 const SOURCE_CHECKOUT: &str = "switch_source_checkout";
 const SOURCE_CHECKOUT_ROOT: &str = "switch_source_checkout_root";
@@ -214,6 +219,18 @@ impl ProviderSwitchFailure {
         let candidate = core::provider_switch_authority(snapshot)?;
         if Some(candidate) == self.authority {
             return Ok(candidate);
+        }
+        Err(Error::new(
+            ErrorCode::NotAllowed,
+            "automatic switch authority differs from the original launch",
+        ))
+    }
+
+    /// A listed failover candidate keeps the source posture with its own
+    /// account selectors; the frozen hash still anchors the source itself.
+    pub fn require_failover_candidate(self, source: &Value, candidate: &Value) -> Result<()> {
+        if core::provider_failover_authority_matches(source, candidate)? {
+            return Ok(());
         }
         Err(Error::new(
             ErrorCode::NotAllowed,
@@ -530,20 +547,55 @@ pub(super) fn rejected_switch_waiting_tx(
     outcome: Option<&Value>,
     now: i64,
 ) -> Result<Option<Event>> {
-    if !outcome.is_some_and(|result| result["error"] == PROVIDER_ROUTE_WITHHELD.as_str()) {
+    let Some(outcome) = outcome else {
         return Ok(None);
-    }
+    };
     let retained = decode_switch(command.args.clone())?;
-    let (reason, kind) = retained
-        .continuation
+    switch_failure_waiting_tx(
+        tx,
+        &retained.request,
+        retained.continuation,
+        retained.provider_failure,
+        outcome,
+        now,
+    )
+}
+
+fn switch_failure_waiting_tx(
+    tx: &Transaction<'_>,
+    request: &SwitchRequest,
+    continuation: Option<SwitchContinuation>,
+    provider_failure: Option<ProviderSwitchFailure>,
+    outcome: &Value,
+    now: i64,
+) -> Result<Option<Event>> {
+    let reason_kind = continuation
         .map(|value| (value.reason, value.kind))
         .or_else(|| {
-            retained
-                .provider_failure
-                .map(|failure| (HandoffReason::ProviderHold, Some(failure.kind)))
-        })
-        .unwrap_or((HandoffReason::Routing, None));
-    withheld_switch_waiting_tx(tx, &retained.request, reason, kind, now).map(Some)
+            provider_failure.map(|failure| (HandoffReason::ProviderHold, Some(failure.kind)))
+        });
+    if outcome["error"] == PROVIDER_ROUTE_WITHHELD.as_str() {
+        let (reason, kind) = reason_kind.unwrap_or((HandoffReason::Routing, None));
+        return withheld_switch_waiting_tx(tx, request, reason, kind, now).map(Some);
+    }
+    let Some(((reason, kind), message)) = reason_kind.zip(outcome["error_reason"].as_str()) else {
+        return Ok(None);
+    };
+    insert_daemon_event(
+        tx,
+        now,
+        HANDOFF_WAITING,
+        "handoff",
+        Some(parse_agent_id(&request.from)?),
+        Some(request.from_generation),
+        json!({
+            "reason": reason,
+            "kind": kind,
+            "switch_command": request.id,
+            "message": core::bound_chars(message, 512),
+        }),
+    )
+    .map(Some)
 }
 
 /// The exact authority check for a successor nobody with Owner authority chose by hand.
@@ -943,6 +995,18 @@ fn require_switch_source_exit(
     Ok(())
 }
 
+fn require_retained_switch_source_exit(connection: &Connection, id: &str) -> Result<()> {
+    let parent = switch_parent(connection, id)?;
+    let retained = decode_switch(parent.args)?;
+    let stop_id = retained.source_stop_command.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "switch has no reserved source stop",
+        )
+    })?;
+    require_switch_source_exit(connection, id, stop_id, &retained.request)
+}
+
 fn continuation_directive(
     reason: HandoffReason,
     kind: Option<core::ProviderRestrictionKind>,
@@ -1237,7 +1301,7 @@ pub(super) fn reserve_provider_switch_tx(
 }
 
 fn require_provider_retry(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: &Agent,
     task: &str,
     stop: Option<&str>,
@@ -1261,7 +1325,7 @@ fn require_provider_retry(
 }
 
 fn provider_retry_allowed(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: &Agent,
     task: &str,
     stop: Option<&str>,
@@ -1368,16 +1432,21 @@ impl Store {
                         "provider retry input is missing",
                     )
                 })?;
-            if policy.contains_value(&task.args) {
+            let text = input_before_owner_rules(&task).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "provider retry input has no text",
+                )
+            })?;
+            if policy.contains_text(text) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "retry input contains a known secret",
                 ));
             }
-            let text = required_string(&task.args, "text")?;
-            handoff::brief::validate_frame(&handoff, &text)?;
+            handoff::brief::validate_frame(&handoff, text)?;
             handoff::brief::BuiltBrief {
-                text,
+                text: text.to_owned(),
                 ..Default::default()
             }
         } else {
@@ -1766,16 +1835,38 @@ impl Store {
     /// exit and native source-drain proof for this switch generation.
     pub fn switch_source_exit_proven(&self, id: &str) -> Result<bool> {
         self.ensure_committed_reads()?;
-        let parent = switch_parent(&self.connection, id)?;
-        let retained = decode_switch(parent.args)?;
-        let Some(stop_id) = retained.source_stop_command.as_deref() else {
-            return Ok(false);
-        };
-        match require_switch_source_exit(&self.connection, id, stop_id, &retained.request) {
+        match require_retained_switch_source_exit(&self.connection, id) {
             Ok(()) => Ok(true),
             Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn check_switch_source_for_launch(&self, brief: &PreparedSwitchBrief) -> Result<()> {
+        self.ensure_committed_reads()?;
+        let id = &brief.switch_id;
+        let parent = switch_parent(&self.connection, id)?;
+        let retained = decode_switch(parent.args)?;
+        let stop = retained.source_stop_command.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "switch has no reserved source stop",
+            )
+        })?;
+        require_switch_source_exit(&self.connection, id, stop, &retained.request)?;
+        if let Some(boundary) = brief.provider_boundary {
+            let source =
+                load_agent_by_num(&self.connection, parse_agent_id(&retained.request.from)?)?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
+            require_provider_retry(
+                &self.connection,
+                &source,
+                &retained.request.task_command,
+                Some(stop),
+                Some(boundary),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn switch_result(&self, id: &str) -> Result<SwitchResponse> {
@@ -1903,7 +1994,23 @@ impl Store {
                     "switch has no reserved source stop command",
                 )
             })?;
-            require_switch_source_exit(&tx, id, source_stop, &source)?;
+            let before_stop = continuation.is_some() || provider_failure.is_some();
+            if before_stop {
+                let stop = component(&tx, id, source_stop, 3)?;
+                if !stop.is_some_and(|stop| {
+                    stop.verb == "stop"
+                        && stop.state == CommandState::Accepted
+                        && stop.target.as_deref() == Some(agent.id.as_str())
+                        && stop.generation == Some(agent.generation)
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "switch source Stop changed before launch admission",
+                    ));
+                }
+            } else {
+                require_switch_source_exit(&tx, id, source_stop, &source)?;
+            }
             if continuation.is_some()
                 || requested_by.is_some()
                 || provider_failure.is_some()
@@ -1948,10 +2055,13 @@ impl Store {
                     &agent,
                     &source.task_command,
                     Some(source_stop),
-                    Some(boundary),
+                    (!before_stop).then_some(boundary),
                 )?;
                 failure.require_authority(&agent.profile_snapshot)?;
-                failure.require_authority(&request.args["profile_snapshot"])?;
+                failure.require_failover_candidate(
+                    &agent.profile_snapshot,
+                    &request.args["profile_snapshot"],
+                )?;
                 let selected = request.args.get("profile").and_then(Value::as_str);
                 if !agent
                     .profile_choice
@@ -2110,13 +2220,12 @@ impl Store {
             consume_switch_child_id(&tx, id, &request.id, "launch")?;
             let admission = admission::submit_switch_launch_tx(
                 &tx,
-                "owner",
                 request,
                 preparation,
                 now,
-                false,
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
+                before_stop.then_some((source_num, agent.generation)),
             )?;
             let target_num =
                 parse_agent_id(admission.command.target.as_deref().ok_or_else(|| {
@@ -2336,7 +2445,10 @@ impl Store {
                             Some(boundary),
                         )?;
                         failure.require_authority(&source.profile_snapshot)?;
-                        failure.require_authority(&destination.profile_snapshot)?;
+                        failure.require_failover_candidate(
+                            &source.profile_snapshot,
+                            &destination.profile_snapshot,
+                        )?;
                     }
                     if continuation.is_some() || requested_by.is_some() {
                         require_handoff_bounds(
@@ -2670,13 +2782,18 @@ impl Store {
                     settled_data,
                 )?);
             }
-            if error.is_some_and(|error| error.code == PROVIDER_ROUTE_WITHHELD) {
-                let (reason, kind) = provider_failure
-                    .map(|failure| (HandoffReason::ProviderHold, Some(failure.kind)))
-                    .unwrap_or((handoff_reason, continuation.and_then(|value| value.kind)));
-                events.push(withheld_switch_waiting_tx(
-                    &tx, &request, reason, kind, now,
-                )?);
+            if state != CommandState::Applied
+                && value.disposal_reason.is_none()
+                && let Some(event) = switch_failure_waiting_tx(
+                    &tx,
+                    &request,
+                    continuation,
+                    provider_failure,
+                    &outcome,
+                    now,
+                )?
+            {
+                events.push(event);
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
@@ -2711,6 +2828,17 @@ impl Store {
             let retained = decode_switch(parent.args)?;
             let source_num = parse_agent_id(&retained.request.from)?;
             let mut events = Vec::new();
+            let plan = stored_result(&parent.outcome)?;
+            let launch_clear = match component(&tx, id, &plan.launch_command, 0)? {
+                Some(launch) => recovery::cancel_unstarted_switch_launch(
+                    &tx,
+                    &launch,
+                    "switch_preparation_refused",
+                    now,
+                    &mut events,
+                )?,
+                None => true,
+            };
             if let Some(source) = load_agent_by_num(&tx, source_num)? {
                 let stop = retained
                     .source_stop_command
@@ -2730,7 +2858,7 @@ impl Store {
                         || handoff::session_exit_blocker(&tx, &source)
                             .is_ok_and(|blocker| blocker.is_none())
                 });
-                if pending.is_some() || (stop_settled && exit_proven) {
+                if launch_clear && (pending.is_some() || (stop_settled && exit_proven)) {
                     if let Some(stop) = pending {
                         cancel_pending_command_tx(
                             &tx,

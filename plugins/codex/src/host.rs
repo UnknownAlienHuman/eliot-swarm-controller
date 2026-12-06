@@ -5970,8 +5970,9 @@ impl CodexPlugin {
                 "Codex replacement is outside the retained native scope",
             ));
         }
-        session.events.begin_restart().await?;
+        let retire = session.events.begin_restart(client.clone()).await?;
         session.phase = SessionPhase::Unknown;
+        retire.send_replace(true);
         let until = Instant::now() + RPC_TIMEOUT;
         session
             .native
@@ -6111,6 +6112,17 @@ impl CodexPlugin {
                     crate::capabilities::SEND_SOURCE_GATE_EVIDENCE,
                 ));
         }
+        if event_status.pending_late_item_readbacks != 0 {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex is verifying the turn binding of a late item",
+            )
+            .with_where("plugin.codex.command.send")
+            .with_origin(
+                eliot_core::FailureOrigin::Swarm,
+                "send gate refused: late-item turn binding is pending",
+            ));
+        }
         if event_status.active_turn_id.is_some() {
             return Err(
                 Error::new(
@@ -6136,7 +6148,9 @@ impl CodexPlugin {
                     result.map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?
                 }
                 Err(_) => {
-                    session.phase = SessionPhase::Unknown;
+                    // restart_agent marks the session unknown when it starts
+                    // retiring the old transport. A timeout in preparation
+                    // leaves that transport available for another SEND.
                     return Err(restart_deadline_error());
                 }
             }
