@@ -67,10 +67,19 @@ impl Directory {
 pub(crate) struct CleanupPath {
     path: PathBuf,
     directory: Directory,
+    open_directory: fn(&Path) -> Result<Directory>,
 }
 
 impl CleanupPath {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Directory::open)
+    }
+
+    pub(crate) fn open_for_measurement(path: &Path) -> Result<Self> {
+        Self::open_with(path, Directory::open_for_measurement)
+    }
+
+    fn open_with(path: &Path, open: fn(&Path) -> Result<Directory>) -> Result<Self> {
         if !path.is_absolute()
             || path
                 .components()
@@ -81,13 +90,13 @@ impl CleanupPath {
         for prefix in path.ancestors() {
             match std::fs::symlink_metadata(prefix) {
                 Ok(_) => {
-                    let mut directory = Directory::open(prefix)?;
+                    let mut directory = open(prefix)?;
                     let resolved = directory.canonical_path()?;
                     #[cfg(windows)]
                     if resolved.components().count() != prefix.components().count() {
                         // A substituted drive can start inside the volume. Pin its
                         // full canonical ancestry and verify the held object.
-                        let canonical = Directory::open(&resolved)?;
+                        let canonical = open(&resolved)?;
                         if canonical.identity()? != directory.identity()? {
                             return Err(refused());
                         }
@@ -101,7 +110,11 @@ impl CleanupPath {
                         resolved.join(suffix)
                     };
                     directory.path = resolved;
-                    return Ok(Self { path, directory });
+                    return Ok(Self {
+                        path,
+                        directory,
+                        open_directory: open,
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return Err(refused()),
@@ -115,7 +128,7 @@ impl CleanupPath {
     }
 
     pub(crate) fn in_root(&self, root: &Path) -> Result<bool> {
-        let Some(root) = open_cleanup_root(root)? else {
+        let Some(root) = open_cleanup_root(root, self.open_directory)? else {
             return Ok(false);
         };
         // A present leaf is not its own ancestor. For a missing suffix, the
@@ -155,13 +168,16 @@ impl CleanupPath {
     }
 }
 
-fn open_cleanup_root(root: &Path) -> Result<Option<Directory>> {
+fn open_cleanup_root(
+    root: &Path,
+    open: fn(&Path) -> Result<Directory>,
+) -> Result<Option<Directory>> {
     match std::fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(refused()),
         Ok(_) => {}
     }
-    let directory = Directory::open(root).map_err(|_| unsafe_cleanup_root())?;
+    let directory = open(root).map_err(|_| unsafe_cleanup_root())?;
     let canonical = directory
         .canonical_path()
         .map_err(|_| unsafe_cleanup_root())?;
@@ -278,6 +294,10 @@ impl Directory {
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
         Self::open_with_sharing(path, false)
+    }
+
+    pub(crate) fn open_for_measurement(path: &Path) -> Result<Self> {
+        Self::open_with_sharing(path, true)
     }
 
     /// Open a read-only discovery chain that allows concurrent reads, writes,

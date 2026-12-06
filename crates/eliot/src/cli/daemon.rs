@@ -411,7 +411,6 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
             None => format!("Automatic cleanup {policy}"),
         }
     });
-    let disk_usage_line = response.disk_usage.as_ref().map(disk_usage_line);
     if json_output {
         let mut value = serde_json::to_value(&response)
             .map_err(|_| Failure::new(4, "daemon.status response is invalid"))?;
@@ -449,9 +448,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
                 );
             }
         }
-        if let Some(line) = disk_usage_line {
-            outln!("{line}");
-        }
+        print_disk_report(&response);
     }
     Ok(0)
 }
@@ -786,6 +783,33 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     outln!("Data directory: {}", data_dir.display());
 }
 
+pub(super) fn print_disk_report(response: &DaemonStatusResponse) {
+    if let Some(usage) = &response.disk_usage {
+        outln!("{}", disk_usage_line(usage));
+    }
+    let sweep = response
+        .automatic_cleanup
+        .as_ref()
+        .and_then(|cleanup| cleanup.last_sweep.as_ref());
+    if let Some(report) = sweep.and_then(|sweep| sweep.disk_usage.as_ref()) {
+        outln!(
+            "Cleanup inventory (last sweep) | {} bytes measured · {} bytes reclaimable · {} bytes held · {} unmeasured items",
+            report.measured_bytes,
+            report.reclaimable_bytes,
+            report.held_bytes,
+            report.unmeasured_items,
+        );
+        for (reason, held) in &report.held_by_reason {
+            outln!(
+                "  {reason} | {} bytes · {} items · {} unmeasured",
+                held.measured_bytes,
+                held.items,
+                held.unmeasured_items,
+            );
+        }
+    }
+}
+
 fn disk_usage_line(usage: &eliot_core::api::DiskUsageView) -> String {
     fn bucket(name: &str, directory: &eliot_core::api::DiskUsageDirectory) -> String {
         match (directory.bytes, &directory.error_code) {
@@ -802,8 +826,19 @@ fn disk_usage_line(usage: &eliot_core::api::DiskUsageView) -> String {
         (None, Some(code)) => format!("Owner-decision worktrees unavailable ({code})"),
         _ => "Owner-decision worktrees unavailable (invalid status)".to_owned(),
     };
+    let total = [
+        usage.artifacts.bytes,
+        usage.worktrees.bytes,
+        usage.plugins.bytes,
+    ]
+    .into_iter()
+    .try_fold(0_u64, |total, bytes| total.checked_add(bytes?))
+    .map_or_else(
+        || "total unavailable".to_owned(),
+        |bytes| format!("{bytes} bytes total"),
+    );
     let mut line = format!(
-        "Disk use: {} · {} · {} · {owner_decision}",
+        "Managed disk use | {total} · {} · {} · {} · {owner_decision}",
         bucket("artifacts", &usage.artifacts),
         bucket("worktrees", &usage.worktrees),
         bucket("plugins", &usage.plugins),

@@ -58,6 +58,21 @@ and build-capable checks. Below the accepted reserve, it holds new effects and
 records one Owner Envelope per affected volume. The queued work checks the
 reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 
+`swarm status` and `swarm doctor` share the disk report. The managed total is
+the logical size of the daemon's artifact, worktree, and plugin directories.
+The latest complete cleanup sweep separately reports measured bytes of remaining
+registered candidates, bytes eligible for removal, and held bytes and counts by
+reason. Automatic cleanup measures held directories independently of the sweep.
+Pending or unavailable measurements count as unmeasured. Completed sizes are
+published in cleanup events when the artifact still matches its registration.
+Later sweep summaries can use those results. A stuck filesystem read occupies
+a measurement slot while cleanup continues. These are logical sizes of the
+scanned paths, and unregistered external directories are outside the report.
+
+On Linux, a concurrent replacement of an intermediate component with a
+symlink can make advisory measurement read metadata outside the artifact.
+The measurement performs no deletions and supplies no removal authority.
+
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
 The sweep also runs when automatic whole-worktree cleanup is disabled. A

@@ -1015,6 +1015,29 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    /// Fence a late read-only observation against the exact retained artifact.
+    pub fn cleanup_artifact_matches_registration(&self, artifact: &ArtifactView) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM artifacts
+                     WHERE id=?1 AND agent=?2 AND generation=?3 AND path=?4
+                       AND json_extract(body, '$.identity')=?5
+                       AND json_extract(body, '$.state')='registered'
+                 )",
+                params![
+                    artifact.id,
+                    parse_agent_id(&artifact.agent)?,
+                    artifact.generation,
+                    artifact.path,
+                    artifact.identity,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     fn record_artifact_custody(
         &mut self,
         mut artifact: ArtifactView,

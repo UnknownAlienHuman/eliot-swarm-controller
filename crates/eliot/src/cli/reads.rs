@@ -16,12 +16,12 @@ use eliot_core::api::{
     AgentGitResponse, AgentHistoryRequest, AgentListRequest, AgentListResponse, AgentListRow,
     AgentPatchDigestRequest, AgentPatchDigestResponse, AgentProcessesRequest,
     AgentProcessesResponse, AgentResultRequest, AgentResultResponse, AgentStatsRequest,
-    AgentStatsResponse, DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest,
-    EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
-    EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
-    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObservationPage,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest,
-    ProfileListResponse, RouteQualificationStatus, RoutesQualificationRequest,
+    AgentStatsResponse, DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest,
+    DiagnoseResponse, EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest,
+    EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource,
+    HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS,
+    ObservationPage, ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue,
+    ProfileListRequest, ProfileListResponse, RouteQualificationStatus, RoutesQualificationRequest,
     RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest, TaskGetResponse,
     TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
     WaitTurnRef,
@@ -705,6 +705,18 @@ pub(crate) async fn run_doctor(
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
+    let status_request = DaemonStatusRequest {
+        disk_usage_freshness: true,
+        ..Default::default()
+    };
+    let disk_status = eliot_client::client_call_typed::<_, DaemonStatusResponse>(
+        &data_dir,
+        "daemon.status",
+        &status_request,
+    )
+    .await
+    .ok()
+    .filter(|status| status_request.validate_response(status).is_ok());
     let route_qualification: Option<RoutesQualificationResponse> =
         match eliot_client::client_call_typed(
             &data_dir,
@@ -745,6 +757,10 @@ pub(crate) async fn run_doctor(
     if json_output {
         let mut value = serde_json::to_value(&response)
             .map_err(|_| Failure::new(4, "harness.doctor response is invalid"))?;
+        if let Some(status) = &disk_status {
+            value["disk_usage"] = serde_json::json!(status.disk_usage);
+            value["automatic_cleanup"] = serde_json::json!(status.automatic_cleanup);
+        }
         if let Some(report) = route_qualification {
             value["task_route_qualification"] = serde_json::to_value(report)
                 .map_err(|_| Failure::new(4, "Task route qualification response is invalid"))?;
@@ -763,6 +779,9 @@ pub(crate) async fn run_doctor(
         print_value(&value, true);
     } else {
         print_doctor_table(&response);
+        if let Some(status) = &disk_status {
+            super::daemon::print_disk_report(status);
+        }
         if antigravity_limits {
             for limit in ANTIGRAVITY_RUNTIME_LIMITS {
                 outln!("  Antigravity {limit}");
