@@ -98,6 +98,7 @@ On failure, cleanup can restore the capture only to a
 vacant name under the still-bound original parent. After a crash or a failed
 restoration, the protected stage retains any remaining capture and records
 the original worktree-relative path for recovery.
+An owner-only staging directory may inherit setgid from its parent.
 Maintenance releases a Git lock left by cleanup only if the retained ownership
 record matches the lock inode
 and the cleanup process no longer holds it. Allow that recovery on the current

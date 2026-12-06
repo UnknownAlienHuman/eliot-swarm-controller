@@ -143,6 +143,15 @@ fn require_private_staging_parent(parent: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn private_linux_stage(directory: &File) -> io::Result<bool> {
+    let metadata = directory.metadata()?;
+    // mkdir inherits setgid from its parent. It grants no group access when
+    // the directory's permission bits are still 0700.
+    Ok(metadata.uid() == unsafe { libc::geteuid() }
+        && matches!(metadata.mode() & 0o7777, 0o700 | 0o2700))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_create_stage(
     parent: RawFd,
     name: &CStr,
@@ -154,8 +163,7 @@ fn linux_create_stage(
         return Err(io::Error::last_os_error());
     }
     let stage = linux_open_dir_at(parent, name)?;
-    let metadata = stage.metadata()?;
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+    if !private_linux_stage(&stage)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cache staging directory is not private",
@@ -359,8 +367,7 @@ fn linux_lock_record(parent: &File, name: &CStr, create: bool) -> io::Result<Opt
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
-    let metadata = directory.metadata()?;
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+    if !private_linux_stage(&directory)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "invalid Git lock record root",
