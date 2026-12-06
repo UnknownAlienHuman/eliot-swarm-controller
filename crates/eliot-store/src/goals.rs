@@ -1333,11 +1333,12 @@ fn transfer_goal_inner_tx(
     source.state.assignment_cause = None;
     // A cost baseline belongs to the source Agent's native session: the
     // destination's spend cannot be measured against it, so its next failed
-    // round reports `cost_unverified` until the Owner sets the Goal again.
+    // round reports `cost_unverified` until the Owner resumes with a new
+    // session baseline.
     if source.state.cost_base.take().is_some() && audit_cycle.is_none() {
         source.state.counters.cost_spent_micros = None;
         source.state.counters.cost_unverified =
-            Some("the Goal moved by handoff; set it again to budget this session".to_owned());
+            Some("the Goal moved by handoff; resume it to budget this session".to_owned());
     }
     source.state.counters.last_observation = source
         .state
@@ -2405,10 +2406,17 @@ impl Store {
                 }
             }
             GoalStateChange::Resume => {
+                let rebase_cost = principal == "owner"
+                    && row.definition.max_cost.is_some()
+                    && (row.state.blocked_reason.as_deref() == Some("cost_unverified")
+                        || (row.state.status == GoalStatus::Paused
+                            && row.state.blocked_reason.is_none()
+                            && row.state.cost_base.is_none()))
+                    && matches!(row.state.status, GoalStatus::Paused | GoalStatus::Blocked);
                 if row.state.status == GoalStatus::Active {
                     false
                 } else {
-                    if row.state.status != GoalStatus::Paused {
+                    if row.state.status != GoalStatus::Paused && !rebase_cost {
                         return Err(Error::new(
                             ErrorCode::BadState,
                             format!(
@@ -2441,7 +2449,8 @@ impl Store {
                             "goal binds a past Agent generation; set a new goal",
                         ));
                     }
-                    if row.state.paused_reason.as_deref() == Some(RESTART_GOAL_WORK_UNRESOLVED)
+                    if (rebase_cost
+                        || row.state.paused_reason.as_deref() == Some(RESTART_GOAL_WORK_UNRESOLVED))
                         && (super::has_unknown_gate(&tx, agent_num)?
                             || has_unresolved_goal_round(&tx, agent_num, &row.mode)?)
                     {
@@ -2451,6 +2460,21 @@ impl Store {
                         ));
                     }
                     let state = &mut row.state;
+                    if rebase_cost {
+                        state.cost_base = goal_cost_base_tx(
+                            &tx,
+                            agent_num,
+                            row.generation,
+                            &row.definition,
+                            count_turns(&tx, agent_num, row.generation)?,
+                            &agent_row,
+                        )?;
+                        let pending = cost_base_pending(state.cost_base.as_ref());
+                        state.counters.cost_spent_micros = (!pending).then_some(0);
+                        state.counters.cost_unverified =
+                            pending.then(|| COST_BASE_PENDING.to_owned());
+                        state.blocked_reason = None;
+                    }
                     state.status = GoalStatus::Active;
                     state.unverified_completion_rounds = 0;
                     state.paused_reason = None;

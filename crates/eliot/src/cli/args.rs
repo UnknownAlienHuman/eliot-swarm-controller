@@ -2187,7 +2187,7 @@ pub(crate) enum GoalCommand {
     Pause(GoalPauseArgs),
     /// Clear a retained Agent Goal.
     Clear(GoalClearArgs),
-    /// Resume a paused Goal on its bound generation.
+    /// Resume a retained Goal on its bound generation, including after an unverified cost baseline.
     Resume(GoalResumeArgs),
     /// Run one round keyed by the exact idle event seq or cadence slot.
     Round(GoalRoundArgs),

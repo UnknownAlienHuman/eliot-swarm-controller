@@ -77,6 +77,9 @@ execution path and receipts.
 `goal.set` reads back accepted Agent Goal writes by their original ID and
 definition. New managed work uses Task admission. Existing Agent Goals can
 finish their retained rounds while the legacy driver drains.
+If handoff leaves a retained cost-capped Goal without a usable session cost
+baseline, the Owner can resume it when the successor has usable cost evidence.
+Resume keeps the Goal definition and cost limit.
 
 ### Запуск Task
 
