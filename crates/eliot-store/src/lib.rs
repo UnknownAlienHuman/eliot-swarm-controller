@@ -437,7 +437,9 @@ mod resolution;
 mod retention;
 mod schema;
 mod source_batches;
-pub use source_batches::{CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch};
+pub use source_batches::{
+    CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
+};
 mod source_handoff;
 mod source_install;
 mod switch;

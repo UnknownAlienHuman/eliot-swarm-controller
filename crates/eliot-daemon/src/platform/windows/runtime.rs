@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use eliot_client::platform::windows::ProcessHandle;
-use eliot_core::{Error, ErrorCode, ProcessIdentity, ProcessState, Result};
+use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use tokio::process::{Child, Command};
 use windows_sys::Wdk::System::SystemInformation::{
     SYSTEM_INFORMATION_CLASS, SystemTimeOfDayInformation,
@@ -228,7 +228,10 @@ impl Bootstrap {
         identity: &ProcessIdentity,
         launched: bool,
     ) -> Result<NamedPipeClient> {
-        if identity.host_boot_id != self.boot_id {
+        // A launch must use the boot value sent in its bootstrap. A retained
+        // Runtime proves its original value in the authenticated hello; a
+        // wall-clock adjustment can change the value computed by this daemon.
+        if launched && identity.host_boot_id != self.boot_id {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
                 "Retained Runtime belongs to a different Windows boot",
@@ -339,23 +342,8 @@ pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {
 
 /// A missing PID, a reused PID, or a signalled handle to the same birth proves
 /// root exit. Callers must also verify the Runtime-owned Job for family exit.
-pub(crate) fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
-    use eliot_client::platform::windows::{
-        filetime_ticks, observed_process_state, open_observed_process,
-    };
-
-    let (handle, birth, _, _) = match open_observed_process(identity.pid) {
-        Ok(observed) => observed,
-        Err(error) if error.code == ErrorCode::ProcessGone => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if filetime_ticks(birth) != identity.start_time {
-        return Ok(false);
-    }
-    if observed_process_state(&handle)? == ProcessState::Exited {
-        return Ok(false);
-    }
-    matches_boot(&identity.host_boot_id)
+fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
+    super::recorded_process_alive(identity.pid, identity.start_time)
 }
 
 /// Stop an exact recorded Runtime without relying on its control pipe. The
@@ -369,6 +357,17 @@ pub(crate) async fn terminate_retained(
     if retained_root_alive(identity)? {
         match DetachedProcess::open(identity.clone()) {
             Ok(mut root) => {
+                // The caller verified the generation's local custody binding.
+                // If the legacy boot estimate changed, also require its named
+                // Job to exist before signaling this exact process handle.
+                if !matches!(matches_boot(&identity.host_boot_id), Ok(true)) {
+                    let Some(job) = super::open_named_job_for_query(job_name)? else {
+                        return Err(retained_exit_unproven());
+                    };
+                    // SAFETY: this is our query handle. Release it before
+                    // termination so the Runtime remains the Job's owner.
+                    unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+                }
                 // TerminateProcess can fail while another caller is ending the
                 // process. Observe the pinned handle before deciding custody.
                 let termination = root.terminate();
@@ -404,7 +403,7 @@ pub(crate) fn matches_boot(identity: &str) -> Result<bool> {
             return Ok(true);
         }
         // The kernel boot timestamp can move with a wall-clock correction.
-        // A mismatch refuses adoption without granting evidence of exit.
+        // A mismatch cannot establish the host's current boot or prove exit.
         return Err(Error::new(
             ErrorCode::ProcessIdentity,
             "Retained Windows Runtime boot time differs from the current kernel boot time",

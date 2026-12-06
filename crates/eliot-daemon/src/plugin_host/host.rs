@@ -1029,16 +1029,36 @@ async fn replay_agent_source(
         } else {
             eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
         };
-        {
+        let diagnostic_only = !child
+            && producer_exited
+            && batch
+                .as_batch()
+                .events
+                .iter()
+                .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
+        let commit = {
             let mut store = host.store.lock().await;
-            let commit = if child {
-                store.put_native_child_batch(agent_id, generation, batch, now_ms())?
+            if child {
+                store.put_native_child_batch(agent_id, generation, batch, now_ms())
             } else {
-                store.put_batch(batch, now_ms())?
-            };
-            host.bus.publish(&commit.events);
-            drop(store);
-            journal.ack(frame, digest, &commit.ack).await?;
+                store.put_batch(batch, now_ms())
+            }
+        };
+        match commit {
+            Ok(commit) => {
+                host.bus.publish(&commit.events);
+                journal.ack(frame, digest, &commit.ack).await?;
+            }
+            Err(error)
+                if diagnostic_only
+                    && error.failure_where.as_deref()
+                        == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
+            {
+                // Restart already sealed this source. Preserve the diagnostic
+                // frame without recording a Store ACK or reopening the stream.
+                journal.reject(frame, digest).await?;
+            }
+            Err(error) => return Err(error),
         }
     }
     if retained {
