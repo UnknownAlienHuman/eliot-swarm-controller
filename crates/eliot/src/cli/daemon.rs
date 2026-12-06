@@ -12,8 +12,7 @@ use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
-    DaemonStatusResponse, MaintenancePurgeLegacyAttentionRequest,
-    MaintenancePurgeLegacyAttentionResponse, MaintenanceRunRequest, MaintenanceRunResponse,
+    DaemonStatusResponse, MaintenancePurgeLegacyAttentionRequest, MaintenanceRunRequest,
     ProviderHoldsRequest, ProviderHoldsResponse, ShutdownMode, StatusBlocker,
 };
 use eliot_core::{ProviderHold, ProviderHoldState};
@@ -275,13 +274,7 @@ pub(crate) async fn run_maintenance(
             json_output,
         ),
         MaintenanceCommand::Run => {
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "maintenance.run",
-                MaintenanceRunRequest::default(),
-                MaintenanceRunResponse
-            )
+            mutate_and_print!(&data_dir, json_output, MaintenanceRunRequest::default())
         }
         MaintenanceCommand::PurgeLegacyAttentionAdvisories(
             PurgeLegacyAttentionAdvisoriesArgs {
@@ -293,21 +286,9 @@ pub(crate) async fn run_maintenance(
                 expected_message_count: if apply { expected_count } else { None },
             };
             if apply {
-                mutate_and_print!(
-                    &data_dir,
-                    json_output,
-                    "maintenance.purge_legacy_attention_advisories",
-                    request,
-                    MaintenancePurgeLegacyAttentionResponse
-                )
+                mutate_and_print!(&data_dir, json_output, request)
             } else {
-                read_and_print!(
-                    &data_dir,
-                    json_output,
-                    "maintenance.purge_legacy_attention_advisories",
-                    request,
-                    MaintenancePurgeLegacyAttentionResponse
-                )
+                read_and_print!(&data_dir, json_output, request)
             }
         }
     }
