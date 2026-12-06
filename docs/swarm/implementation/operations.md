@@ -60,7 +60,10 @@ reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
-The sweep also runs when automatic whole-worktree cleanup is disabled. The
+The sweep also runs when automatic whole-worktree cleanup is disabled. A
+change in the checkout can trigger a recheck. During a daemon boot, the sweep
+logs a persistent refusal for an Agent generation when it first sees that
+refusal or when the diagnosis changes. The
 worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
