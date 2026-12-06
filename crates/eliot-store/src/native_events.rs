@@ -596,9 +596,6 @@ pub(super) fn persist_effects(
                         terminal_outcome,
                         now,
                     )?);
-                    super::goals::resolve_pending_goal_cost_base_tx(
-                        tx, agent_num, next_agent, turn_id, None, now,
-                    )?;
                 }
                 if native_event.kind == "session.ended" {
                     settle_unfinished_tools_tx(
@@ -1750,25 +1747,13 @@ fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -
 /// deliveries can never inflate or regress the readback. No history rows and
 /// no rollups: only the latest snapshot reads back.
 fn persist_session_usage(scope: EffectScope<'_, '_>, usage: &SessionUsage) -> Result<()> {
-    let EffectScope {
-        tx,
-        agent_num,
-        generation,
-        now,
-        native_event,
-        next_agent,
-    } = scope;
-    let (_, updated) = persist_session_usage_snapshot(tx, agent_num, generation, now, usage)?;
-    if updated && let Some(turn_id) = native_event.data["boundary_turn_id"].as_str() {
-        super::goals::resolve_pending_goal_cost_base_tx(
-            tx,
-            agent_num,
-            next_agent,
-            turn_id,
-            Some(usage),
-            now,
-        )?;
-    }
+    persist_session_usage_snapshot(
+        scope.tx,
+        scope.agent_num,
+        scope.generation,
+        scope.now,
+        usage,
+    )?;
     Ok(())
 }
 

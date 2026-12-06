@@ -1019,7 +1019,7 @@ macro_rules! swarm_methods {
                 checked, "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_resume(request, principal),
-                checked, "Resume a retained Eliot Goal or recover its unverified session cost baseline.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Resume a retained Eliot Goal, including one blocked by legacy cost accounting.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
                 true, [Owner], false, 30, direct goal_round(request, principal),
                 "Request one exact idle-event or cadence-slot Goal round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};
