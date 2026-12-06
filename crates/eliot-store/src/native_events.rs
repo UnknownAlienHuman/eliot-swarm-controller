@@ -279,6 +279,133 @@ impl PendingCommandEvent {
     }
 }
 
+impl Store {
+    /// Retain the exact native ACK without treating it as a turn terminal.
+    pub fn acknowledge_interrupt(
+        &mut self,
+        id: &str,
+        reported_command: Option<&str>,
+        reported_turn: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            let record = load_command_record(&tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "Interrupt command was not found")
+            })?;
+            let command = record.command;
+            if command.state.is_terminal() {
+                return Ok(Vec::new());
+            }
+            let (Some(agent), Some(generation), Some(turn_id)) = (
+                record.target,
+                command.generation,
+                command.turn_id.as_deref(),
+            ) else {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Interrupt has no captured turn",
+                ));
+            };
+            if reported_command != Some(id) || reported_turn != Some(turn_id) {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Interrupt acknowledgement did not match its command and turn",
+                ));
+            }
+            if command.verb != "interrupt"
+                || !matches!(
+                    command.state,
+                    CommandState::Dispatched | CommandState::Unknown
+                )
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Interrupt is not awaiting acknowledgement",
+                ));
+            }
+            let mut events = Vec::new();
+            let acknowledged: bool = db!(tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+                   AND kind='command.interrupt_acknowledged' AND source='daemon'
+                   AND json_extract(data,'$.command_id')=?3)",
+                params![agent, generation, id],
+                |row| row.get(0),
+            ));
+            if !acknowledged {
+                events.push(insert_daemon_command_event(
+                    &tx,
+                    now,
+                    "command.interrupt_acknowledged",
+                    Some(agent),
+                    Some(generation),
+                    id,
+                    json!({"command_id":id, "turn_id":turn_id}),
+                )?);
+            }
+            if load_turn(&tx, agent, generation, turn_id)?.is_some_and(|turn| {
+                turn.state == TurnState::Completed
+                    && turn.resolution_source != Some(core::TurnResolutionSource::Owner)
+            }) {
+                let event = settle_acknowledged_interrupt_tx(&tx, id, turn_id, now)?;
+                events.push(event.commit(&tx, agent, generation, now)?);
+            }
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(events)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+fn settle_acknowledged_interrupt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    turn_id: &str,
+    now: i64,
+) -> Result<PendingCommandEvent> {
+    let outcome = json!({
+        "state": "applied",
+        "command_id": id,
+        "turn_id": turn_id,
+        "interrupt_confirmed": true,
+    });
+    update_command_state(tx, id, CommandState::Applied, Some(&outcome), None, now)?;
+    Ok(PendingCommandEvent {
+        command_id: id.to_owned(),
+        state: CommandState::Applied,
+        data: json!({"command_id": id, "state": "applied", "outcome": outcome}),
+    })
+}
+
+fn settle_acknowledged_interrupts(
+    scope: EffectScope<'_, '_>,
+    turn_id: &str,
+) -> Result<Vec<PendingCommandEvent>> {
+    let mut statement = db!(scope.tx.prepare_cached(
+        "SELECT c.id FROM commands c
+         WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
+           AND c.state IN ('dispatched','unknown')
+           AND EXISTS (SELECT 1 FROM events e WHERE e.agent=c.target AND e.generation=c.generation
+             AND e.kind='command.interrupt_acknowledged' AND e.source='daemon'
+             AND json_extract(e.data,'$.command_id')=c.id
+             AND json_extract(e.data,'$.turn_id')=c.turn_id)
+         ORDER BY c.rowid"
+    ));
+    let ids = db!(statement
+        .query_map(params![scope.agent_num, scope.generation, turn_id], |row| {
+            row.get::<_, String>(0)
+        }))
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(sql_error!())?;
+    ids.iter()
+        .map(|id| settle_acknowledged_interrupt_tx(scope.tx, id, turn_id, scope.now))
+        .collect()
+}
+
 /// Inputs shared by the native-effect persistence helpers, in the caller's transaction.
 #[derive(Clone, Copy)]
 struct EffectScope<'a, 'b> {
@@ -414,6 +541,7 @@ pub(super) fn persist_effects(
                     *completed_at,
                 )?);
                 if native_event.kind == "turn.completed" && *state == TurnState::Completed {
+                    command_events.extend(settle_acknowledged_interrupts(scope, turn_id)?);
                     super::goals::resolve_pending_goal_cost_base_tx(
                         tx, agent_num, next_agent, turn_id, None, now,
                     )?;

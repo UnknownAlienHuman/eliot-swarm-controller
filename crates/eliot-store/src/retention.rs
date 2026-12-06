@@ -34,7 +34,10 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',
     'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected'
-)";
+) AND NOT (kind='command.interrupt_acknowledged' AND EXISTS (
+    SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
+      AND state IN ('dispatched','unknown')
+))";
 const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
 /// Process, command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
