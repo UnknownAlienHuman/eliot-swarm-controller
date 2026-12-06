@@ -494,15 +494,48 @@ pub(super) fn retire_sealed(
     Ok(events)
 }
 
-/// Rebind the original receipts only after this Resume settled applied on
-/// the same native subject. A failed or unknown Resume leaves the rows parked.
-pub(super) fn release_after_resume(
+/// Rebind the original receipts after an applied Resume for the current
+/// live generation. A historical settlement cannot release its inputs into
+/// a lost or superseded generation.
+pub(super) fn settle_applied_resume_tx(
     tx: &Transaction<'_>,
-    agent: i64,
-    generation: i64,
+    record: &CommandRecord,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
+    let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
+        return Ok(());
+    };
+    if record.command.verb != "resume"
+        || !load_agent_by_num(tx, agent)?.is_some_and(|current| {
+            current.generation == generation
+                && !current.observe_only
+                && !current.archived
+                && matches!(
+                    current.state,
+                    AgentState::Idle | AgentState::Busy | AgentState::Waiting
+                )
+        })
+    {
+        return Ok(());
+    }
+    if record
+        .command
+        .outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome["restart_fresh_native"] == true)
+    {
+        events.extend(retire_sealed(
+            tx,
+            agent,
+            generation - 1,
+            None,
+            "restart_native_subject_changed",
+            now,
+        )?);
+        return Ok(());
+    }
+
     let mut statement = tx
         .prepare_cached(
             "UPDATE commands SET generation=?2, updated_at=?3

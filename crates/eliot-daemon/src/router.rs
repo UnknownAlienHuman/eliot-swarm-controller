@@ -8010,13 +8010,6 @@ impl Router {
             };
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
-                for event in &change.events {
-                    if event.kind == "command.restart_released"
-                        && let Some(command) = event.data["command_id"].as_str()
-                    {
-                        self.schedule_command(command.to_owned(), None);
-                    }
-                }
             }
             (result, store.is_write_faulted())
         };
@@ -8106,6 +8099,13 @@ impl Router {
     fn publish_locked(&self, events: &[Event]) {
         self.inner.bus.publish(events);
         self.note_unknown(events);
+        for event in events {
+            if event.kind == "command.restart_released"
+                && let Some(command) = event.data["command_id"].as_str()
+            {
+                self.schedule_command(command.to_owned(), None);
+            }
+        }
     }
 
     /// Remember a durable Unknown observed during admission or readback.

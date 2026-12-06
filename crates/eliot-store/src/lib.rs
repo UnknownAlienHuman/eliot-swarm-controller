@@ -293,8 +293,10 @@ macro_rules! agent_record_columns {
 const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
 const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
     concat!("SELECT ", agent_record_columns!(), " FROM agents");
+// A rebound SEND was admitted before its generation's applied Resume. A
+// later SEND can have a sealed marker from a separate drain of that generation.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
-    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (
+    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
        (state = 'accepted' AND principal = 'owner' AND parent_command IS NULL
         AND selector IS NULL
         AND NOT EXISTS (SELECT 1 FROM workspaces w
@@ -308,7 +310,16 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
        OR (link_kind = 'switch' AND ordinal = 2 AND verb = 'stop' AND state = 'accepted'
            AND EXISTS (SELECT 1 FROM commands p WHERE p.id = commands.parent_command
                        AND p.method = 'swarm.switch' AND p.state = 'failed')))
-       AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id)";
+       AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id))
+       OR (verb = 'send' AND state IN ('accepted', 'queued') AND turn_id IS NULL
+           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
+               JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
+                 AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
+                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
+               JOIN commands resumed ON resumed.target=a.id AND resumed.generation=a.generation
+                 AND resumed.verb='resume' AND resumed.state='applied'
+                 AND resumed.rowid>commands.rowid
+               WHERE d.command_id=commands.id AND d.sealed=1)))";
 
 /// Retained-unresolved unknowns as a SQL predicate over durable Store facts
 /// (on the `commands` table, without alias): a stored `unknown` command whose
@@ -4046,6 +4057,13 @@ impl Store {
             let wait_key = format!("runtime-adoption:agent:a{agent_num}:{generation}");
             if let Some(start) = adopted.get(&key) {
                 coordination::sync_owner_wait_tx(&tx, &wait_key, None, now)?;
+                // An older daemon could apply a Resume from evidence
+                // without rebinding its parked inputs.
+                if let Some(record) = load_command_record(&tx, start)?
+                    && record.state == CommandState::Applied
+                {
+                    restart_queue::settle_applied_resume_tx(&tx, &record, now, &mut events)?;
+                }
                 events.push(insert_daemon_event(
                     &tx,
                     now,
