@@ -390,6 +390,8 @@ pub enum WorkspaceCreationOutcome {
         branch: String,
         head: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_drift: Option<Box<WorkspaceBranchDrift>>,
     },
     Failed {

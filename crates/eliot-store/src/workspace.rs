@@ -1462,6 +1462,25 @@ pub(super) fn preserve_native_git_write_marker(previous: Option<&Value>, outcome
     }
 }
 
+fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
+    let prior = previous
+        .and_then(|value| value.get("worktree_identity"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            previous
+                .and_then(|value| value.get("result"))
+                .and_then(|result| result.get("worktree_identity"))
+                .and_then(Value::as_str)
+        });
+    let current = outcome
+        .get("result")
+        .and_then(|result| result.get("worktree_identity"))
+        .and_then(Value::as_str);
+    if let Some(identity) = prior.or(current) {
+        outcome["worktree_identity"] = Value::String(identity.to_owned());
+    }
+}
+
 pub(super) fn preserve_workspace_stop_id(previous: Option<&Value>, outcome: &mut Value) {
     if let Some(id) = previous.and_then(|value| value["stop_command_id"].as_str()) {
         outcome["stop_command_id"] = json!(id);
@@ -1937,6 +1956,7 @@ pub(super) fn settle_preparation_command(
         .and_then(|value| value.get("native_git_write_dispatched"))
         .and_then(Value::as_bool);
     let mut outcome = json!({"stage": "workspace", "native_dispatched": native_dispatched, "target_generation": workspace.target_generation, "detail": workspace.outcome});
+    preserve_worktree_creation_identity(workspace.outcome.as_ref(), &mut outcome);
     if matches!(state, CommandState::Failed | CommandState::Unknown)
         && let Some(result) = workspace
             .outcome
@@ -3195,6 +3215,7 @@ impl Store {
             }
         };
         preserve_native_git_write_marker(old.outcome.as_ref(), &mut marker);
+        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut marker);
         if reuse
             && matches!(
                 &action,
@@ -3356,8 +3377,19 @@ impl Store {
                         worktree_path,
                         branch,
                         head,
+                        worktree_identity,
                         branch_drift,
                     } => {
+                        if worktree_identity
+                            .as_deref()
+                            .is_some_and(|identity| identity.trim().is_empty())
+                            || (reuse && worktree_identity.is_some())
+                        {
+                            return Err(Error::new(
+                                ErrorCode::IdentityChanged,
+                                "workspace creation identity is invalid for this readback",
+                            ));
+                        }
                         validate_git_oid(&head)?;
                         let branch_identity_valid = match branch_drift {
                             Some(drift) => {

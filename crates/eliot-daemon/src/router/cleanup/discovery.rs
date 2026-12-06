@@ -825,6 +825,12 @@ impl OwnedRootWalk {
 }
 
 fn protected_cargo_parent(path: &Path) -> bool {
+    if path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes()
+            .starts_with(crate::platform::script_file::LINUX_CLEANUP_STAGE_PREFIX.as_bytes())
+    }) {
+        return true;
+    }
     [".git", "daemon.lock", crate::stand_cleanup::STAND_MARKER]
         .iter()
         .any(|name| {

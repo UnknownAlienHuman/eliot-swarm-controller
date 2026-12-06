@@ -443,6 +443,7 @@ impl WorkspaceManager {
             ));
         }
         let preparation = task_git_preparation(&git_scope, input);
+        let mut created_identity = None;
         if !ready {
             match git.inspect(&preparation).await {
                 WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => {
@@ -453,16 +454,20 @@ impl WorkspaceManager {
                             now_ms(),
                         )?;
                     }
-                    self.create_task_worktree(&git, scope, &preparation).await?;
+                    let identity = self.create_task_worktree(&git, scope, &preparation).await?;
                     require_task_git_verified(git.inspect(&preparation).await)?;
+                    created_identity = identity.filter(|expected| {
+                        crate::workspace_git::worktree_directory_identity(&preparation)
+                            .is_ok_and(|current| &current == expected)
+                    });
                 }
                 outcome => require_task_git_verified(outcome)?,
             }
-            self.inner
-                .store
-                .lock()
-                .await
-                .confirm_task_workspace(scope, now_ms())?;
+            self.inner.store.lock().await.confirm_task_workspace(
+                scope,
+                created_identity.as_deref(),
+                now_ms(),
+            )?;
         } else {
             require_task_git_verified(git.inspect_retained(&preparation).await)?;
         }
@@ -684,7 +689,7 @@ impl WorkspaceManager {
         git: &WorkspaceGit,
         scope: &CommandScope,
         preparation: &WorkspacePreparation,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         crate::stand_cleanup::record_stand_worktree(&self.inner.data_root, preparation)?;
         #[expect(
             clippy::disallowed_types,
@@ -745,7 +750,7 @@ impl WorkspaceManager {
                         "Task workspace Git family is still live",
                     ));
                 }
-                Ok(())
+                Ok(crate::workspace_git::worktree_directory_identity(preparation).ok())
             }
             Ok(_) => Err(problem(
                 ErrorCode::Unknown,

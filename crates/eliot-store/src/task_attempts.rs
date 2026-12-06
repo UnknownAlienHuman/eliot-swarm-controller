@@ -4392,6 +4392,31 @@ mod workspaces {
             task_workspace_custody_page_on(&self.connection, after, project, limit)
         }
 
+        pub(crate) fn task_workspace_cache_identity(
+            &self,
+            task: &str,
+            generation: i64,
+            attempt: &str,
+            path: &str,
+        ) -> Result<Option<String>> {
+            let encoded: Option<String> = db!(
+                self.connection.query_row(
+                    "SELECT workspace_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
+                    params![task, generation, attempt],
+                    |row| row.get(0),
+                ).optional()
+            );
+            let Some(encoded) = encoded else {
+                return Ok(None);
+            };
+            let workspace: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            Ok(workspace
+                .worktree_identity
+                .filter(|_| workspace.preparation.worktree_path == path))
+        }
+
         /// Revalidate current Store custody before a cache reclamation may act.
         /// Git cleanliness, branch state and archived/gate state are deliberately
         /// irrelevant: only exact stopped-process and workspace ownership matter.
@@ -4557,7 +4582,11 @@ mod workspaces {
                 _ => return Err(Error::new(ErrorCode::SourceIntegrity,
                     "Task Workspace handoff does not match verified predecessor custody")),
             }
-            let stored = StoredTaskWorkspace { preparation: input.clone(), handoff: handoff.cloned() };
+            let stored = StoredTaskWorkspace {
+                preparation: input.clone(),
+                handoff: handoff.cloned(),
+                worktree_identity: None,
+            };
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
@@ -4634,11 +4663,51 @@ mod workspaces {
             })
         }
 
-        pub fn confirm_task_workspace(&mut self, scope: &CommandScope, now: i64) -> Result<()> {
+        pub fn confirm_task_workspace(
+            &mut self,
+            scope: &CommandScope,
+            worktree_identity: Option<&str>,
+            now: i64,
+        ) -> Result<()> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
-            if intent.workspace.is_some_and(|workspace| workspace.ready) {
+            let workspace = intent.workspace.ok_or_else(stale_workspace)?;
+            let encoded: String = db!(tx.query_row(
+                "SELECT workspace_json FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NOT NULL",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            ));
+            let mut stored: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            if workspace.ready {
+                if worktree_identity.is_some_and(|identity| {
+                    stored.worktree_identity.as_deref() != Some(identity)
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity cannot be replaced after confirmation",
+                    ));
+                }
                 return Ok(());
+            }
+            if let Some(identity) = worktree_identity {
+                if identity.trim().is_empty()
+                    || stored
+                        .worktree_identity
+                        .as_deref()
+                        .is_some_and(|prior| prior != identity)
+                {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity changed before confirmation",
+                    ));
+                }
+                stored.worktree_identity = Some(identity.to_owned());
+                require_workspace_change(tx.execute(
+                    "UPDATE task_attempt_custody SET workspace_json=?4,updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'",
+                    params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
+                ))?;
             }
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_state='ready',workspace_ready=1,updated_at=?4
@@ -4995,6 +5064,8 @@ pub(crate) struct StoredTaskWorkspace {
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree_identity: Option<String>,
 }
 
 /// The rejected Candidate and the main commit its next executor must integrate.

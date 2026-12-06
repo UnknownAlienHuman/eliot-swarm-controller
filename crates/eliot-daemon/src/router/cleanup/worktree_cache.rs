@@ -63,6 +63,7 @@ struct CacheScan {
     workspace: Workspace,
     root: PathBuf,
     identity: String,
+    creation_identity: String,
     walk: WorktreeCacheWalk,
 }
 
@@ -168,6 +169,16 @@ impl Router {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if self
+            .inner
+            .automatic_cleanup
+            .lock_recover()
+            .cache_upgrade_boot
+            || !crate::platform::unix::supervisor::cache_lock_recovery_supported()
+        {
+            return Ok(());
+        }
         let mut pass = std::mem::take(&mut self.inner.automatic_cleanup.lock_recover().cache_pass);
         let result = self.run_cache_slice(&mut pass, None, true).await;
         if !result.as_ref().is_ok_and(|(_, done)| *done) {
@@ -216,15 +227,26 @@ impl Router {
                     {
                         continue;
                     }
-                    if !workspace.quiescent(&*self.inner.store.lock().await)? {
-                        continue;
-                    }
                     let Some(source) = workspace.path() else {
                         continue;
+                    };
+                    let scope = workspace.scope();
+                    let creation_identity = {
+                        let store = self.inner.store.lock().await;
+                        let Some(identity) = store.worktree_cache_identity(&scope, source)? else {
+                            continue;
+                        };
+                        identity
                     };
                     let Ok(binding) = CleanupPath::open(Path::new(source)) else {
                         continue;
                     };
+                    if !matches!(
+                        binding.creation_identity(),
+                        Ok(ref current) if current == &creation_identity
+                    ) {
+                        continue;
+                    }
                     if !matches!(
                         binding.in_root(&self.inner.data_root.join("worktrees")),
                         Ok(true)
@@ -238,10 +260,39 @@ impl Router {
                     if binding.require_identity(&identity).is_err() {
                         continue;
                     }
+                    #[cfg(target_os = "linux")]
+                    if reclaim && let Some(common) = workspace.common_dir() {
+                        let root_path = root.clone();
+                        let common = common.to_owned();
+                        let expected = creation_identity.clone();
+                        let recovery = tokio::task::spawn_blocking(move || {
+                            let checkout = crate::workspace_git::DiffCheckout::open(
+                                &root_path.to_string_lossy(),
+                                Some(&common),
+                            )?;
+                            if checkout.root.creation_identity()? == expected {
+                                checkout.recover_cache_metadata_locks()?;
+                            }
+                            Ok::<(), Error>(())
+                        })
+                        .await
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Internal, "Git lock recovery did not settle")
+                        })?;
+                        if let Err(error) = recovery {
+                            crate::logging::record(
+                                &self.secret_policy_snapshot(),
+                                "daemon.worktree_cache_lock_recovery_failed",
+                                &[],
+                                Some(&error),
+                            );
+                        }
+                    }
                     CacheScan {
                         workspace,
                         root: root.clone(),
                         identity,
+                        creation_identity,
                         walk: WorktreeCacheWalk::new(root),
                     }
                 }
@@ -373,6 +424,13 @@ impl Router {
         let Some(path) = scan.workspace.path() else {
             return Ok(None);
         };
+        let binding = CleanupPath::open(Path::new(path))?;
+        if !matches!(
+            binding.creation_identity(),
+            Ok(ref current) if current == &scan.creation_identity
+        ) {
+            return Ok(None);
+        }
         let reservation = {
             let store = self.inner.store.lock().await;
             self.check_cleanup_worker_shutdown()?;
@@ -381,19 +439,26 @@ impl Router {
             {
                 return Ok(None);
             }
-            let Some(reservation) = store.reserve_worktree_cache(path)? else {
+            let Some(reservation) = store.reserve_worktree_cache(
+                path,
+                &scan.workspace.scope(),
+                &scan.creation_identity,
+            )?
+            else {
                 return Ok(None);
             };
             reservation
         };
         let root = scan.root.clone();
         let identity = scan.identity.clone();
+        let creation_identity = scan.creation_identity.clone();
         let router = self.clone();
         tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
             router.check_cleanup_worker_shutdown()?;
+            git_check.require_creation_identity(&creation_identity)?;
             let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
-            git_check.confirm()?;
+            let _git_locks = git_check.lock_for_removal()?;
             router.check_cleanup_worker_shutdown()?;
             Ok(Some(match prepared.remove() {
                 Ok(bytes) => (bytes, None),

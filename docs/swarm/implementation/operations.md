@@ -73,10 +73,14 @@ Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
 a done or cancelled Task. Committed workspace and writer custody must still
 permit removal. Cache previews and removal exclude any directory that overlaps
 a tracked path in the worktree's Git index or HEAD. If that check is unavailable
-or its evidence changes, removal is refused. Configured Windows scratch
-directories use the same Git proof so they cannot bypass the cache check.
-The bounded maintenance pass
-rechecks custody and reserves the worktree before opening exclusive handles.
+or its evidence changes, removal is refused. The final check runs while
+the worktree's index, HEAD, and any branch referenced by HEAD are locked.
+The locks stay held through removal. Configured Windows scratch directories
+use the same Git proof as tagged caches.
+The bounded maintenance pass rechecks custody and the worktree identity
+recorded at creation, then reserves the worktree before opening exclusive
+handles. A checkout with missing creation evidence or a different directory
+identity is ineligible.
 The worker holds that reservation through cleanup while the Store remains available.
 An overlapping writer can retry after the reservation clears. Previews use
 read-only handles. The remover checks Git evidence and directory identity,
@@ -84,6 +88,20 @@ refuses links, mount crossings, nested Git repositories and stand markers, and
 preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
+
+On Linux, each entry is first moved by directory handle into private staging
+and compared with the pinned entry. Cleanup restores a mismatch only if the
+original name is vacant. Interrupted or ambiguous staging stays protected
+under its original parent. Its marker records the original name for recovery.
+Maintenance releases a Git lock left by cleanup only if the retained ownership
+record matches the lock inode
+and the cleanup process no longer holds it. Allow that recovery on the current
+binary before explicitly starting an older executable or remounting the volume
+with an older image. A Linux daemon started by an update can preview cache
+cleanup. Destructive cache cleanup resumes after a normal start with the
+updated executable. A supervised daemon acquires cleanup locks only when its
+executable matches the supervisor's image executable, which the container
+starts after an abrupt exit.
 
 Owner `cleanup plan` lists eligible cache paths and measured bytes in
 `worktree_caches`. The CLI checks the daemon's `api.help` schema and the

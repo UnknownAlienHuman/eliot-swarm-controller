@@ -174,8 +174,18 @@ pub fn cleanup_worktree_command_id(apply_id: &str, artifact_id: &str) -> Result<
 
 impl Store {
     /// Called under the Store lock after rechecking the exact workspace custody.
-    pub fn reserve_worktree_cache(&self, path: &str) -> Result<Option<Arc<String>>> {
+    pub fn reserve_worktree_cache(
+        &self,
+        path: &str,
+        scope: &core::ExecutionScope,
+        expected_identity: &str,
+    ) -> Result<Option<Arc<String>>> {
         self.ensure_writer_healthy()?;
+        if expected_identity.trim().is_empty()
+            || self.worktree_cache_identity(scope, path)?.as_deref() != Some(expected_identity)
+        {
+            return Ok(None);
+        }
         if Arc::strong_count(&self.cleanup_attempts) > 1
             || work_truth::checkpoint_restore_overlaps(&self.connection, path)?
         {
@@ -191,6 +201,47 @@ impl Store {
         let token = Arc::new(path.to_owned());
         *slot = Arc::downgrade(&token);
         Ok(Some(token))
+    }
+
+    /// Return only the durable identity captured by the exact workspace
+    /// creation custody. A directory found at the path is never its own proof.
+    pub fn worktree_cache_identity(
+        &self,
+        scope: &core::ExecutionScope,
+        path: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let identity = match scope {
+            core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => {
+                let Some(workspace) = self.get_workspace(agent_id)? else {
+                    return Ok(None);
+                };
+                let Some(agent) = self.get_agent(agent_id)? else {
+                    return Ok(None);
+                };
+                if workspace.target_generation != *generation
+                    || workspace.worktree_path != path
+                    || agent.generation != *generation
+                {
+                    return Ok(None);
+                }
+                workspace
+                    .outcome
+                    .as_ref()
+                    .and_then(|value| value.get("worktree_identity"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            core::ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            } => self.task_workspace_cache_identity(task_id, *r#gen, attempt_id, path)?,
+        };
+        Ok(identity.filter(|identity| !identity.trim().is_empty()))
     }
 
     /// Exact managed-worktree custody gate for scratch-only reclamation. This
@@ -231,6 +282,18 @@ impl Store {
             git: None,
         };
         if !self.cleanup_agent_quiescent(&artifact)? {
+            return Ok(false);
+        }
+        if self
+            .worktree_cache_identity(
+                &core::ExecutionScope::AgentGeneration {
+                    agent_id: preparation.agent.clone(),
+                    generation: preparation.target_generation,
+                },
+                &preparation.worktree_path,
+            )?
+            .is_none()
+        {
             return Ok(false);
         }
         Ok(self.cleanup_worktree_blocker(&artifact)?.is_none())

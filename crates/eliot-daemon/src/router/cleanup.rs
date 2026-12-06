@@ -170,6 +170,8 @@ pub(super) struct AutomaticCleanupState {
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
     cache_pass: worktree_cache::CachePass,
+    #[cfg(target_os = "linux")]
+    cache_upgrade_boot: bool,
     cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
@@ -343,6 +345,14 @@ pub(super) fn swarm_preparation_failure(mut error: Error, where_: &str, evidence
 }
 
 impl Router {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fence_update_boot_cache_reclaim(&self) {
+        self.inner
+            .automatic_cleanup
+            .lock_recover()
+            .cache_upgrade_boot = true;
+    }
+
     pub(super) fn automatic_cleanup_view(&self) -> (eliot_core::api::AutomaticCleanupView, usize) {
         let (policy, enabled, after, config_error) =
             match crate::config::load_automation_config(&self.inner.data_root) {

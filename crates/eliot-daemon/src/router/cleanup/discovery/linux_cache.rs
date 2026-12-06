@@ -225,6 +225,11 @@ fn inspect_directory(
         let file_name = entry.file_name();
         let name = c_name(file_name.as_bytes())?;
         let name_bytes = file_name.as_bytes();
+        if name_bytes
+            .starts_with(crate::platform::script_file::LINUX_CLEANUP_STAGE_PREFIX.as_bytes())
+        {
+            return Err(refused("tagged cache contains retained cleanup staging"));
+        }
         if depth == 0 && name_bytes == TAG.as_bytes() {
             // Keep the marker in place until every other entry is gone.
             continue;
@@ -456,14 +461,7 @@ fn same_identity(file: &File, stat: &libc::stat) -> Result<bool, Error> {
 }
 
 fn checked_unlink(parent: i32, name: &CString, file: &File, directory: bool) -> io::Result<u64> {
-    let stat = stat_at_raw(parent, name)?;
-    if !same_identity_io(file, &stat)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cache entry identity changed before unlink",
-        ));
-    }
-    crate::platform::script_file::linux_unlink_at(parent, name, directory)?;
+    crate::platform::script_file::linux_checked_unlink_at(parent, name, file, directory)?;
     if directory {
         return Ok(0);
     }

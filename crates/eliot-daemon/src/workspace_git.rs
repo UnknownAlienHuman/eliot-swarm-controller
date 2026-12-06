@@ -2,7 +2,7 @@
 //! mutations, under its durable cancellation/spawn gate and ordinary custody.
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
-use crate::platform::script_file::Directory;
+use crate::platform::script_file::{Directory, DirectoryLock};
 use eliot_core::ErrorCode;
 use eliot_core::api::{is_git_oid, validate_integration_branch};
 use eliot_core::{
@@ -245,7 +245,8 @@ fn is_generated_task_card(path: &[u8]) -> bool {
 #[cfg(windows)]
 pub(crate) struct ScratchReclaimScan {
     subject: Subject,
-    git: CacheGitCheck,
+    pub(crate) git: std::sync::Arc<CacheGitCheck>,
+    pub(crate) creation_identity: String,
     pub(crate) directories: Vec<PathBuf>,
 }
 
@@ -255,6 +256,22 @@ pub(crate) struct CacheGitCheck {
 }
 
 impl CacheGitCheck {
+    pub(crate) fn require_creation_identity(&self, expected: &str) -> Result<()> {
+        if self.checkout.root.creation_identity()? != expected {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git checkout differs from the created worktree",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock_for_removal(&self) -> Result<Vec<DirectoryLock>> {
+        let locks = self.checkout.lock_cache_metadata(&self.stamp)?;
+        self.confirm()?;
+        Ok(locks)
+    }
+
     pub(crate) fn confirm(&self) -> Result<()> {
         let checkout = DiffCheckout::open(
             &path_text(&self.checkout.root.path)?,
@@ -869,6 +886,7 @@ impl WorkspaceGit {
                 worktree_path: path_text(&subject.target.root)?,
                 branch: preparation.requested_branch.clone(),
                 head: subject.head,
+                worktree_identity: None,
                 branch_drift: None,
             })
         }
@@ -1035,6 +1053,7 @@ impl WorkspaceGit {
                 worktree_path: path_text(&subject.target.root)?,
                 branch: observed,
                 head: subject.head,
+                worktree_identity: None,
                 branch_drift: branch_drift.map(Box::new),
             })
         }
@@ -1205,6 +1224,7 @@ impl WorkspaceGit {
             worktree_path: path_text(&subject.target.root)?,
             branch: preparation.requested_branch.clone(),
             head: subject.head,
+            worktree_identity: None,
             branch_drift: None,
         })
     }
@@ -1559,6 +1579,7 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         scratch: &[String],
+        creation_identity: &str,
         deadline: Instant,
     ) -> Result<ScratchReclaimScan> {
         let subject = self.subject(preparation, deadline).await?;
@@ -1605,6 +1626,7 @@ impl WorkspaceGit {
                 deadline,
             )
             .await?;
+        git.require_creation_identity(creation_identity)?;
         let mut selected: Vec<PathBuf> = Vec::new();
         for directory in directories {
             if !selected
@@ -1616,7 +1638,8 @@ impl WorkspaceGit {
         }
         Ok(ScratchReclaimScan {
             subject,
-            git,
+            git: std::sync::Arc::new(git),
+            creation_identity: creation_identity.to_owned(),
             directories: selected,
         })
     }
@@ -1630,6 +1653,8 @@ impl WorkspaceGit {
     ) -> Result<()> {
         self.confirm_subject(preparation, &scan.subject, deadline)
             .await?;
+        scan.git
+            .require_creation_identity(&scan.creation_identity)?;
         scan.git.confirm()
     }
 
@@ -2824,6 +2849,11 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
         }
     }
     Ok(absent(path)?.then_some(guard))
+}
+
+pub(crate) fn worktree_directory_identity(preparation: &WorkspacePreparation) -> Result<String> {
+    let directory = Directory::open(Path::new(&preparation.worktree_path))?;
+    directory.creation_identity()
 }
 
 pub(crate) fn confirm_worktree_absence(path: &Path, previous: &Directory) -> Result<()> {
