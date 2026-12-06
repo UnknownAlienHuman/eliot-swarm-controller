@@ -1011,6 +1011,9 @@ macro_rules! swarm_methods {
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
+            GoalRetirementStatus: "goal.retirement_status", $crate::api::GoalRetirementStatusRequest => $crate::api::GoalRetirementStatus,
+                false, [Owner], false, 30, direct goal_retirement_status(request, principal),
+                checked, "Read the durable Agent Goal retirement gate; unknown or pending evidence keeps it undrained.", {};
             GoalPause: "goal.pause", $crate::api::GoalPauseRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_pause(request, principal),
                 checked, "Pause an Eliot Goal without replaying an uncertain round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};

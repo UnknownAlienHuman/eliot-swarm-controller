@@ -6694,6 +6694,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/goals/drain.rs"
+fate = "keep"
+stage = 7
+target = "task-controller.md"
+why = "Owner status and daemon startup read the same durable Goal retirement evidence."
+src = "checked"
+take = "Read pending launches, rounds, checker custody and continuation commands in one snapshot."
+
+[[entry]]
 path = "crates/eliot-store/src/check_runs.rs"
 fate = "keep"
 stage = 3

@@ -555,6 +555,7 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
 | `timer.get/run` | owner-only timer read and idempotent manual firing |
 | `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
+| `goal.retirement_status` | Owner read of the Store evidence that permits retirement of the legacy Agent Goal driver. |
 | `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |

@@ -886,6 +886,65 @@ pub struct GoalGetRequest {
     pub mode: GoalMode,
 }
 
+/// Empty request for the Owner-only readback that checks whether the retired
+/// Agent Goal driver has no remaining durable launch, round, custody, or
+/// continuation work.
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRetirementStatusRequest {}
+
+impl GoalRetirementStatusRequest {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn validate_response(&self, response: &GoalRetirementStatus) -> Result<()> {
+        let clear = response.legacy_launch_intents_without_plain == 0
+            && response.frozen_goal_launch_commands == 0
+            && response.live_goals == 0
+            && response.pending_goal_rounds == 0
+            && response.unknown_goal_round_records == 0
+            && response.unsettled_goal_markers == 0
+            && response.goal_continuation_commands == 0
+            && response.pending_goal_audit_cycles == 0
+            && response.audit_eligible_goals == 0
+            && response.goal_audit_commands == 0
+            && response.goal_auditor_custody == 0
+            && response.unknown_goal_states == 0
+            && response.missing_goal_commands == 0;
+        if response.drained != clear {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "goal retirement status has an inconsistent drained flag",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Counts of durable Goal work that must be absent before retiring the old
+/// Goal driver. Any nonzero count, or unknown evidence, keeps `drained` false.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRetirementStatus {
+    pub drained: bool,
+    pub legacy_launch_intents_without_plain: u64,
+    pub frozen_goal_launch_commands: u64,
+    pub live_goals: u64,
+    pub pending_goal_rounds: u64,
+    pub unknown_goal_round_records: u64,
+    pub unsettled_goal_markers: u64,
+    pub goal_continuation_commands: u64,
+    pub pending_goal_audit_cycles: u64,
+    pub audit_eligible_goals: u64,
+    pub goal_audit_commands: u64,
+    pub goal_auditor_custody: u64,
+    pub unknown_goal_states: u64,
+    pub missing_goal_commands: u64,
+}
+
 impl GoalGetRequest {
     pub fn validate(&self) -> Result<()> {
         validate_agent(&self.agent)
