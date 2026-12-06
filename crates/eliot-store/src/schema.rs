@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_KIND_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -93,6 +93,8 @@ const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
 const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
 const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
 const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
+const CLEANUP_LISTING_INDEX_VERSION: i64 = 204;
+const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4283,6 +4285,44 @@ impl Store {
                  UPDATE event_compaction_coverage SET kind='task.plan_replayed'
                  WHERE kind IS NULL;",
                 Some(EVENT_COMPACTION_KIND_VERSION),
+            )?;
+        }
+        if current < CLEANUP_LISTING_INDEX_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE artifacts ADD COLUMN cleanup_rank INTEGER AS (
+                    CASE WHEN json_valid(body) THEN CASE json_extract(body,'$.kind')
+                        WHEN 'worktree' THEN 1
+                        WHEN 'branch' THEN 2
+                        WHEN 'native_session' THEN 2
+                        ELSE 0
+                    END END
+                 ) VIRTUAL;
+                 ALTER TABLE artifacts ADD COLUMN cleanup_state TEXT AS (
+                    CASE WHEN json_valid(body) THEN json_extract(body,'$.state') END
+                 ) VIRTUAL;
+                 ALTER TABLE artifacts ADD COLUMN cleanup_project TEXT AS (
+                    CASE WHEN json_valid(body) THEN json_extract(body,'$.project') END
+                 ) VIRTUAL;
+                 ALTER TABLE artifacts ADD COLUMN cleanup_created INTEGER AS (
+                    CASE WHEN json_valid(body) THEN json_extract(body,'$.created_at') END
+                 ) VIRTUAL;
+                 CREATE INDEX artifacts_cleanup_listing ON artifacts(cleanup_rank,seq)
+                    WHERE cleanup_state IN ('registered','unknown');
+                 CREATE INDEX artifacts_cleanup_project ON artifacts(cleanup_project,cleanup_rank,seq)
+                    WHERE cleanup_state IN ('registered','unknown');
+                 CREATE INDEX artifacts_cleanup_older ON artifacts(cleanup_rank,cleanup_created,seq)
+                    WHERE cleanup_state IN ('registered','unknown');
+                 CREATE INDEX artifacts_cleanup_project_older ON artifacts(cleanup_project,cleanup_rank,cleanup_created,seq)
+                    WHERE cleanup_state IN ('registered','unknown');
+                 CREATE INDEX artifacts_seq ON artifacts(seq);",
+                Some(CLEANUP_LISTING_INDEX_VERSION),
+            )?;
+        }
+        if current < CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION {
+            self.migrate_sql(
+                "CREATE INDEX artifacts_cleanup_corrupt ON artifacts(seq)
+                    WHERE NOT json_valid(body);",
+                Some(CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION),
             )?;
         }
         Ok(())

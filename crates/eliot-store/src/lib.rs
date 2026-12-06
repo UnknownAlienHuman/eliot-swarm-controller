@@ -864,6 +864,7 @@ pub struct Store {
     // Each admitted apply holds a clone until its effects and settlement end.
     // Reconciliation can only replace a fence with no live apply holder.
     cleanup_attempts: Arc<()>,
+    initial_cleanup_discovery: cleanup::InitialCleanupDiscovery,
     cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
     /// connection-local data_version invalidates it; no TTL is involved.
@@ -1050,6 +1051,7 @@ impl Store {
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -1146,6 +1148,7 @@ impl Store {
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),

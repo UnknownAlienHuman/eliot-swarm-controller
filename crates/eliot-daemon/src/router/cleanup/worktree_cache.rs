@@ -116,12 +116,58 @@ pub(super) struct ParkedCachePass {
 }
 
 impl Router {
-    pub(super) async fn cache_plan_page(
+    pub(super) async fn attach_worktree_cache_preview(
+        &self,
+        request: &CleanupPlanRequest,
+        page: &mut PlanContinuation,
+        plan: &mut CleanupPlan,
+        binding: &str,
+        deadline: Instant,
+    ) {
+        let Some(boot) = &request.worktree_cache_boot else {
+            return;
+        };
+        if page.worktree_cache_scan.as_deref() == Some("done") {
+            return;
+        }
+        let preview = self
+            .cache_plan_page(
+                page.worktree_cache_scan.as_deref(),
+                binding,
+                request.project.as_deref(),
+                plan.truncated,
+                deadline,
+            )
+            .await;
+        let (next, issue) = match preview {
+            Ok((items, next, incomplete)) => {
+                plan.worktree_caches = items;
+                let issue = incomplete.then_some("The cache scan reached the page budget.");
+                (next, issue)
+            }
+            Err(_) => (None, Some("The cache scan could not be completed.")),
+        };
+        if let Some(detail) = issue {
+            plan.inventory_issues.push(CleanupInventoryIssue {
+                agent: "owner".to_owned(),
+                generation: 0,
+                path: None,
+                reason: "worktree_cache_preview_incomplete".to_owned(),
+                detail: detail.to_owned(),
+            });
+        }
+        page.worktree_cache_scan = Some(next.unwrap_or_else(|| "done".to_owned()));
+        page.worktree_cache_boot = Some(boot.clone());
+    }
+
+    async fn cache_plan_page(
         &self,
         token: Option<&str>,
         binding: &str,
         project: Option<&str>,
-    ) -> Result<(Vec<CleanupWorktreeCache>, Option<String>)> {
+        has_next_artifact_page: bool,
+        deadline: Instant,
+    ) -> Result<(Vec<CleanupWorktreeCache>, Option<String>, bool)> {
         let mut pass = match token {
             Some(token) => {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
@@ -137,10 +183,32 @@ impl Router {
             }
             None => CachePass::default(),
         };
-        let (items, done) = self.run_cache_slice(&mut pass, project, false).await?;
-        let next = if done {
-            None
-        } else {
+        let mut items = Vec::new();
+        let (complete, park) = loop {
+            let Ok(slice) =
+                timeout_at(deadline, self.run_cache_slice(&mut pass, project, false)).await
+            else {
+                break (false, false);
+            };
+            let (caches, done) = slice?;
+            let remaining = MAX_CLEANUP_ITEMS - items.len();
+            let over_limit = caches.len() > remaining;
+            items.extend(caches.into_iter().take(remaining));
+            if done {
+                break (!over_limit, false);
+            }
+            // A cache cursor may travel only with more artifact pages. Finish
+            // the scan within the terminal page's remaining budget.
+            if has_next_artifact_page {
+                break (false, true);
+            }
+            if items.len() == MAX_CLEANUP_ITEMS {
+                break (false, false);
+            }
+            self.check_cleanup_worker_shutdown()?;
+            tokio::task::yield_now().await;
+        };
+        let next = park.then(|| {
             let token = ulid::Ulid::generate().to_string();
             let mut state = self.inner.automatic_cleanup.lock_recover();
             if state.cache_plans.len() >= MAX_PLAN_SCANS
@@ -160,9 +228,9 @@ impl Router {
                     pass,
                 },
             );
-            Some(token)
-        };
-        Ok((items, next))
+            token
+        });
+        Ok((items, next, !complete && !park))
     }
 
     pub(super) async fn sweep_worktree_caches(&self) -> Result<()> {

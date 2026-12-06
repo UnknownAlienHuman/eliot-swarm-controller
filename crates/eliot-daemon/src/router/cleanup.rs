@@ -982,6 +982,7 @@ impl Router {
                 Some(&error),
             );
         }
+        let mut branch_updates = Vec::new();
         for row in retained.rows {
             let Some(git) = row.git.clone() else { continue };
             if planning
@@ -1019,14 +1020,18 @@ impl Router {
             if tip.is_empty() || tip == row.identity {
                 continue;
             }
-            let mut fresh = row.clone();
-            fresh.id = ulid::Ulid::generate().to_string();
-            fresh.identity = tip;
-            known.push(fresh);
+            branch_updates.push((row, tip));
         }
         let mut store = self.inner.store.lock().await;
         for artifact in known {
             store.record_known_artifact(artifact)?;
+        }
+        for (branch, tip) in branch_updates {
+            if let Err(error) = store.refresh_cleanup_branch_tip(&branch, &tip)
+                && error.code != ErrorCode::IdentityChanged
+            {
+                return Err(error);
+            }
         }
         Ok(issue)
     }
@@ -1671,10 +1676,12 @@ impl Router {
     ) -> Result<CleanupPlan> {
         let bulk = bulk_tally.is_some();
         let auto_cleanup = auto_cleanup_after_ms.is_some();
+        let manual_listing = !auto_cleanup && !bulk;
+        let owner = matches!(principal, Principal::Owner);
         let call_deadline = Instant::now() + Duration::from_secs(25);
         request.validate()?;
         if request.scope == CleanupScope::Default {
-            request.scope = if matches!(principal, Principal::Owner) {
+            request.scope = if owner {
                 CleanupScope::All
             } else {
                 CleanupScope::SelfTree
@@ -1695,23 +1702,7 @@ impl Router {
             .as_deref()
             .map(PlanContinuation::decode)
             .transpose()?
-            .unwrap_or(PlanContinuation {
-                artifact_after: None,
-                safe_skipped: 0,
-                kept_skipped: 0,
-                regs_revision: None,
-                snapshot_seq: None,
-                safe_ids: None,
-                kept_ids: None,
-                backfill_after: None,
-                owned_backfill_after: None,
-                owned_root_scan: None,
-                worktree_cache_scan: None,
-                worktree_cache_boot: None,
-                inventory_rank: None,
-                inventory_seq_after: None,
-                request_binding: None,
-            });
+            .unwrap_or_default();
         let mut plan = CleanupPlan {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
@@ -1721,7 +1712,8 @@ impl Router {
             truncated: false,
             continuation: None,
         };
-        let binding = cleanup_plan_request_binding(&name, &request, bulk)?;
+        let age_order = manual_listing && request.older_than.is_some();
+        let binding = cleanup_plan_request_binding(&name, &request, bulk, age_order)?;
         #[cfg(windows)]
         if let Some(boot) = &request.worktree_cache_boot {
             let current = eliot_client::daemon_info(&self.inner.data_root)?;
@@ -1737,8 +1729,9 @@ impl Router {
                 ));
             }
         }
-        if (request.continuation.is_some()
-            && page.worktree_cache_boot != request.worktree_cache_boot)
+        if (age_order && page.snapshot_seq.is_some() && page.request_binding.is_none())
+            || (request.continuation.is_some()
+                && page.worktree_cache_boot != request.worktree_cache_boot)
             || page
                 .request_binding
                 .as_deref()
@@ -1749,33 +1742,15 @@ impl Router {
                 "cleanup continuation is stale",
             ));
         }
-        #[cfg(windows)]
-        if request.worktree_cache_boot.is_some()
+        let lookup_deadline = call_deadline - CLEANUP_PLAN_MAX_PREFLIGHT;
+        let lookup_timeout = || {
+            Error::new(
+                ErrorCode::InventoryTimeout,
+                "cleanup inventory exceeded its lookup budget",
+            )
+        };
+        if !manual_listing
             && page.snapshot_seq.is_none()
-            && page.worktree_cache_scan.as_deref() != Some("done")
-        {
-            let (caches, next) = self
-                .cache_plan_page(
-                    page.worktree_cache_scan.as_deref(),
-                    &binding,
-                    request.project.as_deref(),
-                )
-                .await?;
-            if let Some(next) = next {
-                page.worktree_cache_scan = Some(next);
-                page.worktree_cache_boot
-                    .clone_from(&request.worktree_cache_boot);
-                page.request_binding = Some(binding);
-                plan.worktree_caches = caches;
-                plan.truncated = true;
-                plan.continuation = Some(page.encode()?);
-                return Ok(plan);
-            }
-            page.worktree_cache_scan = Some("done".to_owned());
-            page.worktree_cache_boot
-                .clone_from(&request.worktree_cache_boot);
-        }
-        if page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
             && self
                 .backfill_owned_cleanup_children(
@@ -1792,7 +1767,7 @@ impl Router {
             plan.continuation = Some(page.encode()?);
             return Ok(plan);
         }
-        if !auto_cleanup && page.snapshot_seq.is_none() {
+        if bulk && page.snapshot_seq.is_none() {
             // Backfill within one slice, then freeze the inventory on the
             // first candidate page. Large or slow fleets resume the backfill.
             page.backfill_after = match self
@@ -1820,6 +1795,32 @@ impl Router {
                 return Ok(plan);
             }
         }
+        if manual_listing
+            && page.snapshot_seq.is_none()
+            && (owner || request.scope == CleanupScope::SelfTree)
+        {
+            // Wait for discovery before freezing either scope. Fleet-wide
+            // discovery reports are visible only to the Owner.
+            let (snapshot, issues) = loop {
+                let ready = self.inner.cleanup_inventory_ready.notified();
+                let listing = timeout_at(lookup_deadline, self.inner.store.lock())
+                    .await
+                    .map_err(|_| lookup_timeout())?
+                    .start_cleanup_listing(owner);
+                match listing {
+                    Err(error)
+                        if error.failure_where.as_deref() == Some(CLEANUP_DISCOVERY_PENDING) =>
+                    {
+                        timeout_at(lookup_deadline, ready)
+                            .await
+                            .map_err(|_| error)?;
+                    }
+                    result => break result?,
+                }
+            };
+            page.snapshot_seq = Some(snapshot);
+            plan.inventory_issues = issues;
+        }
         let (safe_projects, kept_projects, regs_revision): (Vec<_>, Vec<_>, Option<String>) =
             if auto_cleanup || bulk {
                 if page.safe_skipped != 0
@@ -1834,8 +1835,11 @@ impl Router {
                     ));
                 }
                 (Vec::new(), Vec::new(), None)
-            } else if matches!(principal, Principal::Owner) {
-                let (registrations, revision) = self.plan_project_registrations(&request).await?;
+            } else if owner {
+                let (registrations, revision) =
+                    timeout_at(lookup_deadline, self.plan_project_registrations(&request))
+                        .await
+                        .map_err(|_| lookup_timeout())??;
                 let (safe, kept): (Vec<_>, Vec<_>) = registrations
                     .into_iter()
                     .partition(|item| item.verdict == "safe");
@@ -1907,46 +1911,80 @@ impl Router {
             shown_safe.push(item);
         }
         let artifact_limit = MAX_CLEANUP_ITEMS - shown_safe.len();
+        let mut inventory_cursor = page.clone();
         let eliot_store::CleanupInventoryPage {
             artifacts,
             inventory_issues,
             truncated: artifacts_truncated,
             snapshot_seq,
-            next_rank,
-            next_seq,
-        } = self.inner.store.lock().await.cleanup_inventory(
-            &name,
-            &request,
-            &page,
-            artifact_limit,
-            auto_cleanup,
-            bulk,
-        )?;
+            next,
+        } = loop {
+            let inventory = if manual_listing {
+                timeout_at(lookup_deadline, self.inner.store.lock())
+                    .await
+                    .map_err(|_| lookup_timeout())?
+                    .cleanup_manual_inventory(
+                        &name,
+                        &request,
+                        &inventory_cursor,
+                        artifact_limit,
+                        lookup_deadline.into_std(),
+                    )?
+            } else {
+                self.inner.store.lock().await.cleanup_inventory(
+                    &name,
+                    &request,
+                    &inventory_cursor,
+                    artifact_limit,
+                    auto_cleanup,
+                    bulk,
+                )?
+            };
+            if !manual_listing
+                || !inventory.truncated
+                || !inventory.artifacts.is_empty()
+                || artifact_limit == 0
+            {
+                break inventory;
+            }
+            // A scoped listing can cross a slice with no authorized rows.
+            // Continue inside the request against the same watermark.
+            inventory_cursor.snapshot_seq = Some(inventory.snapshot_seq);
+            inventory_cursor.inventory_key = Some(inventory.next);
+            self.check_cleanup_worker_shutdown()?;
+            tokio::task::yield_now().await;
+        };
         plan.inventory_issues.extend(inventory_issues);
         let artifacts_total = artifacts.len();
-        let manual_listing = !auto_cleanup && !bulk;
+        let artifact_keys: Vec<_> = artifacts.iter().map(|item| item.key).collect();
         let mut middle = Vec::new();
         if manual_listing {
             let mut artifacts = artifacts.into_iter();
             while !artifacts.as_slice().is_empty() {
                 let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-                if deadline > call_deadline {
+                if !middle.is_empty() && deadline > call_deadline {
                     break;
                 }
                 // Leave the unstarted suffix to the continuation. Every
                 // started wave gets the same budget regardless of page size.
                 let wave: Vec<_> =
                     futures_util::stream::iter(artifacts.by_ref().take(CLEANUP_BACKFILL_BATCH))
-                        .map(|artifact| self.classify_manual_cleanup(artifact, principal, deadline))
+                        .map(|artifact| {
+                            self.classify_manual_cleanup(
+                                artifact.artifact,
+                                principal,
+                                deadline.min(call_deadline),
+                            )
+                        })
                         .buffered(CLEANUP_BACKFILL_BATCH)
                         .try_collect()
                         .await?;
                 middle.extend(wave);
             }
         } else {
-            for artifact in artifacts {
+            for item in artifacts {
                 let mut candidate = CleanupCandidate {
-                    artifact,
+                    artifact: item.artifact,
                     bytes: None,
                     verdict: "keep".to_owned(),
                     reason: "agent_not_quiescent".to_owned(),
@@ -2041,14 +2079,6 @@ impl Router {
                         candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                     }
                 } else if candidate.artifact.kind == ArtifactKind::Branch {
-                    let Some(git) = candidate.artifact.git.clone() else {
-                        candidate.reason = "source_integrity".to_owned();
-                        if bulk {
-                            candidate.verdict = "failed".to_owned();
-                        }
-                        middle.push(candidate);
-                        continue;
-                    };
                     if call_deadline.saturating_duration_since(tokio::time::Instant::now())
                         < CLEANUP_PLAN_MAX_PREFLIGHT
                     {
@@ -2058,21 +2088,14 @@ impl Router {
                         middle.push(candidate);
                         continue;
                     }
-                    match self
-                        .cleanup_branch_tip(
-                            &candidate.artifact,
-                            &git,
+                    if let Err(error) = self
+                        .classify_cleanup_branch(
+                            &mut candidate,
                             Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
                         )
                         .await
                     {
-                        Ok(tip) => {
-                            candidate.artifact.identity = tip;
-                            candidate.verdict = "safe".to_owned();
-                            candidate.reason = "local_branch_retirement".to_owned();
-                            candidate.bytes = Some(0);
-                        }
-                        Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
+                        cleanup_plan_refusal(&mut candidate, bulk, error);
                     }
                 } else if candidate.artifact.kind == ArtifactKind::NativeSession {
                     if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
@@ -2126,6 +2149,9 @@ impl Router {
             || middle_len < artifacts_total
             || page.safe_skipped + safe_shown < safe_total
             || page.kept_skipped + kept_shown < kept_total;
+        #[cfg(windows)]
+        self.attach_worktree_cache_preview(&request, &mut page, &mut plan, &binding, call_deadline)
+            .await;
         let listing = manual_listing.then(|| {
             format!(
                 "{binding}:{snapshot_seq}:{}",
@@ -2133,23 +2159,21 @@ impl Router {
             )
         });
         if plan.truncated {
-            // The next page resumes after the last shown artifact inside the
-            // same ledger snapshot, skipping the project rows already
-            // emitted. Registration ids are minted fresh per plan, so the
-            // offsets travel in the token instead of as row ids. The ordered
-            // project ids pin the traversal: a reclassified project makes
-            // the next page stale instead of skipping or repeating a row.
-            let last_artifact = plan
-                .items
-                .iter()
-                .rev()
-                .find(|item| item.artifact.kind != ArtifactKind::ProjectRegistration)
-                .map(|item| item.artifact.id.clone())
-                .or(page.artifact_after);
-            let keep_scan_cursor = artifacts_total == 0 || middle_len == artifacts_total;
+            // If preflight left a suffix unclassified, resume after the last
+            // classified row. Its key survives retirement of that row.
+            let inventory_key = if middle_len == artifacts_total {
+                Some(next)
+            } else if middle_len > 0 {
+                Some(artifact_keys[middle_len - 1])
+            } else {
+                inventory_cursor.inventory_key
+            };
             plan.continuation = Some(
                 PlanContinuation {
-                    artifact_after: last_artifact,
+                    artifact_after: inventory_key
+                        .is_none()
+                        .then_some(page.artifact_after)
+                        .flatten(),
                     safe_skipped: page.safe_skipped + safe_shown,
                     kept_skipped: page.kept_skipped + kept_shown,
                     regs_revision,
@@ -2161,8 +2185,15 @@ impl Router {
                     owned_root_scan: None,
                     worktree_cache_scan: page.worktree_cache_scan,
                     worktree_cache_boot: page.worktree_cache_boot,
-                    inventory_rank: keep_scan_cursor.then_some(next_rank),
-                    inventory_seq_after: if keep_scan_cursor { next_seq } else { None },
+                    inventory_rank: inventory_key
+                        .is_none()
+                        .then_some(page.inventory_rank)
+                        .flatten(),
+                    inventory_seq_after: inventory_key
+                        .is_none()
+                        .then_some(page.inventory_seq_after)
+                        .flatten(),
+                    inventory_key,
                     request_binding: Some(binding),
                 }
                 .encode()?,
@@ -2232,15 +2263,8 @@ impl Router {
                     .await;
                 }
                 ArtifactKind::Branch => {
-                    let git = candidate.artifact.git.as_ref().ok_or_else(|| {
-                        Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent")
-                    })?;
-                    candidate.artifact.identity = self
-                        .cleanup_branch_tip(&candidate.artifact, git, deadline)
+                    self.classify_cleanup_branch(&mut candidate, deadline)
                         .await?;
-                    candidate.verdict = "safe".to_owned();
-                    candidate.reason = "local_branch_retirement".to_owned();
-                    candidate.bytes = Some(0);
                 }
                 ArtifactKind::NativeSession => {
                     candidate.verdict = "safe".to_owned();
@@ -2316,7 +2340,7 @@ impl Router {
     ) -> Result<Option<String>> {
         let deadline = Instant::now() + CLEANUP_BACKFILL_BUDGET;
         let secrets = self.secret_policy_snapshot();
-        for _ in (0..CLEANUP_BACKFILL_LIMIT).step_by(CLEANUP_BACKFILL_BATCH) {
+        for batch_offset in (0..CLEANUP_BACKFILL_LIMIT).step_by(CLEANUP_BACKFILL_BATCH) {
             let (agents, truncated) = self
                 .inner
                 .store
@@ -2347,6 +2371,11 @@ impl Router {
                     )
                 }))
                 .await;
+            // Give an interrupted tail batch one full slice before counting
+            // timed-out probes as unresolved. Replaying discoveries is safe.
+            if batch_offset > 0 && results.iter().any(|(_, result)| result.is_err()) {
+                break;
+            }
             for (agent, result) in results {
                 let (path, error) = match result {
                     Ok(Ok(None)) => continue,
@@ -4136,6 +4165,31 @@ impl Router {
         .await
     }
 
+    async fn classify_cleanup_branch(
+        &self,
+        candidate: &mut CleanupCandidate,
+        deadline: Instant,
+    ) -> Result<()> {
+        let artifact = &mut candidate.artifact;
+        let git = artifact
+            .git
+            .as_ref()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent"))?;
+        let tip = self.cleanup_branch_tip(artifact, git, deadline).await?;
+        if tip != artifact.identity {
+            self.inner
+                .store
+                .lock()
+                .await
+                .refresh_cleanup_branch_tip(artifact, &tip)?;
+            artifact.identity = tip;
+        }
+        candidate.verdict = "safe".to_owned();
+        candidate.reason = "local_branch_retirement".to_owned();
+        candidate.bytes = Some(0);
+        Ok(())
+    }
+
     async fn cleanup_branch_tip(
         &self,
         artifact: &ArtifactView,
@@ -4665,6 +4719,7 @@ fn cleanup_plan_request_binding(
     principal: &str,
     request: &CleanupPlanRequest,
     bulk: bool,
+    age_order: bool,
 ) -> Result<String> {
     #[derive(serde::Serialize)]
     struct PlanBinding<'a> {
@@ -4674,6 +4729,8 @@ fn cleanup_plan_request_binding(
         older_than: Option<i64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         bulk: bool,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        age_order: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         worktree_cache_boot: Option<&'a str>,
     }
@@ -4683,6 +4740,7 @@ fn cleanup_plan_request_binding(
         project: request.project.as_deref(),
         older_than: request.older_than,
         bulk,
+        age_order,
         worktree_cache_boot: request.worktree_cache_boot.as_deref(),
     })
     .map_err(|_| {

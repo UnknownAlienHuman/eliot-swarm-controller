@@ -96,10 +96,12 @@ Linux skips tagged worktree cache cleanup.
 
 On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
 `worktree_caches`. The CLI checks the daemon's `api.help` schema and the
-process identity in `daemon.json` before opting in. Legacy requests retain
-their existing page format. A daemon restart starts an enhanced preview again
-from its first page. An unmeasured
-present item has unknown bytes. Hard-linked
+process identity in `daemon.json` before opting in. Cache previews accompany
+artifact pages. The plan continues only while more cleanup candidates remain.
+If the preview reaches its time or size budget, the response reports an
+inventory issue. Legacy requests retain their existing
+page format. A daemon restart starts an enhanced preview again from its first
+page. An unmeasured present item has unknown bytes. Hard-linked
 files contribute once when the last link is reclaimed. The automatic cleanup
 event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's

@@ -65,8 +65,40 @@ pub(crate) async fn run(
         ),
         run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
+        run_cleanup_inventory_discovery(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_missing_worktree_reconciliation(router, policy, shutdown),
     )?;
+    Ok(())
+}
+
+async fn run_cleanup_inventory_discovery(
+    router: crate::router::Router,
+    policy: Arc<SecretPolicy>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut cursor = eliot_core::api::PlanContinuation::default();
+    while !*shutdown.borrow() {
+        let delay = match router.refresh_cleanup_inventory_slice(&mut cursor).await {
+            Ok(false) => Duration::from_secs(2),
+            Ok(true) => {
+                cursor = eliot_core::api::PlanContinuation::default();
+                Duration::from_secs(300)
+            }
+            Err(error) => {
+                logging::record(
+                    &policy,
+                    "daemon.cleanup_inventory_refresh_failed",
+                    &[],
+                    Some(&error),
+                );
+                Duration::from_secs(30)
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(tokio::time::Instant::now() + delay) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
     Ok(())
 }
 
