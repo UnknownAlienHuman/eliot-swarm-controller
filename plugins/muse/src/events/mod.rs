@@ -146,6 +146,7 @@ pub(crate) struct EventStatus {
     pub provider_model_turn: Option<String>,
     pub model_mismatch: Option<(String, String)>,
     contain_runtime: bool,
+    model_stop_at: Option<Instant>,
     /// Confirmed native endpoint exit observed after the last event drain:
     /// exit code plus bounded stderr tail. Endpoint-scoped, never a turn
     /// verdict: an unknown turn next to a recorded exit names the crash
@@ -785,13 +786,25 @@ impl EventHandle {
 
     pub async fn wait_for_containment(&self) {
         let mut status = self.actor.watch().clone();
-        if status
-            .wait_for(|state| state.contain_runtime)
-            .await
-            .is_err()
-        {
-            std::future::pending::<()>().await;
+        loop {
+            let deadline = {
+                let state = status.borrow_and_update();
+                if state.contain_runtime {
+                    return;
+                }
+                state.model_stop_at
+            };
+            if let Some(deadline) = deadline {
+                match timeout_at(deadline, status.changed()).await {
+                    Err(_) if status.borrow().model_stop_at == Some(deadline) => return,
+                    Err(_) | Ok(Ok(())) => {}
+                    Ok(Err(_)) => break,
+                }
+            } else if status.changed().await.is_err() {
+                break;
+            }
         }
+        std::future::pending::<()>().await;
     }
 
     pub async fn view_readback(
@@ -3724,12 +3737,9 @@ impl EventProcessor {
                 // The exact native cancel must be able to reach Muse even
                 // while the daemon cannot acknowledge the model hold.
                 let native = self.native.clone();
-                let cancel = cancel_exact_turn(
-                    &native,
-                    signal.session_id,
-                    signal.turn_id,
-                    Instant::now() + MODEL_CANCEL_DEADLINE,
-                );
+                let deadline = Instant::now() + MODEL_CANCEL_DEADLINE;
+                let cancel =
+                    cancel_exact_turn(&native, signal.session_id, signal.turn_id, deadline);
                 tokio::pin!(cancel);
                 let (committed, cancelled) = {
                     let commit = self.commit_event(
@@ -3748,10 +3758,12 @@ impl EventProcessor {
                     Some(cancelled) => cancelled,
                     None => self.inbox.await_reply(cancel).await,
                 };
-                if !cancelled {
+                if cancelled {
+                    self.status.model_stop_at = Some(deadline);
+                } else {
                     eprintln!("Muse did not confirm exact model-mismatch cancellation");
+                    self.status.contain_runtime = true;
                 }
-                self.status.contain_runtime = true;
                 return committed;
             }
         }
@@ -4283,6 +4295,15 @@ impl EventProcessor {
             Err(error) => return Err(error),
         };
         let dead_turn_id = notification.turn_id.clone();
+        if committed
+            && self
+                .status
+                .model_mismatch
+                .as_ref()
+                .is_some_and(|(turn, _)| turn == &dead_turn_id)
+        {
+            self.status.model_stop_at = None;
+        }
         self.status.last_turn = Some(TurnFacts {
             command_id,
             turn_id: notification.turn_id,

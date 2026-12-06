@@ -242,10 +242,12 @@ explicit readbacks and do not gate session launch.
 
 An explicit mismatch clears the effective model, suppresses that turn's
 response and records a durable [profile model hold](../spec/monitoring.md#provider-holds)
-with both IDs.
-The adapter requests the ordinary owned Runtime shutdown and retains any
-exact native terminal drained during shutdown. The Owner inbox shows one item for the
-profile hold. `swarm why` retains the turn diagnosis.
+with both IDs. The exact native cancel runs concurrently with the hold write.
+An accepted cancel gives the native terminal until the original five-second
+deadline. A committed terminal clears that deadline. An unconfirmed cancel or
+an expired deadline requests ordinary owned Runtime shutdown and drains any
+remaining exact terminal. The Owner inbox shows one item for the profile hold.
+`swarm why` retains the turn diagnosis.
 
 Before `turn/steer` (including `inject active_turn`), the adapter makes a bounded,
 read-only `session/read` with `excludeItems: true`. It requires a readable
