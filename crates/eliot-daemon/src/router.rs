@@ -354,7 +354,6 @@ struct RouterInner {
     launch_arbitration: watch::Sender<u64>,
     direct_launches: Mutex<launch_queue::DirectLaunches>,
     usage_summary_cache: Mutex<UsageSummaryCache>,
-    recent_patch_reads: patch_digest::PatchReadCache,
 }
 
 const USAGE_SUMMARY_CACHE_CAPACITY: usize = 8;
@@ -832,7 +831,6 @@ impl Router {
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
-                recent_patch_reads: Default::default(),
             }),
         };
         Ok((router, workspaces))
@@ -5278,6 +5276,27 @@ impl Router {
                 )
             })
             .map(Some)
+    }
+
+    async fn agent_patch_digest(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentPatchDigestRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentPatchDigestResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let digest = patch_digest::read_agent_patch_digest(
+            &self.inner.store,
+            &self.inner.monitoring,
+            &request,
+            principal,
+        )
+        .await?;
+        let mut reply = RpcReply::encode(digest)
+            .map_err(|_| Error::new(ErrorCode::Internal, "patch digest could not be encoded"))?;
+        self.secret_policy_snapshot()
+            .redact_values(reply.as_value_mut());
+        Ok(reply)
     }
 
     async fn agent_get(

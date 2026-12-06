@@ -857,7 +857,7 @@ callers = ["src/router/task_records.rs", "src/router/work_truth.rs"]
 name = "task_attempts"
 owner = "src/task_attempts.rs"
 legacy_writers = []
-callers = ["src/router/command/task_execution.rs", "src/router/task_records.rs"]
+callers = ["src/router/command/task_execution.rs", "src/router/patch_digest.rs", "src/router/task_records.rs"]
 
 [[table]]
 name = "task_analysis_subjects"

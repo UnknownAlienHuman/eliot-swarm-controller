@@ -1,7 +1,7 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
-use crate::router::{Principal, Router};
+use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
@@ -1766,14 +1766,13 @@ impl Router {
         )?;
         let handoff = handoff.filter(|_| intent.continuation.is_none() && resume_session.is_none());
         let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
-            let (subject, artifact) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_review_packet(&intent.scope)?;
-            self.build_task_review_input(&workspace, &subject, artifact.as_deref())
-                .await?
+            task_review_input(
+                &self.inner.store,
+                &self.inner.secrets,
+                &workspace,
+                &intent.scope,
+            )
+            .await?
         } else if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
             let context = self
