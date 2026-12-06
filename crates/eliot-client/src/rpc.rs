@@ -871,7 +871,7 @@ fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
     };
     object.insert("code".to_owned(), json!(code));
     object.insert("message".to_owned(), json!(message));
-    let mut result = eliot_core::api::discovery::decode_reply_payload::<Error>(&mut data)
+    let mut result = eliot_core::api::discovery::decode_error_reply(&mut data)
         .unwrap_or_else(|_| Error::new(code, message));
     bound_stderr_diagnostics(&mut result.diagnostics, MAX_STDERR_DIAGNOSTIC_BYTES);
     result.with_received_rpc_code(error.code)

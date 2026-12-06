@@ -226,6 +226,19 @@ pub fn decode_reply_payload<T: DeserializeOwned + JsonSchema>(
     decode_reply_with_schema(value, || Some(response_schema::<T>()))
 }
 
+/// Decode a redacted RPC error. Normalize stderr entries before decoding:
+/// optional diagnostics can be discarded even when decoding the Error succeeds.
+pub fn decode_error_reply(value: &mut Value) -> serde_json::Result<Error> {
+    if let Some(diagnostics) = value
+        .get_mut("diagnostics")
+        .filter(|value| value.as_array().is_some_and(|entries| !entries.is_empty()))
+    {
+        let schema = response_schema::<Vec<crate::StderrDiagnostic>>();
+        discard_reply_extensions(&schema, &schema, diagnostics);
+    }
+    decode_reply_payload(value)
+}
+
 fn decode_reply_with_schema<T: DeserializeOwned>(
     value: &mut Value,
     schema: impl FnOnce() -> Option<Value>,
