@@ -727,18 +727,18 @@ async fn dispatch_agent_request(
     let result = if let Some(gap) = rejected_batch {
         let child_rejection =
             gap.agent_id != binding.agent_id || gap.generation != binding.generation;
-        if persist_rejected_batch_gap(store, bus, binding, gap, reply_deadline).await {
+        if persist_rejected_batch_gap(store, bus, binding, gap, request_deadline).await {
             result
-        } else if child_rejection
-            && result.as_ref().is_err_and(|error| {
-                eliot_plugin::peer::is_definite_batch_rejection(error.code.as_str())
-            })
-        {
-            // The source batch itself was definitively rejected and its original
-            // frame remains in the Runtime journal. Failure to persist the
-            // secondary child gap must not retire the producer Runtime. Keep
-            // ambiguous outcomes on the existing unknown path.
-            result
+        } else if child_rejection {
+            // The rejected child batch is still retained by the producer. A
+            // failed gap write cannot settle that frame, even when the batch
+            // itself got a definite no-write refusal such as SQLite Busy.
+            // Keep the parent connection available for exact-frame retry.
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "native child batch gap outcome is unknown",
+            )
+            .with_where(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION))
         } else {
             Err(late_batch_error(
                 state,
@@ -755,7 +755,9 @@ async fn dispatch_agent_request(
         method.as_str(),
         "events.put" | "source.gap" | "source.handoff" | "source.health"
     ) && result.as_ref().is_err_and(|error| {
-        error.code == ErrorCode::Unknown
+        (error.code == ErrorCode::Unknown
+            && error.failure_where.as_deref()
+                != Some(eliot_plugin::peer::CHILD_GAP_PENDING_LOCATION))
             || error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
     });
     (result, unsettled)
@@ -1192,6 +1194,12 @@ async fn put_events(
     let guard_policy = intake.policy;
     let gap = batch_gap(&params).ok_or_else(invalid_batch)?;
     let is_child = gap.agent_id != binding.agent_id || gap.generation != binding.generation;
+    // An exact retained child frame must retry the same secondary gap after
+    // an uncertain write. Its batch digest is fixed across reattachments.
+    let stable_child_gap_id = (is_child && runtime_source_frame.is_some()).then(|| {
+        let bytes = digest[..16].try_into().expect("fixed batch digest prefix");
+        Ulid::from_bytes(bytes).to_string()
+    });
     let subject = binding.expected_subject()?;
     if let Some(frame) = runtime_source_frame {
         let proved = match intake.journal {
@@ -1236,7 +1244,12 @@ async fn put_events(
     let batch = match batch {
         Ok(batch) => batch,
         Err(error) => {
-            *rejected = rejection_gap(gap, error.code.as_str(), credentials);
+            *rejected = rejection_gap(
+                gap,
+                error.code.as_str(),
+                credentials,
+                stable_child_gap_id.as_deref(),
+            );
             return Err(error);
         }
     };
@@ -1311,7 +1324,12 @@ async fn put_events(
                     .await
             }
             Err(error) => {
-                *rejected = rejection_gap(gap, error.code.as_str(), credentials);
+                *rejected = rejection_gap(
+                    gap,
+                    error.code.as_str(),
+                    credentials,
+                    stable_child_gap_id.as_deref(),
+                );
                 return Err(error);
             }
         }
@@ -1512,7 +1530,8 @@ async fn put_events(
                     && error.failure_where.as_deref()
                         == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION);
                 if !closed_child_source {
-                    *rejected = rejection_gap(gap, &cause, credentials);
+                    *rejected =
+                        rejection_gap(gap, &cause, credentials, stable_child_gap_id.as_deref());
                 }
             }
             match error.code.as_str() {
@@ -1703,7 +1722,12 @@ fn batch_gap(params: &Value) -> Option<SourceGap> {
     })
 }
 
-fn rejection_gap(mut gap: SourceGap, cause: &str, credentials: &[String]) -> Option<SourceGap> {
+fn rejection_gap(
+    mut gap: SourceGap,
+    cause: &str,
+    credentials: &[String],
+    stable_child_id: Option<&str>,
+) -> Option<SourceGap> {
     if matches!(
         gap.source.as_str(),
         "daemon" | "os" | "git" | "workspace_process"
@@ -1718,8 +1742,11 @@ fn rejection_gap(mut gap: SourceGap, cause: &str, credentials: &[String]) -> Opt
     {
         gap.to = None;
     }
-    gap.gap_id = Ulid::generate().to_string();
-    gap.reason = format!("events.put rejected: {cause}");
+    gap.gap_id = stable_child_id.map_or_else(|| Ulid::generate().to_string(), str::to_owned);
+    gap.reason = stable_child_id.map_or_else(
+        || format!("events.put rejected: {cause}"),
+        |_| "events.put retained child batch rejected".to_owned(),
+    );
     redact_source_gap(&mut gap, credentials).ok()?;
     Some(gap)
 }
