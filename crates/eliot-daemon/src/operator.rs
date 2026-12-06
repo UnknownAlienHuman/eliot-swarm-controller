@@ -25,12 +25,11 @@ pub use crate::stand_cleanup::{
     write_stand_registration,
 };
 pub use crate::update_backup::{
-    ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION, RollbackJournalReport,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_control_reader,
-    check_update_store_copy, complete_legacy_update_backup, copy_rollback_store_for_update_check,
+    ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION, STORE_REPLACEMENT_PROTOCOL,
+    StoreReplacementReplay, check_control_reader, check_update_store_copy,
+    complete_legacy_update_backup, copy_rollback_store_for_update_check,
     copy_store_for_update_check, discard_update_backup, lock_update_publication,
-    preflight_rollback_controls, restore_update_backup, update_backup_path, verify_update_backup,
-    verify_update_unpublished,
+    restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]

@@ -27,9 +27,9 @@ use eliot_daemon::operator::{
     ADOPT_CONTROL_SCHEMA_VERSION, RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL,
     StoreReplacementReplay, binary_sha256, check_control_reader, complete_legacy_update_backup,
     continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
-    discard_update_backup, lock_offline, lock_transition, preflight_rollback_controls,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path, verify_update_backup, verify_update_unpublished,
+    discard_update_backup, lock_offline, lock_transition, record_update_health_decision,
+    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
+    verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -355,8 +355,7 @@ async fn run_update(
     #[cfg(not(target_os = "linux"))]
     let supervised = false;
     // Releases that predate the reader-version advertisement but ship a
-    // schema from which every release reads adoption frames count as
-    // readers; anything older gets journal surgery plus its proof.
+    // schema from which every release reads adoption frames are reader 1.
     let control_reader = previous.control_reader_version.max(u8::from(
         previous.store_schema >= ADOPT_CONTROL_SCHEMA_VERSION,
     ));
@@ -1102,7 +1101,7 @@ async fn drain_prepared(
                 // Admission is closed and admitted work drained: no frame
                 // can land between this read and the commit.
                 if let Some(reader) = policy.reader_gate {
-                    check_control_reader(path, reader)
+                    check_control_reader(path, Some(&path.join("eliot.db")), reader)
                         .map_err(|error| Failure::from_core(error, false))?;
                 }
                 match call_shutdown(path, commit).await {
@@ -1718,9 +1717,10 @@ async fn rollback(
         if matches!(store, RollbackStore::Published(_)) {
             // Backstop if the restart fence did not hold (an expired lease):
             // never start the previous binary on an unreadable tail.
-            check_control_reader(path, previous.control_reader).map_err(|error| {
-                Failure::from_core(error.with_where("update.rollback.journal_unreadable"), false)
-            })?;
+            check_control_reader(path, Some(&path.join("eliot.db")), previous.control_reader)
+                .map_err(|error| {
+                    Failure::from_core(error.with_where("update.rollback.journal_unreadable"), false)
+                })?;
         }
         if matches!(store, RollbackStore::Unpublished) {
             verify_update_unpublished(path, previous.daemon, &offline)
@@ -1760,38 +1760,19 @@ async fn rollback(
                 ));
             }
             if restore_needed {
-                // A previous release that reads adoption frames replays the
-                // journal as-is; only reader 0 needs surgery plus its proof.
-                if previous.control_reader == 0 {
-                    // Prove on copies that the previous release boots after
-                    // journal surgery before touching the live Store.
-                    let preflight =
-                        preflight_rollback_controls(path, backup.id).map_err(|error| {
-                            rollback_preflight_failure(
-                                error.code,
-                                format!(
-                                    "previous release cannot boot after rollback journal surgery: {}",
-                                    error.message
-                                ),
-                            )
-                        })?;
-                    pending["preflight_dropped_controls"] = json!(preflight.dropped);
-                }
-                let report = restore_update_backup(
-                    path, backup.id, previous.daemon, previous.sha256,
-                    replay, previous.control_reader, &offline,
-                )
-                .map_err(|error| {
-                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                // The journal is kept as is, so the previous release must read
+                // it before anything is swapped. The backup's pending frames
+                // are its own, written before the update.
+                check_control_reader(path, None, previous.control_reader).map_err(|error| {
+                    rollback_preflight_failure(error.code, *error.message)
                 })?;
-                pending["dropped_controls"] = json!(report.dropped);
-                if !report.dropped.is_empty() {
-                    pending["dropped_controls_notice"] = json!(
-                        "Rollback dropped Task controls the previous release cannot replay; \
-                         re-create them (re-adopt sessions) if still needed."
-                    );
-                }
-                persist_health_decision(path, backup.restart_id, &mut pending);
+                restore_update_backup(
+                    path, backup.id, previous.daemon, previous.sha256,
+                    replay, &offline,
+                )
+                    .map_err(|error| {
+                        Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                    })?;
                 store_restored = true;
             }
         }

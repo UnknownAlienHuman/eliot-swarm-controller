@@ -2043,130 +2043,24 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
         .map_err(|_| control_error("invalid owner control payload"))
 }
 
-/// Decoded control frame for rollback journal planning (daemon side).
-/// The full frame value supports reference scans; coordinates come from
-/// the validated record, not from re-parsing.
-pub struct RollbackControlFrame {
-    pub seq: i64,
-    pub id: String,
-    pub method: String,
-    pub payload: Value,
-    pub outcome: String,
-    pub previous: String,
-    pub has_adoption_claim: bool,
-    pub value: Value,
-}
-
-/// Decode one journal frame for rollback planning. Runs the same identity
-/// and ordering checks as boot recovery.
-pub fn decode_rollback_control_frame(raw: &str) -> Result<RollbackControlFrame> {
-    let record = decode_control(raw)?;
-    let value: Value = decode(raw).map_err(|_| control_error("invalid owner control frame"))?;
-    Ok(RollbackControlFrame {
-        seq: record.seq,
-        id: record.id,
-        method: record.method,
-        payload: record.payload,
-        outcome: record.outcome,
-        previous: record.previous,
-        has_adoption_claim: record.adoption_claim.is_some(),
-        value,
-    })
-}
-
-/// Re-encode a kept frame under new chain coordinates. Only `seq` and
-/// `previous` change; every other byte comes from the validated struct, so
-/// the encoding matches what admission originally wrote.
-pub fn renumber_rollback_control_frame(raw: &str, seq: i64, previous: &str) -> Result<String> {
-    let mut record = decode_control(raw)?;
-    record.seq = seq;
-    record.previous = previous.to_owned();
-    encode_json(&record)
-}
-
-/// Control coordinates of one admission row: `None` sequence means the row
-/// was never journaled (remote-fenced) and is untouched by chain surgery.
-/// `record` carries the pending frame bytes when the row still holds them.
-pub struct RollbackControlCoords {
-    pub id: String,
-    pub seq: Option<i64>,
-    pub hash: Option<String>,
-    pub has_record: bool,
-    pub record: Option<String>,
-}
-
-/// Read control coordinates from a Store file without opening it as a
-/// Store: rollback surgery must not run migrations on the backup.
-pub fn read_rollback_control_coords(
-    store_path: &std::path::Path,
-) -> Result<Vec<RollbackControlCoords>> {
+/// Control frames a Store committed but its journal may not hold yet: boot
+/// appends them. Read-only and without opening a Store, so no migration runs
+/// on the file a rollback compatibility check inspects.
+pub fn read_pending_control_records(store_path: &std::path::Path) -> Result<Vec<String>> {
     let connection =
         Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
     let mut statement = connection
-        .prepare_cached(
-            "SELECT id,control_seq,control_hash,control_record IS NOT NULL,control_record
-             FROM task_admissions WHERE control_seq IS NOT NULL",
+        .prepare(
+            "SELECT control_record FROM task_admissions
+             WHERE control_seq IS NOT NULL AND control_record IS NOT NULL",
         )
         .map_err(sql_error!())?;
     statement
-        .query_map([], |row| {
-            Ok(RollbackControlCoords {
-                id: row.get(0)?,
-                seq: row.get(1)?,
-                hash: row.get(2)?,
-                has_record: row.get(3)?,
-                record: row.get(4)?,
-            })
-        })
+        .query_map([], |row| row.get(0))
         .map_err(sql_error!())?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql_error!())
-}
-
-/// Retarget control coordinates after rollback journal surgery, in one
-/// transaction: `set` rewrites kept rows to `(seq, hash, record?)`, `clear`
-/// drops coordinates of removed frames so the rows read as committed but
-/// never journaled. Every entry must match exactly one row.
-pub fn retarget_rollback_control_chain(
-    store_path: &std::path::Path,
-    set: &[(String, i64, String, Option<String>)],
-    clear: &[String],
-) -> Result<()> {
-    let mut connection = Connection::open(store_path).map_err(sql_error!())?;
-    let tx = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sql_error!())?;
-    for (id, seq, hash, raw) in set {
-        let changed = tx
-            .execute(
-                "UPDATE task_admissions SET control_seq=?2,control_hash=?3,control_record=?4
-                 WHERE id=?1",
-                params![id, seq, hash, raw],
-            )
-            .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(control_error(
-                "rollback journal surgery lost its admission row",
-            ));
-        }
-    }
-    for id in clear {
-        let changed = tx
-            .execute(
-                "UPDATE task_admissions SET control_seq=NULL,control_hash=NULL,control_record=NULL
-                 WHERE id=?1",
-                params![id],
-            )
-            .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(control_error(
-                "rollback journal surgery lost its admission row",
-            ));
-        }
-    }
-    tx.commit().map_err(sql_error!())?;
-    Ok(())
 }
 
 pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, String)> {
