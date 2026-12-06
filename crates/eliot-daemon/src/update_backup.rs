@@ -1506,10 +1506,12 @@ struct FrozenControlSubmission {
 /// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     match reader {
-        0 => serde_json::from_str::<ReaderZeroControlRecord>(raw)
-            .is_ok_and(|record| READER_ZERO_METHODS.contains(&record.method.as_str())),
-        1 => serde_json::from_str::<ReaderOneControlRecord>(raw)
-            .is_ok_and(|record| READER_ONE_METHODS.contains(&record.method.as_str())),
+        0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
+            record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
+        }),
+        1 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+            record.version == 1 && READER_ONE_METHODS.contains(&record.method.as_str())
+        }),
         _ => false,
     }
 }
@@ -1526,10 +1528,10 @@ fn unreadable_control(reader: u8, raw: &str) -> Error {
     )
 }
 
-/// Read-only compatibility check for control reader `reader`: every witnessed
-/// frame, read one at a time like
-/// boot, plus every frame `store` committed but has not journaled yet,
-/// decodes under its frozen shape with a method it replays. The scan always
+/// Read-only compatibility check for control reader `reader`. The scan reads
+/// witnessed frames one at a time like boot, then checks each pending Store
+/// frame. Every frame must decode under the reader's frozen shape with a
+/// method it replays. The scan always
 /// runs: equal version numbers say nothing about what a candidate wrote.
 /// Rollback never rewrites the journal; a frame the previous release cannot
 /// read holds the rollback instead.
