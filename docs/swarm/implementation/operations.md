@@ -54,9 +54,13 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
 The daemon checks the Store and destination volumes before new launches, turns,
-and build-capable checks. Below the accepted reserve, it holds new effects and
-records one Owner Envelope per affected volume. The queued work checks the
-reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+and build-capable checks. On Windows, a volume below the accepted reserve first
+gets a bounded reclamation pass over measured tagged caches in eligible Agent
+worktrees on that volume, largest first. The daemon rechecks free space before
+each removal and before it decides whether to hold. If the volume remains below
+reserve, it holds new effects and records one Owner Envelope per affected volume.
+Queued work checks the reserve again on retry. Stop, cancel, and readback can
+still reconcile custody.
 
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
@@ -91,6 +95,12 @@ refuses links, mount crossings, nested Git repositories and stand markers, and
 preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
+
+The reserve-triggered pass can also reclaim a cache from an idle, controlled
+Codex Agent. It checks the exact current generation, turn and command outcomes,
+and tracked writer custody, then holds the workspace reservation across removal.
+Agent dispatch waits for that reservation before starting new native work.
+Live adapters with independent native work remain ineligible.
 
 Linux skips tagged worktree cache cleanup.
 

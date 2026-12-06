@@ -6,6 +6,8 @@ use eliot_core::api::*;
 use rusqlite::named_params;
 use std::sync::{Mutex, Weak};
 
+pub const WORKTREE_CACHE_BUSY: &str = "store.worktree_cache";
+
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
 const MAX_CLEANUP_PLANS: i64 = 1_024;
@@ -311,6 +313,24 @@ impl Store {
         &self,
         preparation: &core::WorkspacePreparation,
     ) -> Result<bool> {
+        self.agent_cache_workspace_available(preparation, None)
+    }
+
+    /// A live Codex app-server receives turns through Swarm's dispatch fence.
+    /// Other live adapters can start or accept native work outside that fence.
+    pub fn agent_cache_ready_for_disk_pressure(
+        &self,
+        preparation: &core::WorkspacePreparation,
+        child_is_quiescent: &dyn Fn(u32, u64) -> bool,
+    ) -> Result<bool> {
+        self.agent_cache_workspace_available(preparation, Some(child_is_quiescent))
+    }
+
+    fn agent_cache_workspace_available(
+        &self,
+        preparation: &core::WorkspacePreparation,
+        child_is_quiescent: Option<&dyn Fn(u32, u64) -> bool>,
+    ) -> Result<bool> {
         self.ensure_committed_reads()?;
         let Some(workspace) = self.get_workspace(&preparation.agent)? else {
             return Ok(false);
@@ -318,16 +338,23 @@ impl Store {
         let Some(agent) = self.get_agent(&preparation.agent)? else {
             return Ok(false);
         };
+        let idle = child_is_quiescent.is_some()
+            && core::api::HarnessCapabilities::of(&agent.harness).idle_worktree_cache_reclaim
+            && agent.state == AgentState::Idle
+            && workspace.phase == core::WorkspacePhase::Ready
+            && agent.native_ref.is_some()
+            && agent.pending.is_empty();
         if workspace != *preparation
             || workspace.target_generation != agent.generation
             || !matches!(
                 workspace.phase,
                 core::WorkspacePhase::Ready | core::WorkspacePhase::Failed
             )
-            || !matches!(
-                agent.state,
-                AgentState::Stopped | AgentState::Failed | AgentState::Lost
-            )
+            || !idle
+                && !matches!(
+                    agent.state,
+                    AgentState::Stopped | AgentState::Failed | AgentState::Lost
+                )
             || agent.observe_only
             || agent.active_turn.is_some()
         {
@@ -335,20 +362,54 @@ impl Store {
         }
         let agent_num = parse_agent_id(&agent.id)?;
         let held: bool = self.connection.query_row(
-            "SELECT capacity_generation IS NOT NULL
+            "SELECT (NOT ?2 AND capacity_generation IS NOT NULL)
                  OR EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
                            (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
-                           AND state IN ('running','unknown'))
+                           AND state IN ('running','unknown')
+                           AND NOT (?2 AND owner = 'agent:a'||?1||'#'||agents.generation
+                                    AND role IN ('plugin','harness','child') AND state='running'))
                  OR EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
+                 OR (?2 AND EXISTS(SELECT 1 FROM native_child_registrations r
+                                    JOIN agents child ON child.id=r.child
+                                    WHERE r.producer=?1 AND r.producer_generation=agents.generation
+                                      AND child.state NOT IN ('stopped','failed','lost')))
                  OR EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                           AND (NOT ?2 OR generation <> agents.generation)
                            AND source NOT IN ('daemon','os','git','workspace_process'))
-                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
+                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1
+                           AND state IN ('accepted','queued','dispatched','unknown')
+                           AND NOT (?2 AND verb='send' AND state IN ('accepted','queued')))
                  OR EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running')
              FROM agents WHERE id=?1",
-            params![agent_num],
+            params![agent_num, idle],
             |row| row.get(0),
         ).map_err(sql_error!())?;
+        if idle
+            && !held
+            && let Some(child_is_quiescent) = child_is_quiescent
+        {
+            let mut statement = self
+                .connection
+                .prepare_cached(
+                    "SELECT pid,start_time FROM processes
+                 WHERE owner=?1 AND role='child' AND state='running'",
+                )
+                .map_err(sql_error!())?;
+            let rows = statement
+                .query_map(
+                    [format!("agent:{}#{}", agent.id, agent.generation)],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+                )
+                .map_err(sql_error!())?;
+            for row in rows {
+                let (pid, birth) = row.map_err(sql_error!())?;
+                if !u64::try_from(birth).is_ok_and(|birth| child_is_quiescent(pid, birth)) {
+                    return Ok(false);
+                }
+            }
+        }
         Ok(!held
+            && (!idle || super::send_gate_open(&self.connection, agent_num, agent.generation)?)
             && !workspace::assignment_overlaps_workspace(
                 &self.connection,
                 &workspace.worktree_path,

@@ -89,6 +89,7 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        idle_worktree_cache_reclaim: true,
         task_route_minimum: Some([0, 172, 0]),
         task_hook_surfaces: if cfg!(windows) {
             &[

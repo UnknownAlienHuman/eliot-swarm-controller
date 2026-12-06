@@ -42,6 +42,16 @@ struct ReserveSample {
     location: &'static str,
 }
 
+fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
+    Ok(store
+        .workflow_definition()?
+        .definition
+        .map(|workflow| workflow.limits)
+        .unwrap_or_default()
+        .disk_reserve_mb
+        .saturating_mul(1024 * 1024))
+}
+
 fn sample_reserve(location: &'static str, path: &Path) -> EliotResult<ReserveSample> {
     // A managed worktree may be planned before its leaf exists. Check the
     // filesystem that will receive it using its closest existing directory.
@@ -160,14 +170,13 @@ impl Snapshot {
 }
 
 impl Router {
-    /// Gate a new effect before it can spend workspace or Store capacity.
-    pub(super) async fn disk_reserve_blocker(
+    async fn disk_reserve_samples(
         &self,
         workspace: Option<&Path>,
-    ) -> EliotResult<Option<String>> {
+    ) -> EliotResult<Vec<ReserveSample>> {
         let data_root = self.inner.data_root.clone();
         let workspace = workspace.map(Path::to_path_buf);
-        let samples = tokio::task::spawn_blocking(move || {
+        let (mut store_sample, mut workspace_sample) = tokio::task::spawn_blocking(move || {
             let store = sample_reserve("Store", &data_root)?;
             let workspace = workspace
                 .as_deref()
@@ -178,24 +187,52 @@ impl Router {
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Disk reserve probe did not finish"))??;
 
-        let mut store = self.inner.store.lock().await;
-        let reserve = store
-            .workflow_definition()?
-            .definition
-            .map(|workflow| workflow.limits)
-            .unwrap_or_default()
-            .disk_reserve_mb
-            .saturating_mul(1024 * 1024);
-        let policy = self.secret_policy_snapshot();
-        let (mut store_sample, mut workspace_sample) = samples;
         if let Some(sample) = &workspace_sample
             && sample.volume == store_sample.volume
         {
             store_sample.available = store_sample.available.min(sample.available);
             workspace_sample = None;
         }
+        Ok(std::iter::once(store_sample)
+            .chain(workspace_sample)
+            .collect())
+    }
+
+    /// Gate a new effect before it can spend workspace or Store capacity.
+    pub(super) async fn disk_reserve_blocker(
+        &self,
+        workspace: Option<&Path>,
+    ) -> EliotResult<Option<String>> {
+        let samples = self.disk_reserve_samples(workspace).await?;
+        let policy = self.secret_policy_snapshot();
+        #[cfg(windows)]
+        let samples = {
+            let reserve = accepted_disk_reserve(&*self.inner.store.lock().await)?;
+            let mut attempted = false;
+            for sample in samples.iter().filter(|sample| sample.available < reserve) {
+                attempted = true;
+                if let Err(error) = self
+                    .reclaim_caches_for_disk_reserve(sample.volume, reserve)
+                    .await
+                {
+                    crate::logging::record(
+                        &policy,
+                        "daemon.disk_reserve_reclaim_failed",
+                        &[],
+                        Some(&error),
+                    );
+                }
+            }
+            if attempted {
+                self.disk_reserve_samples(workspace).await?
+            } else {
+                samples
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let reserve = accepted_disk_reserve(&store)?;
         let mut blocker = None;
-        for sample in std::iter::once(store_sample).chain(workspace_sample) {
+        for sample in samples {
             warn_low_disk_space(&policy, &sample);
             let wait = (sample.available < reserve).then(|| OwnerWait {
                 reason: format!(

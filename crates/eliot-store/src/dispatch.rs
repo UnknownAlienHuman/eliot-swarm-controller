@@ -141,6 +141,30 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     } else if command.command.verb == "resume" {
         provider_holds::require_model_unheld(tx, &agent)?;
     }
+    if !agent.state.is_terminal()
+        && matches!(
+            command.command.verb.as_str(),
+            "send"
+                | "steer"
+                | "inject"
+                | "compact"
+                | "fork"
+                | "background"
+                | "configure"
+                | "approve"
+                | "deny"
+                | "answer"
+        )
+        && let Some(path) = agent.workspace.as_deref()
+    {
+        cleanup::require_cache_workspace_unreserved(tx, path).map_err(|error| {
+            if error.code == ErrorCode::Busy {
+                error.with_where(cleanup::WORKTREE_CACHE_BUSY)
+            } else {
+                error
+            }
+        })?;
+    }
     Ok((agent_num, agent, command_generation))
 }
 
