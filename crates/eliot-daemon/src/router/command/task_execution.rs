@@ -564,7 +564,9 @@ impl Router {
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
                 );
                 // Store can still supersede a stale steer if no context was renderable.
-                store.begin_task_detector_steer(steer, text, now_ms())?
+                let change = store.begin_task_detector_steer(steer, text, now_ms())?;
+                self.publish_locked(&change.events);
+                change.value
             };
             let Some(input) = input else {
                 return Ok(());
@@ -581,6 +583,14 @@ impl Router {
                 }
                 Err(_) => (TaskDispatchState::Unknown, None),
             }
+        } else if self
+            .inner
+            .plugin_host
+            .prove_task_detector_steer_unsent(steer)
+            .await
+            .unwrap_or(false)
+        {
+            (TaskDispatchState::Refused, None)
         } else {
             match self
                 .inner

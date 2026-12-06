@@ -140,6 +140,8 @@ The Store freezes the aggregate report with reviewer admission. The admission ev
 
 Счётчики и условия сброса определены только в [automata.md](automata.md). no_progress_turns считает завершённые ходы, no_progress — этап эскалации (steer, затем разбор). Resume и повтор одного Event ничего не обнуляют; неполное наблюдение не выдаётся за прогресс. Новый gen сохраняет историю Stop.
 
+When the current executor finishes successfully without an admitted result, the controller uses the existing false-done park and continuation after the exact turn start and terminal receipts have settled. Pending result work and an already scheduled continuation keep their existing paths. A second consecutive miss enters analysis. If the original Runtime journal proves a detector steer never reached dispatch, the controller settles that operation and releases its corrections before continuing through the park path. A recorded send still requires readback.
+
 Правила detector: единичное наблюдение не доказывает застой; native events и рост CPU/IO verified family сбрасывают no-progress window; текущий Attempt подтверждается соединением; diff и CheckRun проверяются кодом. Ослабление проверок вне разрешённого scope отвергается интегратором, а не принимается как прогресс. 30 минут — согласованный контрактный порог, а не измеренный оптимум; источники решений — [RULES.md](../RULES.md) и [STATUS.md](../STATUS.md).
 
 ### Разбор

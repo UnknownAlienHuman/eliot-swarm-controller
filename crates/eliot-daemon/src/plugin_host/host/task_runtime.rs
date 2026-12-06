@@ -568,6 +568,27 @@ impl PluginHost {
             })
     }
 
+    pub(crate) async fn prove_task_detector_steer_unsent(
+        &self,
+        steer: &eliot_store::TaskDetectorSteer,
+    ) -> Result<bool> {
+        let Some(runtime) = steer
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.execution_scope() == steer.scope.execution_scope())
+        else {
+            return Ok(false);
+        };
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
+        else {
+            return Ok(false);
+        };
+        journal
+            .proves_unsent_task_input(runtime.op_id.clone(), steer.op_id.clone())
+            .await
+    }
+
     /// Read back a detector steer without reissuing its native effect.
     pub(crate) async fn read_task_detector_steer(
         &self,

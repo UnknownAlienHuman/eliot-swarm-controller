@@ -1021,6 +1021,9 @@ pub(super) fn refresh_replacement_for_claim_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<ReplacementAuthority>> {
     let Some(mut replacement) = approved_replacement_on(tx, &task.task_id)? else {
+        if let Some(event) = super::analysis::recover_legacy_replacement_tx(tx, task, now)? {
+            events.push(event);
+        }
         return Ok(None);
     };
     if task.rev != replacement.view.rev {
