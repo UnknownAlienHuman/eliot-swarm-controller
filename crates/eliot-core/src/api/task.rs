@@ -180,6 +180,7 @@ pub enum TaskAdoptionState {
     #[default]
     Admitted,
     Refused,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
@@ -1358,7 +1359,9 @@ impl TaskAdoptRequest {
             return Err(invalid_reply());
         }
         let bound = match reply.state {
-            TaskAdoptionState::Pending => reply.attempt_id.is_none() && reply.start_id.is_none(),
+            TaskAdoptionState::Pending | TaskAdoptionState::Cancelled => {
+                reply.attempt_id.is_none() && reply.start_id.is_none()
+            }
             TaskAdoptionState::Admitted | TaskAdoptionState::Refused => {
                 reply
                     .attempt_id
