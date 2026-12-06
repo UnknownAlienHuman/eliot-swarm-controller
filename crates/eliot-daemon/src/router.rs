@@ -2436,13 +2436,10 @@ impl Router {
             Ok(admission) => admission,
             Err(error) => {
                 let mut retry = replay_request;
-                if let Some(result) = self
+                let replay = self
                     .replay_command_submission(&mut retry, principal, remote)
-                    .await?
-                {
-                    return Ok(result);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         // Grouped admission already published, noted, scheduled and
@@ -2837,13 +2834,10 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_integrate_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         self.inner.bus.note_unknown_command(&admission.command);
@@ -3095,13 +3089,10 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_fetch_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         self.inner.bus.note_unknown_command(&admission.command);
@@ -9201,6 +9192,22 @@ fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
         .and_then(|args| args.remove("task_intake"))
         .is_some_and(|flag| flag == Value::Bool(true))
         && matches!(principal, Principal::Owner)
+}
+
+fn settle_admission_reply(admission_error: Error, replay: Result<Option<Value>>) -> Result<Value> {
+    match replay {
+        Ok(receipt) => receipt.ok_or(admission_error),
+        // A failed read cannot resolve an unconfirmed admission.
+        Err(_)
+            if matches!(
+                admission_error.code,
+                ErrorCode::Unknown | ErrorCode::AdmissionUnknown
+            ) =>
+        {
+            Err(admission_error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {
