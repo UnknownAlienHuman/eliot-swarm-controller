@@ -378,14 +378,21 @@ impl Directory {
         }
         native::sync(self.handle()).map_err(io)?;
         journal(self, name, Some(&stage))?;
+        let mut failure = None;
         match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
             Ok(()) => {
-                if !stage.cleanup_child_matches(entry, expected)?
-                    || !remove(&stage, &path).map_err(io)?
-                {
+                let removed = if stage.cleanup_child_matches(entry, expected)? {
+                    remove(&stage, &path)
+                } else {
+                    Ok(false)
+                };
+                if !matches!(removed, Ok(true)) {
+                    // A refused or failed removal returns what remains to its
+                    // public name now; only a failed restore keeps the fence.
                     native::move_cleanup_entry(stage.handle(), entry, self.handle(), name)
                         .map_err(io)?;
                 }
+                failure = removed.err();
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(error)),
@@ -394,7 +401,15 @@ impl Directory {
         native::sync(self.handle()).map_err(io)?;
         journal(self, name, None)?;
         native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
-        Ok(())
+        failure.map_or(Ok(()), |error| {
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "stand chat directory {} was kept: {error}",
+                    self.path.join(name).display()
+                ),
+            ))
+        })
     }
 
     /// Restore the public entry captured by the journal, without overwriting a
