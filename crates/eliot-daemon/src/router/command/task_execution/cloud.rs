@@ -238,11 +238,18 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let (runtime, project) = {
-            let store = self.inner.store.lock().await;
+            let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             let Some(runtime) = store.task_remote_runtime(scope)? else {
                 return Ok(());
             };
+            if runtime.terminal_id.is_some() {
+                let recovered = store.reconcile_remote_input_terminal(scope, now_ms())?;
+                if recovered.value {
+                    self.publish_locked(&recovered.events);
+                    return Ok(());
+                }
+            }
             let intent = store
                 .task_runtime_intent(scope)?
                 .ok_or_else(provider_unknown)?;

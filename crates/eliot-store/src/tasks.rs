@@ -2804,6 +2804,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for an updated Task definition.",
             Some("Edit the Task to clarify the request or its constraints."),
         ),
+        core::TASK_REMOTE_INPUT_WAIT => (
+            reason,
+            "Swarm will keep this Attempt reserved and poll the same Copilot session.",
+            Some("Respond in the bound Copilot task, or cancel this Swarm Task."),
+        ),
         "blocked:owner_stop" => (
             reason,
             "The Task waits for the Owner to lift the stop.",
