@@ -396,6 +396,8 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.gen')=t.gen
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
+pub(super) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
+
 pub(super) struct TaskAdmission<'a> {
     principal: &'a str,
     id: &'a str,
