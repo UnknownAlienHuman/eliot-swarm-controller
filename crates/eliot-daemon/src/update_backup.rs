@@ -28,7 +28,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control-journal reader version this release speaks: 0 reads only the
 /// frozen reader-0 frame shape, 1 also reads adoption frames. A new frame
 /// kind bumps this and adds the previous version's frozen shape below.
-pub const CONTROL_READER_VERSION: u8 = 1;
+pub const CONTROL_READER_VERSION: u8 = 2;
 /// Store schema version from which every release reads adoption frames,
 /// for previous releases that predate the reader-version advertisement
 /// (their release info reports 0). Schema 198 arrived with `task.adopt`
@@ -1616,9 +1616,11 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1 | 2 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (record.method == "task.adopt"
+                    || (reader == 2
+                        && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)
                     || READER_ZERO_METHODS.contains(&record.method.as_str()))
         }),
         _ => false,
