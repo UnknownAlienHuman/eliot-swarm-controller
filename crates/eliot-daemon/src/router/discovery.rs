@@ -180,29 +180,61 @@ impl Router {
         request.validate()?;
         let current = self.discovery_principal(principal, "api.methods")?;
         let principal = current.as_ref();
+        if request.include_schemas {
+            super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
+        }
         let query = request.query.as_deref().unwrap_or("");
         let mut selected: Vec<_> = METHODS
             .iter()
             .filter(|m| visible(m, principal))
-            .map(|m| (m.name, grant_documentation(m.summary, principal)))
-            .filter(|(name, summary)| name.contains(query) || summary.contains(query))
-            .filter(|(name, _)| request.after.as_deref().is_none_or(|after| *name > after))
+            .filter(|m| request.after.as_deref().is_none_or(|after| m.name > after))
+            .map(|m| (m, grant_documentation(m.summary, principal)))
+            .filter(|(m, summary)| m.name.contains(query) || summary.contains(query))
             .collect();
-        selected.sort_by_key(|(name, _)| *name);
+        selected.sort_by_key(|(m, _)| m.name);
         let limit = request.limit.unwrap_or(20);
-        let more = selected.len() > limit;
-        selected.truncate(limit);
-        let next = more.then(|| selected.last().expect("positive page limit").0.to_owned());
-        encode(MethodsResponse {
-            methods: selected
-                .into_iter()
-                .map(|(name, summary)| MethodSummary {
-                    method: name.to_owned(),
-                    summary: request.full.then(|| summary.into_owned()),
-                })
-                .collect(),
-            next,
-        })
+        let count = selected.len();
+        let mut methods = Vec::with_capacity(count.min(limit));
+        let mut page_bytes = r#"{"methods":[],"next":null}"#.len();
+        for (index, (entry, summary)) in selected.into_iter().take(limit).enumerate() {
+            let mut row = MethodSummary {
+                method: entry.name.to_owned(),
+                summary: request.full.then(|| summary.into_owned()),
+                request_schema: request.include_schemas.then(entry.input),
+                response_schema: request.include_schemas.then(entry.output),
+            };
+            if request.include_schemas {
+                if matches!(principal, Principal::RemoteAccess(..)) {
+                    for schema in row
+                        .request_schema
+                        .iter_mut()
+                        .chain(&mut row.response_schema)
+                    {
+                        grant_help_values(schema, principal);
+                    }
+                }
+                page_bytes += json_size(&row)? + usize::from(index != 0);
+                // Each non-final row must fit with its name as the cursor, since
+                // the following row may exceed the remaining byte budget.
+                let cursor_bytes = if index + 1 < count {
+                    json_size(entry.name)?
+                } else {
+                    "null".len()
+                };
+                if page_bytes - "null".len() + cursor_bytes > MAX_METHOD_SCHEMA_BYTES {
+                    if methods.is_empty() {
+                        return Err(discovery_too_large());
+                    }
+                    break;
+                }
+            }
+            methods.push(row);
+        }
+        let next = methods
+            .last()
+            .filter(|_| methods.len() < count)
+            .map(|last| last.method.clone());
+        encode(MethodsResponse { methods, next })
     }
 
     async fn identity(&self, principal: &Principal) -> Result<IdentityResponse> {
@@ -778,20 +810,32 @@ fn encode_for_caller<T: serde::Serialize>(
     value: T,
     principal: Option<&Principal>,
 ) -> Result<RpcReply<T>> {
-    let mut value = RpcReply::encode(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "discovery response could not be encoded",
-        )
-    })?;
+    let mut value = RpcReply::encode(value).map_err(|_| discovery_encoding_error())?;
     if let Some(principal @ Principal::RemoteAccess(..)) = principal {
         grant_help_values(value.as_value_mut(), principal);
     }
-    if serde_json::to_vec(value.as_value()).map_or(true, |b| b.len() > MAX_METHOD_SCHEMA_BYTES) {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "method help exceeds its 256 KiB response bound",
-        ));
+    if json_size(value.as_value())? > MAX_METHOD_SCHEMA_BYTES {
+        return Err(discovery_too_large());
     }
     Ok(value)
+}
+
+fn json_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usize> {
+    serde_json::to_vec(value)
+        .map(|encoded| encoded.len())
+        .map_err(|_| discovery_encoding_error())
+}
+
+fn discovery_encoding_error() -> Error {
+    Error::new(
+        ErrorCode::Internal,
+        "discovery response could not be encoded",
+    )
+}
+
+fn discovery_too_large() -> Error {
+    Error::new(
+        ErrorCode::FrameTooLarge,
+        "discovery response exceeds its 256 KiB bound",
+    )
 }
