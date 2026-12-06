@@ -347,7 +347,10 @@ fn source_name(path: &Path, taken: &[TaskSource]) -> Option<String> {
 impl Router {
     async fn record_work_fact(&self, event: &Event) -> Result<Option<&'static str>> {
         let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
-            return Ok(None);
+            return Ok(
+                matches!(event.kind.as_str(), "turn.completed" | "turn.resolved")
+                    .then_some("terminal_turn_missing_generation"),
+            );
         };
         match (event.kind.as_str(), event.source.as_str()) {
             ("session.ready", "stream") => {
@@ -381,71 +384,76 @@ impl Router {
         event: &Event,
     ) -> Result<Option<&'static str>> {
         let Some(turn_id) = event.data["turn_id"].as_str() else {
-            return Err(journal_binding_unavailable());
+            return Ok(Some("terminal_event_missing_turn_identity"));
         };
         let superseded = Some("superseded_generation_without_journal_binding");
         let (row, turn, command, task_ref) = {
             let store = self.inner.store.lock().await;
             let Some(row) = store.get_agent(agent)? else {
-                return Ok(None);
+                return Ok(Some("agent_removed_before_journaling"));
             };
             let Some(turn) = store.journal_turn(agent, generation, turn_id)? else {
                 return if row.generation > generation {
                     Ok(superseded)
                 } else if !records_work(&row) {
-                    Ok(None)
+                    Ok(Some("agent_without_work_journal"))
                 } else {
                     Err(journal_binding_unavailable())
                 };
             };
-            if turn.native_unbound {
-                return Ok(None);
-            }
-            let Some(send) = turn.command.as_deref() else {
-                return if row.generation > generation {
-                    Ok(superseded)
-                } else if !records_work(&row) {
-                    Ok(None)
-                } else {
-                    Err(journal_binding_unavailable())
-                };
-            };
-            let (command, binding) =
-                if let Some(binding) = store.task_record_binding(agent, generation, send)? {
-                    (send.to_owned(), Some(binding))
+            let send = turn.command.as_deref();
+            let own = if let Some(send) = send {
+                if let Some((reference, _)) = store.task_record_binding(agent, generation, send)? {
+                    Some((send.to_owned(), Some(reference)))
                 } else if let Some(command) =
                     store.inherited_journal_command(agent, generation, send)?
                 {
-                    let binding = store.task_record_binding(agent, generation, &command)?;
-                    (command, binding)
+                    let reference = store
+                        .task_record_binding(agent, generation, &command)?
+                        .map(|(reference, _)| reference);
+                    Some((command, reference))
+                } else if store.get_command(send)?.is_some()
+                    && store.work_task_send(agent, send)?.is_none()
+                {
+                    None
                 } else {
-                    (send.to_owned(), None)
-                };
-            if binding.is_none() {
+                    Some((send.to_owned(), None))
+                }
+            } else {
+                None
+            };
+            let (command, reference) = match own {
+                Some((command, reference)) => (Some(command), reference),
+                None => store
+                    .generation_journal_binding(agent, generation)?
+                    .map_or((None, None), |(command, reference)| {
+                        (command, Some(reference))
+                    }),
+            };
+            if reference.is_none() {
                 if row.generation > generation {
                     return Ok(superseded);
                 }
-                if !records_work(&row)
-                    || (store.get_command(send)?.is_some()
-                        && store.work_task_send(agent, send)?.is_none())
-                {
-                    return Ok(None);
+                if command.is_none() || !records_work(&row) {
+                    return Ok(Some("turn_without_generation_journal"));
                 }
             }
-            (row, turn, command, binding.map(|(reference, _)| reference))
+            (row, turn, command, reference)
         };
         let task_ref = if let Some(task_ref) = task_ref {
             task_ref
-        } else {
-            self.ensure_work_task(agent, generation, Some(&command), false)
+        } else if let Some(command) = command.as_deref() {
+            self.ensure_work_task(agent, generation, Some(command), false)
                 .await?;
             self.inner
                 .store
                 .lock()
                 .await
-                .task_record_binding(agent, generation, &command)?
+                .task_record_binding(agent, generation, command)?
                 .map(|(reference, _)| reference)
                 .ok_or_else(journal_binding_unavailable)?
+        } else {
+            return Ok(Some("turn_without_generation_journal"));
         };
         let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
         let entry = journal_entry(
@@ -474,7 +482,7 @@ impl Router {
         let advanced = self.inner.store.lock().await.settle_journal_turn(
             agent,
             generation,
-            &command,
+            command.as_deref(),
             &task_ref,
             turn.completed_at,
         )?;

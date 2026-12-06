@@ -119,7 +119,6 @@ fn interrupted_restore() -> Error {
 #[derive(Clone, Debug)]
 pub struct JournalTurn {
     pub command: Option<String>,
-    pub native_unbound: bool,
     pub outcome: String,
     pub completed_at: i64,
     pub final_text: Option<String>,
@@ -477,6 +476,25 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         Ok(value.flatten())
+    }
+
+    pub fn generation_journal_binding(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<Option<(Option<String>, String)>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT w.task_command,c.task_ref FROM git_checkpoints c
+             LEFT JOIN git_work_tasks w ON w.agent=c.agent AND w.generation=c.generation
+               AND w.task_command=c.task_command AND w.task_ref=c.task_ref
+             WHERE c.agent=?1 AND c.generation=?2 AND c.task_ref IS NOT NULL",
+                params![parse_agent_id(agent)?, generation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())
     }
 
     pub fn inherited_journal_command(
@@ -859,12 +877,11 @@ impl Store {
             .query_row(
                 "SELECT COALESCE(t.outcome, t.state), t.completed_at, t.final_text,
                         t.start_command_id,
-                        COALESCE(t.completed_at <= c.journaled_through, 0),
-                        t.start_command_id IS NULL AND t.native_trigger IS NOT NULL
+                        COALESCE(t.completed_at <= c.journaled_through, 0)
                  FROM turns AS t
                  LEFT JOIN git_checkpoints AS c
                    ON c.agent = t.agent AND c.generation = t.generation
-                  AND c.task_command = t.start_command_id
+                  AND (t.start_command_id IS NULL OR c.task_command = t.start_command_id)
                  WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
                    AND t.state <> 'running' AND t.completed_at IS NOT NULL",
                 params![parse_agent_id(agent)?, generation, turn_id],
@@ -875,7 +892,6 @@ impl Store {
                         final_text: row.get(2)?,
                         command: row.get(3)?,
                         legacy_covered: row.get(4)?,
-                        native_unbound: row.get(5)?,
                     })
                 },
             )
@@ -888,26 +904,26 @@ impl Store {
         &mut self,
         agent: &str,
         generation: i64,
-        command: &str,
+        command: Option<&str>,
         expected_task_ref: &str,
         completed_at: i64,
     ) -> Result<bool> {
         self.task_write(|tx| {
-            if !Self::work_task_binding(tx, agent, generation, command)?
-                .is_some_and(|(reference, _)| reference == expected_task_ref)
-            {
+            let agent = parse_agent_id(agent)?;
+            let matched: bool = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM git_work_tasks
+                    WHERE agent=?1 AND generation=?2 AND task_command=?3 AND task_ref=?4
+                    UNION ALL SELECT 1 FROM git_checkpoints
+                    WHERE ?3 IS NULL AND agent=?1 AND generation=?2 AND task_ref=?4)",
+                params![agent, generation, command, expected_task_ref], |row| row.get(0),
+            ));
+            if !matched {
                 return Ok(false);
             }
             db!(tx.execute(
                 "UPDATE git_checkpoints SET journaled_through = MAX(journaled_through, ?1)
-                 WHERE agent = ?2 AND generation = ?3 AND task_ref = ?4 AND task_command = ?5",
-                params![
-                    completed_at,
-                    parse_agent_id(agent)?,
-                    generation,
-                    expected_task_ref,
-                    command
-                ],
+                 WHERE agent=?2 AND generation=?3 AND task_ref=?4 AND (?5 IS NULL OR task_command=?5)",
+                params![completed_at, agent, generation, expected_task_ref, command],
             ));
             Ok(true)
         })
