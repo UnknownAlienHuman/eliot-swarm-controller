@@ -306,9 +306,11 @@ impl Router {
     }
 
     /// Recheck a remote caller against its current Grant, as at admission,
-    /// before a long read returns data that arrived while it waited.
-    pub(super) async fn reauthorize_remote(
+    /// under the Store lock that serves the read, so a long read cannot
+    /// return data after the identity or Grant expired or changed.
+    pub(super) fn reauthorize_remote_on(
         &self,
+        store: &eliot_store::Store,
         principal: &Principal,
         method: &str,
         params: &Value,
@@ -331,7 +333,7 @@ impl Router {
                 "method is outside the remote manager grant",
             ));
         }
-        self.authorize_remote_scope(&grant, method, params).await
+        Self::authorize_remote_scope_on(store, &grant, method, params)
     }
 
     /// Check the Project scope of a remote manager call before its handler.
@@ -344,8 +346,17 @@ impl Router {
         method: &str,
         params: &Value,
     ) -> Result<()> {
-        let text = |field: &str| params.get(field).and_then(Value::as_str);
         let store = self.inner.store.lock().await;
+        Self::authorize_remote_scope_on(&store, grant, method, params)
+    }
+
+    fn authorize_remote_scope_on(
+        store: &eliot_store::Store,
+        grant: &RemoteAccessGrant,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
+        let text = |field: &str| params.get(field).and_then(Value::as_str);
         let project = |project: Option<&str>| {
             let project = project
                 .filter(|project| grant.allows_project(project))

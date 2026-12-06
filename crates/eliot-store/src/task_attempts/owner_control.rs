@@ -486,14 +486,27 @@ fn current_pause_admission_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<(String, PauseEvidence)>> {
+    // Order by the admission events both admission paths commit: remote
+    // admissions skip the Owner control journal, so control_seq is NULL for
+    // them. A stop whose event aged out of retention still counts when no
+    // resume admission is newer by admission time.
     let raw: Option<(String, String)> = db!(conn
         .query_row(
-            "SELECT id,json_extract(receipt,'$.pause') FROM task_admissions
-         WHERE task_id=?1 AND method='task.stop' AND principal='owner'
-           AND json_type(receipt,'$.pause')='object'
-           AND control_seq > COALESCE((SELECT MAX(control_seq) FROM task_admissions
-             WHERE task_id=?1 AND method='task.resume' AND principal='owner'),0)
-         ORDER BY control_seq DESC LIMIT 1",
+            "SELECT a.id,json_extract(a.receipt,'$.pause') FROM task_admissions a
+         LEFT JOIN events e ON e.kind='task.paused' AND json_extract(e.data,'$.id')=a.id
+         WHERE a.task_id=?1 AND a.method='task.stop'
+           AND (a.principal='owner' OR a.principal GLOB 'remote_access:*')
+           AND json_type(a.receipt,'$.pause')='object'
+           AND (e.seq > COALESCE((SELECT MAX(e2.seq) FROM task_admissions a2
+             JOIN events e2 ON e2.kind IN ('task.owner_resumed','task.pause_withdrawn',
+               'task.resume_unchanged') AND json_extract(e2.data,'$.id')=a2.id
+             WHERE a2.task_id=a.task_id AND a2.method='task.resume'
+               AND (a2.principal='owner' OR a2.principal GLOB 'remote_access:*')),0)
+            OR (e.seq IS NULL AND a.created_at >= COALESCE((SELECT MAX(a2.created_at)
+             FROM task_admissions a2
+             WHERE a2.task_id=a.task_id AND a2.method='task.resume'
+               AND (a2.principal='owner' OR a2.principal GLOB 'remote_access:*')),0)))
+         ORDER BY e.seq IS NULL, e.seq DESC, a.created_at DESC LIMIT 1",
             [task],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

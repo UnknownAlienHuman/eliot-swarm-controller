@@ -156,42 +156,29 @@ pub(super) fn pick_task_corrections_tx(
     mut request: TaskAttemptInitialSendParams,
 ) -> Result<TaskAttemptInitialSendParams> {
     let mut outboxes = outboxes_on(tx, &scope.execution_scope())?;
-    let (mut owner, mut remote) = (Vec::new(), Vec::new());
+    let mut pending = Vec::new();
     for (row, (_, reason)) in outboxes.iter().enumerate() {
         for (index, delivery) in reason.corrections.iter().enumerate() {
             if delivery.rev == scope.rev && matches!(delivery.state, DeliveryState::Stored) {
-                let order =
+                let (text, event_seq, created_at) =
                     super::turn_control::retained_correction_on(tx, scope, &delivery.envelope)?;
-                let entry = (order.admitted_at, row, index, order.text);
-                match order.control_seq {
-                    Some(seq) => owner.push((seq, entry)),
-                    None => remote.push((delivery.envelope.envelope_id.clone(), entry)),
-                }
+                pending.push((event_seq, created_at, row, index, text));
             }
         }
     }
-    if owner.is_empty() && remote.is_empty() {
+    if pending.is_empty() {
         return Ok(request);
     }
-    // Owner corrections keep their control-journal order. A remote manager's
-    // correction has no journal position and takes its place by admission time.
-    owner.sort_unstable_by_key(|(seq, _)| *seq);
-    remote.sort_unstable_by(|(a_id, a), (b_id, b)| (a.0, a_id).cmp(&(b.0, b_id)));
-    let mut remote = remote.into_iter().map(|(_, entry)| entry).peekable();
-    let mut pending = Vec::with_capacity(owner.len() + remote.len());
-    for (_, entry) in owner {
-        while let Some(earlier) = remote.next_if(|next| next.0 < entry.0) {
-            pending.push(earlier);
-        }
-        pending.push(entry);
-    }
-    pending.extend(remote);
+    // Event sequence is unique and committed by both admission paths. A
+    // missing event means the admission aged out of event retention, so those
+    // rows sort first by admission time.
+    pending.sort_unstable_by_key(|(seq, created, ..)| (seq.is_some(), seq.unwrap_or(0), *created));
     let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut bytes = 0;
-    for (_, row, index, text) in pending.into_iter().take(32) {
+    for (_, _, row, index, text) in pending.into_iter().take(32) {
         bytes += text.len();
         if bytes > core::limits::MAX_TEXT_BYTES {
             break;

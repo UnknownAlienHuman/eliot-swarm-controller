@@ -234,20 +234,15 @@ impl Router {
             _ => request.agent.clone(),
         };
         let mut poll = self.long_poll(request.wait_ms);
-        let mut woke = false;
+        let scope = serde_json::json!({ "agent": mailbox });
         let response = loop {
-            // A remote Grant may change while the call waits.
-            if woke {
-                let scope = serde_json::json!({ "agent": mailbox });
-                self.reauthorize_remote(principal, "mail.inbox", &scope)
-                    .await?;
-            }
-            let page = self
-                .inner
-                .store
-                .lock()
-                .await
-                .mail_inbox(&name, &request, now_ms())?;
+            let page = {
+                let store = self.inner.store.lock().await;
+                // A remote Grant may change or expire while the call waits;
+                // recheck it under the lock that serves the page.
+                self.reauthorize_remote_on(&store, principal, "mail.inbox", &scope)?;
+                store.mail_inbox(&name, &request, now_ms())?
+            };
             if !page.deliveries.is_empty()
                 || !poll
                     .wake(|event| {
@@ -259,7 +254,6 @@ impl Router {
             {
                 break page;
             }
-            woke = true;
         };
         request.validate_response(&response)?;
         RpcReply::encode(response)

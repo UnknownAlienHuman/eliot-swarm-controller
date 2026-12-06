@@ -284,7 +284,7 @@ fn turn_admission_on(
     let encoded: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+           AND (principal='owner' OR principal GLOB 'remote_access:*')
            AND method IN ('task.steer','task.interrupt')",
             params![op_id, task_id],
             |row| row.get(0),
@@ -334,15 +334,18 @@ pub(super) fn retained_correction_on(
     conn: &Connection,
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
-) -> Result<CorrectionOrder> {
-    // An Owner steer has its control-journal position; a remote manager's
-    // steer stays outside the journal and has only its admission time.
-    let (receipt, digest, control_seq, at): (String, Vec<u8>, Option<i64>, i64) = db!(conn
+) -> Result<(String, Option<i64>, i64)> {
+    // Order by the admission event both admission paths commit. Remote
+    // admissions skip the Owner control journal, so control_seq is NULL for
+    // them; the event sequence is the shared committed key.
+    let (receipt, digest, created_at, event_seq): (String, Vec<u8>, i64, Option<i64>) = db!(conn
         .query_row(
-            "SELECT receipt,digest,control_seq,created_at FROM task_admissions
-             WHERE id=?1 AND task_id=?2
-               AND (principal='owner' OR substr(principal,1,14)='remote_access:')
-               AND method='task.steer'",
+            "SELECT a.receipt,a.digest,a.created_at,
+                (SELECT MIN(e.seq) FROM events e WHERE e.kind='task.turn_control_admitted'
+                 AND json_extract(e.data,'$.scope.op_id')=a.id)
+             FROM task_admissions a WHERE a.id=?1 AND a.task_id=?2
+               AND (a.principal='owner' OR a.principal GLOB 'remote_access:*')
+               AND a.method='task.steer'",
             params![binding.envelope_id, scope.task],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ));
@@ -354,18 +357,11 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
-    Ok(CorrectionOrder {
-        text: admission.correction_text.ok_or_else(invalid_receipt)?,
-        control_seq,
-        admitted_at: at,
-    })
-}
-
-/// A retained correction with the position that orders its delivery.
-pub(super) struct CorrectionOrder {
-    pub text: String,
-    pub control_seq: Option<i64>,
-    pub admitted_at: i64,
+    Ok((
+        admission.correction_text.ok_or_else(invalid_receipt)?,
+        event_seq,
+        created_at,
+    ))
 }
 
 fn invalid_receipt() -> Error {
