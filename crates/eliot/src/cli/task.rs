@@ -5,12 +5,11 @@ use super::{
 };
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
-    TaskDefinition, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
-    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
-    TaskInterruptRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
-    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
-    TaskTurnControlReceipt, TaskTurnControlState,
+    TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
+    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskResumeRequest,
+    TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest, TaskTurnControlReceipt,
+    TaskTurnControlState,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -141,13 +140,7 @@ async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
     json_output: bool,
     request: &R,
 ) -> Result<u8, Failure> {
-    request.check().map_err(Failure::for_mutation)?;
-    let receipt: TaskTurnControlReceipt = super::support::call_typed(data_dir, R::METHOD, request)
-        .await
-        .map_err(Failure::for_mutation)?;
-    request
-        .check_reply(&receipt)
-        .map_err(Failure::invalid_response)?;
+    let receipt = super::support::mutate_checked(data_dir, request).await?;
     let exit_code = match receipt.state {
         TaskTurnControlState::Applied | TaskTurnControlState::Queued => 0,
         TaskTurnControlState::Refused | TaskTurnControlState::Unsupported => 3,
@@ -336,13 +329,7 @@ async fn run_command(
                 id: mutation_id(supplied_id)?,
                 definition: definition_for_project(path, definition_json, &project)?,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.create",
-                request,
-                TaskMutationResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Adopt { request } => {
             let body = load_text(None, Some(&request))?
@@ -352,13 +339,7 @@ async fn run_command(
             if supplied_id.as_ref().is_some_and(|id| id != &request.id) {
                 return Err(Failure::new(2, "--id must match the adoption request ID"));
             }
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.adopt",
-                request,
-                TaskAdoptResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Edit {
             task_id,
@@ -373,13 +354,7 @@ async fn run_command(
                 expected_rev,
                 definition,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.edit",
-                request,
-                TaskMutationResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Cancel {
             task_id,
@@ -392,13 +367,7 @@ async fn run_command(
                 expected_rev,
                 reason,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.cancel",
-                request,
-                TaskMutationResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Stop {
             task_id,
@@ -411,13 +380,7 @@ async fn run_command(
                 expected_rev,
                 reason,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.stop",
-                request,
-                TaskControlResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Resume {
             task_id,
@@ -428,13 +391,7 @@ async fn run_command(
                 task_id,
                 expected_rev,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.resume",
-                request,
-                TaskControlResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Steer {
             task_id,
@@ -470,13 +427,7 @@ async fn run_command(
         }
         TaskCommand::TurnControl { task_id, op_id } => {
             let request = TaskTurnControlGetRequest { task_id, op_id };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "task.turn_control.get",
-                request,
-                TaskTurnControlReceipt
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::InfraFixed {
             task_id,
@@ -487,13 +438,7 @@ async fn run_command(
                 task_id,
                 expected_rev,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.infra_fixed",
-                request,
-                TaskMutationResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Gate {
             task_id,
@@ -503,13 +448,7 @@ async fn run_command(
                 task_id,
                 workspace_id,
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "task.gate.get",
-                request,
-                TaskGateGetResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::GateDecide {
             task_id,
@@ -524,13 +463,7 @@ async fn run_command(
                 gate_id,
                 reject,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "task.gate.decide",
-                request,
-                TaskMutationResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::List { limit, after } => {
             let request = TaskListRequest {
@@ -538,13 +471,7 @@ async fn run_command(
                 after,
                 project_id: None,
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "task.list",
-                request,
-                TaskListResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Get {
             task_id,

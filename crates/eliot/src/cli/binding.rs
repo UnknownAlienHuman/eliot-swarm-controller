@@ -2,9 +2,7 @@ use super::{
     args::{BindingArgs, BindingCommand},
     support::{Failure, print_value, read_and_print},
 };
-use eliot_core::api::{
-    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
-};
+use eliot_core::api::{BindingGetRequest, BindingListRequest};
 use std::path::PathBuf;
 
 pub(crate) async fn run(
@@ -35,13 +33,7 @@ pub(crate) async fn run(
                 limit,
                 cursor,
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "binding.list",
-                request,
-                BindingListResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         BindingCommand::Get {
             agent,
@@ -61,13 +53,7 @@ pub(crate) async fn run(
                 content_digest,
                 offset,
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "binding.get",
-                request,
-                BindingGetResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
     }
 }

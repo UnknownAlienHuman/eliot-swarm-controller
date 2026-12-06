@@ -782,6 +782,7 @@ macro_rules! dispatch_rpc {
         $($(#[$attr:meta])* $variant:ident: $name:literal, $request:ty => $response:ty,
             $mutates:literal, [$($allowed:ident),+], $remote:literal, $deadline:literal,
             $style:ident $handler:ident($($argument:ident),*),
+            $($checked:ident,)?
             $summary:literal, $example:tt;)*) => {{
         match $binding {
             $($(#[$attr])* MethodHandler::$variant => {

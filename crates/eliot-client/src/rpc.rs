@@ -729,6 +729,40 @@ pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
     decode_client_result(method, client_call(data_dir, method, params).await)
 }
 
+/// Failure phase for a checked call, so callers can retain their diagnostics.
+#[derive(Debug)]
+pub enum CheckedCallError {
+    Call(Error),
+    Encode,
+    Decode(serde_json::Error),
+    Reply(Error),
+}
+
+/// Select the caller's existing acceptance rule for the raw reply shape.
+pub enum CheckedReplyShape {
+    Typed,
+    ObjectOrNull,
+}
+
+/// Check the request, call its registered method, and check the decoded reply.
+pub async fn client_call_checked<R: eliot_core::api::Checked>(
+    data_dir: &Path,
+    request: &R,
+    shape: CheckedReplyShape,
+) -> std::result::Result<R::Reply, CheckedCallError> {
+    request.check().map_err(CheckedCallError::Call)?;
+    let params = serde_json::to_value(request).map_err(|_| CheckedCallError::Encode)?;
+    let mut raw = client_call(data_dir, R::METHOD, params)
+        .await
+        .map_err(CheckedCallError::Call)?;
+    let reply =
+        decode_reply_in_shape(R::METHOD, &mut raw, shape).map_err(CheckedCallError::Decode)?;
+    request
+        .check_reply(&reply)
+        .map_err(CheckedCallError::Reply)?;
+    Ok(reply)
+}
+
 /// Resolve current extension authorization using the original caller's identity.
 pub async fn extension_launch_profile(
     data_dir: &Path,
@@ -880,11 +914,19 @@ pub async fn wait_command(
 
 fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
     let mut result = result?;
-    if !result.is_object() && !result.is_null() {
-        return Err(unreadable_daemon_result(method));
-    }
-    eliot_core::api::discovery::decode_reply(method, &mut result)
+    decode_reply_in_shape(method, &mut result, CheckedReplyShape::ObjectOrNull)
         .map_err(|_| unreadable_daemon_result(method))
+}
+
+fn decode_reply_in_shape<R: DeserializeOwned>(
+    method: &str,
+    raw: &mut Value,
+    shape: CheckedReplyShape,
+) -> serde_json::Result<R> {
+    if matches!(shape, CheckedReplyShape::ObjectOrNull) && !raw.is_object() && !raw.is_null() {
+        return Err(serde::de::Error::custom("expected an object or null"));
+    }
+    eliot_core::api::discovery::decode_reply(method, raw)
 }
 
 /// A reply arrived, but its shape cannot confirm the result for this client.

@@ -94,13 +94,21 @@ where
 /// its type or fails its check is [`invalid_reply`]; transport and daemon
 /// errors pass through as they are.
 pub async fn call<R: Checked>(data_dir: &Path, request: &R) -> Result<R::Reply> {
-    let mut raw = call_raw(data_dir, request).await?;
-    let reply: R::Reply = eliot_core::api::discovery::decode_reply(R::METHOD, &mut raw)
-        .map_err(|error| invalid_reply(R::METHOD, &format!("its fields: {error}")))?;
-    request
-        .check_reply(&reply)
-        .map_err(|error| invalid_reply(R::METHOD, &error.message))?;
-    Ok(reply)
+    eliot_client::client_call_checked(data_dir, request, eliot_client::CheckedReplyShape::Typed)
+        .await
+        .map_err(|error| match error {
+            eliot_client::CheckedCallError::Call(error) => error,
+            eliot_client::CheckedCallError::Encode => Error::new(
+                ErrorCode::Invalid,
+                format!("{} request could not be encoded", R::METHOD),
+            ),
+            eliot_client::CheckedCallError::Decode(error) => {
+                invalid_reply(R::METHOD, &format!("its fields: {error}"))
+            }
+            eliot_client::CheckedCallError::Reply(error) => {
+                invalid_reply(R::METHOD, &error.message)
+            }
+        })
 }
 
 /// The request's own check and the call: the reply as the daemon sent it.

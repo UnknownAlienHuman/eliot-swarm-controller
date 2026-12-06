@@ -345,6 +345,10 @@ impl EventsBoundsRequest {
     pub fn validate(&self) -> Result<()> {
         self.filter.validate()
     }
+
+    pub fn validate_response(&self, reply: &EventsBoundsResponse) -> Result<()> {
+        reply.validate()
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +396,10 @@ impl EventsReadRequest {
     pub fn validate(&self) -> Result<()> {
         validate_query(self.after, self.limit, &self.filter)
     }
+
+    pub fn validate_response(&self, reply: &EventsReadResponse) -> Result<()> {
+        reply.validate(self.after)
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +436,10 @@ impl EventsSubscribeRequest {
     /// Large wait values are valid and are clamped when decoded from the wire.
     pub fn validate(&self) -> Result<()> {
         validate_query(self.after, self.limit, &self.filter)
+    }
+
+    pub fn validate_response(&self, reply: &EventsSubscribeResponse) -> Result<()> {
+        reply.validate(self.after)
     }
 }
 
