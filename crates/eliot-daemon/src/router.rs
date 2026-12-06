@@ -4419,6 +4419,8 @@ impl Router {
                     crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
                     let authority_matches = if routing.growth_switch {
                         eliot_core::growth_switch_authority_matches(source, &snapshot)?
+                    } else if routing.provider_failover {
+                        eliot_core::provider_failover_authority_matches(source, &snapshot)?
                     } else {
                         eliot_core::provider_switch_authority(&snapshot)?
                             == eliot_core::provider_switch_authority(source)?

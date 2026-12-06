@@ -6574,6 +6574,7 @@ fn task_account_capacity_blocker_on(
         requested.as_ref(),
         std::iter::empty(),
         false,
+        None,
     ) {
         if error.code == ErrorCode::CapacityUnavailable {
             return Ok(Some(ClaimBlocker {
@@ -6631,8 +6632,13 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
-                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
-                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    Some(provider_holds::TaskProviderTransition::CyberRefused {
+                        scope,
+                        auxiliary_route,
+                    }) => {
+                        events.extend(enter_task_cyber_policy_tx(
+                            tx, &scope, turn, *seq, auxiliary_route.as_deref(), now,
+                        )?);
                     }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -6901,17 +6907,25 @@ fn enter_task_cyber_policy_tx(
     scope: &CommandScope,
     turn: &provider_holds::TaskTurnOutcome,
     turn_seq: i64,
+    auxiliary_route: Option<&str>,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let state = load_task_execution_state_on(tx, &scope.task)?;
-    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-        state.status == TaskStatus::Running
-            && attempt.status == AttemptStatus::Running
-            && scope.validate_for(attempt).is_ok()
-    }) else {
-        return Ok(Vec::new());
+    let (route_id, rerouted) = if let Some(route) = auxiliary_route {
+        (route.to_owned(), false)
+    } else {
+        let state = load_task_execution_state_on(tx, &scope.task)?;
+        let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+            state.status == TaskStatus::Running
+                && attempt.status == AttemptStatus::Running
+                && scope.validate_for(attempt).is_ok()
+        }) else {
+            return Ok(Vec::new());
+        };
+        (
+            attempt.route_binding.route_id.clone(),
+            latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some(),
+        )
     };
-    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
     let message = turn
         .cyber_policy_refusal()
         .and_then(|error| error.message.as_deref())
@@ -6919,7 +6933,11 @@ fn enter_task_cyber_policy_tx(
     let mut events = vec![insert_daemon_event(
         tx,
         now,
-        TASK_CYBER_POLICY_REFUSED,
+        if auxiliary_route.is_some() {
+            "task.auxiliary_cyber_policy_refused"
+        } else {
+            TASK_CYBER_POLICY_REFUSED
+        },
         "task",
         None,
         None,
@@ -6930,12 +6948,15 @@ fn enter_task_cyber_policy_tx(
             "attempt_id": scope.attempt_id,
             "turn_id": turn.turn_id(),
             "turn_seq": turn_seq,
-            "route_id": attempt.route_binding.route_id,
+            "route_id": route_id,
             "code": core::CYBER_POLICY_REFUSAL,
             "message": message,
             "final": rerouted,
         }),
     )?];
+    if auxiliary_route.is_some() {
+        return Ok(events);
+    }
     events.extend(enter_task_provider_hold_tx(
         tx,
         scope,

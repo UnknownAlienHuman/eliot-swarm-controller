@@ -6,7 +6,9 @@ use eliot_core::api::{
     HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchLaunch,
     SwitchRequest, SwitchResponse,
 };
-use eliot_store::{SwitchLaunchCheckout, SwitchLiveCheckout, SwitchReservation};
+use eliot_store::{
+    PreparedSwitchBrief, SwitchLaunchCheckout, SwitchLiveCheckout, SwitchReservation,
+};
 
 async fn canonical_checkout_identity(workspace: &str) -> (String, String) {
     let root = match crate::workspace_git::WorkspaceGit::new() {
@@ -24,6 +26,18 @@ fn canonical_directory_or_input(path: &str) -> String {
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.to_owned())
+}
+
+async fn switch_source_clean(source: &eliot_core::Agent) -> Option<bool> {
+    let Some(workspace) = source.workspace.as_deref() else {
+        return Some(true);
+    };
+    let snapshot = crate::git_monitor::GitProbe::new()
+        .ok()?
+        .probe(workspace, None, source.base_oid.as_deref(), &[], now_ms())
+        .await
+        .ok()?;
+    snapshot.complete.then_some(snapshot.dirty.is_empty())
 }
 
 fn log_refusal(policy: &eliot_core::SecretPolicy, id: &str, code: &str, reason: &str) {
@@ -106,6 +120,16 @@ impl Router {
         }
         self.signal_progress();
         self.signal_launch_arbitration();
+    }
+
+    async fn stop_switch_source(&self, brief: &PreparedSwitchBrief, stop: &str) -> Result<()> {
+        self.clone().process_command(stop.to_owned(), None).await;
+        self.inner
+            .store
+            .lock()
+            .await
+            .check_switch_source_for_launch(brief)?;
+        self.check_command_admission_mode("launch")
     }
 
     async fn switch_live_checkout_snapshot(&self) -> Result<Vec<SwitchLiveCheckout>> {
@@ -394,8 +418,8 @@ impl Router {
             self.signal_launch_arbitration();
             return;
         };
-        // Resolve automatic or manager-routed targets before issuing the
-        // source stop. An unavailable route must leave its source running.
+        // Resolve automatic or manager-routed targets before validation and
+        // the source stop. An unavailable route must leave its source running.
         let routed = async {
             let mut launch = SubmitCommand::new(&plan.launch_command, "launch");
             let mut owner_automation = owner_automation;
@@ -464,40 +488,7 @@ impl Router {
         let (provider_route, owner_automation) = match routed {
             Ok(result) => result,
             Err(error) => {
-                let reason_kind = continuation
-                    .map(|value| (value.reason, value.kind))
-                    .or_else(|| {
-                        provider_failure
-                            .map(|value| (HandoffReason::ProviderHold, Some(value.kind)))
-                    });
-                let policy = self.secret_policy_snapshot();
-                let mut store = self.inner.store.lock().await;
-                if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
-                    self.publish_locked(&change.events);
-                }
-                let (reason, kind) = reason_kind.unwrap_or((HandoffReason::Routing, None));
-                if let Some((message, blocked)) = routing::handoff_waiting_message(&error, reason)
-                    && (reason_kind.is_some() || blocked)
-                {
-                    let candidate = eliot_store::AutomaticHandoff {
-                        agent: source,
-                        reason,
-                        kind,
-                        held_since: None,
-                        refusal_event_seq: None,
-                    };
-                    if let Ok(events) = store.record_handoff_waiting(
-                        &candidate,
-                        &message,
-                        blocked,
-                        routing::handoff_fallback_empty(&error),
-                        now_ms(),
-                    ) {
-                        self.publish_locked(&events);
-                    }
-                }
-                self.signal_progress();
-                self.signal_launch_arbitration();
+                self.reject_switch_input(id, &error).await;
                 return;
             }
         };
@@ -521,56 +512,11 @@ impl Router {
                 return;
             }
         };
-        self.clone()
-            .process_command(source_stop_command, None)
-            .await;
-        let source_exit_proven = {
-            let store = self.inner.store.lock().await;
-            store.switch_source_exit_proven(id)
-        };
-        let source_exit_error = match source_exit_proven {
-            Ok(true) => None,
-            Ok(false) => Some(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "source process-family exit and native source drain are unproven",
-            )),
-            Err(error) => Some(error),
-        };
-        if let Some(error) = source_exit_error {
-            let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.lock().await;
-            if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
-                self.publish_locked(&change.events);
-            }
-            self.signal_progress();
-            self.signal_launch_arbitration();
-            return;
-        }
-        if let Err(error) = self.check_command_admission_mode("launch") {
-            let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.lock().await;
-            if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
-                self.publish_locked(&change.events);
-            }
-            self.signal_progress();
-            self.signal_launch_arbitration();
-            return;
-        }
-        // Capture the source only after Store and native custody prove the
-        // exact process family is gone, and before any successor launch.
-        let source_clean = match source.workspace.as_deref() {
-            None => Some(true),
-            Some(workspace) => match crate::git_monitor::GitProbe::new() {
-                Ok(git) => match git
-                    .probe(workspace, None, source.base_oid.as_deref(), &[], now_ms())
-                    .await
-                {
-                    Ok(snapshot) if snapshot.complete => Some(snapshot.dirty.is_empty()),
-                    _ => None,
-                },
-                Err(_) => None,
-            },
-        };
+        // Capture the source worktree before stopping it: dirt fails the
+        // switch while the source still runs. A busy source may read dirty
+        // mid-write; idle automatic sources are quiesced, so the probe only
+        // fails closed and the loop retries when idle again.
+        let source_clean = switch_source_clean(&source).await;
         let prepared = async {
             self.check_command_admission_mode("launch")?;
             // Continue-in-project resolves the target checkout before any
@@ -659,6 +605,7 @@ impl Router {
                             && profile_authority.is_none()
                             && request.launch.profile.is_some(),
                         growth_switch: profile_authority.is_some(),
+                        provider_failover: provider_failure.is_some(),
                         ..Default::default()
                     },
                     true,
@@ -795,6 +742,41 @@ impl Router {
                     "switch launch contains a known secret",
                 ));
             }
+            Ok::<_, Error>((prepared, target_checkout_root, target_checkout_key))
+        }
+        .await;
+        let (prepared, target_checkout_root, target_checkout_key) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.reject_switch_input(id, &error).await;
+                return;
+            }
+        };
+        let admit_before_stop = continuation.is_some() || provider_failure.is_some();
+        if !admit_before_stop
+            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
+        {
+            self.reject_switch_input(id, &error).await;
+            return;
+        }
+        // Freeze current launch admission while the automatic source still
+        // owns the checkout. A linked launch cannot prepare a worktree or
+        // dispatch until the exact source Stop has drained.
+        let admission = async {
+            let source_clean = if !admit_before_stop
+                && source_checkout_key.as_deref() != Some(&target_checkout_key)
+            {
+                switch_source_clean(&source).await
+            } else {
+                source_clean
+            };
+            let policy = self.secret_policy_snapshot();
+            if policy.contains_value(&prepared.request.args) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "switch launch contains a known secret",
+                ));
+            }
             let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
             let mut store = self.inner.store.lock().await;
             self.check_command_admission_mode("launch")?;
@@ -815,13 +797,19 @@ impl Router {
             Ok::<_, Error>(admission)
         }
         .await;
-        let admission = match prepared {
+        let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
                 self.reject_switch_input(id, &error).await;
                 return;
             }
         };
+        if admit_before_stop
+            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
+        {
+            self.reject_switch_input(id, &error).await;
+            return;
+        }
         // The same ordinary worker owns native dispatch and settlement. No linked launch
         // prompt is admitted: only H2 can create B's first SEND.
         let mut progress = self.inner.progress.subscribe();
@@ -882,6 +870,9 @@ impl Router {
             && let (Some(code), Some(reason)) = (&change.value.error, &change.value.error_reason)
         {
             log_refusal(&policy, id, code, reason);
+        }
+        if let Err(error) = &result {
+            log_refusal(&policy, id, error.code.as_str(), &error.message);
         }
         if let Ok(change) = result
             && let Some(handoff) = change.value.handoff

@@ -25,6 +25,11 @@ const INTERVENING_RESTRICTION_BATCH: i64 = 64;
 const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
+pub(super) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
+    ProviderRestrictionKind::Quota,
+    ProviderRestrictionKind::RateLimit,
+    ProviderRestrictionKind::Outage,
+];
 
 pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     let harness = hold.source.as_ref().map(|source| source.harness.as_str());
@@ -316,11 +321,31 @@ impl TaskTurnOutcome {
         })
     }
 
+    fn local_failure(&self) -> bool {
+        // A bare Harness origin also labels unmapped native errors.
+        self.outcome == core::TurnOutcome::Failure
+            && (self.origin.as_deref() == Some("local")
+                || matches!(
+                    self.origin.as_deref().and_then(core::FailureOrigin::parse),
+                    Some(
+                        core::FailureOrigin::Swarm
+                            | core::FailureOrigin::HarnessContractMismatch
+                            | core::FailureOrigin::Environment
+                    )
+                )
+                || self
+                    .native_error
+                    .as_ref()
+                    .and_then(|error| error.code.as_deref())
+                    == Some("model_mismatch"))
+    }
+
     fn breaker_failure(&self) -> bool {
         self.outcome == core::TurnOutcome::Failure
             && self.provider_restriction.is_none()
             && self.origin.as_deref() != Some("provider")
             && !self.provider_policy_refusal()
+            && !self.local_failure()
     }
 }
 
@@ -332,10 +357,11 @@ pub(super) enum TaskProviderTransition {
     AuxHeld {
         scope: core::CommandScope,
     },
-    /// A per-request cyber-policy refusal of the current executor turn. It
+    /// A per-request cyber-policy refusal of a current Task turn. It
     /// says nothing about the route's availability, so no Hold is written.
     CyberRefused {
         scope: core::CommandScope,
+        auxiliary_route: Option<String>,
     },
     ProbeSucceeded,
 }
@@ -558,6 +584,32 @@ fn settle_task_provider_probe_tx(
         .map_err(sql_error!())?;
         return Ok(Change {
             value: None,
+            events,
+        });
+    }
+    if outcome.provider_policy_refusal() {
+        // A policy check can reject before quota or model service is
+        // evaluated, so the refusal says nothing about the held restriction:
+        // release the exact probe claim without rescheduling and route this
+        // request to its cyber fallback. The remaining Hold stays paused
+        // (no probe scheduled); keep it actionable through its scoped Owner
+        // wait instead of leaving it silent with next_probe_at NULL.
+        tx.execute(
+            "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0
+             WHERE scope=?1 AND task_probe_op=?2",
+            params![hold, binding],
+        )
+        .map_err(sql_error!())?;
+        if let Some(provider_hold) = get(tx, hold)? {
+            sync_hold_wait_tx(tx, &provider_hold, None, now)?;
+        }
+        return Ok(Change {
+            value: outcome
+                .cyber_policy_refusal()
+                .map(|_| TaskProviderTransition::CyberRefused {
+                    scope: outcome.scope.clone(),
+                    auxiliary_route: None,
+                }),
             events,
         });
     }
@@ -787,11 +839,18 @@ pub(super) fn apply_task_turn_outcome_tx(
         // stay unaffected. Auxiliary roles keep their ordinary failed-turn
         // path; only an executor cyber refusal continues on a fallback.
         return Ok(Change {
-            value: (current && outcome.cyber_policy_refusal().is_some()).then(|| {
-                TaskProviderTransition::CyberRefused {
+            value: outcome
+                .cyber_policy_refusal()
+                .map(|_| TaskProviderTransition::CyberRefused {
                     scope: scope.clone(),
-                }
-            }),
+                    auxiliary_route: auxiliary.then_some(route.route_id),
+                }),
+            events: Vec::new(),
+        });
+    }
+    if outcome.local_failure() {
+        return Ok(Change {
+            value: None,
             events: Vec::new(),
         });
     }
@@ -975,6 +1034,11 @@ fn failed_task_turns_on_route(
                AND c.turn_start_state='applied'
                AND json_extract(a.route_binding_json,'$.route_id')=?1
                AND json_extract(e.data,'$.outcome')='failure'
+               AND (json_extract(e.data,'$.origin') IS NULL
+                 OR json_extract(e.data,'$.origin') NOT IN
+                   ('swarm','harness_contract_mismatch','environment','local','provider_policy'))
+               AND COALESCE(json_extract(e.data,'$.native_error.code'), '')
+                   NOT IN ('model_mismatch','cyber_policy')
              ORDER BY t.id",
         )
         .map_err(sql_error!())?;
@@ -1138,6 +1202,37 @@ fn hold_applies_to_harness(hold: &ProviderHold, harness: &str) -> bool {
             .source
             .as_ref()
             .is_none_or(|source| source.harness == harness)
+}
+
+pub(super) fn handoff_provider_holds(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<Vec<ProviderHold>> {
+    let mut scopes = applicable_scopes(connection, agent)?;
+    if let Some(account) = agent
+        .profile_snapshot
+        .get("account")
+        .and_then(Value::as_str)
+    {
+        let legacy = format!("account:{account}.{}", agent.harness);
+        let unmapped = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_holds
+                               WHERE scope = ?1 AND mapped_scope IS NULL)",
+                [&legacy],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error!())?;
+        if unmapped {
+            scopes.push(legacy);
+        }
+    }
+    Ok(get_many(connection, &scopes)?
+        .into_values()
+        .filter(|hold| {
+            HANDOFF_HOLD_KINDS.contains(&hold.kind) && hold_applies_to_harness(hold, &agent.harness)
+        })
+        .collect())
 }
 
 pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
@@ -3579,6 +3674,7 @@ fn has_intervening_task_refusal_tx(
             )
         })?;
         let provider_refusal = outcome.origin.as_deref() == Some("provider")
+            && !outcome.local_failure()
             && (outcome.outcome == core::TurnOutcome::Failure
                 || outcome.provider_restriction().is_some());
         if !outcome.provider_policy_refusal()

@@ -2293,6 +2293,7 @@ pub(super) fn latest_task_cyber_policy_refusal_on(
                 json_extract(e.data,'$.final'),e.ts
              FROM tasks t JOIN events e INDEXED BY events_kind ON e.kind=?2
                AND json_extract(e.data,'$.task_id')=t.id AND json_extract(e.data,'$.rev')=t.rev
+               AND json_extract(e.data,'$.auxiliary') IS NOT 1
              WHERE t.id=?1 ORDER BY e.seq DESC LIMIT 1",
             params![task, TASK_CYBER_POLICY_REFUSED],
             |row| Ok(TaskCyberPolicyRefusal {
