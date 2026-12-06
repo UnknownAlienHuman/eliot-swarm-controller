@@ -2167,12 +2167,7 @@ pub fn sidebar_rows(snapshot: &MonitorSnapshot) -> Option<SidebarRows> {
             .filter_map(|(_, page)| page.as_ref().ok())
             .flat_map(|page| page.agents.iter())
             .chain(stopped)
-            .map(|row| {
-                let mut agent = crate::nav::UiAgent::from_summary(&row.summary);
-                agent.chat = row.summary.chat;
-                agent.archived = row.summary.archived;
-                agent
-            })
+            .map(|row| crate::nav::UiAgent::from_summary(&row.summary))
             .collect(),
         left_out: snapshot
             .row_notes
