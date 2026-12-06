@@ -249,8 +249,9 @@ impl AgyProcess {
                 )
             )
         {
-            // The reader already reported the gap. An observed process exit
-            // can still close the session, without settling the lost reply.
+            // An observed exit is still usable custody proof. Session close
+            // joins the event owner, which must retain the gap and unknown
+            // turn outcome before it can report success.
             return self.transport.wait_for_process_exit().await;
         }
         result
