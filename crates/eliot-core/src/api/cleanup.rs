@@ -495,6 +495,8 @@ pub struct CleanupCandidate {
     pub bytes: Option<u64>,
     pub verdict: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
