@@ -208,6 +208,7 @@ struct Pending {
     context: Vec<ContextItem>,
     manual_compaction_requested: bool,
     associated: bool,
+    unknown_reported: bool,
     tool_gap_reported: bool,
     reply: Option<oneshot::Sender<Result<()>>>,
 }
@@ -865,6 +866,7 @@ impl State {
             context: Vec::new(),
             manual_compaction_requested: false,
             associated: true,
+            unknown_reported: false,
             tool_gap_reported: false,
             reply: None,
         });
@@ -1277,6 +1279,7 @@ impl State {
             context: Vec::new(),
             manual_compaction_requested,
             associated: false,
+            unknown_reported: false,
             tool_gap_reported: false,
             reply: Some(reply),
         });
@@ -2045,18 +2048,18 @@ impl State {
         }
         match frame {
             AgyFrame::OversizedUpdate(detail) => {
+                let reason = format!(
+                    "Antigravity omitted a native update ({})",
+                    detail.describe()
+                );
                 if self.pending.is_some() {
                     self.text_unavailable = Some("native_update_gap");
                     self.text_redaction_pending.clear();
+                    self.lose(&reason).await;
+                    return Ok(());
                 }
-                self.record_coverage_gap(
-                    &format!(
-                        "Antigravity omitted a native update ({})",
-                        detail.describe()
-                    ),
-                    &["session", "message", "tool"],
-                )
-                .await
+                self.record_coverage_gap(&reason, &["session", "message", "tool"])
+                    .await
             }
             AgyFrame::StreamFault(fault) => {
                 self.lose(&format!(
@@ -3004,11 +3007,21 @@ impl State {
                 self.lose("Antigravity stopped with an unresolved input")
                     .await;
             }
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.associated && !pending.unknown_reported)
+            {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity lost turn has no retained unknown outcome",
+                ));
+            }
             self.commit("session.ended", "session", "ended", json!({}))
                 .await?;
             self.stopped = true;
         }
-        // An unfinished input stays unresolved; process exit does not complete it.
+        // Process exit never proves the missing native reply.
         Ok(())
     }
 
@@ -3132,6 +3145,33 @@ impl State {
                     .host
                     .call("source.health", request, Instant::now() + EVENT_DEADLINE)
                     .await;
+            }
+        }
+        if report_gap
+            && !self.writes_blocked
+            && let Some((turn, command)) = self.pending.as_ref().and_then(|pending| {
+                (pending.associated && !pending.unknown_reported)
+                    .then(|| (pending.turn.clone(), pending.command.clone()))
+            })
+        {
+            // The source gap fences new input first; the exact terminal fact
+            // then settles the affected turn without inventing a native reply.
+            let mut data = json!({
+                "turn_id": turn,
+                "reason": eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
+                "detail": reason,
+            });
+            if let Some(command) = command {
+                data["command_id"] = json!(command);
+            }
+            if self
+                .commit("turn.unknown", &turn, "unknown", data)
+                .await
+                .is_ok()
+                && let Some(pending) = self.pending.as_mut()
+                && pending.turn == turn
+            {
+                pending.unknown_reported = true;
             }
         }
         self.failure.get_or_insert_with(|| reason.to_owned());
