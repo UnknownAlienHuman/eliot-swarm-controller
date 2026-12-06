@@ -939,6 +939,12 @@ async fn retire_failed_candidate(
     {
         match reconcile_preparation(path, candidate, &cancel).await {
             Preparation::Exited | Preparation::Restarting => {}
+            // A reader-gate refusal already names its cause and location.
+            Preparation::Open | Preparation::Unconfirmed
+                if error.code.as_deref() == Some("rollback_held") =>
+            {
+                return Err(error);
+            }
             Preparation::Open | Preparation::Unconfirmed => {
                 return Err(Failure::from_core(
                     eliot_core::Error::new(ErrorCode::RollbackHeld, error.message),
@@ -1101,8 +1107,14 @@ async fn drain_prepared(
                 // Admission is closed and admitted work drained: no frame
                 // can land between this read and the commit.
                 if let Some(reader) = policy.reader_gate {
-                    check_control_reader(path, Some(&path.join("eliot.db")), reader)
-                        .map_err(|error| Failure::from_core(error, false))?;
+                    check_control_reader(path, Some(&path.join("eliot.db")), reader).map_err(
+                        |error| {
+                            Failure::from_core(
+                                error.with_where("update.rollback.journal_unreadable"),
+                                false,
+                            )
+                        },
+                    )?;
                 }
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),
@@ -1854,7 +1866,7 @@ async fn rollback(
         } else if rollback_preflight_failed {
             "preserve the retained Store backup and inspect the previous release preflight failure"
         } else if journal_unreadable {
-            "start the candidate release again on the retained Store; the previous release cannot read its control journal"
+            "the previous release cannot read the candidate's control journal; the candidate keeps the Store (start it again if it has exited)"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
