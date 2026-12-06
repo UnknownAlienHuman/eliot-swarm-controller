@@ -523,15 +523,12 @@ async fn read_mutation(
                     .as_str()
                     .is_some_and(|target| Some(target) != command.target.as_deref())
                 || params["selector"].as_str() != command.selector.as_deref()
-                || params["expected_generation"]
-                    .as_i64()
-                    .is_some_and(|generation| command.expected_generation != Some(generation))
+                || params["expected_generation"].as_i64() != command.expected_generation
                 || params["request_id"].as_str() != command.request_id.as_deref()
                 || params["probe"].as_bool().unwrap_or(false) != command.probe
-                || params["expected_turn_id"].as_str().is_some_and(|turn| {
-                    Some(turn) != command.turn_id.as_deref()
-                        && !(command.state == CommandState::Unknown && command.turn_id.is_none())
-                })
+                || params["expected_turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| Some(turn) != command.turn_id.as_deref())
                 || params["args"].as_object().is_none_or(|args| {
                     args.iter()
                         .any(|(key, value)| command.args.get(key) != Some(value))
