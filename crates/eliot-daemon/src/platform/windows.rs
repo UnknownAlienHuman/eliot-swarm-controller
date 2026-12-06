@@ -1989,3 +1989,122 @@ pub(crate) fn check_executable_image(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// `ExecutionRequired` keeps the process running on Modern Standby hosts and
+/// acts as `SystemRequired` on S3 hosts, so both are held together.
+const POWER_REQUESTS: [windows_sys::Win32::System::Power::POWER_REQUEST_TYPE; 2] = [
+    windows_sys::Win32::System::Power::PowerRequestSystemRequired,
+    windows_sys::Win32::System::Power::PowerRequestExecutionRequired,
+];
+
+/// One power request object and the requests it actually set. Dropping it
+/// clears exactly those requests, then closes the object.
+struct PowerRequest {
+    handle: OwnedHandle,
+    set: [bool; 2],
+}
+
+impl PowerRequest {
+    /// Create a fresh object holding both requests. A partial failure drops
+    /// the object, which releases whatever it did set.
+    fn assert() -> Result<Self> {
+        use windows_sys::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+        let mut text: Vec<u16> = OsStr::new("Eliot Swarm: an Agent turn is running")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let context = REASON_CONTEXT {
+            Version: windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: text.as_mut_ptr(),
+            },
+        };
+        // SAFETY: the context and its NUL-terminated reason outlive the call.
+        let handle = unsafe { windows_sys::Win32::System::Power::PowerCreateRequest(&context) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io_error(
+                "create the system power request",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        let mut request = Self {
+            // SAFETY: PowerCreateRequest returned a new handle that only this object owns.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            set: [false; 2],
+        };
+        let raw = request.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            // SAFETY: `raw` is the live power request handle owned by `request`.
+            if unsafe { windows_sys::Win32::System::Power::PowerSetRequest(raw, kind) } == 0 {
+                return Err(io_error(
+                    "set the system power request",
+                    std::io::Error::last_os_error(),
+                ));
+            }
+            request.set[index] = true;
+        }
+        Ok(request)
+    }
+}
+
+impl Drop for PowerRequest {
+    fn drop(&mut self) {
+        let raw = self.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            if self.set[index] {
+                // SAFETY: `raw` is still open; it closes when `handle` drops after this.
+                unsafe { windows_sys::Win32::System::Power::PowerClearRequest(raw, kind) };
+            }
+        }
+    }
+}
+
+/// The daemon's hold against idle sleep while a turn runs. `asserts` counts
+/// turn-start assertions so a poll that read an idle Store before a turn
+/// started does not release that turn's request.
+struct TurnPower {
+    current: Option<PowerRequest>,
+    asserts: u64,
+}
+
+static TURN_POWER: Mutex<TurnPower> = Mutex::new(TurnPower {
+    current: None,
+    asserts: 0,
+});
+
+/// Replace the held object with a freshly asserted one. Windows cancels
+/// requests on a user-initiated sleep, so every assertion makes new requests
+/// instead of trusting a cached state; the previous object is released only
+/// after the new one holds.
+fn reassert_turn_power(power: &mut TurnPower) -> Result<()> {
+    power.current = Some(PowerRequest::assert()?);
+    Ok(())
+}
+
+/// Hold the host awake as a turn starts, before the next poll.
+pub(crate) fn assert_turn_power() -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    power.asserts = power.asserts.wrapping_add(1);
+    reassert_turn_power(&mut power)
+}
+
+/// The assertion count to pass back to [`refresh_turn_power`].
+pub(crate) fn turn_power_asserts() -> u64 {
+    TURN_POWER.lock_recover().asserts
+}
+
+/// Re-assert while work is in flight; release when the Store read idle and no
+/// turn started since `seen` was taken.
+pub(crate) fn refresh_turn_power(active: bool, seen: u64) -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    if active {
+        return reassert_turn_power(&mut power);
+    }
+    if power.asserts == seen {
+        power.current = None;
+    }
+    Ok(())
+}

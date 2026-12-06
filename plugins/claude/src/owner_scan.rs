@@ -123,7 +123,7 @@ pub fn find_owner_entries<'a>(
     entries
         .iter()
         .filter(|entry| {
-            shared_scan::is_owner_transport(
+            eliot_core::is_owner_swarm_server(
                 entry.command.as_deref(),
                 entry.args.as_deref(),
                 entry.url.as_deref(),

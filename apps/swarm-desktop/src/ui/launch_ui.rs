@@ -1632,12 +1632,13 @@ impl DesktopApp {
                 .await?;
                 if let Some(receipt) = reply.outcome.as_ref().and_then(|value| value.get("task")) {
                     let task: eliot_core::api::TaskMutationResponse =
-                        serde_json::from_value(receipt.clone()).map_err(|_| {
-                            eliot_core::Error::new(
-                                ErrorCode::Unknown,
-                                "Invalid Task launch receipt",
-                            )
-                        })?;
+                        eliot_core::api::discovery::decode_reply_payload(&mut receipt.clone())
+                            .map_err(|_| {
+                                eliot_core::Error::new(
+                                    ErrorCode::Unknown,
+                                    "Invalid Task launch receipt",
+                                )
+                            })?;
                     return Ok(AdmittedLaunch::Task {
                         task_id: task.task_id,
                         goal,

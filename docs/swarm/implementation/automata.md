@@ -152,6 +152,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
 | `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import/SecretScan может быть retried из held(infra) по тому же provider terminal id | running, held |
+| `cloud_import` | Settle the change Candidate import against the retained terminal receipt | running, held |
 | `cloud_terminal_failed` | readback подтвердил отказ или отмену исходной удалённой сессии | running |
 | `checks_red` | project check runner or Task result scope verification | checking |
 | `secret_scan_finding` | Betterleaks reports a finding for the frozen Git range | checking, held |
@@ -182,7 +183,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
-| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, manager не дал допустимого плана до deadline | review, held |
+| `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также reviewer не ответил к review_ttl, analyst не дал вердикта или manager не дал допустимого плана до deadline | review, held |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец: task.resume | integrating, held |
@@ -235,13 +236,13 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | running | `result_no_change` | kind = change; сохранены неизменяемый payload и замороженный base\_oid | checking | — | записать Task.result {kind=no\_change, base\_oid, tree, payload\_digest, evidence\_ref} и check intents с тем же subject\_key; Candidate не создавать; исполнить весь configured required set на base\_oid |
 | running | `result_report` | kind = report; review = true <!-- reducer: review_required --> | review | — | ReviewSubject report с digest сохранённого payload; Candidate не создаётся |
 | running | `result_report` | kind = report; review = false <!-- reducer: review_disabled --> | held(gate:accept_review) | — | Persist the digest-bound acceptance Gate and park the executor. TaskWait opens the saved report and offers approval or rejection after Runtime custody settles. |
-| running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = change | checking | — | закрыть terminal Attempt/slot; Candidate {rev, gen, base, tree, commit, source = vendor} по frozen OID и check intents; повтор import не создаёт executor |
+| running, held | `cloud_import` | Current terminal receipt and clean scan for a change <!-- reducer: import_ready --> | checking | — | Candidate and check intents on the pinned OID |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = no\_change | checking | — | закрыть terminal Attempt/slot; Task.result с frozen base/tree/payload/evidence и check intents; Candidate не создавать; ReviewSubject появится после checks |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = report | review | — | закрыть terminal Attempt/slot; ReviewSubject report с digest сохранённого payload; cloud report всегда проходит ревью независимо от review policy |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = missing | held(analysis) | — | закрыть terminal Attempt/slot; false\_done += 1 один раз по terminal id; Stop false\_done; анализ получает безопасный результат и исходное задание; terminal session не реактивировать |
 | running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = ready; result\_class = invalid | held(analysis) | — | закрыть terminal Attempt/slot; Stop invalid\_result\_kind без false\_done; packet содержит исходный запрос и безопасные метаданные |
-| running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = unavailable | held(infra) | — | закрыть terminal Attempt/slot; prev = running; Stop infra evidence {operation=cloud\_import, external\_ref, terminal\_id, terminal\_state, error}; только bounded backoff read-only import/scan retry по held\_ttl/infra\_fixed, без нового executor или LLM |
-| running, held | `cloud_result` | cloud\_import\_allowed; provider\_state = terminal\_ok; import\_outcome = secret\_found | held(blocked:secret\_scan) | — | закрыть terminal Attempt/slot; Stop blocked:secret\_scan, безопасный finding, prev = ready; Candidate не принимать; owner cleanup/policy decision и успешный scan до unblocked/new claim |
+| running, held | `cloud_import` | Current terminal receipt and unavailable readback or scanner <!-- reducer: import_unavailable --> | held(infra:cloud_import) | — | Retain the terminal session, original operation, pinned result identity and bounded retry deadline. |
+| running, held | `cloud_import` | Current terminal receipt and scanner finding <!-- reducer: import_secret_found --> | held(blocked:secret_scan) | — | Retain the private pin and safe finding metadata for Owner action. |
 | running | `cloud_terminal_failed` | provider\_state = terminal\_fail/terminal\_cancel <!-- reducer: terminal_fail_or_cancel_analysis --> | held(analysis) | — | закрыть terminal Attempt/slot; Stop cloud\_terminal\_failed без false\_done; provider outcome не считать owner cancel |
 | checking | `checks_red` | false\_done < 2 after this observation; a parked spent Attempt has a confirmed session <!-- reducer: resumable --> | running | — | Increment false_done, reopen that same Attempt and send the scoped findings after native session acknowledgment. |
 | checking | `checks_red` | false\_done < 2 after this observation; нет подтверждённой resumable session <!-- reducer: no_session --> | ready | — | Increment false_done and retain the safe CheckRun findings. |
@@ -454,7 +455,7 @@ A native block requires a committed Store decision and the original live callbac
 
 | Счётчик | Увеличение | Сброс / срок действия | Область |
 | --- | --- | --- | --- |
-| false\_done | result\_change без нового коммита, checks\_red после результата или cloud\_result класса missing один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
+| false\_done | result\_change без нового коммита, checks\_red после результата, cloud\_result класса missing или успешный завершённый ход текущего executor без принятой подачи результата и без ожидающего продолжения, один раз по terminal id | При checks\_green, который принимает результат, и при gen+1 | подряд, executor Task |
 | review\_rejects | review\_reject от текущего reviewer Attempt | При review\_accept и при gen+1 | подряд, Candidate/Task |
 | launch\_failures | launch\_failed класса other, claim\_ttl, runtime\_died в claimed, resume\_failed класса other | Успешный launch\_ok и infra\_fixed | подряд, executor Task; route/auth/quota Hold не увеличивает |
 | aux\_restarts | review\_ttl, aux\_died reviewer/analyst/manager | Вход в новый review/analysis subject, новый plan subject {task_id, rev} и infra\_fixed; повтор manager_start той же rev серию не сбрасывает | текущий auxiliary subject; предел 3 после increment |

@@ -413,6 +413,19 @@ impl Journal {
         .await
     }
 
+    /// An intact journal proves absence only for its own Runtime. The daemon
+    /// commits the Sending frame before making the input call.
+    pub async fn proves_unsent_task_input(&self, runtime: String, op_id: String) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state.binding.start_rev.is_some()
+                && state.binding.start_op_id == runtime
+                && !state
+                    .commands
+                    .contains_key(&(op_id, "task.initial_send".to_owned())))
+        })
+        .await
+    }
+
     /// Only used to corroborate a capacity report from the authenticated producer.
     pub async fn near_capacity(&self) -> Result<bool> {
         self.access(|state| {

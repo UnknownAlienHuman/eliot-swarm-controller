@@ -8,6 +8,16 @@ use super::tasks::{
 };
 use super::*;
 
+pub(crate) const REMOTE_IMPORT_WORK: &str = "
+    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+    JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+    WHERE (t.status='running' OR (t.status='held' AND t.held_reason='infra:cloud_import'))
+      AND t.result IS NULL
+      AND rr.terminal_id IS NOT NULL AND rr.state_class='terminal_ok' AND rr.orphan=0
+      AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
+      AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
+      AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
+
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
@@ -1268,7 +1278,8 @@ pub(super) mod runtime {
         WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
             OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
-            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst' AND a.status='starting'))
+            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
+                AND a.status IN ('starting','running')))
           AND i.state IN ('planned','sending','unknown','applied','refused')
           AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id)";
@@ -2718,6 +2729,11 @@ pub(super) mod runtime {
                     events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
                         json!({"scope":scope,"turn_id":turn_id}))?);
                 }
+                if accepted {
+                    events.extend(detector::settle_projected_missing_submission_tx(
+                        tx, scope, turn_id, now,
+                    )?);
+                }
                 Ok(Change {
                     value: accepted,
                     events,
@@ -3043,29 +3059,53 @@ pub(super) mod runtime {
             if let TaskStopProof::ProcessExited { identity, .. } = proof {
                 validate_process_identity(identity)?;
             }
-            self.task_write(|tx| {
+            self.task_write(|tx| Self::record_task_stop_proof_on(tx, scope, proof, wip, now))
+        }
+
+        fn record_task_stop_proof_on(
+            tx: &Transaction<'_>,
+            scope: &CommandScope,
+            proof: &TaskStopProof,
+            wip: Option<&TaskWip>,
+            now: i64,
+        ) -> Result<Change<bool>> {
             require_stop_receipt_state(tx, scope, &["sending"])?;
-            let (process, existing): (Option<String>, Option<String>) = tx.query_row(
-                "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
+            let (process, existing): (Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error!())?;
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(sql_error!())?;
             let encoded = encode_runtime_json(proof)?;
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
                 require_task_terminal_turn(tx, scope, None, [])?;
             }
-            let stop_reason = TaskIntentReason::read(tx.query_row(
-                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id], |row| row.get(0),
-            ).map_err(sql_error!())?)?;
-            if stop_reason.recovery_exit.as_ref().is_some_and(|retained| retained != proof) {
-                return Err(Error::new(ErrorCode::IdConflict,
-                    "Task stop proof does not match its retained process exit"));
+            let stop_reason = TaskIntentReason::read(
+                tx.query_row(
+                    "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                    [&scope.op_id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?,
+            )?;
+            if stop_reason
+                .recovery_exit
+                .as_ref()
+                .is_some_and(|retained| retained != proof)
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task stop proof does not match its retained process exit",
+                ));
             }
             if let Some(existing) = &existing {
                 if *existing != encoded {
-                    return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task Attempt already has different stop proof",
+                    ));
                 }
                 let start_open: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
@@ -3073,9 +3113,13 @@ pub(super) mod runtime {
                     params![scope.task, scope.r#gen, scope.attempt_id],
                     |row| row.get(0),
                 ).map_err(sql_error!())?;
-                if start_open || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some()) {
-                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
-                        "Task stop proof cannot settle custody while a start is unresolved"));
+                if start_open
+                    || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some())
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Task stop proof cannot settle custody while a start is unresolved",
+                    ));
                 }
             } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
                 // An unspawned replacement has no turn to settle. Recovery
@@ -3111,9 +3155,13 @@ pub(super) mod runtime {
                 }
             }
             if let TaskStopProof::ProcessExited { identity, .. } = proof {
-                let stored: Option<ProcessIdentity> = process.as_deref().map(decode_runtime_json).transpose()?;
+                let stored: Option<ProcessIdentity> =
+                    process.as_deref().map(decode_runtime_json).transpose()?;
                 if stored.as_ref() != Some(identity) {
-                    return Err(Error::new(ErrorCode::Conflict, "Task stop proof does not match recorded process"));
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task stop proof does not match recorded process",
+                    ));
                 }
             }
             if existing.is_none() {
@@ -3121,32 +3169,68 @@ pub(super) mod runtime {
                     "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
-                ).map_err(sql_error!())?;
+                )
+                .map_err(sql_error!())?;
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
+            let attempt = state.current_attempt.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task stop has no current Attempt",
+                )
+            })?;
+            scope.validate_owner(attempt)?;
+            // The receipt still belongs to the original Stop. A continuation
+            // must use the revision the Attempt is now authorized to execute.
+            let current_scope = CommandScope {
+                rev: attempt.authorized_rev,
+                ..scope.clone()
+            };
             let native_session: bool = tx.query_row(
                 "SELECT native_scope IS NOT NULL AND native_ref IS NOT NULL FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error!())?;
-            let result_stop = matches!(stop_reason.reason.as_deref(), Some("task_result" | "false_done"));
+            let result_stop = matches!(
+                stop_reason.reason.as_deref(),
+                Some("task_result" | "false_done")
+            );
             let park = native_session
-                && result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done)
-                && state.current_attempt.as_ref().is_some_and(|attempt|
+                && result_stop
+                && !matches!(
+                    state.status,
+                    TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done
+                )
+                && state.current_attempt.as_ref().is_some_and(|attempt| {
                     attempt.native_work == core::NativeWorkEvidence::Observed
                         && (attempt.status == AttemptStatus::Stopping
-                            || result_stop && attempt.status == AttemptStatus::Lost));
-            let event = if park && result_stop { TaskExecutionEvent::ResultParked { scope: scope.clone() } }
-                else { TaskExecutionEvent::StopConfirmed {
-                scope: scope.clone(),
-                native_work: if native_session { NativeWorkEvidence::Observed }
-                    else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) { NativeWorkEvidence::ConfirmedAbsent }
-                    else { NativeWorkEvidence::Unknown },
-                now_ms: now,
-                retry_start_op_id: None,
-            }};
+                            || result_stop && attempt.status == AttemptStatus::Lost)
+                });
+            let event = if park && result_stop {
+                TaskExecutionEvent::ResultParked {
+                    scope: current_scope.clone(),
+                }
+            } else {
+                TaskExecutionEvent::StopConfirmed {
+                    scope: current_scope.clone(),
+                    native_work: if native_session {
+                        NativeWorkEvidence::Observed
+                    } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                        NativeWorkEvidence::ConfirmedAbsent
+                    } else {
+                        NativeWorkEvidence::Unknown
+                    },
+                    now_ms: now,
+                    retry_start_op_id: None,
+                }
+            };
             let mut transition = reduce_task_execution(&state, &event)?;
+            for fact in &mut transition.facts {
+                if let TaskExecutionFact::StopConfirmed { scope: confirmed } = fact {
+                    *confirmed = scope.clone();
+                }
+            }
             if let Some(attempt) = transition.state.current_attempt.as_mut()
                 && attempt.role == AttemptRole::Executor
                 && attempt.status == AttemptStatus::Parked
@@ -3160,36 +3244,60 @@ pub(super) mod runtime {
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
-            ).map_err(sql_error!())?;
+            )
+            .map_err(sql_error!())?;
             // The confirmed Stop proves this Attempt's process family exited;
             // any surviving readback for it is moot, as in start recovery.
             settle_task_readback_on(tx, scope, now)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
-            super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx,
+                &task_custody_wait_thread(scope),
+                None,
+                now,
+            )?;
             if stop_reason.reason.as_deref() == Some("analysis_verdict") {
-                events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
+                events.extend(super::analysis::resolve_analysis_stop_tx(tx, scope, now)?);
             }
             if stop_reason.reason.as_deref() == Some("review_verdict") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
-            if stop_reason.reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
+            if stop_reason.reason.as_deref() == Some("false_done")
+                && transition.state.status == TaskStatus::Running
+            {
                 let continuation = park.then(|| {
-                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                    let detail = if scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP) {
+                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
+                    } else if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
                         super::super::check_runs::MISSING_REPORT_DETAIL
                     } else {
                         "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
                     };
                     task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
                 }).transpose()?;
-                let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
-                    scope: scope.clone(), continuation,
-                })?;
+                let next = reduce_task_execution(
+                    &transition.state,
+                    &TaskExecutionEvent::ContinueFalseDone {
+                        scope: current_scope,
+                        continuation,
+                    },
+                )?;
                 events.extend(persist_task_result_transition_tx(tx, &next, now)?);
-                events.push(insert_daemon_event(tx, now, "task.false_done_continuation", "task", None, None, json!({"scope":scope}))?);
+                events.push(insert_daemon_event(
+                    tx,
+                    now,
+                    "task.false_done_continuation",
+                    "task",
+                    None,
+                    None,
+                    json!({"scope":scope}),
+                )?);
             }
-            Ok(Change { value: true, events })
-        })
+            Ok(Change {
+                value: true,
+                events,
+            })
         }
 
         /// Select the original writer start after terminal source proof. Both
@@ -3262,25 +3370,31 @@ pub(super) mod runtime {
         /// reads back and reaps only the originally recorded process family.
         pub fn begin_task_stop(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
             scope.validate()?;
-            self.task_write(|tx| {
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+            self.task_write(|tx| Self::begin_task_stop_on(tx, scope, now))
+        }
+
+        fn begin_task_stop_on(
+            tx: &Transaction<'_>,
+            scope: &CommandScope,
+            now: i64,
+        ) -> Result<bool> {
+            let changed = tx
+                .execute(
+                    "UPDATE task_runtime_intents SET state='sending',updated_at=?2
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7 AND state IN ('planned','sending','unknown')",
-                        params![
-                            scope.op_id,
-                            now,
-                            scope.task,
-                            scope.rev,
-                            scope.r#gen,
-                            scope.attempt_id,
-                            encode_runtime_json(scope)?
-                        ],
-                    )
-                    .map_err(sql_error!())?;
-                Ok(changed == 1)
-            })
+                    params![
+                        scope.op_id,
+                        now,
+                        scope.task,
+                        scope.rev,
+                        scope.r#gen,
+                        scope.attempt_id,
+                        encode_runtime_json(scope)?
+                    ],
+                )
+                .map_err(sql_error!())?;
+            Ok(changed == 1)
         }
 
         /// Preserve the custody fence and report an unresolved exact operation once.
@@ -3607,12 +3721,24 @@ pub(super) mod runtime {
                 return Ok(change);
             }
             let (mut stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
-                let raw: String = tx.query_row(
-                    "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                let (raw, reason): (String, Option<String>) = tx.query_row(
+                    "SELECT scope_json,reason FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                      AND kind='stop' AND state IN ('planned','sending','unknown') ORDER BY created_at DESC,op_id DESC LIMIT 1",
-                    params![start.task, start.r#gen, start.attempt_id], |row| row.get(0),
+                    params![start.task, start.r#gen, start.attempt_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).map_err(sql_error!())?;
-                (state, decode_runtime_json(&raw)?, Vec::new())
+                let scope = decode_runtime_json(&raw)?;
+                // The committed false-done Stop owns the continuation even
+                // when start recovery is what proved the process exited.
+                if TaskIntentReason::read(reason)?.reason.as_deref() == Some("false_done") {
+                    if !Self::begin_task_stop_on(tx, &scope, now)? {
+                        return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
+                    }
+                    let mut change = Self::record_task_stop_proof_on(tx, &scope, &proof, wip, now)?;
+                    change.events.push(insert_daemon_event(tx, now, "task.custody_reaped", "task", None, None,
+                        json!({"start":start,"stop":scope,"proof":proof}))?);
+                    return Ok(change);
+                }
+                (state, scope, Vec::new())
             } else {
                 let event = if state.status == TaskStatus::Running && state.rev == start.rev
                     && intent.attempt.role == AttemptRole::Executor
@@ -3834,9 +3960,11 @@ pub(super) mod runtime {
                         exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                         runtime_exited: false,
                     },
-                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
-                        if state.held_reason.as_deref() == Some("analysis") =>
-                    {
+                    (
+                        TaskStatus::Held,
+                        AttemptRole::Analyst,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) if state.held_reason.as_deref() == Some("analysis") => {
                         TaskExecutionEvent::AnalystExpired {
                             scope: scope.clone(),
                             stop_op_id: stop_op_id.to_owned(),
@@ -4014,6 +4142,8 @@ pub(super) mod runtime {
                           AND task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
                           WHERE task_id NOT IN (SELECT value FROM json_each(?2))
+                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
+                          AND t.id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
@@ -5196,6 +5326,8 @@ pub(super) struct TaskOwnerWaitRow {
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
+    pub cloud_orphan_delivery_id: Option<String>,
+    pub cloud_orphan_admitted_at_ms: Option<i64>,
 }
 
 // Runtime intents already retain their operation reason. Keep retry metadata
@@ -5289,11 +5421,13 @@ pub(super) fn owner_inbox_task_waits(
               THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
-            WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
+            WHEN t.status='queued'
+              OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL)
               THEN t.status END,
           COALESCE(manager.delivery_id,m.delivery_id),
           COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
-          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
+          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
+          cloud_orphan.delivery_id,cloud_orphan.admitted_at
         FROM tasks t
         LEFT JOIN messages m ON m.thread='task:' || t.id
           AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -5308,10 +5442,30 @@ pub(super) fn owner_inbox_task_waits(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
         LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+        LEFT JOIN messages cloud_orphan ON cloud_orphan.recipient=0
+          AND cloud_orphan.thread='task-cloud:' || t.id
+          AND cloud_orphan.owner_wait_closed_at IS NULL
+          AND CASE WHEN json_valid(cloud_orphan.text)
+              THEN json_extract(cloud_orphan.text,'$.reason') END='cloud_orphaned'
+          AND EXISTS (
+            SELECT 1 FROM task_remote_runtimes rr
+            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=a.attempt_id
+              AND rr.orphan=1 AND rr.terminal_id IS NULL
+          )
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=a.attempt_id AND (
-            ri.state='unknown'
+            (ri.state='unknown' AND NOT (
+              ri.kind='stop' AND a.status='stopped'
+              AND EXISTS (
+                SELECT 1 FROM task_remote_runtimes rr
+                WHERE rr.swarm_task_id=ri.task_id AND rr.gen=ri.gen
+                  AND rr.attempt_id=ri.attempt_id
+                  AND rr.task_id IS NOT NULL AND rr.session_id IS NOT NULL
+                  AND rr.terminal_id IS NOT NULL
+                  AND rr.state_class IN ('terminal_ok','terminal_fail','terminal_cancel')
+              )
+            ))
             OR (CASE WHEN json_valid(ri.reason)
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
@@ -5322,9 +5476,10 @@ pub(super) fn owner_inbox_task_waits(
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR t.status='held'
+          AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
                OR (t.status='running' AND h.task_probe_op IS NOT NULL)
-               OR (t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
+               OR t.status='queued'
+               OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
@@ -5356,6 +5511,8 @@ pub(super) fn owner_inbox_task_waits(
                         })
                     })
                     .transpose()?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<i64>>(18)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -5378,6 +5535,8 @@ pub(super) fn owner_inbox_task_waits(
                 changed_at_ms,
                 intent_reason,
                 state_wait,
+                cloud_orphan_delivery_id,
+                cloud_orphan_admitted_at_ms,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -5447,6 +5606,8 @@ pub(super) fn owner_inbox_task_waits(
                         .transpose()
                         .map_err(sql_error!())?,
                     state_wait,
+                    cloud_orphan_delivery_id,
+                    cloud_orphan_admitted_at_ms,
                 })
             },
         )
@@ -6515,6 +6676,7 @@ impl Store {
                     }
                     None => {}
                 }
+                events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;
@@ -8797,23 +8959,24 @@ impl Store {
                 next_scope_expiry,
             );
         }
-        let queued_candidates: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('checking','review','queued')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        let merged_last_hour:i64=tx.query_row(
-    "SELECT COUNT(*) FROM events WHERE kind IN ('task.step_merged','step_merged') AND ts>=?1",[now.saturating_sub(3_600_000)],
-    |row|row.get(0)).map_err(sql_error!())?;
-        if queued_candidates >= 2.max(merged_last_hour) {
+        if definition.kind == core::api::TaskKind::Change
+            && let Some(pressure) = integration_queue_pressure_on(tx, &definition.project_id, now)?
+        {
+            // Name the counted Tasks in the detail only: blocking IDs key the
+            // Owner notice, and the lane changes far more often than its cause.
+            let detail = format!(
+                "This repository has {} change candidates in checking, review or queued ({}); \
+                 admission resumes below max(2, {} merges in the last hour)",
+                pressure.count,
+                pressure.candidates.join(", "),
+                pressure.merged_last_hour
+            );
             push_blocker(
                 &mut blockers,
                 ClaimBlockerReason::QueuePressure,
                 Vec::new(),
-                "Task queue pressure is above the current admission threshold",
-                None,
+                &detail,
+                Some(now.saturating_add(QUEUE_PRESSURE_RECHECK_MS)),
             );
         }
         let route_ok = match (&input.route_binding, &input.qualification_binding) {
@@ -9962,6 +10125,70 @@ fn read_task_enum_value<T: serde::de::DeserializeOwned>(value: &str) -> rusqlite
     serde_json::from_value(Value::String(value.to_owned())).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
+}
+
+/// Pressure clears when another Task leaves the lane or a merge raises the
+/// threshold, and neither commit wakes waiting Ready Tasks.
+const QUEUE_PRESSURE_RECHECK_MS: i64 = 30_000;
+const QUEUE_PRESSURE_NAMED_TASKS: i64 = 16;
+
+struct IntegrationQueuePressure {
+    count: i64,
+    candidates: Vec<String>,
+    merged_last_hour: i64,
+}
+
+/// Integration throughput is per repository, so only change candidates that
+/// will enter this repository's publication queue count against its merges.
+/// Leaving the lane never needs a claim, so this cannot block its own relief.
+fn integration_queue_pressure_on(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    now: i64,
+) -> Result<Option<IntegrationQueuePressure>> {
+    let Some(repository) = db!(tx
+        .query_row(
+            "SELECT repo_common_dir FROM project_registrations WHERE id=?1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional())
+    else {
+        return Ok(None);
+    };
+    let mut statement = db!(tx.prepare_cached(
+        "SELECT t.id,COUNT(*) OVER () FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+         WHERE p.repo_common_dir=?1 AND t.status IN ('checking','review','queued')
+           AND json_extract(t.result,'$.kind')='change'
+         ORDER BY t.queue_ticket=0,t.queue_ticket,t.id LIMIT ?2"
+    ));
+    let mut rows = db!(statement.query(params![repository, QUEUE_PRESSURE_NAMED_TASKS]));
+    let Some(first) = db!(rows.next()) else {
+        return Ok(None);
+    };
+    let count = db!(first.get::<_, i64>(1));
+    if count < 2 {
+        return Ok(None);
+    }
+    let mut candidates = vec![db!(first.get::<_, String>(0))];
+    let merged_last_hour: i64 = db!(tx.query_row(
+        "SELECT COUNT(*) FROM events e
+         JOIN integration_steps s ON s.id=json_extract(e.data,'$.step_id')
+         WHERE e.kind IN ('task.step_merged','step_merged') AND e.ts>=?2 AND s.common_dir=?1",
+        params![repository, now.saturating_sub(3_600_000)],
+        |row| row.get(0),
+    ));
+    if count < merged_last_hour {
+        return Ok(None);
+    }
+    while let Some(row) = db!(rows.next()) {
+        candidates.push(db!(row.get(0)));
+    }
+    Ok(Some(IntegrationQueuePressure {
+        count,
+        candidates,
+        merged_last_hour,
+    }))
 }
 
 fn push_blocker(

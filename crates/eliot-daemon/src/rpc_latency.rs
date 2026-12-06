@@ -170,6 +170,19 @@ impl StoreLock {
         Ok(self.writer.lock().await)
     }
 
+    /// Acquire the writer for a group on behalf of queued callers: like
+    /// lock, but outside this task's timing scope. Each grouped item
+    /// reports its own queue-to-acquire wait, so instrumenting the
+    /// leader's scope as well would count this acquisition twice.
+    pub(crate) async fn lock_for_group(&self) -> MutexGuard<'_, Store> {
+        let _waiting = self
+            .ordinary_waiter
+            .acquire()
+            .await
+            .expect("Store lane stays open");
+        self.writer.lock().await
+    }
+
     pub(crate) fn try_lock(&self) -> Result<MutexGuard<'_, Store>, TryLockError> {
         let guard = self.writer.try_lock()?;
         // An immediate acquisition waits for nothing; a failed one is not an

@@ -257,6 +257,36 @@ pub(super) async fn capture_agent(
     }))
 }
 
+/// Re-read only durable source health before retrying a frozen warning.
+/// Pending deliveries run before the normal sweep capture, so this avoids
+/// sending a stale incident notice during the recovery interval.
+pub(super) async fn source_incident_recovered(
+    router: &Router,
+    agent_id: &str,
+    generation: i64,
+) -> Result<bool> {
+    let store = router.inner.store.lock().await;
+    let Some(agent) = store.get_agent(agent_id)? else {
+        return Ok(true);
+    };
+    if agent.generation != generation {
+        return Ok(true);
+    }
+    let source_states = store
+        .list_source_states(agent_id, generation)?
+        .into_iter()
+        .map(serde_json::from_value::<SourceState>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Agent source state projection is invalid",
+            )
+        })?;
+    Ok(native_sources_healthy(&source_states) == Some(true)
+        && !source_is_unhealthy(agent.state, &source_states))
+}
+
 pub(super) async fn capture_child_activity(
     store: &super::StoreHandle,
     manager: &Agent,

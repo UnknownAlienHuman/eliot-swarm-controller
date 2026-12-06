@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Answer shape of one universal question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionKind {
     Text,
@@ -26,7 +26,7 @@ pub enum QuestionKind {
 
 /// One offered universal option. Answers name `id`; where the native offer
 /// carries labels only, the plugin maps the native label to `id`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct QuestionOption {
     pub id: String,
@@ -39,7 +39,7 @@ pub struct QuestionOption {
 /// is empty for free-shape questions, and `min/max_selections` are present
 /// only when the native offer states them. Bounds are unsigned, so negative
 /// values reject at syntax.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct Question {
     pub id: String,
@@ -62,7 +62,7 @@ pub struct Question {
 
 /// Universal public details of a question request. `is_secret` keeps the
 /// pre-persistence Store secret guard effective.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct QuestionRequest {
     pub questions: Vec<Question>,
@@ -131,7 +131,7 @@ impl ApprovalArgs {
 }
 
 /// Which reply verb decides one universal approval choice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
@@ -139,7 +139,7 @@ pub enum ApprovalDecision {
 }
 
 /// One offered universal approval choice.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct ApprovalChoice {
     pub id: String,
@@ -149,10 +149,14 @@ pub struct ApprovalChoice {
     /// is authoritative; the request-level aggregate is only a summary.
     #[serde(default)]
     pub feedback_allowed: bool,
+    /// Native scope when the harness reports it: one-shot, session, or
+    /// policy. Absent for older rows and harnesses without scoped offers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Universal public details of an approval request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct ApprovalRequest {
     pub summary: String,

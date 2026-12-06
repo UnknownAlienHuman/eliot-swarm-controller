@@ -22,6 +22,9 @@ pub(crate) const RETENTION_TICK_TIME_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const PROVIDER_HOLD_INTERVAL: Duration = Duration::from_secs(1);
 /// A held or lost session waits at most this long for its successor.
 const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
+/// Cadence of the power poll that re-asserts the request while work is in
+/// flight and releases it once the Store reads idle.
+const POWER_HOLD_INTERVAL: Duration = Duration::from_secs(5);
 
 fn maintenance_join_error(task: &str, error: &tokio::task::JoinError) -> Error {
     let (code, reason) = if error.is_cancelled() {
@@ -52,6 +55,7 @@ pub(crate) async fn run(
             initial,
             shutdown.clone()
         ),
+        run_power_hold(store.clone(), Arc::clone(&policy), shutdown.clone()),
         run_provider_maintenance(
             store,
             router.clone(),
@@ -194,6 +198,53 @@ async fn run_harness_check_maintenance(
                 continue;
             }
         }
+    }
+}
+
+/// Keep Windows out of idle sleep while any Agent turn or Task attempt is in
+/// flight; a sleeping host freezes native harnesses and their provider streams.
+/// Turn starts assert the request synchronously; this poll re-asserts it while
+/// work is in flight, which also restores it after a user-initiated sleep, and
+/// releases it once the Store reads idle. Other platforms have no daemon
+/// power request.
+async fn run_power_hold(
+    store: crate::rpc_latency::StoreHandle,
+    policy: Arc<SecretPolicy>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::{refresh_turn_power, turn_power_asserts};
+        let mut ticker = tokio::time::interval(POWER_HOLD_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let seen = turn_power_asserts();
+                    let active = store.lock().await.has_active_work();
+                    match active.and_then(|active| refresh_turn_power(active, seen)) {
+                        Ok(()) => failing = false,
+                        Err(error) if !failing => {
+                            failing = true;
+                            logging::record(&policy, "daemon.power_request_failed", &[], Some(&error));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (store, policy, POWER_HOLD_INTERVAL);
+        while shutdown.changed().await.is_ok() && !*shutdown.borrow() {}
+        Ok(())
     }
 }
 

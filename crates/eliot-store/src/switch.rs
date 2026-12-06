@@ -1368,16 +1368,21 @@ impl Store {
                         "provider retry input is missing",
                     )
                 })?;
-            if policy.contains_value(&task.args) {
+            let text = input_before_owner_rules(&task).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "provider retry input has no text",
+                )
+            })?;
+            if policy.contains_text(text) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "retry input contains a known secret",
                 ));
             }
-            let text = required_string(&task.args, "text")?;
-            handoff::brief::validate_frame(&handoff, &text)?;
+            handoff::brief::validate_frame(&handoff, text)?;
             handoff::brief::BuiltBrief {
-                text,
+                text: text.to_owned(),
                 ..Default::default()
             }
         } else {

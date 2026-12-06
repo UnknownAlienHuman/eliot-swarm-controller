@@ -464,6 +464,7 @@ impl PluginHost {
         request: &TaskAttemptInitialSendParams,
     ) -> Result<String> {
         const METHOD: &str = "task.initial_send";
+        crate::platform::assert_turn_power();
         let scope = &request.scope;
         request.validate()?;
         if request
@@ -565,6 +566,27 @@ impl PluginHost {
                     "Task input Runtime is no longer attached",
                 )
             })
+    }
+
+    pub(crate) async fn prove_task_detector_steer_unsent(
+        &self,
+        steer: &eliot_store::TaskDetectorSteer,
+    ) -> Result<bool> {
+        let Some(runtime) = steer
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.execution_scope() == steer.scope.execution_scope())
+        else {
+            return Ok(false);
+        };
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
+        else {
+            return Ok(false);
+        };
+        journal
+            .proves_unsent_task_input(runtime.op_id.clone(), steer.op_id.clone())
+            .await
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -672,6 +694,7 @@ impl PluginHost {
         &self,
         mut request: TaskAttemptRuntime,
     ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
+        crate::platform::assert_turn_power();
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
             process: None,
