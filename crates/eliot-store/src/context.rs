@@ -1766,9 +1766,8 @@ pub(super) fn settle_ended_turn_context_tx(
             }),
         });
     }
-    // Unknowns stay unknown here: an uncertain effect must be read back, not
-    // repeated. Only rejected fallbacks move, at settle time, once the plugin
-    // has proven no effect.
+    // An unknown without readback evidence never moves at turn end.
+    // Explicit next-input fallbacks are handled in command settlement.
     let pending_steers = if safe_point_steers {
         pending_turn_command_ids(tx, PENDING_TURN_STEERS, agent_num, generation, turn_id)?
     } else {

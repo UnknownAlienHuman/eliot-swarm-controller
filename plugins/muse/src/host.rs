@@ -123,13 +123,12 @@ fn validate_steer_readback(readback: Result<Value>, session_id: &str, turn_id: &
     Ok(())
 }
 
-/// Verdict of the post-steer absorption readback: the steered input either
-/// provably reached the native log (as a turn item or a queued input), is
-/// provably absent from a readable log, or the log could not be read.
+/// Verdict of the post-steer absorption readback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SteerAbsorption {
     Absorbed,
     Absent,
+    Unattributed,
     Unreadable,
 }
 
@@ -190,15 +189,9 @@ fn steer_error_shape(error: &Error) -> Value {
     })
 }
 
-/// Decide whether one steered input reached the native log from a full
-/// session/read (tdd SS2.5.5): the submitting command id joins an absorbed
-/// turn item exactly (schema `Item.commandId`); otherwise a queued entry
-/// that names its source joins by id only (schema
-/// `QueuedInput.sourceCommandId`), while an id-less entry joins by exact
-/// input text, which the native queue holds for delivery without any
-/// second submission. Text is compared in memory only and never persisted.
-/// Absence is proven only when both surfaces were readable.
-fn steer_readback_verdict(read: &Value, command_id: &str, text: &str) -> SteerAbsorption {
+/// Match the submitted command to a turn item or a queue entry by native ID.
+/// A readable queue with unidentified inputs cannot prove absence.
+fn steer_readback_verdict(read: &Value, command_id: &str) -> SteerAbsorption {
     let items = read
         .get("history")
         .filter(|history| history.get("mode").and_then(Value::as_str) == Some("inline"))
@@ -211,22 +204,26 @@ fn steer_readback_verdict(read: &Value, command_id: &str, text: &str) -> SteerAb
     {
         return SteerAbsorption::Absorbed;
     }
-    if let Some(entries) = read.get("queuedInputs").and_then(Value::as_array)
-        && entries
+    let queued_inputs = read.get("queuedInputs");
+    let queued_entries = queued_inputs.and_then(Value::as_array);
+    if queued_entries.is_some_and(|entries| {
+        entries
             .iter()
-            .any(|entry| match entry.get("sourceCommandId") {
-                Some(source) => source.as_str() == Some(command_id),
-                None => entry.get("text").and_then(Value::as_str) == Some(text),
-            })
-    {
+            .any(|entry| entry["sourceCommandId"].as_str() == Some(command_id))
+    }) {
         return SteerAbsorption::Absorbed;
     }
-    let queue_readable = read.get("queuedInputs").is_none_or(Value::is_array);
-    if items.is_some() && queue_readable {
-        SteerAbsorption::Absent
-    } else {
-        SteerAbsorption::Unreadable
+    if items.is_none() || (queued_inputs.is_some() && queued_entries.is_none()) {
+        return SteerAbsorption::Unreadable;
     }
+    if queued_entries.is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry["sourceCommandId"].as_str().is_none_or(str::is_empty))
+    }) {
+        return SteerAbsorption::Unattributed;
+    }
+    SteerAbsorption::Absent
 }
 
 /// Read back whether one steered input reached the native log: one bounded
@@ -235,7 +232,6 @@ async fn steer_absorption_readback(
     client: &NativeClient,
     session_id: &str,
     command_id: &str,
-    text: &str,
 ) -> SteerAbsorption {
     eliot_plugin::retry::wait_until(Some(Instant::now() + STEER_READBACK_SETTLE)).await;
     let params = match serde_json::to_value(NativeSessionReadParams {
@@ -249,13 +245,13 @@ async fn steer_absorption_readback(
         .call("session/read", params, Instant::now() + STEER_READ_DEADLINE)
         .await
     {
-        Ok(read) => steer_readback_verdict(&read, command_id, text),
+        Ok(read) => steer_readback_verdict(&read, command_id),
         Err(_) => SteerAbsorption::Unreadable,
     }
 }
 
 /// Stamp one steer result with its evidence: whether the input provably
-/// reached the native log (`absorbed`; null means unreadable), the bounded
+/// reached the native log (`absorbed`; null means unresolved), the bounded
 /// native shape, and the readback verdict when one ran.
 fn attach_steer_settlement(
     result: &mut Value,
@@ -270,6 +266,7 @@ fn attach_steer_settlement(
             match verdict {
                 SteerAbsorption::Absorbed => "absorbed",
                 SteerAbsorption::Absent => "absent",
+                SteerAbsorption::Unattributed => "unattributed",
                 SteerAbsorption::Unreadable => "unreadable",
             }
             .to_owned(),
@@ -2711,7 +2708,6 @@ impl MusePlugin {
                     &session.native_client,
                     &native_session,
                     &native_command_id,
-                    text,
                 )
                 .await;
                 if verdict == SteerAbsorption::Absorbed {
@@ -2752,13 +2748,12 @@ impl MusePlugin {
                 }
                 // The response contradicts the submission (or is unparseable):
                 // the effect is uncertain, so read back the native log instead
-                // of guessing. Proven absence settles rejected; only an
-                // unreadable log stays unknown.
+                // of guessing. Proven absence settles rejected. An
+                // unidentified queue or unreadable log leaves it unknown.
                 let verdict = steer_absorption_readback(
                     &session.native_client,
                     &native_session,
                     &native_command_id,
-                    text,
                 )
                 .await;
                 match verdict {
@@ -2785,9 +2780,9 @@ impl MusePlugin {
                         );
                         Ok(result)
                     }
-                    SteerAbsorption::Unreadable => {
+                    SteerAbsorption::Unattributed | SteerAbsorption::Unreadable => {
                         let mut result =
-                            unknown_control("Muse turn/steer was not absorbed by its turn");
+                            unknown_control("Muse turn/steer absorption could not be confirmed");
                         attach_steer_settlement(&mut result, None, shape, Some(verdict));
                         eliot_plugin::session::attach_failure_origin(
                             &mut result,

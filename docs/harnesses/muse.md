@@ -121,13 +121,17 @@ rejected steer moves to the next input at settlement.
 
 Other responses, including an undocumented `queued` status, a mismatched echo,
 a malformed body, or a timeout, trigger one bounded `session/read` with items.
-Readback checks the item `commandId` and then the queue entry `sourceCommandId`.
-Entries without a source ID fall back to exact text comparison in memory.
-Absorption settles applied. A readable absence after a completed response
-settles rejected. After a timeout or admission-uncertain error, readable absence
-leaves the result unknown because the write may still land. An unreadable log
-also leaves the result unknown. The bounded native shape (`native_steer`) and
-absorption verdict (`absorbed`) survive the next-input move.
+Readback matches the submitted native ID against item `commandId` or queue
+entry `sourceCommandId`. A match settles applied. A readable absence after a
+completed response settles rejected. After a timeout or admission-uncertain
+error, absence leaves the result unknown because the write may still land.
+An unreadable log also leaves the result unknown.
+
+If the history is readable and queued entries lack source IDs, readback
+records `unattributed` and the steer remains unknown. A `soonest` inject with
+next-input fallback enabled queues its text for the next input. Its move
+receipt preserves the unknown steer under `prior_steer`. An input may already
+be present in the unidentified queue and can also be delivered by Muse.
 
 | Eliot verb | Installed MSP mechanism to verify |
 | --- | --- |
