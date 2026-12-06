@@ -4849,7 +4849,7 @@ why = "Ordinary Agent wake participants and retained receipts are paired with ro
 take = "Keep generation fencing and exact wake admission and settlement."
 src = "checked"
 edits = [
-  { stage = 12, what = "Remove Run result and exit-status wake projection. Observe accepted Task or Envelope outcomes on the existing durable delivery path.", refs = ["crates/eliot-store/src/wakes.rs:10", "crates/eliot-store/src/wakes.rs:731", "crates/eliot-store/src/wakes.rs:838", "crates/eliot-store/src/wakes.rs:847", "crates/eliot-store/src/wakes.rs:851", "crates/eliot-store/src/wakes.rs:855", "crates/eliot-store/src/wakes.rs:856", "crates/eliot-store/src/wakes.rs:857", "crates/eliot-store/src/wakes.rs:861"], symbols = ["eliot_core::ScriptDirectExit", "eliot_core::ScriptProcessResult", "eliot_core::api::ScriptRunApplied", "eliot_core::api::FrozenScriptContext::Event", "eliot_core::ScriptDirectExit::Exited", "eliot_core::ScriptDirectExit::Unknown"] },
+  { stage = 12, what = "Refuse new Run wake registrations. Keep Store-only decoding and ordinary delivery for already-admitted wakes." },
 ]
 
 [[entry]]

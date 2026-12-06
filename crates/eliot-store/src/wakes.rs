@@ -4,15 +4,16 @@ use super::{
     Error, Result, Store, canonical, command_binding, commit_transaction, digest_id_bound,
     encode_json, format_agent_id, insert_write_tx, load_agent_by_num, load_command_record,
     load_turn, parse_agent_id, process_record_from_row, validate_id_age, validate_limit,
-    validate_ulid, write_binding, write_exists,
+    write_binding, write_exists,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, CommandState, ProcessIdentity, ProcessRecord, ScriptDirectExit, ScriptProcessResult,
-    StderrSnapshot, SubmitCommand, TurnState, WorkspacePhase,
-    api::{AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, ScriptRunApplied},
+    Agent, CommandState, ProcessIdentity, ProcessRecord, StderrSnapshot, SubmitCommand, TurnState,
+    WorkspacePhase,
+    api::{AgentWakeCondition, AgentWakeRequest, AgentWakeResponse},
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
@@ -780,54 +781,10 @@ fn validate_condition_scope(
             }
             Ok(())
         }
-        AgentWakeCondition::ArgvExit0 { run_id } => {
-            validate_ulid(run_id)?;
-            let run = load_command_record(tx, run_id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "authorized Run command was not found")
-            })?;
-            if run.command.verb != "run" {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "argv exit-zero wake requires an existing Run command",
-                ));
-            }
-            validate_legacy_run_wake_origin_tx(tx, &run.command)?;
-            let context = &run.command.args["context"];
-            let event: eliot_core::Event = serde_json::from_value(context["event"].clone())
-                .map_err(|_| {
-                    Error::new(ErrorCode::SourceIntegrity, "stored Run event is invalid")
-                })?;
-            let subject: Option<eliot_core::EventSubject> =
-                serde_json::from_value(context["subject"].clone()).map_err(|_| {
-                    Error::new(ErrorCode::SourceIntegrity, "stored Run subject is invalid")
-                })?;
-            let workspace = agent.workspace.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "argv exit-zero Run has no exact Agent workspace binding",
-                )
-            })?;
-            if event.agent.as_deref() != Some(agent.id.as_str())
-                || event.generation != Some(generation)
-                || event
-                    .subject
-                    .as_ref()
-                    .and_then(|row| row.workspace.as_deref())
-                    != Some(workspace)
-                || subject.as_ref().and_then(|row| row.workspace.as_deref()) != Some(workspace)
-                || run
-                    .command
-                    .target
-                    .as_deref()
-                    .is_some_and(|target| target != agent.id.as_str())
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "Run receipt is not scoped to this exact Agent generation and workspace",
-                ));
-            }
-            Ok(())
-        }
+        AgentWakeCondition::ArgvExit0 { .. } => Err(Error::new(
+            ErrorCode::Unsupported,
+            "new argv_exit0 wakes are retired; use a supported wake condition",
+        )),
         AgentWakeCondition::ChildCompletion { turn } => {
             let child_num = parse_agent_id(&turn.agent)?;
             let child = load_agent_by_num(tx, child_num)?
@@ -858,49 +815,6 @@ fn validate_condition_scope(
 
 /// Read the original frozen event scope for a retained Run-backed wake.
 /// New Run admissions are retired, while old wake receipts remain readable.
-fn validate_legacy_run_wake_origin_tx(
-    tx: &Transaction<'_>,
-    run: &eliot_core::Command,
-) -> Result<()> {
-    let context = &run.args["context"];
-    let revision = context["rule"]["revision"].as_i64();
-    if context["rule"]["id"]
-        .as_str()
-        .is_none_or(|id| id.trim().is_empty())
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored Run has no rule identity",
-        ));
-    }
-    if revision.is_none_or(|revision| revision < 0) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored Run rule revision is invalid",
-        ));
-    }
-    let parent: Option<(String, String)> = tx
-        .query_row(
-            "SELECT parent.verb, parent.principal FROM commands child
-             JOIN commands parent ON parent.id=child.parent_command
-             WHERE child.id=?1 AND child.link_kind='rule_action'",
-            [&run.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if parent.as_ref().is_none_or(|(verb, principal)| {
-        !matches!(verb.as_str(), "rule" | "rule.catch_up" | "timer.run")
-            || principal != &run.principal
-    }) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored Run is not linked to its original automation admission",
-        ));
-    }
-    Ok(())
-}
-
 fn require_agent_wake_workspace(
     tx: &Transaction<'_>,
     agent: &Agent,
@@ -924,6 +838,102 @@ fn require_agent_wake_workspace(
         ));
     }
     Ok(())
+}
+
+/// Historical Run process custody retained to decode stored Run outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScriptCustody {
+    Exact,
+    Degraded,
+    Unknown,
+}
+
+/// Historical process exit evidence retained for Store readback.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum ScriptDirectExit {
+    Unknown,
+    Exited {
+        success: bool,
+        exit_code: Option<i32>,
+    },
+}
+
+impl ScriptDirectExit {
+    fn is_successful_zero(&self) -> bool {
+        matches!(
+            self,
+            Self::Exited {
+                success: true,
+                exit_code: Some(0)
+            }
+        )
+    }
+}
+
+/// Historical process metadata used when decoding retained Run outcomes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptProcessResult {
+    custody: ScriptCustody,
+    quiescent: bool,
+    direct_exit: ScriptDirectExit,
+    stderr: Option<StderrSnapshot>,
+}
+
+impl ScriptProcessResult {
+    fn validate(&self) -> Result<()> {
+        if let ScriptDirectExit::Exited {
+            success: true,
+            exit_code,
+        } = &self.direct_exit
+            && *exit_code != Some(0)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "successful script exit must carry a known zero exit code",
+            ));
+        }
+        if let ScriptDirectExit::Exited {
+            success: false,
+            exit_code: Some(0),
+        } = &self.direct_exit
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "unsuccessful script exit cannot carry a zero exit code",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Historical successful Run receipt retained for existing Store rows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptRunApplied {
+    children: Vec<String>,
+    process: ScriptProcessResult,
+}
+
+impl ScriptRunApplied {
+    fn validate(&self) -> Result<()> {
+        self.process.validate()?;
+        if !self.process.direct_exit.is_successful_zero()
+            || !self.process.quiescent
+            || self.process.custody == ScriptCustody::Unknown
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "applied script run requires known zero exit and quiescent custody",
+            ));
+        }
+        for child_id in &self.children {
+            eliot_core::api::CommandGetRequest::new(child_id.clone()).validate()?;
+        }
+        Ok(())
+    }
 }
 
 fn failed_run_wake_receipt(outcome: Option<serde_json::Value>) -> AgentWakeRunReceipt {

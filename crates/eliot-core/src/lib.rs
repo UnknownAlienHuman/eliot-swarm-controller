@@ -9,7 +9,7 @@ pub mod rpc;
 pub use api::{
     DEFAULT_GIT_FETCH_TIMEOUT_MS, DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitFetch,
     FrozenGitIntegrate, GitFetchDefinitionArgs, GitFetchOutcome, GitIntegrateDefinitionArgs,
-    GitIntegrateOutcome, ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
+    GitIntegrateOutcome,
 };
 
 mod agent_start;
