@@ -20,10 +20,11 @@ use eliot_core::api::{
     EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObservationPage,
-    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, RouteQualificationStatus,
-    RoutesQualificationRequest, RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest,
-    TaskGetResponse, TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
-    UsageTurn, WaitTurnRef,
+    ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest,
+    ProfileListResponse, RouteQualificationStatus, RoutesQualificationRequest,
+    RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest, TaskGetResponse,
+    TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
+    WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -721,7 +722,19 @@ pub(crate) async fn run_doctor(
     let antigravity_limits = response
         .harnesses
         .iter()
-        .any(|entry| entry.harness == "antigravity" && entry.installed);
+        .any(|entry| entry.harness == "antigravity" && entry.installed)
+        || eliot_client::client_call_typed::<_, ProfileListResponse>(
+            &data_dir,
+            "profile.list",
+            &ProfileListRequest::default(),
+        )
+        .await
+        .is_ok_and(|profiles| {
+            profiles
+                .profiles
+                .iter()
+                .any(|profile| profile.harness == "antigravity")
+        });
     let acl_entries = match acl_report {
         Ok(entries) => entries,
         Err(error) => {
