@@ -4911,7 +4911,8 @@ mod workspaces {
                 None
             };
             let default_branch = scope.workspace_branch(intent.attempt.role);
-            let branch = launch.as_ref().and_then(|binding| binding.branch.as_deref()).unwrap_or(&default_branch);
+            let bound_branch = launch.as_ref().and_then(|binding| binding.branch.as_deref());
+            let branch = bound_branch.unwrap_or(&default_branch);
             let comparison_base = handoff.map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
             if input.project != intent.project_id
                 || input.requested_branch != branch
@@ -4931,39 +4932,88 @@ mod workspaces {
                 return Err(Error::new(ErrorCode::IdentityChanged, "Task Workspace reservation changed"));
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
-            match (predecessor.as_ref(), handoff) {
-                (None, None) => {
-                    if intent.attempt.role == AttemptRole::Executor
-                        && let Some(rework) = task_integration_rework_on(tx, scope)?
-                        && (input.base_oid != rework.rejected_commit
-                            || core::workspace_path_key(&input.repo_common_dir)
-                                != core::workspace_path_key(&rework.common_dir))
-                    {
-                        return Err(Error::new(ErrorCode::SourceIntegrity,
-                            "Task Workspace must retain the rejected Candidate"));
-                    }
-                }
-                (Some(source), Some(handoff))
-                    if source.scope == handoff.source
+            let copy_from = predecessor.as_ref().filter(|_| bound_branch.is_some());
+            if let Some(source) = &predecessor {
+                let matches = handoff.is_some_and(|handoff| {
+                    source.scope == handoff.source
                         && source.attempt.authorized_rev == handoff.source_revision
                         && source.comparison_base() == Some(handoff.comparison_base.as_str())
                         && core::api::is_git_oid(&handoff.comparison_base)
-                        && input.base_oid == handoff.tip
-                        && source.preparation.as_ref().is_some_and(|prior|
-                            core::workspace_path_key(&prior.repo_common_dir)
-                                == core::workspace_path_key(&input.repo_common_dir)) => {}
-                _ => return Err(Error::new(ErrorCode::SourceIntegrity,
-                    "Task Workspace handoff does not match verified predecessor custody")),
+                        && core::api::is_git_oid(&handoff.tip)
+                        && source.wip.as_ref().is_none_or(|wip| wip.commit == handoff.tip)
+                        && source.preparation.as_ref().is_some_and(|prior| {
+                            if copy_from.is_some() {
+                                prior == input
+                            } else {
+                                input.base_oid == handoff.tip
+                                    && core::workspace_path_key(&prior.repo_common_dir)
+                                        == core::workspace_path_key(&input.repo_common_dir)
+                            }
+                        })
+                });
+                if !matches {
+                    return Err(Error::new(ErrorCode::SourceIntegrity,
+                        "Task Workspace handoff does not match verified predecessor custody"));
+                }
+            } else {
+                let rework = if intent.attempt.role == AttemptRole::Executor {
+                    task_integration_rework_on(tx, scope)?
+                } else {
+                    None
+                };
+                let expected_handoff = rework.as_ref().zip(
+                    launch.as_ref().and_then(|binding| binding.base_oid.as_deref())
+                ).map(|(rework, pinned)| rework.bound_handoff(pinned));
+                if handoff != expected_handoff.as_ref()
+                    || rework.is_some_and(|rework| {
+                        input.base_oid != rework.rejected_commit
+                            || core::workspace_path_key(&input.repo_common_dir)
+                                != core::workspace_path_key(&rework.common_dir)
+                    })
+                {
+                    return Err(Error::new(ErrorCode::SourceIntegrity,
+                        "Task Workspace must retain the exact rejected Candidate and comparison base"));
+                }
             }
+            let worktree_identity = copy_from.map(|prior| {
+                let source = &prior.scope;
+                let cleanup_open: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM integration_steps
+                     WHERE task_id=?1 AND gen=?2 AND kind='cleanup' AND state IN ('sending','unknown'))",
+                    params![source.task, source.r#gen],
+                    |row| row.get(0),
+                ).map_err(sql_error!())?;
+                if cleanup_open {
+                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
+                        "Previous Task Workspace cleanup must settle before handoff"));
+                }
+                let raw: String = tx.query_row(
+                    "SELECT workspace_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+                    params![source.task, source.r#gen, source.attempt_id],
+                    |row| row.get(0),
+                ).map_err(sql_error!())?;
+                let retained: StoredTaskWorkspace = runtime::decode_runtime_json(&raw)?;
+                // Keep the original Workspace record for readback, but release its
+                // cleanup and writer custody in the same commit as the successor.
+                require_workspace_change(tx.execute(
+                    "UPDATE task_attempt_custody SET workspace_state='removed',workspace_ready=0,updated_at=?4
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+                    params![source.task, source.r#gen, source.attempt_id, now],
+                ))?;
+                Ok::<_, Error>(retained.worktree_identity)
+            }).transpose()?.flatten();
             let stored = StoredTaskWorkspace {
                 preparation: input.clone(),
                 handoff: handoff.cloned(),
-                worktree_identity: None,
+                worktree_identity,
             };
+            let ready = copy_from.is_some();
+            let state = if ready { "ready" } else { "reserved" };
             require_workspace_change(tx.execute(
-                "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
+                "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state=?5,workspace_ready=?6,updated_at=?7
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
+                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, state, ready, now],
             ))?;
             super::super::coordination::sync_owner_wait_tx(
                 tx, &format!("task-workspace:{}", scope.task), None, now,
@@ -5445,8 +5495,20 @@ pub(crate) struct StoredTaskWorkspace {
 pub struct TaskIntegrationRework {
     pub rejected_commit: String,
     pub required_base: String,
+    source: CommandScope,
     pub(crate) original_base: String,
     pub(crate) common_dir: String,
+}
+
+impl TaskIntegrationRework {
+    pub fn bound_handoff(&self, pinned_base: &str) -> TaskWorkspaceHandoff {
+        TaskWorkspaceHandoff {
+            source: self.source.clone(),
+            source_revision: self.source.rev,
+            tip: self.rejected_commit.clone(),
+            comparison_base: pinned_base.to_owned(),
+        }
+    }
 }
 
 pub(super) fn task_integration_rework_on(
@@ -5454,13 +5516,10 @@ pub(super) fn task_integration_rework_on(
     scope: &CommandScope,
 ) -> Result<Option<TaskIntegrationRework>> {
     scope.validate()?;
-    let row: Option<(i64, String, String, String, String, bool)> = db!(conn
+    let row: Option<(i64, String, String, String, String, String)> = db!(conn
         .query_row(
             "SELECT s.gen, s.common_dir, s.observed_oid, json_extract(s.input,'$.base'),
-                    json_extract(s.input,'$.commit'),
-                    COALESCE(json_extract(s.input,'$.author.task')=s.task_id
-                        AND json_extract(s.input,'$.author.rev')=s.rev
-                        AND json_extract(s.input,'$.author.gen')=s.gen, 0)
+                    json_extract(s.input,'$.commit'), json_extract(s.input,'$.author')
              FROM integration_steps s JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev
              JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
              WHERE s.task_id=?1 AND s.rev=?2 AND s.gen<?3 AND t.gen=?3
@@ -5479,21 +5538,18 @@ pub(super) fn task_integration_rework_on(
             )),
         )
         .optional());
-    let Some((
-        generation,
-        common_dir,
-        required_base,
-        original_base,
-        rejected_commit,
-        matches_scope,
-    )) = row
+    let Some((generation, common_dir, required_base, original_base, rejected_commit, source)) = row
     else {
         return Ok(None);
     };
     if analysis::restart_clean_applied_on(conn, scope, generation)? {
         return Ok(None);
     }
-    if !matches_scope
+    let source: CommandScope = runtime::decode_runtime_json(&source)?;
+    if source.validate().is_err()
+        || source.task != scope.task
+        || source.rev != scope.rev
+        || source.r#gen != generation
         || [&original_base, &rejected_commit, &required_base]
             .into_iter()
             .any(|oid| !core::api::is_git_oid(oid) || oid.len() != required_base.len())
@@ -5506,6 +5562,7 @@ pub(super) fn task_integration_rework_on(
     Ok(
         (original_base != required_base).then_some(TaskIntegrationRework {
             rejected_commit,
+            source,
             original_base,
             required_base,
             common_dir,

@@ -1842,8 +1842,8 @@ impl Router {
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
-                 This Workspace started at its verified committed tip {}. Continue the remaining work \
-                 from that commit using the current task card. The previous comparison base was {}.",
+                 The verified handoff tip is {}. Inspect the retained Workspace and continue the remaining work \
+                 using the current task card. The previous comparison base was {}.",
                 handoff.source.attempt_id,
                 handoff.source.r#gen,
                 handoff.source_revision,

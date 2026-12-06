@@ -98,17 +98,23 @@ The queue can still recover a launch intent accepted before the plain Agent
 decision was persisted. Its original admission and frozen successor launch
 remain under their existing IDs.
 
-Control journal compatibility version 2 accepts bound launch controls. The original Task
-admission owns the checkout, Git common directory, qualified executor route,
-base commit and requested worktree branch. Claim and Start enforce those
-bindings after restart and after an edit replaces an unsent Start. The
-Workspace still uses the generated path for its exact Attempt and verifies
-the requested branch at that path. A stopped predecessor can supply a
-verified handoff tip with the original comparison base.
+Control journal compatibility version 2 accepts bound launch controls. A managed
+launch can bind the registered checkout, Git common directory, approved qualified
+executor route, resolved base commit, and requested branch. The command must
+match one required workflow check. An explicit deadline must match that check,
+and an omitted deadline uses the workflow's deadline. Claim and Start enforce
+these bindings after restart and after an edit replaces an unsent Start.
 
-The launch writer may emit bound controls after the previous release can
-enforce them. Readers 0 and 1 reject the bound control method during rollback
-preflight. Existing launch controls retain their original encoding.
+An Executor can take over its bound branch in the exact stopped predecessor
+Workspace after Store transfers custody in one transaction. Fresh Workspaces
+use the generated Attempt path. If the predecessor Workspace was retired,
+the exact rejected Candidate can seed the replacement after Git proves that
+it descends from the pinned comparison base. Store retains the source and both
+commit identities for retry and Start readback.
+
+Deploy bound launch writes only after a release with control journal compatibility version 2.
+Readers 0 and 1 reject bound controls during rollback preflight. A transferred
+Workspace requires compatibility version 3 until its successor releases custody.
 
 ### Запуск Task
 

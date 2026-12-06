@@ -1574,6 +1574,7 @@ impl Store {
         launch: &SubmitCommand,
         definition: TaskDefinition,
         policy: AcceptedWorkflowPolicy,
+        binding: Option<TaskLaunchBinding>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -1583,13 +1584,18 @@ impl Store {
                 "Task launch contains a credential",
             ));
         }
+        let method = if binding.is_some() {
+            BOUND_LAUNCH_TASK_CREATE_METHOD
+        } else {
+            LAUNCH_TASK_CREATE_METHOD
+        };
         let control = LaunchTaskControl {
             id: launch.id.clone(),
             launch_digest: canonical::digest_serializable(launch)?,
             definition,
-            binding: None,
+            binding,
         };
-        self.admit_launch_task(LAUNCH_TASK_CREATE_METHOD, control, Ok(policy), secrets, now)
+        self.admit_launch_task(method, control, Ok(policy), secrets, now)
     }
 
     pub fn task_launch_binding(&self, task: &str) -> Result<Option<TaskLaunchBinding>> {
@@ -1632,6 +1638,43 @@ impl Store {
                             ErrorCode::IdentityChanged,
                             "Task launch Project checkout changed",
                         ));
+                    }
+                    if let Some(route) = &binding.route {
+                        let accepted = super::definitions::routes(tx)?;
+                        let current_route = accepted.definition.as_ref().and_then(|routes| {
+                            routes.route.iter().find(|candidate| {
+                                candidate.id == route.route_id
+                                    && candidate.harness == route.harness
+                                    && candidate.model == route.model
+                                    && candidate.account == route.account_id
+                            })
+                        });
+                        let qualification =
+                            super::definitions::latest_qualification(tx, &route.route_id)?;
+                        let qualified = match &qualification {
+                            Some(qualification)
+                                if qualification
+                                    .binding
+                                    .accepted_route(route.routes_rev)
+                                    .as_ref()
+                                    == Some(route) =>
+                            {
+                                super::definitions::check_task_route_qualification(
+                                    tx,
+                                    &qualification.binding,
+                                )? == core::api::RouteQualificationStatus::Qualified
+                            }
+                            _ => false,
+                        };
+                        if accepted.routes_rev != route.routes_rev
+                            || current_route.is_none()
+                            || !qualified
+                        {
+                            return Err(Error::new(
+                                ErrorCode::StaleSubject,
+                                "Task launch route qualification changed before admission",
+                            ));
+                        }
                     }
                 }
                 let response = create_task_definition_tx(tx, &request, policy, Ok(()), now)?;
@@ -2488,6 +2531,21 @@ impl TaskControlReader<'_> {
 
     pub fn high_water(&self) -> Result<i64> {
         super::event_high_water(self.0)
+    }
+
+    pub fn transferred_workspace_task(&self) -> Result<Option<String>> {
+        self.0.query_row(
+                "SELECT successor.task_id FROM task_attempt_custody successor
+             JOIN task_attempt_custody prior ON prior.task_id=successor.task_id
+               AND prior.gen=json_extract(successor.workspace_json,'$.handoff.source.gen')
+               AND prior.attempt_id=json_extract(successor.workspace_json,'$.handoff.source.attempt_id')
+             WHERE successor.workspace_state='ready' AND prior.workspace_state='removed'
+               AND json_extract(successor.workspace_json,'$.worktree_path')=
+                   json_extract(prior.workspace_json,'$.worktree_path')
+             ORDER BY successor.task_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        ).optional().map_err(sql_error!())
     }
 
     pub fn next_pending(&self, after: i64) -> Result<Option<(i64, String, String)>> {
