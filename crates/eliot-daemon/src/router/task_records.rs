@@ -248,75 +248,96 @@ impl Router {
             .map(RpcReply::into_value)
     }
 
-    /// Move a compatible registered-project launch onto the existing Task admission.
+    /// A new managed launch either admits a Task or returns a refusal. Only a
+    /// launch with no Goal can proceed to Agent admission.
     pub(super) async fn admit_managed_goal_launch(
         &self,
         launch: &SubmitCommand,
+        principal: &Principal,
+        task_intake: bool,
     ) -> Result<Option<TaskMutationResponse>> {
-        use eliot_core::api::{TaskDefinition, TaskMode};
+        use eliot_core::api::{LaunchCommandArgs, TaskDefinition, TaskMode};
 
-        if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
+        if task_intake
+            && let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)?
+        {
             return Ok(Some(receipt));
         }
-        let Some(workspace) = launch.args["workspace"].as_str() else {
-            return Ok(None);
-        };
-        if launch.args.get("parent").is_some()
-            || launch.args.get("assignment").is_some()
-            || launch.args["chat"] == true
-        {
-            return Ok(None);
+        reject_launch_derived_keys(&launch.args)?;
+        let mut candidate = launch.clone();
+        if candidate.args["chat"] != true {
+            if candidate.args.get("parent").is_some() {
+                let store = self.inner.store.lock().await;
+                hierarchy::default_child_workspace(&store, &mut candidate)?;
+                hierarchy::inherit_launch_project_scope(&store, &mut candidate)?;
+            } else if let Some(workspace) = candidate.args["workspace"].as_str() {
+                candidate.args["registered_project"] = json!(
+                    crate::bootstrap::resolve_registered_project(
+                        &self.inner.data_root,
+                        std::path::Path::new(workspace),
+                    )
+                    .await?
+                );
+            }
         }
-        let Some(project) = crate::bootstrap::resolve_registered_project(
-            &self.inner.data_root,
-            std::path::Path::new(workspace),
-        )
-        .await?
+        let Some(goal) =
+            super::goals::launch::resolve_task_launch_goal(self, &candidate.args, principal)
+                .await?
         else {
             return Ok(None);
         };
-        reject_launch_derived_keys(&launch.args)?;
-        let mut args = launch.args.clone();
-        args["registered_project"] = json!(&project);
-        let Some(goal) = super::goals::launch::resolve_task_launch_goal(self, &args).await? else {
-            return Ok(None);
-        };
-        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
-        let explicit_goal = launch.args.get("goal").is_some();
         let unmapped_goal = |detail: &str| {
-            if !explicit_goal {
-                // The native launch freezes the inherited project check with
-                // the caller's checkout and route.
-                return Ok(None);
-            }
             Err(Error::new(
                 ErrorCode::Unsupported,
                 format!(
-                    "Managed Git Goal cannot launch as a Task: {detail}. Use swarm task create with an approved definition."
+                    "Managed launch cannot admit a Task: {detail}. Use swarm task create with an approved definition."
                 ),
             ))
         };
+        if launch.args["chat"] == true {
+            return unmapped_goal("a private chat cannot run a managed Goal");
+        }
+        let Some(project) = candidate.args["registered_project"]
+            .as_str()
+            .filter(|project| !project.is_empty())
+            .map(str::to_owned)
+        else {
+            return unmapped_goal("the checkout has no registered Git Project");
+        };
+        if launch.args.get("parent").is_some() || launch.args.get("assignment").is_some() {
+            return unmapped_goal("the launch is bound to an Agent parent or assignment");
+        }
+        if !task_intake {
+            return unmapped_goal("the caller has not opted in to Task launch receipts");
+        }
+        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
+        let selection = LaunchCommandArgs::read(&launch.args)?;
         if [
             "profile",
             "role",
             "harness",
-            "model",
             "effort",
             "auth",
             "access",
             "cmd",
-            "base",
             "owner_override",
         ]
         .iter()
         .any(|key| launch.args.get(key).is_some())
-            || launch.args["worktree"]
-                .as_str()
+            || selection.selected_model().is_some()
+        {
+            return unmapped_goal("the Task cannot preserve the explicit native route");
+        }
+        if selection.base.is_some()
+            || selection
+                .worktree
+                .as_deref()
                 .is_some_and(|name| !name.is_empty())
         {
-            return unmapped_goal("the launch selects a native route or checkout");
+            return unmapped_goal("the Task cannot preserve the requested base or worktree name");
         }
         if let Some((field, _)) = [
+            ("max_rounds", goal.max_rounds),
             ("max_turns", goal.max_turns),
             ("max_without_progress", goal.max_without_progress),
         ]
@@ -348,7 +369,8 @@ impl Router {
                 (Some((name, check)), None)
                     if goal
                         .check_timeout_ms
-                        .is_none_or(|timeout| timeout == check.fixed_deadline_ms()) =>
+                        .unwrap_or(eliot_core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
+                        == check.fixed_deadline_ms() =>
                 {
                     name
                 }
@@ -359,6 +381,21 @@ impl Router {
             (policy, check)
         };
         let registration = self.verify_folder_task_project(&project).await?;
+        let workspace =
+            LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
+        let requested_checkout = std::fs::canonicalize(workspace).map_err(|_| {
+            Error::new(
+                ErrorCode::WorkspaceUnavailable,
+                "launch checkout is unavailable",
+            )
+        })?;
+        if eliot_core::workspace_path_key(&requested_checkout.to_string_lossy())
+            != eliot_core::workspace_path_key(&registration.checkout)
+        {
+            return unmapped_goal(
+                "the requested checkout differs from the registered Task checkout",
+            );
+        }
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
@@ -370,7 +407,7 @@ impl Router {
             criteria: vec![format!("check: {check}")],
             scope: goal.scope,
             constraints: Vec::new(),
-            required_sources: eliot_core::api::LaunchCommandArgs::read(&launch.args)?.sources,
+            required_sources: selection.sources,
             checks: vec![check],
             kind: TaskKind::Change,
             mode: TaskMode::Direct,

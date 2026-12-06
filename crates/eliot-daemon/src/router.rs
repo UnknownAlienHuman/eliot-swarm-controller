@@ -2439,8 +2439,10 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        if task_intake
-            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        if request.verb == "launch"
+            && let Some(receipt) = self
+                .admit_managed_goal_launch(&replay_request, principal, task_intake)
+                .await?
         {
             return Ok(task_launch_submit_result(receipt));
         }
@@ -2485,6 +2487,7 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
+                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2496,7 +2499,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
+                        plain_agent_launch,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -9485,6 +9488,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",
+        launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
         "project_transfer_launch",
         "profile_choice",

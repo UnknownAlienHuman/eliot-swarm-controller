@@ -36,9 +36,10 @@ pub(in crate::router) async fn freeze_launch_goal(
 pub(in crate::router) async fn resolve_task_launch_goal(
     router: &Router,
     args: &Value,
+    principal: &Principal,
 ) -> Result<Option<GoalDefinition>> {
     Ok(
-        resolve_launch_goal(router, args, &Principal::Owner, GoalTarget::Task)
+        resolve_launch_goal(router, args, principal, GoalTarget::Task)
             .await?
             .map(|(goal, _)| goal),
     )
@@ -150,11 +151,8 @@ async fn resolve_launch_goal(
     defaults
         .entry("text")
         .or_insert_with(|| json!("Complete the assigned project work and satisfy the Goal check."));
-    let mut goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
+    let goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
-    if target == GoalTarget::Task {
-        goal.max_rounds = None;
-    }
     goal.validate()?;
     if target == GoalTarget::Agent {
         goal.require_auto_bound()?;

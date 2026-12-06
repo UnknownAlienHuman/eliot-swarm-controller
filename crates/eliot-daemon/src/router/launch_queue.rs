@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 const DIRECT_LAUNCH_LIMIT: usize = 64;
 const DIRECT_LAUNCH_WAIT_MS: u64 = 20_000;
+pub(super) const PLAIN_AGENT_LAUNCH: &str = "plain_agent_launch";
 
 #[derive(Default)]
 pub(super) struct DirectLaunches {
@@ -257,13 +258,15 @@ impl Router {
                 "queued launch contains a known credential",
             ));
         }
-        if task_intake {
-            self.authorize_submission_scope(&mut request, principal)
-                .await?;
-            if self.admit_managed_goal_launch(&request).await?.is_some() {
-                let store = self.inner.store.lock().await;
-                return encode(store.launch_intent(&caller, &original.id)?);
-            }
+        self.authorize_submission_scope(&mut request, principal)
+            .await?;
+        if self
+            .admit_managed_goal_launch(&request, principal, task_intake)
+            .await?
+            .is_some()
+        {
+            let store = self.inner.store.lock().await;
+            return encode(store.launch_intent(&caller, &original.id)?);
         }
         // Use the same workspace and authority lookup as a regular launch.
         // Profile selection is deferred until this project is visited.
@@ -275,6 +278,9 @@ impl Router {
             require_owner(principal)?;
         }
         let project = self.queued_launch_project(&request).await?;
+        // The managed launch decision was made at admission. A Project policy
+        // edit while this waits must not create an Agent Goal at dispatch.
+        request.args[PLAIN_AGENT_LAUNCH] = Value::Bool(true);
         let view = {
             let mut store = self.inner.store.lock().await;
             self.check_command_admission_mode("launch")?;
@@ -393,7 +399,7 @@ impl Router {
 
     async fn prepare_arbitrated_launch(
         &self,
-        request: SubmitCommand,
+        mut request: SubmitCommand,
         principal: &Principal,
         owner_automation: bool,
     ) -> Result<PreparedSubmission> {
@@ -408,6 +414,11 @@ impl Router {
                 "queued launch workspace is unavailable",
             ));
         }
+        let plain_agent_launch = request
+            .args
+            .as_object_mut()
+            .and_then(|args| args.remove(PLAIN_AGENT_LAUNCH))
+            == Some(Value::Bool(true));
         self.prepare_submission_with_routing(
             request,
             principal,
@@ -418,7 +429,7 @@ impl Router {
                 owner_automation,
                 ..Default::default()
             },
-            false,
+            plain_agent_launch,
         )
         .await
     }

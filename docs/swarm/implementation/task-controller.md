@@ -59,15 +59,17 @@ evidence comes from publication readback. Workspace retirement uses verified
 Attempt exit. Finish legacy Agent work with its existing completion and custody
 path before cutover. The durable folder fence preserves prior admissions.
 
-An Owner's direct or queued CLI or Fluent launch with a managed Git Goal can
-admit a Task in its registered Project when the workflow preserves the Goal's
-constraints. The required workflow check must match the Goal check. A queued
-Goal waits in the Task scheduler, and the original launch intent reads back the
-admitted Task id. Previously queued Agent launches keep their original receipts.
-A launch that inherits its Goal from Project policy uses the Agent path with
-that check when Task admission cannot preserve the requested route, named
-worktree, or check. An explicit launch Goal requires a compatible Task mapping
-in a registered Git Project.
+A new direct or queued managed Goal, including one inherited from Project
+policy, admits a Task or returns an explicit refusal. The launch bridge
+requires an Owner request that accepts Task receipts. Task admission binds the
+registered checkout, uses the Project's Task route and owned worktree, and
+requires an exact approved workflow check. Explicit native route, different
+checkout, named worktree, base and Goal policy overrides require an exact
+Task mapping before admission. A queued Goal waits in the Task scheduler, and
+the original intent reads back the Task ID. Plain launches keep Agent
+admission. A queued plain launch stays plain if Project policy changes while
+it waits. Previously accepted launches and rounds keep their existing IDs,
+execution path and receipts.
 
 ### Запуск Task
 
