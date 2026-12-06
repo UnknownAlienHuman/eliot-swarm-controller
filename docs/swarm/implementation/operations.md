@@ -88,6 +88,20 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
+On Windows, frozen Agent setup and newly spawned Agent and Task Attempt
+Runtimes receive their own `TEMP`, `TMP` and `TMPDIR` under the managed data
+root, outside the checkout. The Owner and daemon keep their own environment.
+The automatic Runtime retention pass reclaims this scratch independently of
+journal backup coverage, after the owning Agent is terminal or the exact Task
+Attempt is stopped. The exact start must have closed process custody, and any
+workspace setup must have settled. This keeps scratch for older starts while
+an Agent is live and for parked Attempts. These receipts cover known Runtime
+and setup processes. A worker launched outside that custody can outlive Stop.
+The pass also requires the recorded directory identity and the existing Windows
+cleanup checks. A running Runtime keeps its original environment when a daemon
+reconnects. Legacy directories in system temp have no recorded ownership and
+remain outside this pass.
+
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
 Cleanup pins the current HEAD and both commit IDs in every retained HEAD

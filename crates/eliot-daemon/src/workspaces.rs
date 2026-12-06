@@ -805,19 +805,32 @@ impl WorkspaceManager {
                         self.publish(&change.events);
                     }
                     // No Store lock is held while reading/verifying frozen files.
-                    let verified = setup::build_environment(
-                        &agent.profile_snapshot,
-                        &current.agent,
-                        current.target_generation,
-                        stand_store_root,
-                    )
-                    .and_then(|environment| {
-                        setup::verify_command(
-                            entry,
-                            Path::new(&current.worktree_path),
-                            &environment,
-                        )
-                    });
+                    let binding = eliot_plugin::peer::journal::Binding {
+                        scope: eliot_core::ExecutionScope::AgentGeneration {
+                            agent_id: current.agent.clone(),
+                            generation: current.target_generation,
+                        },
+                        start_op_id: command_id.to_owned(),
+                        start_rev: None,
+                    };
+                    let verified =
+                        crate::update_backup::prepare_runtime_temp(&self.inner.data_root, &binding)
+                            .and_then(|temp| {
+                                setup::build_environment(
+                                    &agent.profile_snapshot,
+                                    &current.agent,
+                                    current.target_generation,
+                                    stand_store_root,
+                                    temp.as_deref(),
+                                )
+                            })
+                            .and_then(|environment| {
+                                setup::verify_command(
+                                    entry,
+                                    Path::new(&current.worktree_path),
+                                    &environment,
+                                )
+                            });
                     let command = match verified {
                         Ok(command) => command,
                         Err(_) => {
