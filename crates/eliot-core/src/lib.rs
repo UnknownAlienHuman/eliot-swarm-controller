@@ -652,11 +652,6 @@ pub struct ProcessIdentity {
     pub start_time: u64,
 }
 
-/// Structural value used when a Windows process identity is assembled from
-/// PID and creation FILETIME without reading the legacy boot marker.
-#[cfg(windows)]
-pub const WINDOWS_PROCESS_BOOT_FIELD: &str = "windows";
-
 impl PartialEq for ProcessIdentity {
     fn eq(&self, other: &Self) -> bool {
         self.key() == other.key()

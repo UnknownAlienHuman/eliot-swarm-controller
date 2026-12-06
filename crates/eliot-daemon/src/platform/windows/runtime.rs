@@ -7,6 +7,9 @@ use std::time::Duration;
 use eliot_client::platform::windows::ProcessHandle;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, ProcessState, Result};
 use tokio::process::{Child, Command};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemTimeOfDayInformation,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -113,6 +116,7 @@ impl DetachedProcess {
 )]
 pub(crate) fn spawn_detached(
     mut command: Command,
+    boot_id: &str,
 ) -> std::result::Result<(Child, ProcessIdentity), crate::platform::custody::AgentSpawnError> {
     use std::os::windows::process::CommandExt;
 
@@ -174,7 +178,7 @@ pub(crate) fn spawn_detached(
     };
     let identity = ProcessIdentity {
         pid,
-        host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
+        host_boot_id: boot_id.to_owned(),
         start_time,
     };
     if let Err(error) = DetachedProcess::open(identity.clone()) {
@@ -191,19 +195,37 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) fn new_bootstrap(
-    binding: Binding,
-    job_name: String,
-    data_scope: String,
-    owner_token: &str,
-) -> Result<Bootstrap> {
-    Bootstrap::new(
-        binding,
-        job_name,
-        data_scope,
-        owner_token,
-        eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
-    )
+/// Supplies the legacy marker for new Runtime records and hellos, which
+/// older daemons use to recognize detached Runtimes after a rollback.
+pub(crate) fn legacy_boot_id() -> Result<String> {
+    // The SDK describes this 48-byte result as opaque. The first two aligned
+    // LARGE_INTEGERs hold the boot and current times in FILETIME units.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct TimeOfDay {
+        boot_time: i64,
+        current_time: i64,
+        reserved: [u8; 32],
+    }
+    let mut times = TimeOfDay::default();
+    let size = std::mem::size_of::<TimeOfDay>() as u32;
+    let mut written = 0;
+    // SAFETY: the output and length point to initialized, writable storage.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemTimeOfDayInformation,
+            (&raw mut times).cast(),
+            size,
+            &mut written,
+        )
+    };
+    if status != 0 || written != size || !(1..=times.current_time).contains(&times.boot_time) {
+        return Err(Error::new(
+            ErrorCode::ProcessIdentity,
+            format!("Windows did not report a valid kernel boot time (NTSTATUS {status:#010x})"),
+        ));
+    }
+    Ok(format!("windows-kernel-boot-filetime:{}", times.boot_time))
 }
 
 impl Bootstrap {
@@ -289,7 +311,7 @@ where
     let pid = std::process::id();
     let process = ProcessIdentity {
         pid,
-        host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
+        host_boot_id: bootstrap.boot_id.clone(),
         start_time: super::process_start_time(pid)?,
     };
     let endpoint = bootstrap.pipe_name()?;

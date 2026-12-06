@@ -63,7 +63,7 @@ impl Scratch {
 pub(crate) fn boot_id() -> Result<String> {
     #[cfg(windows)]
     {
-        Ok(eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned())
+        Ok(crate::platform::windows::legacy_host_boot_id().to_owned())
     }
     #[cfg(unix)]
     {

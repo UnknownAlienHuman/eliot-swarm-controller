@@ -400,7 +400,7 @@ impl OwnedChild {
             }
             Ok(eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
+                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         }
@@ -765,7 +765,7 @@ impl OwnedChild {
             })?;
             record(&eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
+                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         })

@@ -1558,6 +1558,8 @@ impl PluginHost {
             &intent.custody_namespace,
             &key,
             scope.r#gen,
+            #[cfg(windows)]
+            identity.host_boot_id.clone(),
         )?;
         if !super::is_retained_runtime(&identity)? {
             return Ok(None);

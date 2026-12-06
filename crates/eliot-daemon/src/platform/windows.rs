@@ -35,7 +35,7 @@ use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,
 };
@@ -76,6 +76,7 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -355,6 +356,22 @@ pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result
     } else {
         Ok(())
     }
+}
+
+/// Writes the preexisting marker for ordinary Windows process and daemon records.
+pub(crate) fn legacy_host_boot_id() -> &'static str {
+    static BOOT_MARKER: OnceLock<String> = OnceLock::new();
+    BOOT_MARKER.get_or_init(|| {
+        // SAFETY: GetSystemTimeAsFileTime initializes the writable FILETIME.
+        let mut now = std::mem::MaybeUninit::uninit();
+        unsafe { GetSystemTimeAsFileTime(now.as_mut_ptr()) };
+        let now = filetime_ticks(unsafe { now.assume_init() });
+        let uptime = unsafe { GetTickCount64() }.saturating_mul(10_000);
+        format!(
+            "windows-boot-filetime-estimate:{}",
+            now.saturating_sub(uptime)
+        )
+    })
 }
 
 pub(crate) fn current_process_birth() -> Result<String> {
@@ -693,7 +710,8 @@ impl Job {
                 )
             })?
             .0;
-        let (sample, contained) = read_job_process(Some(handle), pid, "", "plugin", 0)?;
+        let (sample, contained) =
+            read_job_process(Some(handle), pid, legacy_host_boot_id(), "", "plugin", 0)?;
         if !contained || sample.record.state != ProcessState::Running {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnknown,
@@ -1096,7 +1114,7 @@ pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
 /// Whether a process recorded by an earlier daemon (exact creation FILETIME)
 /// is still running. A missing, exited or reused PID is not that process.
 pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
-    let (sample, _) = read_job_process(None, pid, "", "", 0)?;
+    let (sample, _) = read_job_process(None, pid, "", "", "", 0)?;
     if sample.record.state == ProcessState::Exited {
         return Err(Error::new(
             ErrorCode::ProcessGone,
@@ -1641,7 +1659,7 @@ impl ProcessObserver {
                     complete = false;
                     break;
                 }
-                match read_job_process(job, pid, owner, "child", now) {
+                match read_job_process(job, pid, &self.root.host_boot_id, owner, "child", now) {
                     Ok((sample, true)) => samples.push(sample),
                     _ => complete = false,
                 }
@@ -1689,7 +1707,8 @@ impl ProcessObserver {
         self.query.query(|job| {
             let job = job
                 .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?;
-            let (sample, contained) = read_job_process(Some(job), pid, owner, role, now)?;
+            let (sample, contained) =
+                read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
             let runtime_root =
                 matches!(self.query, JobQuery::Runtime(_)) && sample.record.identity == self.root;
             if !(contained || runtime_root) || sample.record.state != ProcessState::Running {
@@ -1730,6 +1749,7 @@ impl ProcessObserver {
         match read_job_process(
             job,
             old.record.identity.pid,
+            &old.record.identity.host_boot_id,
             &old.record.owner,
             &old.record.role,
             now,
@@ -1850,6 +1870,7 @@ fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {
 fn read_job_process(
     job: Option<HANDLE>,
     pid: u32,
+    boot_id: &str,
     owner: &str,
     role: &str,
     now: i64,
@@ -1900,7 +1921,7 @@ fn read_job_process(
         ProcessSample {
             record: ProcessRecord {
                 identity: ProcessIdentity {
-                    host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
+                    host_boot_id: boot_id.to_owned(),
                     pid,
                     start_time: filetime_ticks(creation),
                 },

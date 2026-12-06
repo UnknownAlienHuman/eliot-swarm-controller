@@ -1092,16 +1092,21 @@ impl PluginHost {
         namespace: &str,
         key: &str,
         generation: i64,
+        #[cfg(windows)] boot_id: String,
     ) -> Result<Bootstrap> {
         #[cfg(windows)]
         let name = crate::platform::custody::agent_custody_name(namespace, key, generation);
         #[cfg(target_os = "linux")]
-        let name = format!("{namespace}/{key}/{generation}");
-        runtime_platform::new_bootstrap(
+        let (name, boot_id) = (
+            format!("{namespace}/{key}/{generation}"),
+            runtime_platform::identity(std::process::id())?.host_boot_id,
+        );
+        Bootstrap::new(
             binding,
             name,
             eliot_client::identity_data_scope(&self.state.data_root),
             &self.state.owner_token,
+            boot_id,
         )
     }
 
@@ -1221,12 +1226,14 @@ impl PluginHost {
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         #[cfg(windows)]
         if self.detached_runtime_enabled(harness) {
+            let boot_id =
+                runtime_platform::legacy_boot_id().map_err(AgentSpawnError::NotSpawned)?;
             let bootstrap = self
-                .runtime_bootstrap(binding, namespace, custody_key, generation)
+                .runtime_bootstrap(binding, namespace, custody_key, generation, boot_id)
                 .map_err(AgentSpawnError::NotSpawned)?;
             let mut command = command;
             command.arg("--detached-runtime");
-            let (child, identity) = crate::platform::windows::runtime::spawn_detached(command)?;
+            let (child, identity) = runtime_platform::spawn_detached(command, &bootstrap.boot_id)?;
             return Ok(StartingPlugin::Detached {
                 child: Box::new(child),
                 identity,
@@ -1522,8 +1529,14 @@ impl PluginHost {
                     "No journal for the retained Agent start",
                 )
             })?;
-        let bootstrap =
-            self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
+        let bootstrap = self.runtime_bootstrap(
+            binding.clone(),
+            &namespace,
+            &agent.id,
+            generation,
+            #[cfg(windows)]
+            identity.host_boot_id.clone(),
+        )?;
         if !is_retained_runtime(&identity)? {
             return Err(missing());
         }
