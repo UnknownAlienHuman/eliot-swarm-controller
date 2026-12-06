@@ -1,9 +1,9 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
-use crate::common::now_ms;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use crate::router::{Principal, Router};
 use crate::workspaces::WorkspaceManager;
+use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
     ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
@@ -103,9 +103,10 @@ impl Router {
     pub(crate) async fn run_task_controller(
         &self,
         workspaces: &WorkspaceManager,
+        bus: &Bus,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut events = self.subscribe_events();
+        let mut events = bus.subscribe();
         let mut configuration = self.launch_arbitration_receiver();
         let mut deferred = HashSet::new();
         self.recover_task_starts(&mut deferred).await?;
@@ -154,7 +155,10 @@ impl Router {
                         // A missing final broadcast has no later event to signal the gap.
                         // Probe Store at one controller-wide deadline, even when idle.
                         let pending_control = self.inner.store.lock().await.next_task_control(0)?.is_some();
-                        if pending_control || !deferred.is_empty() || self.event_high_water().await? != cursor {
+                        if pending_control || !deferred.is_empty() || {
+                            let store = self.inner.store.lock().await;
+                            store.high_water()? != cursor
+                        } {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
@@ -201,7 +205,7 @@ impl Router {
                         continue;
                     }
                     let admit = work_capacity && !in_flight.contains_key(&key);
-                    match self.reconcile_task(&key, admit).await {
+                    match self.reconcile_task(&key, admit, bus).await {
                         Ok(Some(dispatch)) => {
                             let available = if dispatch.control() {
                                 control_capacity && !in_flight.get(&key).copied().unwrap_or_default()
@@ -298,7 +302,12 @@ impl Router {
         Ok(())
     }
 
-    async fn reconcile_task(&self, task_id: &str, admit: bool) -> Result<Option<TaskDispatch>> {
+    async fn reconcile_task(
+        &self,
+        task_id: &str,
+        admit: bool,
+        bus: &Bus,
+    ) -> Result<Option<TaskDispatch>> {
         {
             let mut store = self.inner.store.lock().await;
             if let Err(error) = store.ensure_task_control_durable() {
@@ -310,15 +319,15 @@ impl Router {
                 return Err(error);
             }
             let events = store.apply_drained_task_plan(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             let events = store.replan_after_child_cancellation(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             // Receipts can wake the controller before the dispatch worker
             // returns. Settle recorded custody even when its slot is busy.
             let events = store.advance_task_infra_retry(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
         }
         self.expire_task_claim(task_id).await?;
         if admit {

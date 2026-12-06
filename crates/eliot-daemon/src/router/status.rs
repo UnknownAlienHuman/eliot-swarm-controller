@@ -313,7 +313,9 @@ impl Router {
             .map(str::to_owned)
             .filter(|reason| !reason.trim().is_empty())
             .or_else(|| {
-                self.unknown_cause(&command.id)
+                self.inner
+                    .bus
+                    .unknown_cause(&command.id)
                     .filter(|cause| !cause.trim().is_empty())
             })
             .unwrap_or_else(|| "unknown".to_owned());
@@ -457,7 +459,7 @@ impl Router {
 
     async fn read_control_facts(&self, report_drain: bool) -> Result<ControlFacts> {
         self.clear_terminal_unknown_cache().await;
-        let unknown_commands = self.unknown_ids();
+        let unknown_commands = self.inner.bus.unknown_ids();
         // Retained unknowns retire the drain wait everywhere: the Store
         // excludes the predicate in SQL before the unsettled bound, so
         // retained entries can neither occupy a blocker slot nor hide a

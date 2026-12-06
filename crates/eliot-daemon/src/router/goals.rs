@@ -42,7 +42,6 @@ use eliot_core::{
     },
     limits::MAX_FRAME_BYTES,
 };
-use eliot_plugin::sync::LockExt;
 use eliot_store::{
     GoalCheckCustody, GoalCheckDeadlineTarget, GoalCheckHistoryEntry, GoalCheckResult,
     GoalContinuation, GoalRoundClaim, GoalRoundCommit, GoalRoundDecision, GoalRoundKey,
@@ -1187,12 +1186,7 @@ impl Router {
             self.schedule_command(escalation.command.id.clone(), None);
         }
         if let Some(admission) = &result.admission {
-            if admission.command.state == eliot_core::CommandState::Unknown {
-                self.inner
-                    .unknown_commands
-                    .lock_recover()
-                    .insert(admission.command.id.clone());
-            }
+            self.inner.bus.note_unknown_command(&admission.command);
             if admission.is_new {
                 self.schedule_command(
                     admission.command.id.clone(),
@@ -1309,7 +1303,7 @@ pub(crate) async fn run_goal_driver(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("goal_driver");
-    let mut events = router.subscribe_events();
+    let mut events = router.inner.bus.subscribe();
     let mut goal_changes = router.subscribe_goal_reconcile();
     let mut followup_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     followup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -294,8 +294,6 @@ async fn settle_orphaned_source_reader(
 pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
 
-pub(crate) type UnknownCommands = Arc<Mutex<HashSet<String>>>;
-
 use crate::rpc_latency::StoreHandle;
 
 pub(crate) struct PluginHostOptions {
@@ -778,7 +776,6 @@ struct HostState {
     agent_custodies: AgentCustodies,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    unknown_commands: UnknownCommands,
     progress: watch::Sender<u64>,
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
@@ -1800,7 +1797,6 @@ impl PluginHost {
         bus: Bus,
         secrets: SecretSet,
         agent_credentials: AgentCredentials,
-        unknown_commands: UnknownCommands,
         progress: watch::Sender<u64>,
         monitoring: Monitoring,
         acl_notices: Arc<crate::acl_notice::AclNotices>,
@@ -1825,7 +1821,6 @@ impl PluginHost {
                 agent_custodies: AgentCustodies::default(),
                 secrets,
                 agent_credentials,
-                unknown_commands,
                 progress,
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
@@ -6361,7 +6356,7 @@ async fn mark_lost_state_with_exit(
             store.mark_lost_with_exit(&key.id, key.generation, now_ms(), reason, &evidence)
         {
             state.bus.publish(&events);
-            note_unknown_commands(&state, &events);
+            state.bus.note_lost_commands(&events);
         }
     }
     forget_if_revoked(&state, key).await;
@@ -6385,18 +6380,6 @@ async fn forget_if_revoked(state: &HostState, key: &AgentKey) {
             &state.secrets,
             &(key.id.clone(), key.generation),
         );
-    }
-}
-
-fn note_unknown_commands(state: &HostState, events: &[eliot_core::Event]) {
-    let mut unknown = state.unknown_commands.lock_recover();
-    for event in events
-        .iter()
-        .filter(|event| event.kind == "command.unknown")
-    {
-        if let Some(command_id) = event.data.get("command_id").and_then(Value::as_str) {
-            unknown.insert(command_id.to_owned());
-        }
     }
 }
 

@@ -388,7 +388,7 @@ async fn dispatch_agent_request(
                             && chunk.valid() =>
                     {
                         monitoring.note_agent_turn_progress(agent_id, generation, &chunk.turn_id);
-                        bus.previews.put(chunk, Arc::clone(source_credentials));
+                        bus.previews().put(chunk, Arc::clone(source_credentials));
                         Ok(Value::Bool(true))
                     }
                     _ => Err(Error::new(
