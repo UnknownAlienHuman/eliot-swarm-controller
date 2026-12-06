@@ -2043,10 +2043,12 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
         .map_err(|_| control_error("invalid owner control payload"))
 }
 
-/// Control frames a Store committed but its journal may not hold yet: boot
-/// appends them. Read-only and without opening a Store, so no migration runs
-/// on the file a rollback compatibility check inspects.
-pub fn read_pending_control_records(store_path: &std::path::Path) -> Result<Vec<String>> {
+/// Find a matching committed control frame that boot may still have to append.
+/// Read the Store file one row at a time without opening it for migration.
+pub fn find_pending_control_record(
+    store_path: &std::path::Path,
+    matches: impl FnMut(&str) -> bool,
+) -> Result<Option<String>> {
     let connection =
         Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
@@ -2056,11 +2058,17 @@ pub fn read_pending_control_records(store_path: &std::path::Path) -> Result<Vec<
              WHERE control_seq IS NOT NULL AND control_record IS NOT NULL",
         )
         .map_err(sql_error!())?;
-    statement
+    let mut records = statement
         .query_map([], |row| row.get(0))
-        .map_err(sql_error!())?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(sql_error!())
+        .map_err(sql_error!())?;
+    let mut matches = matches;
+    for raw in &mut records {
+        let raw: String = raw.map_err(sql_error!())?;
+        if matches(&raw) {
+            return Ok(Some(raw));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, String)> {

@@ -1771,13 +1771,11 @@ async fn rollback(
                     ErrorCode::Conflict, "The previous release binary changed during rollback preflight.",
                 ));
             }
+            let live_store = path.join("eliot.db");
+            let rollback_store = if restore_needed { backup.path.as_path() } else { &live_store };
+            check_control_reader(path, Some(rollback_store), previous.control_reader)
+                .map_err(|error| rollback_preflight_failure(error.code, *error.message))?;
             if restore_needed {
-                // The journal is kept as is, so the previous release must read
-                // it before anything is swapped. The backup's pending frames
-                // are its own, written before the update.
-                check_control_reader(path, None, previous.control_reader).map_err(|error| {
-                    rollback_preflight_failure(error.code, *error.message)
-                })?;
                 restore_update_backup(
                     path, backup.id, previous.daemon, previous.sha256,
                     replay, &offline,

@@ -7,7 +7,7 @@ use crate::platform::data_dir::{
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
-use eliot_store::{RuntimeSourceWatermark, Store, read_pending_control_records};
+use eliot_store::{RuntimeSourceWatermark, Store, find_pending_control_record};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -30,9 +30,10 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 pub const CONTROL_READER_VERSION: u8 = 1;
 /// Store schema version from which every release reads adoption frames,
 /// for previous releases that predate the reader-version advertisement
-/// (their release info reports 0). Under-calling a capable release only
-/// holds a rollback; over-calling an incapable one would stop its boot.
-pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 201;
+/// (their release info reports 0). Schema 198 arrived with `task.adopt`
+/// replay (e1adfd20d); the control frame shape is unchanged from there to
+/// reader 1. Production 06efd273a is schema 195, reader 0.
+pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StoreReplacementReplay {
@@ -1501,67 +1502,72 @@ struct FrozenControlSubmission {
 }
 
 /// True when a release speaking control reader `reader` decodes `raw` under
-/// its frozen shape and replays its method.
+/// its frozen shape and replays its method. A reader without a frozen shape
+/// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw)
             .is_ok_and(|record| READER_ZERO_METHODS.contains(&record.method.as_str())),
         1 => serde_json::from_str::<ReaderOneControlRecord>(raw)
             .is_ok_and(|record| READER_ONE_METHODS.contains(&record.method.as_str())),
-        _ => reader >= CONTROL_READER_VERSION,
+        _ => false,
     }
 }
 
-/// Frames of the witnessed journal prefix that `control.head` names. Bytes
-/// past the head are a torn drain; Store obligations cover those frames.
-fn read_witnessed_control_frames(root: &Path) -> Result<Vec<String>> {
+fn unreadable_control(reader: u8, raw: &str) -> Error {
+    let frame = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
+    Error::new(
+        ErrorCode::RollbackHeld,
+        format!(
+            "the previous release (control reader {reader}) cannot read control record {} ({}); rollback would stop its boot",
+            frame["seq"],
+            frame["method"].as_str().unwrap_or("undecodable"),
+        ),
+    )
+}
+
+/// Read-only compatibility check for control reader `reader`: every witnessed
+/// frame, read one at a time like
+/// boot, plus every frame `store` committed but has not journaled yet,
+/// decodes under its frozen shape with a method it replays. The scan always
+/// runs: equal version numbers say nothing about what a candidate wrote.
+/// Rollback never rewrites the journal; a frame the previous release cannot
+/// read holds the rollback instead.
+pub fn check_control_reader(root: &Path, store: Option<&Path>, reader: u8) -> Result<()> {
     let path = root.join(CONTROL_LOG);
-    let Some(head) = read_control_head(root)? else {
-        if existing_store_file(&path)? {
+    match read_control_head(root)? {
+        Some(head) if head.seq > 0 => {
+            validate_private_file(&path)?;
+            let mut file = File::open(&path).map_err(journal_io)?;
+            let mut journal = BufReader::new(&mut file);
+            let mut raw = Vec::new();
+            for _ in 0..head.seq {
+                read_control_frame(&mut journal, &mut raw, head.end)?;
+                let text = control_text(&raw)?;
+                if !control_reader_reads(reader, text) {
+                    return Err(unreadable_control(reader, text));
+                }
+            }
+            if journal.stream_position().map_err(journal_io)? != head.end {
+                return Err(control_gap(format!(
+                    "control.log does not match the independent endpoint at record {}",
+                    head.seq
+                )));
+            }
+        }
+        Some(_) => {}
+        None if existing_store_file(&path)? => {
             return Err(control_gap(
                 "control.head is missing, so the tail endpoint is unknown",
             ));
         }
-        return Ok(Vec::new());
-    };
-    let bytes = fs::read(&path).map_err(journal_io)?;
-    let end = usize::try_from(head.end)
-        .ok()
-        .filter(|end| *end <= bytes.len())
-        .ok_or_else(|| control_gap("control.log ends before its witnessed endpoint"))?;
-    bytes[..end]
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            String::from_utf8(line.to_vec())
-                .map_err(|_| control_gap("control.log contains a non-UTF-8 frame"))
-        })
-        .collect()
-}
-
-/// Read-only proof that a release speaking control reader `reader` boots on
-/// `root`'s control journal: every witnessed frame, plus every frame `store`
-/// committed but has not journaled yet, decodes under its frozen shape with
-/// a method it replays. Rollback never rewrites the journal; a frame the
-/// previous release cannot read holds the rollback instead.
-pub fn check_control_reader(root: &Path, store: Option<&Path>, reader: u8) -> Result<()> {
-    if reader >= CONTROL_READER_VERSION {
-        return Ok(());
+        None => {}
     }
-    let mut raws = read_witnessed_control_frames(root)?;
-    if let Some(store) = store {
-        raws.extend(read_pending_control_records(store)?);
-    }
-    if let Some(raw) = raws.iter().find(|raw| !control_reader_reads(reader, raw)) {
-        let frame = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "the previous release (control reader {reader}) cannot read control record {} ({}); rollback would stop its boot",
-                frame["seq"],
-                frame["method"].as_str().unwrap_or("undecodable"),
-            ),
-        ));
+    if let Some(store) = store
+        && let Some(raw) =
+            find_pending_control_record(store, |raw| !control_reader_reads(reader, raw))?
+    {
+        return Err(unreadable_control(reader, &raw));
     }
     Ok(())
 }

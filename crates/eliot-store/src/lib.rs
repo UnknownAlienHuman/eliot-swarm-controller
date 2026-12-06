@@ -475,7 +475,7 @@ pub use task_integration::{
 };
 pub use tasks::{
     TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
-    TaskExportNotice, read_pending_control_records,
+    TaskExportNotice, find_pending_control_record,
 };
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
