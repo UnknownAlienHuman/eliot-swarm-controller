@@ -1848,7 +1848,10 @@ impl Router {
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
-                store.restart_resume_candidates(after.as_ref())?
+                store.restart_resume_candidates(
+                    after.as_ref(),
+                    self.attention_config().agent_lost.enabled,
+                )?
             };
             let Some(last) = candidates.last() else {
                 break;

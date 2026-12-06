@@ -1061,6 +1061,18 @@ impl Router {
             }
             let change = {
                 let mut store = self.inner.store.lock().await;
+                if command.verb == "send" {
+                    match store.process_loss_send_held(id) {
+                        Ok(true) => return None, // Applied Resume schedules the retained SEND.
+                        Ok(false) => {}
+                        Err(error) => {
+                            let write_faulted = store.is_write_faulted();
+                            drop(store);
+                            self.settle_dispatch_error(id, &error, write_faulted).await;
+                            return None;
+                        }
+                    }
+                }
                 if command.verb == "send" && self.lossless_quiescing() {
                     match store.restart_send_parked(id) {
                         Ok(true) => {

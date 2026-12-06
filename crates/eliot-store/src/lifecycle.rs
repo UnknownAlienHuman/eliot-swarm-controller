@@ -1982,6 +1982,15 @@ pub(super) fn transition_lost_tx(
         return Ok(());
     }
 
+    let process_loss = capacity::is_process_loss(reason);
+    let mut loss_turn = agent.active_turn.clone();
+    if process_loss && loss_turn.is_none() {
+        loss_turn = capacity::process_exit_gap_turn(tx, agent_num, generation)?;
+    }
+    if process_loss {
+        super::restart_queue::park_process_loss(tx, agent_num, generation)?;
+    }
+
     // Persist this before loss settlement changes commands and turn state.
     let undelivered_launch_send_id = if reason == core::DAEMON_RESTART_REASON {
         undelivered_launch_send_id_tx(tx, agent_num, generation)?
@@ -2038,7 +2047,7 @@ pub(super) fn transition_lost_tx(
     }
     for command_id in pending_command_ids(tx, agent_num, generation)? {
         if super::handoff::held_successor_tx(tx, &command_id)?
-            || (reason == core::DAEMON_RESTART_REASON
+            || ((reason == core::DAEMON_RESTART_REASON || process_loss)
                 && super::restart_queue::is_parked(tx, &command_id)?)
         {
             continue;
@@ -2083,7 +2092,7 @@ pub(super) fn transition_lost_tx(
             data["undelivered_send_id"] = json!(send_id);
         }
     }
-    if let Some(turn_id) = &agent.active_turn {
+    if let Some(turn_id) = loss_turn {
         data["turn_id"] = json!(turn_id);
     }
     if let Some((origin, location)) = failure {

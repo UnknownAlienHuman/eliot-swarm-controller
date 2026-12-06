@@ -1,4 +1,4 @@
-//! Proven-undispatched direct SENDs parked by a planned restart.
+//! Proven-undispatched direct SENDs parked until the same session reopens.
 
 use super::*;
 use eliot_core::ErrorCode;
@@ -18,6 +18,10 @@ pub(super) const CAN_PARK: &str = "commands.verb = 'send'
 impl Store {
     pub fn restart_send_parked(&self, id: &str) -> Result<bool> {
         is_parked(&self.connection, id)
+    }
+
+    pub fn process_loss_send_held(&self, id: &str) -> Result<bool> {
+        process_loss_send_held(&self.connection, id)
     }
 
     /// On the first upgrade from a release without a commit event, recover
@@ -206,6 +210,35 @@ fn park_matching(tx: &Transaction<'_>, restart_id: &str, id: Option<&str>) -> Re
         None => statement.execute([restart_id]),
     }
     .map_err(sql_error!())
+}
+
+pub(super) fn park_process_loss(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
+    let sql = format!(
+        "INSERT INTO restart_deferred_sends(command_id, restart_id, native_scope, native_ref, sealed)
+         SELECT commands.id, 'process-loss:a' || agent.id || ':' || agent.generation,
+                agent.native_scope, agent.native_ref, 1
+         FROM commands JOIN agents agent ON agent.id=commands.target
+         WHERE commands.target=?1 AND commands.generation=?2 AND {CAN_PARK}
+         ON CONFLICT(command_id) DO UPDATE SET restart_id=excluded.restart_id, sealed=1"
+    );
+    tx.prepare_cached(&sql)
+        .map_err(sql_error!())?
+        .execute(params![agent, generation])
+        .map_err(sql_error!())?;
+    Ok(())
+}
+
+pub(super) fn process_loss_send_held(connection: &Connection, id: &str) -> Result<bool> {
+    connection
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM commands c
+             JOIN restart_deferred_sends d ON d.command_id=c.id
+             WHERE c.id=?1 AND c.state IN ('accepted','queued')
+               AND d.restart_id='process-loss:a' || c.target || ':' || c.generation)",
+        )
+        .map_err(sql_error!())?
+        .query_row([id], |row| row.get(0))
+        .map_err(sql_error!())
 }
 
 pub(super) fn park(tx: &Transaction<'_>, restart_id: &str) -> Result<()> {

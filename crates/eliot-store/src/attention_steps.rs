@@ -3,6 +3,24 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{AttentionStepReadback, MAX_DIAGNOSE_ATTENTION_STEPS};
 use eliot_core::{ATTENTION_STEP_KIND, AttentionStep};
 
+pub(super) fn process_loss_resume_intent_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    command: &str,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_monitoring_agent
+         WHERE agent=?1 AND generation=?2 AND kind='x.user.agent.attention_step'
+           AND kind IN ('session.growth', 'x.user.agent.attention_step')
+           AND json_extract(data, '$.step')='resume_after_process_loss'
+           AND json_extract(data, '$.command_id')=?3)",
+        params![agent, generation, command],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 pub(super) fn insert_attention_step(
     tx: &Transaction<'_>,
     agent: i64,
