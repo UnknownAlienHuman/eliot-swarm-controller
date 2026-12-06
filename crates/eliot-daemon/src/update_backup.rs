@@ -2084,7 +2084,6 @@ pub fn restore_update_backup(
         previous_release_sha256: previous_release_sha256.to_owned(),
         config_backup_hash,
         backup_hash,
-        previous_control_reader: (previous_control_reader > 0).then_some(previous_control_reader),
     };
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
@@ -2102,10 +2101,6 @@ struct StoreReplacement {
     // Backups created by legacy releases retain the legacy intent shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     config_backup_hash: Option<String>,
-    // Omitted for reader-version-0 targets so legacy intent bytes stay
-    // identical; those readers cannot decode this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous_control_reader: Option<u8>,
 }
 
 fn read_runtime_restore_id(path: &Path) -> Result<String> {
@@ -2141,7 +2136,9 @@ pub(crate) fn resume_store_replacement(
                 "start the previously verified release to finish the pending Store replacement",
             ));
         }
-        finish_store_replacement(root, &intent, intent.previous_control_reader.unwrap_or(0))?;
+        // Only the previous release resumes, so it is the journal reader.
+        // A release predating reader versions resumes with its own code.
+        finish_store_replacement(root, &intent, CONTROL_READER_VERSION)?;
         return Ok(());
     }
     let marker = root.join(RUNTIME_RESTORE);
