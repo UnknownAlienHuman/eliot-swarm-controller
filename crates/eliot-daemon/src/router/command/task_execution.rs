@@ -310,13 +310,15 @@ impl Router {
             // returns. Settle recorded custody even when its slot is busy.
             let events = store.advance_task_infra_retry(task_id, now_ms())?;
             self.publish_locked(&events);
+            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
+            self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
         if admit {
             self.reconcile_retained_route(task_id).await?;
             self.reconcile_task_executor_replacement(task_id).await?;
             self.claim_ready_task(task_id).await?;
-            self.reconcile_task_manager(task_id).await?;
+            self.claim_task_manager(task_id).await?;
             self.claim_task_aggregate_reviewer(task_id).await?;
             self.claim_task_reviewer(task_id).await?;
         }
@@ -2234,14 +2236,12 @@ impl Router {
         Ok(routes)
     }
 
-    async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
-        let task = {
-            let mut store = self.inner.store.lock().await;
-            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
-            self.publish_locked(&events);
+    async fn claim_task_manager(&self, task_id: &str) -> Result<()> {
+        let ready = {
+            let store = self.inner.store.lock().await;
             store.ready_task_manager(task_id, None)?
         };
-        let Some((task, needs_owner)) = task else {
+        let Some((task, needs_owner)) = ready else {
             return Ok(());
         };
         let request = TaskManagerStartRequest {
