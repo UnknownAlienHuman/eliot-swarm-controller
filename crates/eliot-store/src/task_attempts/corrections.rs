@@ -160,22 +160,25 @@ pub(super) fn pick_task_corrections_tx(
     for (row, (_, reason)) in outboxes.iter().enumerate() {
         for (index, delivery) in reason.corrections.iter().enumerate() {
             if delivery.rev == scope.rev && matches!(delivery.state, DeliveryState::Stored) {
-                let (text, control_seq) =
+                let (text, event_seq, created_at) =
                     super::turn_control::retained_correction_on(tx, scope, &delivery.envelope)?;
-                pending.push((control_seq, row, index, text));
+                pending.push((event_seq, created_at, row, index, text));
             }
         }
     }
     if pending.is_empty() {
         return Ok(request);
     }
-    pending.sort_unstable_by_key(|(control_seq, ..)| *control_seq);
+    // The admission sequence is unique and committed by both admission paths.
+    // Receipts keep it; only an earlier release's receipt whose Event aged out
+    // has none, and those sort first by admission time.
+    pending.sort_unstable_by_key(|(seq, created, ..)| (seq.is_some(), seq.unwrap_or(0), *created));
     let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut bytes = 0;
-    for (_, row, index, text) in pending.into_iter().take(32) {
+    for (_, _, row, index, text) in pending.into_iter().take(32) {
         bytes += text.len();
         if bytes > core::limits::MAX_TEXT_BYTES {
             break;
@@ -294,6 +297,54 @@ pub(crate) fn settle_task_input_corrections(
     Ok(())
 }
 
+/// A positive readback of the original initial-send operation proves that
+/// every frozen correction carried by that operation reached the native turn.
+/// Keep this transition inside the caller's exit-settlement transaction.
+pub(super) fn settle_task_input_correction_readback_tx(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+    operation_id: &str,
+    turn_id: &str,
+) -> Result<()> {
+    for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            match &delivery.state {
+                DeliveryState::Sending { input }
+                    if input.runtime == *runtime
+                        && input.scope == *scope
+                        && input.operation_id == operation_id =>
+                {
+                    let input = input.clone();
+                    delivery.state = DeliveryState::Applied {
+                        input,
+                        turn_id: turn_id.to_owned(),
+                    };
+                    changed = true;
+                }
+                DeliveryState::Applied {
+                    input,
+                    turn_id: applied,
+                } if input.runtime == *runtime
+                    && input.scope == *scope
+                    && input.operation_id == operation_id
+                    && applied != turn_id =>
+                {
+                    return Err(invalid_receipt());
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    // There can be no frozen correction for a steer. The exact native
+    // operation readback still settles the steer itself in that case.
+    Ok(())
+}
+
 pub(super) fn correction_result_on(
     conn: &Connection,
     admission: &super::TaskTurnAdmission,
@@ -371,6 +422,30 @@ pub(super) fn supersede_revoked_corrections_tx(tx: &Transaction<'_>, task: &str)
 }
 
 impl Store {
+    /// Read the native turn from a committed receipt even after its Runtime exits.
+    pub fn applied_task_correction_turn(
+        &self,
+        scope: &CommandScope,
+        operation_id: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let mut proven = None;
+        for (_, reason) in outboxes_on(&self.connection, &scope.execution_scope())? {
+            for delivery in reason.corrections {
+                if let DeliveryState::Applied { input, turn_id } = delivery.state
+                    && input.scope == *scope
+                    && input.operation_id == operation_id
+                {
+                    if proven.as_ref().is_some_and(|previous| previous != &turn_id) {
+                        return Err(invalid_receipt());
+                    }
+                    proven = Some(turn_id);
+                }
+            }
+        }
+        Ok(proven)
+    }
+
     pub fn task_correction_readback(
         &self,
         admission: &super::TaskTurnAdmission,

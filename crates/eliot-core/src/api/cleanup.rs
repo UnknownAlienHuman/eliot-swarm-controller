@@ -158,7 +158,7 @@ impl ArtifactView {
     }
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CleanupGitBinding {
     pub repo: String,
@@ -251,14 +251,26 @@ impl CleanupPlanRequest {
     }
 }
 
+/// Keyset position within the pinned artifact ledger. Age-filtered listings
+/// seek by creation time and sequence within each rank.
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupInventoryKey {
+    pub rank: u8,
+    pub seq: Option<i64>,
+    pub created_at: Option<i64>,
+}
+
+/// Retry the same first-page request when legacy discovery reaches its barrier.
+pub const CLEANUP_DISCOVERY_PENDING: &str = "cleanup.plan.discovery_pending";
+
 /// Explicit paging state for one `cleanup.plan` listing, serialized as an
 /// opaque token in the plan response and echoed back in the next request.
 /// The artifact cursor records the last displayed row for legacy callers.
-/// New tokens also carry a bounded raw-row rank/sequence cursor, including
-/// progress through empty pages. The pinned ledger snapshot excludes later
-/// registrations, while project offsets skip rows whose ids are minted fresh
-/// on every plan.
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+/// The rank/sequence cursor advances through the ledger. The pinned ledger
+/// snapshot excludes later registrations, while project offsets skip rows
+/// whose ids are minted fresh on every plan.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanContinuation {
     /// Artifact id of the last shown candidate, if any.
@@ -287,10 +299,7 @@ pub struct PlanContinuation {
     pub safe_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_ids: Option<Vec<String>>,
-    /// Agent-list position the artifact backfill had reached. Every page
-    /// resumes the fleet scan after this id instead of restarting from the
-    /// first row, so a persistently capped fleet still terminates instead
-    /// of returning the same empty page and token.
+    /// Agent-list position used for internal backfill and legacy tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_after: Option<String>,
     /// Last completed owned-root sequence. Zero without a root cursor marks
@@ -313,6 +322,9 @@ pub struct PlanContinuation {
     pub inventory_rank: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_seq_after: Option<i64>,
+    /// Version two cursor. It remains usable after the boundary row is pruned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_key: Option<CleanupInventoryKey>,
     /// Binds new continuations to the caller and stable request filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_binding: Option<String>,
@@ -333,7 +345,11 @@ impl PlanContinuation {
             Error::new(ErrorCode::Internal, "cleanup continuation could not encode")
         })?;
         let mut token = String::with_capacity(3 + payload.len() * 2);
-        token.push_str("c1_");
+        token.push_str(if self.inventory_key.is_some() {
+            "c2_"
+        } else {
+            "c1_"
+        });
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in payload {
             token.push(HEX[(byte >> 4) as usize] as char);
@@ -342,7 +358,10 @@ impl PlanContinuation {
         Ok(token)
     }
     pub fn decode(text: &str) -> Result<Self> {
-        let parsed = if let Some(encoded) = text.strip_prefix("c1_") {
+        let parsed = if let Some(encoded) = text
+            .strip_prefix("c1_")
+            .or_else(|| text.strip_prefix("c2_"))
+        {
             let (pairs, trailing) = encoded.as_bytes().as_chunks::<2>();
             if pairs.is_empty() || !trailing.is_empty() {
                 return Err(Error::new(
@@ -413,6 +432,15 @@ impl PlanContinuation {
             || (self.inventory_rank.is_none() && self.inventory_seq_after.is_some())
             || self.inventory_seq_after.is_some_and(|seq| seq <= 0)
             || (self.inventory_rank == Some(3) && self.inventory_seq_after.is_some())
+            || self.inventory_key.is_some_and(|key| {
+                key.rank > 3
+                    || key.seq.is_some_and(|seq| seq <= 0 || key.rank == 3)
+                    || (key.seq.is_none() && key.created_at.is_some())
+                    || self.snapshot_seq.is_none()
+                    || self.request_binding.is_none()
+                    || self.artifact_after.is_some()
+                    || self.inventory_rank.is_some()
+            })
             || (self.snapshot_seq.is_none()
                 && (self.inventory_rank.is_some() || self.inventory_seq_after.is_some()))
             || self.request_binding.as_deref().is_some_and(|binding| {

@@ -1,5 +1,7 @@
 use super::*;
 
+const CHILD_USAGE_GAP: &str = "child/usageGap";
+
 /// Exact native child turn evidence retained by the TaskAttempt observer.
 /// Spawn confirmation is supplied by the parent observer; frames seen before
 /// that point are kept in a small bounded queue and replayed only for a
@@ -7,8 +9,11 @@ use super::*;
 pub(crate) struct TaskChildUsageTracker {
     root_thread: String,
     confirmed: HashMap<String, (eliot_core::CommandScope, String)>,
-    pending: HashMap<String, Vec<(String, Value)>>,
+    pending: HashMap<String, Vec<(String, Value, usize)>>,
     pending_bytes: usize,
+    pending_frames: usize,
+    lost_turns: HashSet<(String, String)>,
+    loss_fallback: bool,
     turns: BTreeMap<(String, String), TaskChildTurnUsage>,
 }
 
@@ -23,12 +28,14 @@ struct TaskChildTurnUsage {
     outcome: Option<&'static str>,
     effective_model: Option<String>,
     usage: Option<TurnUsageSnapshots>,
+    usage_incomplete: bool,
 }
 
 impl TaskChildUsageTracker {
     const MAX_THREADS: usize = 256;
     const MAX_PENDING_FRAMES: usize = 128;
     const MAX_PENDING_BYTES: usize = 256 * 1024;
+    const MAX_LOST_TURNS: usize = 1024;
     const MAX_TURNS: usize = 1024;
 
     pub(crate) fn new(root_thread: String) -> Self {
@@ -37,6 +44,9 @@ impl TaskChildUsageTracker {
             confirmed: HashMap::new(),
             pending: HashMap::new(),
             pending_bytes: 0,
+            pending_frames: 0,
+            lost_turns: HashSet::new(),
+            loss_fallback: false,
             turns: BTreeMap::new(),
         }
     }
@@ -82,14 +92,37 @@ impl TaskChildUsageTracker {
             }
             self.confirmed
                 .insert(receiver.clone(), (origin.0.clone(), origin.1.to_owned()));
+            let mut gap_turns: BTreeSet<String> = self
+                .lost_turns
+                .extract_if(|(thread, _)| thread == &receiver)
+                .map(|(_, turn)| turn)
+                .collect();
+            if self.loss_fallback
+                && let Some(frames) = self.pending.get(&receiver)
+            {
+                gap_turns.extend(
+                    frames
+                        .iter()
+                        .filter_map(|(_, params, _)| frame_turn(params))
+                        .filter(|turn| valid_identity(turn))
+                        .map(str::to_owned),
+                );
+            }
+            for turn in gap_turns {
+                released.push(TaskChildFrame {
+                    thread: receiver.clone(),
+                    method: CHILD_USAGE_GAP.to_owned(),
+                    params: json!({"threadId": receiver.clone(), "turnId": turn}),
+                });
+            }
             if let Some(frames) = self.pending.remove(&receiver) {
-                for frame in frames {
-                    let size = serde_json::to_vec(&frame.1).map_or(0, |bytes| bytes.len());
-                    self.pending_bytes = self.pending_bytes.saturating_sub(size);
+                for (method, params, size) in frames {
+                    self.pending_bytes -= size;
+                    self.pending_frames -= 1;
                     released.push(TaskChildFrame {
                         thread: receiver.clone(),
-                        method: frame.0,
-                        params: frame.1,
+                        method,
+                        params,
                     });
                 }
             }
@@ -132,23 +165,53 @@ impl TaskChildUsageTracker {
             return Ok(None);
         }
         if !self.confirmed.contains_key(thread) {
-            let bytes = serde_json::to_vec(&params).map_or(Self::MAX_PENDING_BYTES, |b| b.len());
-            let count: usize = self.pending.values().map(Vec::len).sum();
-            if count < Self::MAX_PENDING_FRAMES
-                && self.pending_bytes.saturating_add(bytes) <= Self::MAX_PENDING_BYTES
-            {
+            let bytes = serde_json::to_vec(&params).map_or(usize::MAX, |bytes| bytes.len());
+            if bytes > Self::MAX_PENDING_BYTES {
+                self.mark_lost(thread, &params);
+                return Ok(None);
+            }
+            while is_structural_frame(method)
+                && !self.pending_has_room(bytes)
+                && self.evict_pending_delta()
+            {}
+            if self.pending_has_room(bytes) {
                 self.pending_bytes += bytes;
-                self.pending
-                    .entry(thread.to_owned())
-                    .or_default()
-                    .push((method.to_owned(), params));
+                self.pending_frames += 1;
+                self.pending.entry(thread.to_owned()).or_default().push((
+                    method.to_owned(),
+                    params,
+                    bytes,
+                ));
+            } else {
+                self.mark_lost(thread, &params);
             }
             return Ok(None);
         }
-        let Some(turn) = params
-            .get("turnId")
-            .or_else(|| params.pointer("/turn/id"))
-            .and_then(Value::as_str)
+        if method == CHILD_USAGE_GAP {
+            let Some(turn) = params.get("turnId").and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            if !valid_identity(turn) {
+                return Ok(None);
+            }
+            let key = (thread.to_owned(), turn.to_owned());
+            let gap = TaskChildTurnUsage {
+                state: "unknown",
+                outcome: None,
+                effective_model: None,
+                usage: None,
+                usage_incomplete: true,
+            };
+            if self.turns.len() >= Self::MAX_TURNS && !self.turns.contains_key(&key) {
+                return self.child_usage_fact(thread, turn, &gap).map(Some);
+            }
+            self.turns
+                .entry(key.clone())
+                .and_modify(|child| child.usage_incomplete = true)
+                .or_insert(gap);
+            return self.snapshot(&key).map(Some);
+        }
+        let Some(turn) = frame_turn(&params)
             .filter(|turn| valid_identity(turn))
             .map(str::to_owned)
         else {
@@ -174,6 +237,7 @@ impl TaskChildUsageTracker {
                                 outcome: None,
                                 effective_model: None,
                                 usage: None,
+                                usage_incomplete: self.loss_fallback,
                             },
                         );
                     }
@@ -210,6 +274,7 @@ impl TaskChildUsageTracker {
                     outcome: None,
                     effective_model: None,
                     usage: None,
+                    usage_incomplete: self.loss_fallback,
                 });
                 child.state = state;
                 child.outcome = outcome;
@@ -251,6 +316,7 @@ impl TaskChildUsageTracker {
                     outcome: None,
                     effective_model: None,
                     usage: None,
+                    usage_incomplete: self.loss_fallback,
                 });
                 if !observe_turn_usage(&mut child.usage, &notification.token_usage) {
                     return Ok(None);
@@ -258,7 +324,53 @@ impl TaskChildUsageTracker {
             }
             _ => return Ok(None),
         }
+        if self.loss_fallback
+            && let Some(child) = self.turns.get_mut(&key)
+        {
+            child.usage_incomplete = true;
+        }
         self.snapshot(&key).map(Some)
+    }
+
+    fn mark_lost(&mut self, thread: &str, params: &Value) {
+        let Some(turn) = frame_turn(params).filter(|turn| valid_identity(turn)) else {
+            self.loss_fallback = true;
+            return;
+        };
+        let key = (thread.to_owned(), turn.to_owned());
+        if self.lost_turns.contains(&key) {
+            return;
+        }
+        if self.lost_turns.len() >= Self::MAX_LOST_TURNS {
+            self.loss_fallback = true;
+        } else {
+            self.lost_turns.insert(key);
+        }
+    }
+
+    fn pending_has_room(&self, bytes: usize) -> bool {
+        self.pending_frames < Self::MAX_PENDING_FRAMES
+            && self.pending_bytes.saturating_add(bytes) <= Self::MAX_PENDING_BYTES
+    }
+
+    fn evict_pending_delta(&mut self) -> bool {
+        let evicted = self.pending.iter_mut().find_map(|(thread, frames)| {
+            let index = frames
+                .iter()
+                .position(|(method, _, _)| !is_structural_frame(method))?;
+            let (_, params, bytes) = frames.remove(index);
+            Some((thread.clone(), params, bytes, frames.is_empty()))
+        });
+        let Some((thread, params, bytes, empty)) = evicted else {
+            return false;
+        };
+        if empty {
+            self.pending.remove(&thread);
+        }
+        self.pending_bytes -= bytes;
+        self.pending_frames -= 1;
+        self.mark_lost(&thread, &params);
+        true
     }
 
     pub(crate) fn set_model_readback(
@@ -283,6 +395,15 @@ impl TaskChildUsageTracker {
                 "Codex child usage snapshot has no tracked turn",
             )
         })?;
+        self.child_usage_fact(thread, turn, child)
+    }
+
+    fn child_usage_fact(
+        &self,
+        thread: &str,
+        turn: &str,
+        child: &TaskChildTurnUsage,
+    ) -> Result<eliot_core::NativeEvent> {
         let mut data = json!({
             "turn_id": self.confirmed.get(thread).ok_or_else(|| Error::new(
                 ErrorCode::BadState, "Codex child usage snapshot has no spawn binding",
@@ -297,7 +418,9 @@ impl TaskChildUsageTracker {
         if let Some(model) = &child.effective_model {
             data["effective_model"] = json!(model);
         }
-        if let Some(usage) = child
+        if child.usage_incomplete {
+            data["usage_incomplete"] = json!(true);
+        } else if let Some(usage) = child
             .usage
             .as_ref()
             .and_then(TurnUsageSnapshots::expenditure)
@@ -317,6 +440,20 @@ impl TaskChildUsageTracker {
             ts: None,
         })
     }
+}
+
+fn frame_turn(params: &Value) -> Option<&str> {
+    params
+        .get("turnId")
+        .or_else(|| params.pointer("/turn/id"))
+        .and_then(Value::as_str)
+}
+
+pub(crate) fn is_structural_frame(method: &str) -> bool {
+    matches!(
+        method,
+        "item/started" | "item/completed" | "turn/started" | "turn/completed" | "error"
+    )
 }
 
 fn valid_identity(value: &str) -> bool {

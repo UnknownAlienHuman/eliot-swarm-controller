@@ -334,12 +334,22 @@ async fn serve_mcp(
     if let Err(error) =
         eliot_daemon::check_cloud_access_grant(&state.data_dir, &verified.context.identity)
     {
-        let status = if error.code == eliot_core::ErrorCode::NotAllowed {
-            axum::http::StatusCode::FORBIDDEN
-        } else {
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        };
-        return rejected(status);
+        if error.code == eliot_core::ErrorCode::NotAllowed {
+            let status = axum::http::StatusCode::FORBIDDEN;
+            eliot_daemon::log_origin_rejection(
+                status.as_u16(),
+                &error.message,
+                ray.as_deref(),
+                Some(&verified.context.call_id),
+            );
+            let body = serde_json::to_vec(&eliot_core::remote_scope_refusal()).unwrap_or_default();
+            return Response::builder()
+                .status(status)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap_or_default();
+        }
+        return rejected(axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     request.extensions_mut().insert(verified.clone());
     use tower_service::Service as _;

@@ -293,8 +293,10 @@ macro_rules! agent_record_columns {
 const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
 const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
     concat!("SELECT ", agent_record_columns!(), " FROM agents");
+// A rebound SEND was admitted before its generation's applied Resume. A
+// later SEND can have a sealed marker from a separate drain of that generation.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
-    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (
+    "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
        (state = 'accepted' AND principal = 'owner' AND parent_command IS NULL
         AND selector IS NULL
         AND NOT EXISTS (SELECT 1 FROM workspaces w
@@ -308,7 +310,16 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
        OR (link_kind = 'switch' AND ordinal = 2 AND verb = 'stop' AND state = 'accepted'
            AND EXISTS (SELECT 1 FROM commands p WHERE p.id = commands.parent_command
                        AND p.method = 'swarm.switch' AND p.state = 'failed')))
-       AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id)";
+       AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id))
+       OR (verb = 'send' AND state IN ('accepted', 'queued') AND turn_id IS NULL
+           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
+               JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
+                 AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
+                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
+               JOIN commands resumed ON resumed.target=a.id AND resumed.generation=a.generation
+                 AND resumed.verb='resume' AND resumed.state='applied'
+                 AND resumed.rowid>commands.rowid
+               WHERE d.command_id=commands.id AND d.sealed=1)))";
 
 /// Retained-unresolved unknowns as a SQL predicate over durable Store facts
 /// (on the `commands` table, without alias): a stored `unknown` command whose
@@ -864,6 +875,7 @@ pub struct Store {
     // Each admitted apply holds a clone until its effects and settlement end.
     // Reconciliation can only replace a fence with no live apply holder.
     cleanup_attempts: Arc<()>,
+    initial_cleanup_discovery: cleanup::InitialCleanupDiscovery,
     cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
     /// connection-local data_version invalidates it; no TTL is involved.
@@ -1050,6 +1062,7 @@ impl Store {
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -1146,6 +1159,7 @@ impl Store {
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
             cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -4043,6 +4057,13 @@ impl Store {
             let wait_key = format!("runtime-adoption:agent:a{agent_num}:{generation}");
             if let Some(start) = adopted.get(&key) {
                 coordination::sync_owner_wait_tx(&tx, &wait_key, None, now)?;
+                // An older daemon could apply a Resume from evidence
+                // without rebinding its parked inputs.
+                if let Some(record) = load_command_record(&tx, start)?
+                    && record.state == CommandState::Applied
+                {
+                    restart_queue::settle_applied_resume_tx(&tx, &record, now, &mut events)?;
+                }
                 events.push(insert_daemon_event(
                     &tx,
                     now,
@@ -4225,8 +4246,8 @@ pub struct AgentRuntimeReadback {
 }
 
 pub enum RuntimeReadback {
-    /// Construct only after authenticating the peer and checking OS boot and
-    /// process birth against its bound start. Store checks the durable owner.
+    /// Construct after authenticating the peer and checking its OS process
+    /// identity against the bound start. Store checks the durable owner.
     Verified {
         start_op_id: String,
         process: ProcessIdentity,
@@ -4255,14 +4276,15 @@ fn matches_agent_runtime_start(
              AND a.state IN ('idle','busy','waiting') AND a.native_ref = ?3 AND a.native_scope = ?8
              AND c.id = ?4 AND c.verb IN ('launch','resume') AND c.state = 'applied'
              AND p.role = 'plugin' AND p.state <> 'exited'
-             AND p.host_boot_id = ?5 AND p.pid = ?6 AND p.start_time = ?7
+             AND (?5 IS NULL OR p.host_boot_id = ?5)
+             AND p.pid = ?6 AND p.start_time = ?7
          )",
         params![
             agent,
             generation,
             native_ref,
             start_op_id,
-            process.host_boot_id,
+            (!cfg!(windows)).then_some(process.host_boot_id.as_str()),
             process.pid,
             start_time,
             native_scope
@@ -6191,6 +6213,17 @@ fn insert_write_receipt_tx(
     Ok(())
 }
 
+/// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
+fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
+         AND json_extract(data,'$.request_id')=?1 AND json_extract(data,'$.method')=?2)",
+        params![id, method],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 /// Check the shared ULID namespace at insertion, after authorization and exact
 /// replay. Derived and opaque IDs retain their own format rules.
 fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> {
@@ -6234,14 +6267,15 @@ fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> 
 }
 
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
-    // Older Task admissions and receipts whose shared binding aged out still
-    // reserve their ID. A retained shared binding takes precedence.
+    // Task operations keep their admissions after retention prunes the shared
+    // binding, so their IDs stay reserved. A retained shared binding takes precedence.
     connection
         .query_row(
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked')
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+                 'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6309,7 +6343,8 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked'))",
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+                 'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),
         )

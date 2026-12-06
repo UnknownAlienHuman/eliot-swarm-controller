@@ -58,6 +58,21 @@ and build-capable checks. Below the accepted reserve, it holds new effects and
 records one Owner Envelope per affected volume. The queued work checks the
 reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 
+`swarm status` and `swarm doctor` share the disk report. The managed total is
+the logical size of the daemon's artifact, worktree, and plugin directories.
+The latest complete cleanup sweep separately reports measured bytes of remaining
+registered candidates, bytes eligible for removal, and held bytes and counts by
+reason. Automatic cleanup measures held directories independently of the sweep.
+Pending or unavailable measurements count as unmeasured. Completed sizes are
+published in cleanup events when the artifact still matches its registration.
+Later sweep summaries can use those results. A stuck filesystem read occupies
+a measurement slot while cleanup continues. These are logical sizes of the
+scanned paths, and unregistered external directories are outside the report.
+
+On Linux, a concurrent replacement of an intermediate component with a
+symlink can make advisory measurement read metadata outside the artifact.
+The measurement performs no deletions and supplies no removal authority.
+
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
 The sweep also runs when automatic whole-worktree cleanup is disabled. A
@@ -110,10 +125,12 @@ Linux skips tagged worktree cache cleanup.
 
 On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
 `worktree_caches`. The CLI checks the daemon's `api.help` schema and the
-process identity in `daemon.json` before opting in. Legacy requests retain
-their existing page format. A daemon restart starts an enhanced preview again
-from its first page. An unmeasured
-present item has unknown bytes. Hard-linked
+process identity in `daemon.json` before opting in. Cache previews accompany
+artifact pages. The plan continues only while more cleanup candidates remain.
+If the preview reaches its time or size budget, the response reports an
+inventory issue. Legacy requests retain their existing
+page format. A daemon restart starts an enhanced preview again from its first
+page. An unmeasured present item has unknown bytes. Hard-linked
 files contribute once when the last link is reclaimed. The automatic cleanup
 event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's

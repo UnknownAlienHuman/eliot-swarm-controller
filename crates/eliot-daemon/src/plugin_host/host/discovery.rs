@@ -7,7 +7,10 @@ use super::{
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, StderrSource,
-    api::{DiscoverPage, HarnessCapabilities, harness::NativeArchiveBinding, is_supported_harness},
+    api::{
+        DiscoverPage, HarnessCapabilities, TurnResolveStatus, harness::NativeArchiveBinding,
+        is_supported_harness,
+    },
 };
 use eliot_plugin::protocol::{
     ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeTurnEvidenceRequest,
@@ -65,6 +68,12 @@ enum ReaderCleanup {
 struct MetadataRead<T> {
     result: Result<T>,
     cleanup: ReaderCleanup,
+}
+
+#[derive(Default)]
+pub(super) struct TurnEvidence {
+    pub(super) outcome: Option<TurnResolveStatus>,
+    pub(super) matched_turn_id: Option<String>,
 }
 
 impl PluginHost {
@@ -148,18 +157,21 @@ impl PluginHost {
             turn_id: turn.turn_id.clone(),
             target_environment: history_environment(&turn.profile),
             profile: turn.profile.clone(),
+            detector_op_id: None,
         };
         self.native_turn_evidence("native.turn_evidence", request)
             .await
+            .map(|evidence| evidence.outcome)
     }
 
     pub(super) async fn task_turn_evidence(
         &self,
         target: &eliot_store::TaskTerminalReadback,
-    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
+        detector_op_id: Option<&str>,
+    ) -> Result<TurnEvidence> {
         let capabilities = HarnessCapabilities::of(&target.harness);
         let Some(store) = capabilities.frozen_store_environment else {
-            return Ok(None);
+            return Ok(TurnEvidence::default());
         };
         let mut profile = json!({"harness": target.harness, "pass_env": store.selectors});
         if let Some(executable) = &target.executable {
@@ -175,6 +187,7 @@ impl PluginHost {
             turn_id: target.turn_id.clone(),
             target_environment: history_environment(&profile),
             profile,
+            detector_op_id: detector_op_id.map(str::to_owned),
         };
         self.native_turn_evidence("task.turn_evidence", request)
             .await
@@ -184,7 +197,7 @@ impl PluginHost {
         &self,
         method: &'static str,
         request: NativeTurnEvidenceRequest,
-    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
+    ) -> Result<TurnEvidence> {
         let (id, stop, done) = self.register_metadata_reader()?;
         let host = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -203,10 +216,10 @@ impl PluginHost {
         method: &'static str,
         request: NativeTurnEvidenceRequest,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<Option<eliot_core::api::TurnResolveStatus>> {
+    ) -> MetadataRead<TurnEvidence> {
         if stop.borrow().is_some() {
             return MetadataRead {
-                result: Ok(None),
+                result: Ok(TurnEvidence::default()),
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
@@ -249,17 +262,48 @@ impl PluginHost {
                     "Native history reply changed its binding",
                 ));
             }
+            if let Some(op_id) = &request.detector_op_id {
+                if reply["detector_op_id"].as_str() != Some(op_id.as_str()) {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Native history reply changed its detector operation",
+                    ));
+                }
+                let matched_turn_id = match reply.get("matched_turn_id") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(turn))
+                        if eliot_plugin::turn_readback::is_native_uuid(turn)
+                            && turn != &request.turn_id =>
+                    {
+                        Some(turn.clone())
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Native history returned an invalid detector turn",
+                        ));
+                    }
+                };
+                return Ok(TurnEvidence {
+                    matched_turn_id,
+                    ..TurnEvidence::default()
+                });
+            }
             let outcome = reply.get("outcome").ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
                     "Native history omitted its outcome",
                 )
             })?;
-            serde_json::from_value(outcome.clone()).map_err(|_| {
+            let outcome = serde_json::from_value(outcome.clone()).map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
                     "Native history outcome is malformed",
                 )
+            })?;
+            Ok(TurnEvidence {
+                outcome,
+                ..TurnEvidence::default()
             })
         };
         let result = tokio::select! {
@@ -504,6 +548,7 @@ impl PluginHost {
             self.state.stand_store_root.as_deref(),
             &agent,
             &Ulid::generate().to_string(),
+            false,
         )?;
         let mut params = eliot_core::AgentStartParams::new(
             &agent.id,

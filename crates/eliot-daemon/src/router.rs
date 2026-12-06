@@ -351,6 +351,7 @@ struct RouterInner {
     worker_registration_missing_logged: Mutex<HashSet<String>>,
     turn_history_unsupported: Mutex<TurnHistoryUnsupported>,
     automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
+    cleanup_inventory_ready: tokio::sync::Notify,
     cleanup_worker: Mutex<Option<String>>,
     mode: AtomicU8,
     restart_lease: Mutex<Option<RestartLease>>,
@@ -921,6 +922,7 @@ impl Router {
                 worker_registration_missing_logged: Mutex::new(HashSet::new()),
                 turn_history_unsupported: Mutex::new(TurnHistoryUnsupported::default()),
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
+                cleanup_inventory_ready: tokio::sync::Notify::new(),
                 cleanup_worker: Mutex::new(None),
                 mode: AtomicU8::new(MODE_OPEN),
                 restart_lease: Mutex::new(None),
@@ -1846,7 +1848,10 @@ impl Router {
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
-                store.restart_resume_candidates(after.as_ref())?
+                store.restart_resume_candidates(
+                    after.as_ref(),
+                    self.attention_config().agent_lost.enabled,
+                )?
             };
             let Some(last) = candidates.last() else {
                 break;
@@ -2944,15 +2949,39 @@ impl Router {
         principal: &Principal,
         remote: Option<&eliot_core::RemoteCallContext>,
     ) -> Result<Option<Value>> {
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        if [
+        let has_daemon_owned_source = [
             sources::RETAINED_SOURCE_SNAPSHOT,
             eliot_store::SEND_SOURCE_BASE_BYTES_ARG,
         ]
         .iter()
-        .any(|key| request.args.get(key).is_some())
+        .any(|key| request.args.get(key).is_some());
+        if is_user_event_verb(&request.verb)
+            && !request.has_agent_bindings()
+            && request.selector.is_none()
+            && !has_daemon_owned_source
         {
+            // Targetless event replay needs only committed rows. Admission
+            // rechecks a miss under the writer before creating a command.
+            let readers = Arc::clone(&self.inner.projection_readers);
+            let request = request.clone();
+            let principal = principal_name(principal);
+            let remote = remote.cloned();
+            let admission = tokio::task::spawn_blocking(move || {
+                readers.read(|store| {
+                    store.replay_command_submission(&principal, &request, remote.as_ref())
+                })
+            })
+            .await
+            .map_err(|_| {
+                Error::new(ErrorCode::Internal, "command replay snapshot reader failed")
+            })??;
+            return admission
+                .map(|admission| self.retained_command_result(admission))
+                .transpose();
+        }
+        let store = self.inner.store.lock().await;
+        store.ensure_committed_reads()?;
+        if has_daemon_owned_source {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "source delivery metadata is daemon-owned",
@@ -5215,6 +5244,15 @@ impl Router {
         }
         let missing_commands = crate::config::missing_profile_commands(&self.inner.data_root);
         let profile_command_issues = self.profile_command_issues(missing_commands, &probes);
+        #[cfg(windows)]
+        let windows_shell_issue = tokio::task::spawn_blocking(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            eliot_plugin::install::windows_command_path(&path, true)
+                .err()
+                .map(|error| *error.message)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
         let store = self.inner.store.lock().await;
         let mut harnesses = Vec::new();
         for (harness, entry) in &probes {
@@ -5246,6 +5284,12 @@ impl Router {
             let contract_mismatch = store
                 .latest_event_data("harness_contract_mismatch")?
                 .and_then(|data| doctor_mismatch_text(&data));
+            #[cfg(windows)]
+            let contract_mismatch = if HarnessCapabilities::of(harness).windows_powershell_custody {
+                windows_shell_issue.clone().or(contract_mismatch)
+            } else {
+                contract_mismatch
+            };
             harnesses.push(DoctorHarnessEntry {
                 harness: (*harness).to_owned(),
                 installed,
@@ -7981,13 +8025,6 @@ impl Router {
             };
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
-                for event in &change.events {
-                    if event.kind == "command.restart_released"
-                        && let Some(command) = event.data["command_id"].as_str()
-                    {
-                        self.schedule_command(command.to_owned(), None);
-                    }
-                }
             }
             (result, store.is_write_faulted())
         };
@@ -8077,6 +8114,13 @@ impl Router {
     fn publish_locked(&self, events: &[Event]) {
         self.inner.bus.publish(events);
         self.note_unknown(events);
+        for event in events {
+            if event.kind == "command.restart_released"
+                && let Some(command) = event.data["command_id"].as_str()
+            {
+                self.schedule_command(command.to_owned(), None);
+            }
+        }
     }
 
     /// Remember a durable Unknown observed during admission or readback.

@@ -683,11 +683,10 @@ async fn inspect_agent(
     // id would fork the identity, and a later restart re-report would mint
     // the loss id again. Non-loss triggers re-page the retained `agent.lost`
     // sequence; rows whose evidence was pruned are skipped, never
-    // synthesized. A lost manager with unfinished children still takes the
-    // generic child-cohort path below, matching the `AgentLost` trigger.
-    if captured.agent.state == AgentState::Lost
-        && child_attention_activity(&captured, children_window).is_none()
-    {
+    // synthesized. A manager with unfinished children takes the child
+    // attention path unless this is recovery of its own active turn.
+    if captured.agent.state == AgentState::Lost {
+        let unattended_children = child_attention_activity(&captured, children_window).is_some();
         let event_seq = match trigger {
             Trigger::AgentLost { event_seq } => Some(event_seq),
             Trigger::Sweep | Trigger::SourceEvent { .. } => {
@@ -695,18 +694,28 @@ async fn inspect_agent(
                 store.latest_lost_event_seq(&captured.agent.id, captured.agent.generation)?
             }
         };
-        let Some(event_seq) = event_seq else {
+        if let Some(event_seq) = event_seq {
+            let process_loss_turn = router
+                .inner
+                .store
+                .lock()
+                .await
+                .process_loss_turn(agent_id, generation, event_seq)?;
+            if process_loss_turn.is_some() || !unattended_children {
+                return inspect_lost_agent(
+                    router,
+                    state,
+                    agent_id,
+                    generation,
+                    event_seq,
+                    children_window,
+                    process_loss_turn,
+                )
+                .await;
+            }
+        } else if !unattended_children {
             return Ok(());
-        };
-        return inspect_lost_agent(
-            router,
-            state,
-            agent_id,
-            generation,
-            event_seq,
-            children_window,
-        )
-        .await;
+        }
     }
     // Native recovery and deterministic loss reports do not use learned
     // progress thresholds. Read the historical turns only on the path that
@@ -854,6 +863,7 @@ async fn inspect_lost_agent(
     generation: i64,
     event_seq: i64,
     children_window: Duration,
+    process_loss_turn: Option<String>,
 ) -> Result<()> {
     let Some(captured) = capture_agent(router, agent_id, generation, children_window).await? else {
         return Ok(());
@@ -875,6 +885,17 @@ async fn inspect_lost_agent(
     let Some(loss_ts) = loss_ts else {
         return Ok(());
     };
+    if let Some(turn_id) = process_loss_turn {
+        let turn = router
+            .inner
+            .store
+            .lock()
+            .await
+            .historical_unknown_turn(agent_id, generation, &turn_id)?;
+        if let Some(turn) = turn {
+            router.reconcile_historical_turn(&turn).await?;
+        }
+    }
     if loss_report_already_complete(router, &incident_id, loss_ts, &captured.agent).await? {
         let resumed = router
             .resume_after_process_loss(agent_id, generation, event_seq, &incident_id)

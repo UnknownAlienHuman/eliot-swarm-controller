@@ -20,6 +20,15 @@ pub struct HistoricalTurn {
 }
 
 impl Store {
+    pub fn historical_unknown_turn(
+        &self,
+        agent: &str,
+        generation: i64,
+        turn: &str,
+    ) -> Result<Option<HistoricalTurn>> {
+        binding(&self.connection, parse_agent_id(agent)?, generation, turn)
+    }
+
     pub fn historical_unknown_turns(
         &self,
         after: Option<&HistoricalTurnCursor>,

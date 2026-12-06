@@ -15,7 +15,7 @@ use std::{marker::PhantomData, process::ExitStatus};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::{
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, watch},
     time::{Instant, timeout_at},
 };
 
@@ -23,9 +23,9 @@ use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
 
 use crate::StderrView;
 use crate::native_transport::{
-    NativeChild, NativeLabels, NativeRpcError, NativeWriter, OutboundNotification, OutboundRequest,
-    OutboundResponse, OutboundResult, PendingCalls, PumpAction, PumpMode, encode_frame,
-    spawn_pumped,
+    NativeChild, NativeFrameReceiver, NativeLabels, NativeRpcError, NativeWriter,
+    OutboundNotification, OutboundRequest, OutboundResponse, OutboundResult, PendingCalls,
+    PumpAction, PumpMode, encode_frame, spawn_pumped,
 };
 use std::sync::Arc;
 
@@ -110,7 +110,7 @@ pub struct StdioClient<C> {
 pub struct StdioProcess<C> {
     pub transport: NativeChild,
     client: StdioClient<C>,
-    frames: Option<mpsc::Receiver<NativeFrame>>,
+    frames: Option<NativeFrameReceiver<NativeFrame>>,
     stream: watch::Receiver<StreamState>,
 }
 
@@ -196,7 +196,7 @@ impl<C: NativeStdioConfig> StdioProcess<C> {
         self.client.clone()
     }
 
-    pub fn take_frames(&mut self) -> Result<mpsc::Receiver<NativeFrame>> {
+    pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<NativeFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -460,7 +460,7 @@ fn classify_jsonrpc_frame<C: NativeStdioConfig>(value: Value) -> PumpAction<Nati
                     C::SHORT
                 ));
             }
-            PumpAction::Emit(NativeFrame::Request {
+            PumpAction::Request(NativeFrame::Request {
                 id: request.id,
                 method: request.method,
                 params: request.params.unwrap_or_else(empty_object),

@@ -261,6 +261,72 @@ pub(super) struct OwnedRootResume {
 }
 
 impl Router {
+    /// Advance legacy discovery independently of the Owner's retained listing.
+    pub(crate) async fn refresh_cleanup_inventory_slice(
+        &self,
+        cursor: &mut PlanContinuation,
+    ) -> Result<bool> {
+        self.check_cleanup_worker_shutdown()?;
+        let mut issues = Vec::new();
+        let result = if cursor.owned_backfill_after != Some(0) || cursor.owned_root_scan.is_some() {
+            self.backfill_owned_cleanup_children(
+                cursor,
+                "cleanup inventory maintenance",
+                "owner",
+                None,
+                &mut issues,
+            )
+            .await
+            .map(|_| false)
+        } else {
+            let request = CleanupPlanRequest {
+                scope: CleanupScope::All,
+                project: None,
+                older_than: None,
+                retire_native_store: None,
+                worktree_cache_boot: None,
+                continuation: None,
+            };
+            self.backfill_cleanup_inventory(
+                "owner",
+                &request,
+                cursor.backfill_after.clone(),
+                &mut issues,
+            )
+            .await
+            .map(|after| {
+                cursor.backfill_after = after;
+                cursor.backfill_after.is_none()
+            })
+        };
+        let policy = self.secret_policy_snapshot();
+        for issue in issues
+            .iter()
+            .filter(|issue| issue.reason != "owned_root_scan_incomplete")
+        {
+            crate::logging::record(
+                &policy,
+                "daemon.cleanup_inventory_issue",
+                &[
+                    ("agent", &issue.agent),
+                    ("reason", &issue.reason),
+                    ("detail", &issue.detail),
+                ],
+                None,
+            );
+        }
+        let complete = matches!(result, Ok(true));
+        self.inner
+            .store
+            .lock()
+            .await
+            .record_cleanup_discovery_slice(issues, complete);
+        if complete {
+            self.inner.cleanup_inventory_ready.notify_waiters();
+        }
+        result
+    }
+
     pub(super) async fn backfill_owned_cleanup_children(
         &self,
         page: &mut PlanContinuation,
@@ -314,7 +380,7 @@ impl Router {
             }
             for (seq, root) in roots {
                 if resume.is_none() && !restarted && Instant::now() >= deadline {
-                    page.owned_backfill_after = Some(after);
+                    page.owned_backfill_after = (after != 0).then_some(after);
                     return Ok(true);
                 }
                 let authorized = project.is_none_or(|project| root.project == project)

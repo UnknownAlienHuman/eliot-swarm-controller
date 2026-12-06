@@ -4,7 +4,7 @@
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
     build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
-    prepend_controller_path, source_secret_snapshot,
+    prepare_target_path, source_secret_snapshot,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -617,6 +617,15 @@ impl PluginHost {
                 "Task detector steer readback key is invalid",
             ));
         }
+        if let Some(turn) = self
+            .state
+            .store
+            .lock()
+            .await
+            .applied_task_correction_turn(scope, op_id)?
+        {
+            return Ok(Some(turn));
+        }
         let client = self.retained_task_plugin(scope)?;
         let value = client
             .call(
@@ -764,6 +773,7 @@ impl PluginHost {
                     "Task target environment differs from the approved process profile",
                 ));
             }
+            prepare_target_path(&mut supplied, Some(harness))?;
             let binding = eliot_plugin::peer::journal::Binding::from(&request.scope);
             let runtime_temp =
                 crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
@@ -771,7 +781,6 @@ impl PluginHost {
                 &mut supplied,
                 runtime_temp.as_deref(),
             );
-            prepend_controller_path(&mut supplied)?;
             request.target_environment = Value::Object(supplied);
             self.start_task_process(&request, &mut receipt, runtime_temp.as_deref())
                 .await
@@ -800,6 +809,9 @@ impl PluginHost {
                                 &request.scope,
                                 &intent.custody_namespace,
                                 &identity,
+                                #[cfg(windows)]
+                                self.detached_runtime_enabled(harness)
+                                    .then_some(&request.scope),
                             )
                             .await?;
                         self.recover_task_pending_source(
@@ -1192,7 +1204,7 @@ impl PluginHost {
                 now_ms(),
             )?
         };
-        let Some(send) = send else {
+        let Some((turn_op_id, send)) = send else {
             // A concurrent edit can supersede the old start after the native
             // session is opened but before its first turn fence is claimed.
             // Re-recording the exact native identity lets Store schedule the
@@ -1208,15 +1220,22 @@ impl PluginHost {
                 "Task initial turn was not admitted",
             ));
         };
-        let turn = self
-            .send_task_input(&request.initial_turn_op_id, &send)
-            .await;
+        let turn = self.send_task_input(&turn_op_id, &send).await;
         let turn = match turn {
             Ok(turn) => turn,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
                 return Err(error);
             }
             Err(error) => {
+                let not_dispatched = error.code == ErrorCode::NativeNotDispatched;
+                if not_dispatched {
+                    self.state.store.lock().await.note_task_turn_send_failure(
+                        &send,
+                        &turn_op_id,
+                        true,
+                        now_ms(),
+                    )?;
+                }
                 if let Some(native_session) = receipt.native_session.as_ref()
                     && self
                         .record_native_session(&request.scope, native_session)
@@ -1227,18 +1246,25 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self.state.store.lock().await.mark_task_turn_unknown(
-                    &request.scope,
-                    &request.initial_turn_op_id,
-                    now_ms(),
-                );
-                return Err(error.with_code(ErrorCode::Unknown));
+                if !not_dispatched {
+                    let _ = self.state.store.lock().await.note_task_turn_send_failure(
+                        &send,
+                        &turn_op_id,
+                        false,
+                        now_ms(),
+                    );
+                }
+                return Err(if not_dispatched {
+                    error
+                } else {
+                    error.with_code(ErrorCode::Unknown)
+                });
             }
         };
         let turn_id = turn;
         let change = self.state.store.lock().await.record_task_turn(
             &request.scope,
-            &request.initial_turn_op_id,
+            &turn_op_id,
             &turn_id,
             &request.stop_op_id,
             now_ms(),
@@ -1299,6 +1325,9 @@ impl PluginHost {
                 store.task_runtime_intent(&scope)?
             }
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task stop intent was not found"))?;
+            #[cfg(windows)]
+            self.require_local_task_custody(&intent.custody_namespace)
+                .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
             receipt.process = intent.process_identity;
             let proof = if let Some(proof) = intent.workspace.and_then(|work| work.stop_proof) {
@@ -1308,8 +1337,21 @@ impl PluginHost {
                 if !intent.custody_namespace.trim().is_empty() {
                     self.request_task_shutdown(&scope, identity).await?;
                 }
+                #[cfg(windows)]
+                let original_start =
+                    if self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
+                        self.state.store.lock().await.task_source_runtime(&scope)?
+                    } else {
+                        None
+                    };
                 let exit_code = self
-                    .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
+                    .prove_task_plugin_exit(
+                        &scope,
+                        &intent.custody_namespace,
+                        identity,
+                        #[cfg(windows)]
+                        original_start.as_ref(),
+                    )
                     .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
                 self.recover_task_pending_source(&scope, runtime.as_ref(), identity)
@@ -1526,6 +1568,9 @@ impl PluginHost {
         if !self.detached_runtime_enabled(harness) {
             return Ok(None);
         }
+        #[cfg(windows)]
+        self.require_local_task_custody(&intent.custody_namespace)
+            .await?;
         let identity = intent.process_identity.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::ProcessCustodyUnrecorded,
@@ -1567,12 +1612,15 @@ impl PluginHost {
             &intent.custody_namespace,
             &key,
             scope.r#gen,
+            #[cfg(windows)]
+            identity.host_boot_id.clone(),
         )?;
-        if !super::runtime_platform::is_retained_runtime(&identity) {
+        #[cfg(target_os = "linux")]
+        if !super::is_retained_runtime(&identity)? {
             return Ok(None);
         }
         #[cfg(windows)]
-        let stream = bootstrap.attach(&identity, false).await?;
+        let (stream, process) = bootstrap.attach(&identity, false).await?;
         #[cfg(target_os = "linux")]
         let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
@@ -1595,6 +1643,9 @@ impl PluginHost {
         })?;
         let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
         let credential = bootstrap.source_credential();
+        #[cfg(windows)]
+        let command = crate::platform::OwnedChild::detached_runtime(process, bootstrap.job_name);
+        #[cfg(target_os = "linux")]
         let command =
             crate::platform::OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
         let command = self
@@ -1662,16 +1713,28 @@ impl PluginHost {
         };
         let recovered = async {
             receipt.exit_code = self
-                .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
+                .prove_task_plugin_exit(
+                    &intent.scope,
+                    &intent.custody_namespace,
+                    identity,
+                    #[cfg(windows)]
+                    self.detached_runtime_enabled(&intent.attempt.route_binding.harness)
+                        .then_some(original_start),
+                )
                 .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
             self.recover_task_pending_source(&intent.scope, Some(original_start), identity)
                 .await
         }
         .await;
+        #[cfg(windows)]
+        let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
+        #[cfg(target_os = "linux")]
+        let detached = !matches!(super::is_retained_runtime(identity), Ok(false));
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
-            && super::runtime_platform::is_retained_runtime(identity)
+            && error.code != ErrorCode::ProcessCustodyForeign
+            && detached
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
@@ -1721,6 +1784,8 @@ impl PluginHost {
                 pending.push((frame, digest, batch));
             }
         }
+        self.recover_task_detector_after_exit(scope, runtime, exited)
+            .await?;
         let store = self.state.store.lock().await;
         let source_proof = store.prove_task_stop_turn(
             scope,
@@ -1777,6 +1842,42 @@ impl PluginHost {
             .await
     }
 
+    async fn recover_task_detector_after_exit(
+        &self,
+        scope: &CommandScope,
+        runtime: &CommandScope,
+        exited: &ProcessIdentity,
+    ) -> Result<()> {
+        let (steer, target, committed_turn) = {
+            let store = self.state.store.lock().await;
+            let Some((steer, target)) =
+                store.task_detector_readback_after_exit(scope, runtime, exited)?
+            else {
+                return Ok(());
+            };
+            let turn = store.applied_task_correction_turn(&steer.scope, &steer.op_id)?;
+            (steer, target, turn)
+        };
+        let turn = match committed_turn {
+            Some(turn) => Some(turn),
+            None => {
+                self.task_turn_evidence(&target, Some(&steer.op_id))
+                    .await?
+                    .matched_turn_id
+            }
+        };
+        if let Some(turn) = turn {
+            let events = self
+                .state
+                .store
+                .lock()
+                .await
+                .record_task_detector_after_exit(scope, runtime, exited, &steer, &turn, now_ms())?;
+            self.state.bus.publish(&events);
+        }
+        Ok(())
+    }
+
     /// The caller has confirmed family exit and recovered any retained source.
     async fn prove_task_terminal_or_readback(
         &self,
@@ -1795,8 +1896,8 @@ impl PluginHost {
             }
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = match self.task_turn_evidence(&target).await {
-            Ok(outcome) => outcome,
+        let outcome = match self.task_turn_evidence(&target, None).await {
+            Ok(evidence) => evidence.outcome,
             Err(error)
                 if matches!(
                     error.code,
@@ -1830,13 +1931,16 @@ impl PluginHost {
         scope: &CommandScope,
         namespace: &str,
         identity: &ProcessIdentity,
+        #[cfg(windows)] original_start: Option<&CommandScope>,
     ) -> Result<Option<i32>> {
+        #[cfg(windows)]
+        self.require_local_task_custody(namespace).await?;
         let owner = scope.execution_scope();
-        #[cfg(any(windows, target_os = "linux"))]
-        let detached = super::runtime_platform::is_retained_runtime(identity);
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "linux")]
+        let detached = super::is_retained_runtime(identity)?;
+        #[cfg(not(target_os = "linux"))]
         let detached = false;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if detached {
             self.terminate_detached_runtime(
                 &owner,
@@ -1906,9 +2010,21 @@ impl PluginHost {
             return Ok(exit_code);
         }
 
-        // The Store-backed check above already proved the detached root and
-        // the Runtime-owned Job closed. The legacy Task Job contains its root.
+        // The Linux detached path already checked its container namespace.
         if detached {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        if let Some(original_start) = original_start {
+            self.terminate_detached_runtime(
+                &owner,
+                namespace,
+                &task_scope_key(scope),
+                scope.r#gen,
+                identity,
+                Some(original_start),
+            )
+            .await?;
             return Ok(None);
         }
         let scope_key = task_scope_key(scope);
@@ -1926,6 +2042,12 @@ impl PluginHost {
     }
 
     #[cfg(windows)]
+    async fn require_local_task_custody(&self, namespace: &str) -> Result<()> {
+        let store = self.state.store.lock().await;
+        platform::custody::require_local_namespace(&store, Some(namespace))
+    }
+
+    #[cfg(windows)]
     pub(crate) async fn force_task_runtime_root(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
@@ -1933,7 +2055,9 @@ impl PluginHost {
         let Some(identity) = &intent.process_identity else {
             return Ok(false);
         };
-        if !crate::platform::windows::runtime::is_retained_runtime(identity) {
+        self.require_local_task_custody(&intent.custody_namespace)
+            .await?;
+        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
             return Ok(false);
         }
         self.terminate_detached_runtime(
@@ -1942,6 +2066,7 @@ impl PluginHost {
             &task_scope_key(&intent.scope),
             intent.scope.r#gen,
             identity,
+            Some(&intent.scope),
         )
         .await?;
         Ok(true)

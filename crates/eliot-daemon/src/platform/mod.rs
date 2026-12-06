@@ -161,15 +161,11 @@ pub(crate) fn process_start_unix_ms(start_time: u64) -> Option<i64> {
     }
 }
 
-/// Whether this exact identity (boot, PID, start time) is still running. A
-/// different boot, missing or reused PID is not that process.
+/// Whether this platform's exact process identity is still running.
 pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Result<bool> {
     #[cfg(windows)]
     {
-        if !windows::runtime::matches_boot(&identity.host_boot_id)? {
-            return Ok(false);
-        }
-        eliot_client::platform::windows::recorded_process_alive(identity.pid, identity.start_time)
+        windows::recorded_process_alive_with_snapshot(identity.pid, identity.start_time)
     }
     #[cfg(unix)]
     {
