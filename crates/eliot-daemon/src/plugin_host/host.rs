@@ -2138,6 +2138,14 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
+        let runtime_temp =
+            crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+        if let Some(environment) = target_environment.as_object_mut() {
+            crate::update_backup::apply_runtime_temp_environment(
+                environment,
+                runtime_temp.as_deref(),
+            );
+        }
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
@@ -2184,7 +2192,9 @@ impl PluginHost {
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let spawned = self.spawn_plugin(&agent, binding).await;
+        let spawned = self
+            .spawn_plugin(&agent, binding, runtime_temp.as_deref())
+            .await;
         let starting = match spawned {
             Ok(child) => {
                 *may_have_spawned = true;
@@ -3569,6 +3579,7 @@ impl PluginHost {
         &self,
         agent: &Agent,
         binding: eliot_plugin::peer::journal::Binding,
+        runtime_temp: Option<&str>,
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
             AgentSpawnError::NotSpawned(Error::new(
@@ -3607,7 +3618,7 @@ impl PluginHost {
             .map_err(AgentSpawnError::NotSpawned)?;
         }
         let command = self
-            .plugin_command(&agent.harness, Path::new(workspace), true)
+            .plugin_command(&agent.harness, Path::new(workspace), true, runtime_temp)
             .map_err(AgentSpawnError::NotSpawned)?;
         self.start_plugin_process(
             command,
@@ -3628,7 +3639,7 @@ impl PluginHost {
     }
 
     fn spawn_plugin_process(&self, harness: &str, workspace: &Path) -> Result<OwnedChild> {
-        let command = self.plugin_command(harness, workspace, false)?;
+        let command = self.plugin_command(harness, workspace, false, None)?;
         OwnedChild::spawn(command)
     }
 
@@ -3641,6 +3652,7 @@ impl PluginHost {
         harness: &str,
         workspace: &Path,
         crash_nonce_stdin: bool,
+        runtime_temp: Option<&str>,
     ) -> Result<ProcessCommand> {
         let executable = std::env::current_exe().map_err(|error| {
             Error::new(
@@ -3669,6 +3681,9 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (name, value) in runtime_temp_entries(runtime_temp) {
+            command.env(name, value);
+        }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {
             command.env(
@@ -5798,6 +5813,12 @@ fn insert_environment(environment: &mut Map<String, Value>, name: &str, value: S
         return;
     }
     environment.insert(name.to_owned(), Value::String(value));
+}
+
+fn runtime_temp_entries(temp: Option<&str>) -> impl Iterator<Item = (&'static str, &str)> {
+    crate::update_backup::RUNTIME_TEMP_VARIABLES
+        .into_iter()
+        .filter_map(move |name| temp.map(|value| (name, value)))
 }
 
 fn deadline() -> Instant {
