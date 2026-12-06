@@ -859,27 +859,6 @@ fn process_birth_matches(pid: u32, birth: u64) -> Result<bool> {
     }
 }
 
-/// A container restart runs the image supervisor's executable again. Only
-/// that executable can promise to recover its daemon's named cleanup locks.
-pub(crate) fn cache_lock_recovery_supported() -> bool {
-    if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_none() {
-        return true;
-    }
-    let Ok((pid, birth)) = supervisor_identity_from_env() else {
-        return false;
-    };
-    if super::runtime::supervised_child_identity(std::process::id(), pid, birth).is_err() {
-        return false;
-    }
-    let (Ok(supervisor), Ok(daemon)) = (
-        fs::metadata(format!("/proc/{pid}/exe")),
-        fs::metadata("/proc/self/exe"),
-    ) else {
-        return false;
-    };
-    (supervisor.dev(), supervisor.ino()) == (daemon.dev(), daemon.ino())
-}
-
 fn verify_pid1_parent() -> Result<()> {
     let stat = eliot_client::platform::linux_process::read_linux_process_stat(std::process::id())
         .map_err(|error| io_error("read supervisor process ancestry", error))?;

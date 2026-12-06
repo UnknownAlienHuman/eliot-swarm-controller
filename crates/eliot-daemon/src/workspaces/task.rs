@@ -456,10 +456,12 @@ impl WorkspaceManager {
                     }
                     let identity = self.create_task_worktree(&git, scope, &preparation).await?;
                     require_task_git_verified(git.inspect(&preparation).await)?;
-                    created_identity = identity.filter(|expected| {
+                    #[cfg(windows)]
+                    let identity = identity.filter(|expected| {
                         crate::workspace_git::worktree_directory_identity(&preparation)
                             .is_ok_and(|current| &current == expected)
                     });
+                    created_identity = identity;
                 }
                 outcome => require_task_git_verified(outcome)?,
             }
@@ -750,7 +752,11 @@ impl WorkspaceManager {
                         "Task workspace Git family is still live",
                     ));
                 }
-                Ok(crate::workspace_git::worktree_directory_identity(preparation).ok())
+                #[cfg(windows)]
+                let identity = crate::workspace_git::worktree_directory_identity(preparation).ok();
+                #[cfg(not(windows))]
+                let identity = None;
+                Ok(identity)
             }
             Ok(_) => Err(problem(
                 ErrorCode::Unknown,

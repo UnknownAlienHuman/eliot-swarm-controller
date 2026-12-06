@@ -3,6 +3,7 @@ use super::{
     support::{Failure, mutation_id, print_value},
 };
 use eliot_core::ErrorCode;
+#[cfg(windows)]
 use eliot_core::api::discovery::MethodHelpRequest;
 use eliot_core::api::*;
 use std::path::PathBuf;
@@ -88,8 +89,13 @@ pub(crate) async fn run_cleanup(
                 continuation,
             };
             request.validate().map_err(Failure::for_read)?;
-            read_cleanup_plan(&data, request, page)
-                .await
+            #[cfg(windows)]
+            let result = read_cleanup_plan(&data, request, page).await;
+            #[cfg(not(windows))]
+            let result =
+                crate::cli::support::call_typed::<_, CleanupPlan>(&data, "cleanup.plan", &request)
+                    .await;
+            result
                 .and_then(|r| {
                     serde_json::to_value(r)
                         .map_err(|_| eliot_core::Error::new(ErrorCode::Unknown, "invalid plan"))
@@ -176,6 +182,7 @@ pub(crate) async fn run_cleanup(
     Ok(0)
 }
 
+#[cfg(windows)]
 async fn read_cleanup_plan(
     data: &std::path::Path,
     mut request: CleanupPlanRequest,
@@ -213,6 +220,7 @@ async fn read_cleanup_plan(
     result
 }
 
+#[cfg(windows)]
 async fn advertised_cache_boot(data: &std::path::Path) -> Option<String> {
     let before = eliot_client::daemon_info(data).ok()??;
     let request = MethodHelpRequest {

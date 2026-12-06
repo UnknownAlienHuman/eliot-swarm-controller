@@ -907,6 +907,7 @@ impl WorkspaceManager {
         if !result.quiescent {
             return Ok(creation_unknown(result.code));
         }
+        #[cfg(windows)]
         let created_identity = matches!(result.state, RunState::Exited(0))
             .then(|| crate::workspace_git::worktree_directory_identity(preparation).ok())
             .flatten();
@@ -930,6 +931,7 @@ impl WorkspaceManager {
                 error.message
             ));
         }
+        #[cfg(windows)]
         if verification_error.is_none()
             && let WorkspaceCreationOutcome::Verified {
                 worktree_identity, ..

@@ -19,6 +19,7 @@ mod jobs;
 mod ownership;
 mod projects;
 mod reconciliation;
+#[cfg(windows)]
 mod worktree_cache;
 
 const CLEANUP_BACKFILL_BATCH: usize = 8;
@@ -169,9 +170,9 @@ pub(super) struct AutomaticCleanupState {
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
+    #[cfg(windows)]
     cache_pass: worktree_cache::CachePass,
-    #[cfg(target_os = "linux")]
-    cache_upgrade_boot: bool,
+    #[cfg(windows)]
     cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
@@ -345,14 +346,6 @@ pub(super) fn swarm_preparation_failure(mut error: Error, where_: &str, evidence
 }
 
 impl Router {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn fence_update_boot_cache_reclaim(&self) {
-        self.inner
-            .automatic_cleanup
-            .lock_recover()
-            .cache_upgrade_boot = true;
-    }
-
     pub(super) fn automatic_cleanup_view(&self) -> (eliot_core::api::AutomaticCleanupView, usize) {
         let (policy, enabled, after, config_error) =
             match crate::config::load_automation_config(&self.inner.data_root) {
@@ -1687,7 +1680,8 @@ impl Router {
                 CleanupScope::SelfTree
             };
         }
-        if auto_cleanup
+        if !cfg!(windows)
+            || auto_cleanup
             || bulk
             || !matches!(principal, Principal::Owner)
             || !matches!(request.scope, CleanupScope::All | CleanupScope::Project)
@@ -1728,6 +1722,7 @@ impl Router {
             continuation: None,
         };
         let binding = cleanup_plan_request_binding(&name, &request, bulk)?;
+        #[cfg(windows)]
         if let Some(boot) = &request.worktree_cache_boot {
             let current = eliot_client::daemon_info(&self.inner.data_root)?;
             if current
@@ -1754,6 +1749,7 @@ impl Router {
                 "cleanup continuation is stale",
             ));
         }
+        #[cfg(windows)]
         if request.worktree_cache_boot.is_some()
             && page.snapshot_seq.is_none()
             && page.worktree_cache_scan.as_deref() != Some("done")
@@ -2715,6 +2711,7 @@ impl Router {
                 Some(&error),
             );
         }
+        #[cfg(windows)]
         if let Err(error) = self.sweep_worktree_caches().await {
             crate::logging::record(
                 &self.secret_policy_snapshot(),

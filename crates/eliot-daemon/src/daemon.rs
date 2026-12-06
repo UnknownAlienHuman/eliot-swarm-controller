@@ -719,10 +719,6 @@ async fn spawn_workers(
         cloud_mcp_config,
         attention_config,
     } = runtime;
-    #[cfg(target_os = "linux")]
-    if attempt.is_some() {
-        router.fence_update_boot_cache_reclaim();
-    }
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
     logging::record(&policy, "daemon.ipc_bound", &[], None);
     let info = {

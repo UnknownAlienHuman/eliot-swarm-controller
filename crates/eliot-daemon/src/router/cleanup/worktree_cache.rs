@@ -169,29 +169,12 @@ impl Router {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
-        if self
-            .inner
-            .automatic_cleanup
-            .lock_recover()
-            .cache_upgrade_boot
-            || !crate::platform::unix::supervisor::cache_lock_recovery_supported()
-        {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        let mut recovered = self.recover_worktree_cache_stages().await?;
         let mut pass = std::mem::take(&mut self.inner.automatic_cleanup.lock_recover().cache_pass);
         let result = self.run_cache_slice(&mut pass, None, true).await;
         if !result.as_ref().is_ok_and(|(_, done)| *done) {
             self.inner.automatic_cleanup.lock_recover().cache_pass = pass;
         }
         let (items, _) = result?;
-        #[cfg(target_os = "linux")]
-        let items = {
-            recovered.extend(items);
-            recovered
-        };
         if !items.is_empty() {
             let mut store = self.inner.store.lock().await;
             let event = store.record_automatic_cleanup(
@@ -206,43 +189,6 @@ impl Router {
             self.publish_locked(&[event]);
         }
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn recover_worktree_cache_stages(&self) -> Result<Vec<CleanupWorktreeCache>> {
-        let worktrees = self.inner.data_root.join("worktrees");
-        let router = self.clone();
-        let recovered = tokio::task::spawn_blocking(move || {
-            router.check_cleanup_worker_shutdown()?;
-            super::discovery::recover_tagged_cache_stages(
-                &worktrees,
-                (Instant::now() + RETENTION_BUDGET).into_std(),
-            )
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "cache stage recovery did not settle"))??;
-        let policy = self.secret_policy_snapshot();
-        Ok(recovered
-            .into_iter()
-            .filter_map(|stage| {
-                let path = policy.redact_bounded(&stage.path.to_string_lossy(), 4096);
-                if let Some(error) = stage.error {
-                    crate::logging::record(
-                        &policy,
-                        "daemon.worktree_cache_recovery_retained",
-                        &[("cache", &path)],
-                        Some(&error),
-                    );
-                }
-                let owner = stage.owner.filter(|_| stage.bytes != 0)?;
-                Some(CleanupWorktreeCache {
-                    owner,
-                    worktree: policy.redact_bounded(&stage.worktree.to_string_lossy(), 4096),
-                    path,
-                    bytes: Some(stage.bytes),
-                })
-            })
-            .collect())
     }
 
     async fn run_cache_slice(
@@ -303,34 +249,6 @@ impl Router {
                     };
                     if binding.require_identity(&identity).is_err() {
                         continue;
-                    }
-                    #[cfg(target_os = "linux")]
-                    if reclaim && let Some(common) = workspace.common_dir() {
-                        let root_path = root.clone();
-                        let common = common.to_owned();
-                        let expected = creation_identity.clone();
-                        let recovery = tokio::task::spawn_blocking(move || {
-                            let checkout = crate::workspace_git::DiffCheckout::open(
-                                &root_path.to_string_lossy(),
-                                Some(&common),
-                            )?;
-                            if checkout.root.creation_identity()? == expected {
-                                checkout.recover_cache_metadata_locks()?;
-                            }
-                            Ok::<(), Error>(())
-                        })
-                        .await
-                        .map_err(|_| {
-                            Error::new(ErrorCode::Internal, "Git lock recovery did not settle")
-                        })?;
-                        if let Err(error) = recovery {
-                            crate::logging::record(
-                                &self.secret_policy_snapshot(),
-                                "daemon.worktree_cache_lock_recovery_failed",
-                                &[],
-                                Some(&error),
-                            );
-                        }
                     }
                     CacheScan {
                         workspace,
@@ -497,8 +415,6 @@ impl Router {
         let identity = scan.identity.clone();
         let creation_identity = scan.creation_identity.clone();
         let router = self.clone();
-        #[cfg(target_os = "linux")]
-        let owner = scan.workspace.scope();
         tokio::task::spawn_blocking(move || {
             let _reservation = reservation;
             router.check_cleanup_worker_shutdown()?;
@@ -506,9 +422,6 @@ impl Router {
             let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
             let _git_locks = git_check.lock_for_removal()?;
             router.check_cleanup_worker_shutdown()?;
-            #[cfg(target_os = "linux")]
-            let removed = prepared.remove(&router.inner.data_root.join("worktrees"), owner);
-            #[cfg(not(target_os = "linux"))]
             let removed = prepared.remove();
             Ok(Some(match removed {
                 Ok(bytes) => (bytes, None),

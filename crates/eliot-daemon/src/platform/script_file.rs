@@ -9,13 +9,7 @@
 use eliot_core::ErrorCode;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::{ffi::CStr, io};
 
 use eliot_core::{Error, Result};
 
@@ -33,309 +27,6 @@ fn io(error: std::io::Error) -> Error {
     Error::new(ErrorCode::Unavailable, format!("script file I/O: {error}"))
 }
 
-/// Linux handle-relative primitives for tagged-cache cleanup. Keep raw syscalls
-/// inside this platform boundary; callers own traversal and policy.
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_open_dir_at(parent: RawFd, name: &CStr) -> io::Result<File> {
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_open_file_at(parent: RawFd, name: &CStr) -> io::Result<File> {
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_stat_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
-    let mut stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(parent, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(stat)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_unlink_at(parent: RawFd, name: &CStr, directory: bool) -> io::Result<()> {
-    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
-    if unsafe { libc::unlinkat(parent, name.as_ptr(), flags) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Atomically move a named cache entry into a private staging directory.
-/// NOREPLACE ensures a collision can never destroy an earlier staged entry.
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_capture_at(
-    parent: RawFd,
-    name: &CStr,
-    stage: RawFd,
-    staged: &CStr,
-) -> io::Result<()> {
-    if unsafe {
-        libc::renameat2(
-            parent,
-            name.as_ptr(),
-            stage,
-            staged.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Restore a captured entry only if its original name remains vacant.
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_restore_at(
-    stage: RawFd,
-    staged: &CStr,
-    parent: RawFd,
-    name: &CStr,
-) -> io::Result<()> {
-    if unsafe {
-        libc::renameat2(
-            stage,
-            staged.as_ptr(),
-            parent,
-            name.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn require_private_staging_parent(parent: &File) -> io::Result<()> {
-    let meta = parent.metadata()?;
-    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cache staging parent is writable by another principal",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn private_linux_stage(directory: &File) -> io::Result<bool> {
-    let metadata = directory.metadata()?;
-    // mkdir inherits setgid from its parent. It grants no group access when
-    // the directory's permission bits are still 0700.
-    Ok(metadata.uid() == unsafe { libc::geteuid() }
-        && matches!(metadata.mode() & 0o7777, 0o700 | 0o2700))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_create_private_dir_at(parent: RawFd, name: &CStr) -> io::Result<File> {
-    let parent_file = linux_open_dir_at(parent, c".")?;
-    require_private_staging_parent(&parent_file)?;
-    if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let stage = linux_open_dir_at(parent, name)?;
-    if !private_linux_stage(&stage)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cache staging directory is not private",
-        ));
-    }
-    parent_file.sync_all()?;
-    Ok(stage)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_create_exclusive_file_at(parent: RawFd, name: &CStr) -> io::Result<File> {
-    let fd = unsafe {
-        libc::openat(
-            parent,
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[cfg(target_os = "linux")]
-fn linux_create_stage(
-    parent: RawFd,
-    name: &CStr,
-    captured_name: Option<&CStr>,
-) -> io::Result<File> {
-    let stage = linux_create_private_dir_at(parent, name)?;
-    // Existing cache and cleanup readers treat this marker as a protected
-    // boundary, so a crash cannot expose staged entries to older cleaners.
-    let mut marker = linux_create_exclusive_file_at(stage.as_raw_fd(), c".eliot-stand.json")?;
-    if let Some(captured_name) = captured_name {
-        marker.write_all(captured_name.to_bytes())?;
-    }
-    marker.sync_all()?;
-    stage.sync_all()?;
-    Ok(stage)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_remove_stage(parent: RawFd, name: &CStr, stage: &File) -> io::Result<()> {
-    let actual = linux_open_dir_at(parent, name)?;
-    let a = actual.metadata()?;
-    let b = stage.metadata()?;
-    if (a.dev(), a.ino()) != (b.dev(), b.ino()) || !private_linux_stage(&actual)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cache staging directory changed before final removal",
-        ));
-    }
-    linux_unlink_at(parent, name, true)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_clear_stage_fence(parent: RawFd, name: &CStr, stage: &File) -> io::Result<()> {
-    let marker_name = c".eliot-stand.json";
-    linux_unlink_at(stage.as_raw_fd(), marker_name, false)?;
-    stage.sync_all()?;
-    linux_remove_stage(parent, name, stage)?;
-    linux_open_dir_at(parent, c".")?.sync_all()?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_removal_stage(
-    parent: RawFd,
-    original: &CStr,
-) -> io::Result<(std::ffi::CString, File)> {
-    let name = std::ffi::CString::new(format!(
-        "{LINUX_CLEANUP_STAGE_PREFIX}{}",
-        ulid::Ulid::generate()
-    ))
-    .expect("generated staging name has no nul");
-    let stage = linux_create_stage(parent, &name, Some(original))?;
-    Ok((name, stage))
-}
-
-/// Remove a directory entry only after atomically pinning the entry that was
-/// actually present at its name and comparing it with the caller's open file.
-/// If it is a different object, restore it without replacement; if that is
-/// impossible, leave it in its staging directory for recovery.
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_checked_unlink_at(
-    parent: RawFd,
-    name: &CStr,
-    expected: &File,
-    directory: bool,
-    confirm_location: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<()> {
-    let (stage_name, stage) = linux_removal_stage(parent, name)?;
-    let staged_name = c"entry";
-    let mut safe_to_clear_fence = true;
-    let result = (|| {
-        linux_capture_at(parent, name, stage.as_raw_fd(), staged_name)?;
-        safe_to_clear_fence = false;
-        // Persist the move into the fenced directory before any destructive
-        // disposition. A crash before this point still leaves the durable
-        // marker in place; a crash after it leaves the captured name durable.
-        stage.sync_all()?;
-        linux_open_dir_at(parent, c".")?.sync_all()?;
-        let validation = (|| {
-            let captured = linux_stat_at(stage.as_raw_fd(), staged_name)?;
-            let pinned = expected.metadata()?;
-            if u128::from(pinned.dev()) != u128::from(captured.st_dev)
-                || u128::from(pinned.ino()) != u128::from(captured.st_ino)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "entry identity changed during staged removal",
-                ));
-            }
-            if directory
-                && linux_mount_id(expected)?
-                    != linux_mount_id(&linux_open_dir_at(stage.as_raw_fd(), staged_name)?)?
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "directory mount changed during staged removal",
-                ));
-            }
-            confirm_location(&stage)
-        })();
-        if let Err(error) = validation {
-            linux_restore_at(stage.as_raw_fd(), staged_name, parent, name).map_err(|restore| {
-                io::Error::other(format!(
-                    "{error}; captured entry was retained for recovery: {restore}"
-                ))
-            })?;
-            stage.sync_all()?;
-            linux_open_dir_at(parent, c".")?.sync_all()?;
-            safe_to_clear_fence = true;
-            return Err(error);
-        }
-        linux_unlink_at(stage.as_raw_fd(), staged_name, directory)?;
-        stage.sync_all()?;
-        safe_to_clear_fence = true;
-        Ok(())
-    })();
-    if safe_to_clear_fence
-        && linux_stat_at(stage.as_raw_fd(), staged_name)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
-        let _ = linux_clear_stage_fence(parent, &stage_name, &stage);
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_mount_id(file: &File) -> io::Result<u64> {
-    let mut stat = unsafe { std::mem::zeroed::<libc::statx>() };
-    let empty = b"\0";
-    let result = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            empty.as_ptr().cast(),
-            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_MNT_ID,
-            &mut stat,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kernel did not report mount identity",
-        ));
-    }
-    Ok(stat.stx_mnt_id)
-}
-
 pub(crate) struct Directory {
     // Retain every ancestor, including the root. Windows denies directory
     // delete sharing, preventing ancestor rename/removal while held.
@@ -344,99 +35,13 @@ pub(crate) struct Directory {
 }
 
 /// An exclusively created lockfile relative to a verified directory.
+#[cfg(windows)]
 pub(crate) struct DirectoryLock {
     _file: File,
-    #[cfg(target_os = "linux")]
-    parent: File,
-    #[cfg(target_os = "linux")]
-    name: std::ffi::CString,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        let _ = release_linux_lock(&self.parent, &self.name, &self._file);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_lock_record(parent: &File, name: &CStr, create: bool) -> io::Result<Option<File>> {
-    let dir_name = c".eliot-cache-locks";
-    require_private_staging_parent(parent)?;
-    let directory = match linux_open_dir_at(parent.as_raw_fd(), dir_name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
-            match linux_create_stage(parent.as_raw_fd(), dir_name, None) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    linux_open_dir_at(parent.as_raw_fd(), dir_name)?
-                }
-                other => other?,
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    if !private_linux_stage(&directory)? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "invalid Git lock record root",
-        ));
-    }
-    use std::os::unix::ffi::OsStrExt as _;
-    let leaf = std::ffi::OsStr::from_bytes(name.to_bytes());
-    let record = match native::open(&directory, leaf, false, false) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && create => {
-            match native::open(&directory, leaf, false, true) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    native::open(&directory, leaf, false, false)?
-                }
-                other => other?,
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    let metadata = record.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o7777 != 0o600
-        || metadata.len() != 0
-        || !(1..=2).contains(&metadata.nlink())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "invalid Git lock record",
-        ));
-    }
-    // The same inode is both our crash witness and our advisory ownership
-    // lock. The kernel releases the advisory lock when its holder exits.
-    if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if create {
-        record.sync_all()?;
-        directory.sync_all()?;
-        parent.sync_all()?;
-    }
-    Ok(Some(record))
-}
-
-#[cfg(target_os = "linux")]
-fn release_linux_lock(parent: &File, name: &CStr, record: &File) -> io::Result<()> {
-    let current = match linux_stat_at(parent.as_raw_fd(), name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    };
-    let owned = record.metadata()?;
-    if u128::from(owned.dev()) == u128::from(current.st_dev)
-        && u128::from(owned.ino()) == u128::from(current.st_ino)
-    {
-        linux_checked_unlink_at(parent.as_raw_fd(), name, record, false, |_| Ok(()))?;
-        parent.sync_all()?;
-    }
-    Ok(())
 }
 
 impl Directory {
+    #[cfg(windows)]
     pub(crate) fn try_lock_file(&self, name: &str) -> Result<DirectoryLock> {
         plain(name)?;
         let lock_error = |error: std::io::Error| {
@@ -453,62 +58,8 @@ impl Directory {
                 "cannot exclusively lock Git metadata for cache reclaim",
             )
         };
-        #[cfg(windows)]
-        {
-            let file = native::open_lock(self.handle(), name.as_ref()).map_err(lock_error)?;
-            Ok(DirectoryLock { _file: file })
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let parent = self.handle().try_clone().map_err(lock_error)?;
-            let name = std::ffi::CString::new(name).expect("verified leaf contains no nul");
-            let file = linux_lock_record(&parent, &name, true)
-                .map_err(lock_error)?
-                .expect("create mode returns a lock record");
-            release_linux_lock(&parent, &name, &file).map_err(lock_error)?;
-            if file.metadata().map_err(lock_error)?.nlink() != 1 {
-                return Err(lock_error(io::ErrorKind::WouldBlock.into()));
-            }
-            let source = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                .expect("descriptor path contains no nul");
-            // Publish the exact retained inode as Git's ordinary lockfile.
-            // The hard link cannot replace a lock belonging to Git.
-            if unsafe {
-                libc::linkat(
-                    libc::AT_FDCWD,
-                    source.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::AT_SYMLINK_FOLLOW,
-                )
-            } != 0
-            {
-                return Err(lock_error(io::Error::last_os_error()));
-            }
-            Ok(DirectoryLock {
-                _file: file,
-                parent,
-                name,
-            })
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            Err(lock_error(std::io::ErrorKind::Unsupported.into()))
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn recover_lock_file(&self, name: &str) -> Result<()> {
-        plain(name)?;
-        let name = std::ffi::CString::new(name).expect("verified leaf contains no nul");
-        let record = match linux_lock_record(self.handle(), &name, false) {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            result => result.map_err(io)?,
-        };
-        if let Some(record) = record {
-            release_linux_lock(self.handle(), &name, &record).map_err(io)?;
-        }
-        Ok(())
+        let file = native::open_lock(self.handle(), name.as_ref()).map_err(lock_error)?;
+        Ok(DirectoryLock { _file: file })
     }
 }
 
@@ -587,6 +138,7 @@ impl CleanupPath {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub(crate) fn creation_identity(&self) -> Result<String> {
         if self.directory.path != self.path {
             return Err(refused());
@@ -730,6 +282,7 @@ impl Directory {
 
     /// Open a read-only discovery chain that allows concurrent reads, writes,
     /// and deletion. Used by cache previews that must not suspend live builds.
+    #[cfg(windows)]
     pub(crate) fn open_shared(path: &Path) -> Result<Self> {
         Self::open_with_sharing(path, true)
     }
@@ -880,12 +433,10 @@ impl Directory {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub(crate) fn push_entry_directory_shared(&mut self, entry: &std::fs::DirEntry) -> Result<()> {
         let name = entry.file_name();
-        #[cfg(windows)]
         let file = native::open_measure(self.handle(), &name, true).map_err(io)?;
-        #[cfg(not(windows))]
-        let file = native::open(self.handle(), &name, true, false).map_err(io)?;
         check(&file, true)?;
         self.chain.push(file);
         self.path.push(name);
@@ -905,14 +456,11 @@ impl Directory {
         Ok(file)
     }
 
+    #[cfg(windows)]
     pub(crate) fn shared_file(&self, name: &str) -> Result<File> {
         plain(name)?;
-        #[cfg(windows)]
         let file =
             native::open_measure_file(self.handle(), name.as_ref()).map_err(|_| refused())?;
-        #[cfg(not(windows))]
-        let file =
-            native::open(self.handle(), name.as_ref(), false, false).map_err(|_| refused())?;
         check(&file, false)?;
         Ok(file)
     }
@@ -992,6 +540,7 @@ impl Directory {
     /// Durable authorization identity for a newly created directory. The
     /// creation timestamp comes from the same pinned handle as the object ID;
     /// filesystems without a creation time cannot authorize later reclamation.
+    #[cfg(windows)]
     pub(crate) fn creation_identity(&self) -> Result<String> {
         let created = self
             .handle()
@@ -1058,6 +607,9 @@ impl Directory {
         expected: &[u8],
         bytes: &[u8],
     ) -> Result<()> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         #[cfg(unix)]
         let original_metadata = original.metadata().map_err(io)?;
         #[cfg(unix)]
@@ -1974,8 +1526,10 @@ fn require_single_cleanup_link(file: &File) -> Result<()> {
 
 const MAX_VERIFIED_FILE_BYTES: usize = 256 * 1024;
 
+#[cfg(windows)]
 pub(crate) const CACHE_TAG_NAME: &str = "CACHEDIR.TAG";
 
+#[cfg(windows)]
 pub(crate) fn valid_cache_tag(file: &mut File) -> bool {
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let Ok(bytes) = read(file) else {

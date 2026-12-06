@@ -9,36 +9,32 @@ use tokio::sync::oneshot;
 const MAX_DISCOVERY_ENTRIES: usize = 1024;
 const MAX_CARGO_DEPTH: usize = 3;
 
+#[cfg(windows)]
 const MAX_TAGGED_CACHE_ENTRIES: usize = 1024;
+#[cfg(windows)]
 const MAX_TAGGED_CACHES_PER_SLICE: usize = 8;
 
-#[cfg(target_os = "linux")]
-mod linux_cache;
-#[cfg(target_os = "linux")]
-pub(super) use linux_cache::recover_stages as recover_tagged_cache_stages;
-
+#[cfg(windows)]
 pub(super) struct TaggedWorktreeCache {
     pub(super) path: PathBuf,
     pub(super) identity: String,
 }
 
 /// Resumable, bounded discovery rooted at a pinned worktree collection.
+#[cfg(windows)]
 pub(super) struct WorktreeCacheWalk {
     path: PathBuf,
     cursors: Vec<ReadDir>,
     paused_identities: Vec<FileIdentity>,
-    #[cfg(target_os = "linux")]
-    mount: Option<(u64, u64)>,
 }
 
+#[cfg(windows)]
 impl WorktreeCacheWalk {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
             cursors: Vec::new(),
             paused_identities: Vec::new(),
-            #[cfg(target_os = "linux")]
-            mount: None,
         }
     }
 
@@ -50,15 +46,6 @@ impl WorktreeCacheWalk {
         let mut found = Vec::new();
         let resumed = !self.cursors.is_empty();
         let mut directory = Directory::open_shared(&self.path)?;
-        #[cfg(target_os = "linux")]
-        let mount = {
-            let current = linux_cache::mount_boundary(directory.handle())?;
-            if resumed && self.mount != Some(current) {
-                return Err(stale_scan());
-            }
-            self.mount = Some(current);
-            current
-        };
         if resumed {
             if directory
                 .directory_identities(self.cursors.len())
@@ -116,11 +103,6 @@ impl WorktreeCacheWalk {
             if directory.push_entry_directory_shared(&entry).is_err() {
                 continue;
             }
-            #[cfg(target_os = "linux")]
-            if linux_cache::mount_boundary(directory.handle()).ok() != Some(mount) {
-                directory.pop_entry_directory();
-                continue;
-            }
             // Never enter nested repositories or private stand directories.
             if protected_cargo_parent(&path) {
                 directory.pop_entry_directory();
@@ -148,115 +130,57 @@ impl WorktreeCacheWalk {
     }
 }
 
+#[cfg(windows)]
 pub(super) struct PreparedTaggedCache {
-    #[cfg(windows)]
     deadline: std::time::Instant,
-    #[cfg(windows)]
     tree: CleanupTree,
-    #[cfg(target_os = "linux")]
-    linux: linux_cache::PreparedCache,
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    unsupported: (),
 }
 
+#[cfg(windows)]
 impl PreparedTaggedCache {
-    #[cfg(windows)]
     pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
         self.tree
             .remove_cache(|| std::time::Instant::now() >= self.deadline)
     }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn remove(
-        self,
-        worktrees: &Path,
-        owner: eliot_core::ExecutionScope,
-    ) -> std::result::Result<u64, (Box<Error>, u64)> {
-        self.linux.remove(worktrees, owner)
-    }
-
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
-        let _ = self.unsupported;
-        Err((
-            Box::new(Error::new(
-                ErrorCode::Unavailable,
-                "tagged cache cleanup is unsupported on this platform",
-            )),
-            0,
-        ))
-    }
 }
 
+#[cfg(windows)]
 pub(super) fn prepare_tagged_cache(
     root: &Path,
     root_identity: &str,
     candidate: &TaggedWorktreeCache,
     deadline: Instant,
 ) -> Result<PreparedTaggedCache> {
-    #[cfg(target_os = "linux")]
-    {
-        let linux = linux_cache::prepare(root, root_identity, candidate, deadline.into())?;
-        Ok(PreparedTaggedCache { linux })
+    let directory = open_tagged_windows_cache(root, root_identity, candidate, Directory::open)?;
+    let (parent, path) = directory.into_parent()?;
+    let deadline = deadline.into();
+    let tree = CleanupTree::open_cache(Arc::new(parent), &path, deadline)?;
+    if tree.identity != candidate.identity || tree.contains_daemon_lock {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "tagged cache changed before removal",
+        ));
     }
-
-    #[cfg(windows)]
-    {
-        let directory = open_tagged_windows_cache(root, root_identity, candidate, Directory::open)?;
-        let (parent, path) = directory.into_parent()?;
-        let deadline = deadline.into();
-        let tree = CleanupTree::open_cache(Arc::new(parent), &path, deadline)?;
-        if tree.identity != candidate.identity || tree.contains_daemon_lock {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "tagged cache changed before removal",
-            ));
-        }
-        Ok(PreparedTaggedCache { deadline, tree })
-    }
-
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    {
-        let _ = (root, root_identity, candidate, deadline);
-        Err(Error::new(
-            ErrorCode::Unavailable,
-            "tagged cache cleanup is unsupported on this platform",
-        ))
-    }
+    Ok(PreparedTaggedCache { deadline, tree })
 }
 
 /// Measure a tagged cache for preview without acquiring exclusive Windows handles.
+#[cfg(windows)]
 pub(super) fn measure_tagged_cache(
     root: &Path,
     root_identity: &str,
     candidate: &TaggedWorktreeCache,
     deadline: Instant,
 ) -> Result<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        Ok(linux_cache::prepare(root, root_identity, candidate, deadline.into())?.bytes())
-    }
-    #[cfg(windows)]
-    {
-        let directory =
-            open_tagged_windows_cache(root, root_identity, candidate, Directory::open_shared)?;
-        let (parent, path) = directory.into_parent()?;
-        CleanupTree::measure_cache(
-            Arc::new(parent),
-            &path,
-            &candidate.identity,
-            deadline.into(),
-        )
-    }
-
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    {
-        let _ = (root, root_identity, candidate, deadline);
-        Err(Error::new(
-            ErrorCode::Unavailable,
-            "tagged cache cleanup is unsupported on this platform",
-        ))
-    }
+    let directory =
+        open_tagged_windows_cache(root, root_identity, candidate, Directory::open_shared)?;
+    let (parent, path) = directory.into_parent()?;
+    CleanupTree::measure_cache(
+        Arc::new(parent),
+        &path,
+        &candidate.identity,
+        deadline.into(),
+    )
 }
 
 #[cfg(windows)]
@@ -311,6 +235,7 @@ fn open_tagged_windows_cache(
     Ok(current)
 }
 
+#[cfg(windows)]
 fn valid_cache_tag(directory: &Directory) -> bool {
     directory
         .shared_file(crate::platform::script_file::CACHE_TAG_NAME)

@@ -6,6 +6,7 @@ use crate::daemon::workers::WorkerReporter;
 use crate::fs_invalidation::WatchChange;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::platform::is_reparse_point;
+#[cfg(windows)]
 use crate::platform::script_file::DirectoryLock;
 use eliot_core::ErrorCode;
 use eliot_core::api::{ProjectCheckoutView, ProjectRegistrationView};
@@ -432,6 +433,7 @@ pub(crate) struct CheckoutReadStamp {
     index: Option<[u8; 32]>,
 }
 
+#[cfg(windows)]
 impl CheckoutReadStamp {
     pub(super) fn has_index(&self) -> bool {
         self.index.is_some()
@@ -484,6 +486,7 @@ impl DiffCheckout {
         }
     }
 
+    #[cfg(windows)]
     pub(super) fn lock_cache_metadata(
         &self,
         stamp: &CheckoutReadStamp,
@@ -496,12 +499,7 @@ impl DiffCheckout {
         Ok(locks)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn recover_cache_metadata_locks(&self) -> Result<()> {
-        let head = read_diff_metadata(self.git_dir.file("HEAD")?, 4096)?;
-        self.cache_metadata_locks(&head, Directory::recover_lock_file)
-    }
-
+    #[cfg(windows)]
     fn cache_metadata_locks(
         &self,
         head_file: &[u8],

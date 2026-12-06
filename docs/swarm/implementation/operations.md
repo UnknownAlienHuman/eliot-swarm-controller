@@ -65,7 +65,7 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
-The cleanup owner also sweeps rebuildable caches in retained managed worktrees.
+On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the
 [Cache Directory Tagging Specification](https://bford.info/cachedir/)
 signature is eligible after its
@@ -89,31 +89,9 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
-On Linux, cleanup atomically moves the whole cache to a daemon-owned stage
-under the managed worktrees root, beside the checkouts and on the same mount.
-Before the move, a synced protected record binds the original worktree,
-parent, cache identity, and relative paths. Cleanup verifies the captured
-identity and durably marks the stage ready before any unlink. Checkout moves
-leave this stage in place, and Git status for the checkout does not include it.
-After restart, bounded maintenance reads the record and finishes an exact
-ready capture. An unsealed capture requires fresh proof of its recorded
-worktree, original parent, and cache tag before it can be marked ready.
-An interrupted entry move can restore its original name inside the detached
-cache only when that name is vacant. Cleanup preserves a captured file when
-its identity is uncertain or its original name was reused. Older in-checkout
-stage markers are retained as recovery evidence.
-An owner-only staging directory may inherit setgid from its parent.
-Maintenance releases a Git lock left by cleanup only if the retained ownership
-record matches the lock inode
-and the cleanup process no longer holds it. Allow that recovery on the current
-binary before explicitly starting an older executable or remounting the volume
-with an older image. A Linux daemon started by an update can preview cache
-cleanup. Destructive cache cleanup resumes after a normal start with the
-updated executable. A supervised daemon acquires cleanup locks only when its
-executable matches the supervisor's image executable, which the container
-starts after an abrupt exit.
+Linux skips tagged worktree cache cleanup.
 
-Owner `cleanup plan` lists eligible cache paths and measured bytes in
+On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
 `worktree_caches`. The CLI checks the daemon's `api.help` schema and the
 process identity in `daemon.json` before opting in. Legacy requests retain
 their existing page format. A daemon restart starts an enhanced preview again

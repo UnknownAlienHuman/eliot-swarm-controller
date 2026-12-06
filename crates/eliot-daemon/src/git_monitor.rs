@@ -1563,6 +1563,7 @@ impl GitProbe {
         self.read_path_listing(root, args, None, deadline).await
     }
 
+    #[cfg(windows)]
     pub(crate) async fn tracked_workspace_paths(
         &self,
         root: &Path,

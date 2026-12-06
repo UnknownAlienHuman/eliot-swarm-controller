@@ -2,7 +2,9 @@
 //! mutations, under its durable cancellation/spawn gate and ordinary custody.
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
-use crate::platform::script_file::{Directory, DirectoryLock};
+use crate::platform::script_file::Directory;
+#[cfg(windows)]
+use crate::platform::script_file::DirectoryLock;
 use eliot_core::ErrorCode;
 use eliot_core::api::{is_git_oid, validate_integration_branch};
 use eliot_core::{
@@ -250,11 +252,13 @@ pub(crate) struct ScratchReclaimScan {
     pub(crate) directories: Vec<PathBuf>,
 }
 
+#[cfg(windows)]
 pub(crate) struct CacheGitCheck {
     checkout: DiffCheckout,
     stamp: CheckoutReadStamp,
 }
 
+#[cfg(windows)]
 impl CacheGitCheck {
     pub(crate) fn require_creation_identity(&self, expected: &str) -> Result<()> {
         if self.checkout.root.creation_identity()? != expected {
@@ -1546,6 +1550,7 @@ impl WorkspaceGit {
     }
 
     /// Exclude cache directories that overlap paths in the exact index or HEAD.
+    #[cfg(windows)]
     pub(crate) async fn screen_cache_directories(
         &self,
         root: &Path,
@@ -2710,6 +2715,7 @@ fn creation_committer(preparation: &WorkspacePreparation) -> String {
     format!("Eliot workspace {}", preparation.start_command_id)
 }
 
+#[cfg(windows)]
 fn exclude_tracked_directories<'a>(
     root: &Path,
     directories: &mut BTreeSet<PathBuf>,
@@ -2851,6 +2857,7 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
     Ok(absent(path)?.then_some(guard))
 }
 
+#[cfg(windows)]
 pub(crate) fn worktree_directory_identity(preparation: &WorkspacePreparation) -> Result<String> {
     let directory = Directory::open(Path::new(&preparation.worktree_path))?;
     directory.creation_identity()
