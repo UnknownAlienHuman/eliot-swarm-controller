@@ -6,7 +6,7 @@ use std::{
 };
 
 use eliot_core::{
-    Error, McpPolicy, Result, api::harness::NativeMcpSources, display_path,
+    Error, McpCommandForm, McpPolicy, Result, api::harness::NativeMcpSources, display_path,
     is_swarm_reserved_server_name, parse_snapshot_allow_list, parse_snapshot_cloud_hostname,
 };
 use eliot_plugin::owner_scan;
@@ -350,10 +350,11 @@ impl Sources<'_> {
                 .any(|url| eliot_core::is_owner_swarm_http(Some(url), self.cloud));
             if is_swarm_reserved_server_name(name)
                 || owner_http
-                || eliot_core::is_owner_swarm_stdio(
+                || eliot_core::is_owner_swarm_stdio_with_command_form(
                     command.as_deref(),
                     args.as_deref(),
                     self.controller.and_then(Path::to_str),
+                    McpCommandForm::AtomicExecutable,
                 )
             {
                 return Err(mcp_refusal(
