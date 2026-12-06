@@ -127,8 +127,7 @@ fn validate_steer_readback(readback: Result<Value>, session_id: &str, turn_id: &
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SteerAbsorption {
     Absorbed,
-    Absent,
-    Unattributed,
+    NoExactMatch,
     Unreadable,
 }
 
@@ -190,7 +189,7 @@ fn steer_error_shape(error: &Error) -> Value {
 }
 
 /// Match the submitted command to a turn item or a queue entry by native ID.
-/// A readable queue with unidentified inputs cannot prove absence.
+/// A snapshot without a match cannot prove that Muse refused the input.
 fn steer_readback_verdict(read: &Value, command_id: &str) -> SteerAbsorption {
     let items = read
         .get("history")
@@ -216,14 +215,7 @@ fn steer_readback_verdict(read: &Value, command_id: &str) -> SteerAbsorption {
     if items.is_none() || (queued_inputs.is_some() && queued_entries.is_none()) {
         return SteerAbsorption::Unreadable;
     }
-    if queued_entries.is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|entry| entry["sourceCommandId"].as_str().is_none_or(str::is_empty))
-    }) {
-        return SteerAbsorption::Unattributed;
-    }
-    SteerAbsorption::Absent
+    SteerAbsorption::NoExactMatch
 }
 
 /// Read back whether one steered input reached the native log: one bounded
@@ -265,8 +257,7 @@ fn attach_steer_settlement(
         result["readback"] = Value::String(
             match verdict {
                 SteerAbsorption::Absorbed => "absorbed",
-                SteerAbsorption::Absent => "absent",
-                SteerAbsorption::Unattributed => "unattributed",
+                SteerAbsorption::NoExactMatch => "absent",
                 SteerAbsorption::Unreadable => "unreadable",
             }
             .to_owned(),
@@ -2746,10 +2737,8 @@ impl MusePlugin {
                     attach_steer_settlement(&mut result, Some(true), shape.clone(), None);
                     return Ok(result);
                 }
-                // The response contradicts the submission (or is unparseable):
-                // the effect is uncertain, so read back the native log instead
-                // of guessing. Proven absence settles rejected. An
-                // unidentified queue or unreadable log leaves it unknown.
+                // Read back a contradictory or malformed response. Muse can
+                // publish the input later, so only an exact match settles it.
                 let verdict = steer_absorption_readback(
                     &session.native_client,
                     &native_session,
@@ -2766,21 +2755,7 @@ impl MusePlugin {
                         attach_steer_settlement(&mut result, Some(true), shape, Some(verdict));
                         Ok(result)
                     }
-                    SteerAbsorption::Absent => {
-                        let mut result = rejected_control(
-                            "Muse turn/steer was not absorbed by its turn; readback found no matching input",
-                        );
-                        attach_steer_settlement(&mut result, Some(false), shape, Some(verdict));
-                        eliot_plugin::session::attach_failure_origin(
-                            &mut result,
-                            "muse",
-                            eliot_core::FailureOrigin::HarnessContractMismatch,
-                            "docs/harnesses/muse.md#native-mapping: turn/steer result contradicts the submitted command, expected turn or accepted status",
-                            &eliot_core::SecretPolicy::new(session.secrets.iter()),
-                        );
-                        Ok(result)
-                    }
-                    SteerAbsorption::Unattributed | SteerAbsorption::Unreadable => {
+                    SteerAbsorption::NoExactMatch | SteerAbsorption::Unreadable => {
                         let mut result =
                             unknown_control("Muse turn/steer absorption could not be confirmed");
                         attach_steer_settlement(&mut result, None, shape, Some(verdict));

@@ -99,11 +99,7 @@ impl Store {
         check_settle_verb_guards(tx, &record, state, &outcome, id)?;
         if record.command.verb == "inject" {
             let args = context::decode_inject_args(&record.command.args)?;
-            let unattributed_steer = state == CommandState::Unknown
-                && outcome
-                    .as_ref()
-                    .is_some_and(|value| value["readback"] == "unattributed");
-            if (state == CommandState::Rejected || unattributed_steer)
+            if state == CommandState::Rejected
                 && record.state == CommandState::Dispatched
                 && args.point == InjectPoint::ActiveTurn
                 && args.expires_at_ms.is_none_or(|expires| expires > now)
@@ -111,7 +107,6 @@ impl Store {
                 && let Some(target) = record.target
                 && let Some(agent) = load_agent_by_num(tx, target)?
                 && Some(agent.generation) == record.command.generation
-                && (!unattributed_steer || agent.harness == "muse")
                 && context::next_input_available(&agent)
             {
                 let outcome = context::move_context_to_next_input(tx, id, now, outcome.as_ref())?;

@@ -122,16 +122,12 @@ rejected steer moves to the next input at settlement.
 Other responses, including an undocumented `queued` status, a mismatched echo,
 a malformed body, or a timeout, trigger one bounded `session/read` with items.
 Readback matches the submitted native ID against item `commandId` or queue
-entry `sourceCommandId`. A match settles applied. A readable absence after a
-completed response settles rejected. After a timeout or admission-uncertain
-error, absence leaves the result unknown because the write may still land.
-An unreadable log also leaves the result unknown.
-
-If the history is readable and queued entries lack source IDs, readback
-records `unattributed` and the steer remains unknown. A `soonest` inject with
-next-input fallback enabled queues its text for the next input. Its move
-receipt preserves the unknown steer under `prior_steer`. An input may already
-be present in the unidentified queue and can also be delivered by Muse.
+entry `sourceCommandId`. A match settles applied. Readback that is unreadable
+or has no exact ID match leaves the steer unknown, including when queued
+entries lack source IDs or Muse has yet to publish the input. The `absent`
+diagnostic means the readable snapshot contained no exact match. The
+next-input fallback requires proven non-delivery, such as a native
+non-admission refusal or proof that no input was written.
 
 | Eliot verb | Installed MSP mechanism to verify |
 | --- | --- |

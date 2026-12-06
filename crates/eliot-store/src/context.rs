@@ -1766,8 +1766,8 @@ pub(super) fn settle_ended_turn_context_tx(
             }),
         });
     }
-    // An unknown without readback evidence never moves at turn end.
-    // Explicit next-input fallbacks are handled in command settlement.
+    // Unknown outcomes stay unknown at turn end. Rejected fallbacks move in
+    // command settlement after the adapter proves non-delivery.
     let pending_steers = if safe_point_steers {
         pending_turn_command_ids(tx, PENDING_TURN_STEERS, agent_num, generation, turn_id)?
     } else {
