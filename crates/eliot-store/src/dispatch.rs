@@ -302,7 +302,7 @@ fn dispatch_resume_tx(
     agent_num: i64,
     command_generation: i64,
     refreshed_profile_snapshot: Option<&Value>,
-    owner_rules: Option<ResumeOwnerRules<'_>>,
+    owner_rules: ResumeOwnerRules<'_>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -464,9 +464,7 @@ fn dispatch_resume_tx(
             "resume target changed before its new generation was committed",
         ));
     }
-    if let Some(ResumeOwnerRules(view)) = owner_rules {
-        super::freeze_generation_owner_rules_tx(tx, agent_num, next_generation, view)?;
-    }
+    super::freeze_generation_owner_rules_tx(tx, agent_num, next_generation, owner_rules.0)?;
     if agent.chat
         && let Some(workspace) = agent.workspace.as_deref()
     {
@@ -1605,6 +1603,14 @@ impl Store {
                 None
             }
             "resume" => {
+                // A Resume commits its generation only with the Owner-rules
+                // snapshot current at dispatch; `dispatch_resume` supplies it.
+                let owner_rules = resume_owner_rules.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::BadState,
+                        "a Resume dispatches only through dispatch_resume with its owner-rules snapshot",
+                    )
+                })?;
                 dispatch_resume_tx(
                     &tx,
                     id,
@@ -1613,7 +1619,7 @@ impl Store {
                     agent_num,
                     command_generation,
                     refreshed_profile_snapshot.as_ref(),
-                    resume_owner_rules,
+                    owner_rules,
                     now,
                     &mut events,
                 )?;
