@@ -517,8 +517,8 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct chat_group(request, principal),
                 "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
             CleanupPlan: "cleanup.plan", $crate::api::CleanupPlanRequest => $crate::api::CleanupPlan,
-                false, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
-                "Plan bounded cleanup: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
+                true, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
+                "Retain a bounded cleanup plan: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
             CleanupApply: "cleanup.apply", $crate::api::CleanupApplyRequest => $crate::api::CleanupApplyResponse,
                 true, [Owner, Agent], false, 30, direct cleanup_apply(request, principal),
                 "Accept a cleanup plan for guarded daemon execution; inspect progress with cleanup.status.", {"id":$crate::api::discovery::EXAMPLE_ID,"plan_id":$crate::api::discovery::EXAMPLE_ID};
@@ -599,10 +599,10 @@ macro_rules! swarm_methods {
                 "Read windowed Swarm autonomy counts and source coverage.", {};
             #[cfg(debug_assertions)]
             DaemonPanicTest: "daemon.panic_test", $crate::api::DaemonPanicTestRequest => $crate::api::DaemonPanicTestResponse,
-                false, [Owner], false, 30, direct panic_test(request),
+                true, [Owner], false, 30, direct panic_test(request),
                 "Debug builds only (Owner): acknowledge, capture a daemon panic, then abort.", {};
             MaintenanceRun: "maintenance.run", $crate::api::MaintenanceRunRequest => $crate::api::MaintenanceRunResponse,
-                false, [Owner], false, 30, direct maintenance_run(request, principal),
+                true, [Owner], false, 30, direct maintenance_run(request, principal),
                 "Run the bounded retention pass now and report pruned counts.", {};
             MaintenancePurgeLegacyAttentionAdvisories: "maintenance.purge_legacy_attention_advisories", $crate::api::MaintenancePurgeLegacyAttentionRequest => $crate::api::MaintenancePurgeLegacyAttentionResponse,
                 true, [Owner], false, 30, direct maintenance_purge_legacy_attention_advisories(request, principal),

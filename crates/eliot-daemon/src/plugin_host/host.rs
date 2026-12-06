@@ -4725,6 +4725,7 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
             }
         }
         Some("applied") if verb == "configure" => validate_configure_result(value),
+        Some("acknowledged") if verb == "interrupt" && command.turn_id.is_some() => Ok(value),
         Some("applied" | "rejected" | "failed" | "unknown") => Ok(value),
         _ => Err(Error::new(
             ErrorCode::Unknown,

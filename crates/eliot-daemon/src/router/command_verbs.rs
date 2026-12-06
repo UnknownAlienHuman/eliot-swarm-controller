@@ -25,6 +25,12 @@ use tokio::{
 
 const STOP_TURN_GRACE: Duration = Duration::from_secs(5);
 
+fn interrupt_ack_matches(command: &Command, value: &Value) -> bool {
+    matches!(value["state"].as_str(), Some("applied" | "acknowledged"))
+        && value["command_id"].as_str() == Some(command.id.as_str())
+        && value["turn_id"].as_str() == command.turn_id.as_deref()
+}
+
 pub(super) fn update_stop_settle_wait() -> Duration {
     // Include the interruption, turn proof, Host Stop phases, and time to
     // submit the Stops and read their committed receipts.
@@ -567,6 +573,24 @@ impl Router {
         match response {
             Ok(mut value) => {
                 let state = match value.get("state").and_then(Value::as_str) {
+                    Some("acknowledged") => {
+                        let recorded = {
+                            let mut store = self.inner.store.lock().await;
+                            store
+                                .acknowledge_interrupt(
+                                    id,
+                                    value["command_id"].as_str(),
+                                    value["turn_id"].as_str(),
+                                    now_ms(),
+                                )
+                                .map(|events| self.publish_locked(&events))
+                        };
+                        if let Err(error) = recorded {
+                            self.settle_plugin_error(id, &error).await;
+                            return false;
+                        }
+                        return true;
+                    }
                     Some("applied") => CommandState::Applied,
                     Some("rejected") => CommandState::Rejected,
                     Some("failed") => CommandState::Failed,
@@ -660,11 +684,9 @@ impl Router {
                 _ => {}
             }
         }
-        let ack = native.as_ref().is_ok_and(|value| {
-            value["state"] == "applied"
-                && value["command_id"].as_str() == Some(command.id.as_str())
-                && value["turn_id"].as_str() == command.turn_id.as_deref()
-        });
+        let ack = native
+            .as_ref()
+            .is_ok_and(|value| interrupt_ack_matches(command, value));
         let confirmed = ack
             && native
                 .as_ref()

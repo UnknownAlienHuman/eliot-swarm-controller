@@ -359,9 +359,15 @@ Nonblank custom text supplies the complete shared instruction.
 `settings.read` shows the configured settings and their revision.
 A launch freezes the revision and SHA-256 of the effective text before native dispatch.
 Each resumed generation freezes the current settings snapshot (revision and
-digest) at resume, replacing the retained receipt; an unchanged digest keeps
-its receipt and delivery state, and an explicit opt-out clears the slot so the
-resumed generation carries no rules.
+digest) in the Store transaction that commits that generation, replacing the
+retained receipt; an unchanged digest keeps its receipt and delivery state, and
+an explicit opt-out clears the slot so the resumed generation carries no rules.
+The snapshot is read under the Store lock that settings saves also hold, in
+the same critical section as that commit, so a save made while a resume is
+being prepared is the one frozen and its digest stays resolvable. The Agent's
+Owner-rules receipt therefore always describes its current generation: a
+refused resume, or a daemon exit before the new generation commits, leaves the
+previous generation's receipt unchanged.
 Queued launches use the rules available when they start. The built-in rule
 remains available for delivery within a generation that froze it before an
 opt-out or a custom rules change. Delivery resolves custom text by its digest
@@ -667,15 +673,18 @@ endpoints stay `unsupported`. See the
 Every profile selects a worker MCP policy in `mcp`: `minimal` (the default
 where the harness maps it) or `inherit` (explicit opt-in, and the default for
 Muse, which has no minimal mapping), plus an optional `mcp_allow` list of native
-server names. Antigravity, Claude, and OpenCode scan MCP configuration as a
+server names. Antigravity, Claude, Codex, and OpenCode scan MCP configuration as a
 best-effort guard for direct Owner entries. The daemon enforces the
 [local Owner process boundary](api.md#transport-and-principal-identity) using
 its own Agent custody. Windows checks exact Job membership and Linux uses
 degraded process-group and ancestry checks. The shared scan checks the
 executable of a direct invocation for `swarm`, `swarm.exe`, or the active
-controller binary, then
-matches the `mcp` subcommand without `--require-agent`. Shell scripts, command
-wrappers, and variable expansion are outside the scan.
+controller binary. Direct `mcp` entries need an explicit `--require-agent` or
+`--require-attempt` flag. The scan treats option values as data and excludes
+ambiguous argument lists. All four scanners treat the executable as one native
+argument, including paths containing spaces, and check the separate argument
+vector for the scope flag.
+Shell scripts, command wrappers, and variable expansion are outside the scan.
 HTTP matches the configured `cloud_mcp` hostname exactly, ignoring case and
 trailing dots. With no configured hostname, it matches a parsed host
 containing an exact DNS label `swarm`, `eliot-swarm`, or `eliot_swarm`.

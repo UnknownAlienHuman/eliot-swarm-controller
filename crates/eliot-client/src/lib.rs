@@ -28,8 +28,9 @@ pub use process::daemon_alive;
 #[cfg(not(windows))]
 pub use process::start_detached_daemon;
 pub use rpc::{
-    CallTimings, MAX_RPC_FRAME_BYTES, cached_harness_ui, client_call, client_call_measured,
-    client_call_typed, client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
+    AgentMcpToolCall, CallTimings, MAX_RPC_FRAME_BYTES, cached_harness_ui, client_call,
+    client_call_measured, client_call_read_only, client_call_typed,
+    client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
     client_call_with_owner_credential, client_call_with_remote_context, edit_triggers,
     extension_launch_profile, folder_intake, get_triggers, harness_ui, is_read_only,
     require_agent_identity, unreadable_daemon_result, verify_explicit_agent_identity, wait_command,

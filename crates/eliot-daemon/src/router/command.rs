@@ -475,10 +475,6 @@ impl Router {
         {
             return false;
         }
-        if command.verb == "resume" && !self.capture_resume_owner_rules_delivery(id, command).await
-        {
-            return false;
-        }
         if command.verb == "launch"
             && command
                 .args
@@ -759,58 +755,28 @@ impl Router {
         }))
     }
 
-    async fn capture_resume_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
-        let result = async {
-            let agent_id = command.target.as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "resume has no Agent target")
-            })?;
-            let agent = {
-                let store = self.inner.store.lock().await;
-                store
-                    .get_agent(agent_id)?
-                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
-            };
-            // A resume starts a new generation: freeze the CURRENT settings
-            // snapshot instead of reusing the retained digest, so a rules
-            // edit between stop and resume never strands the agent. An
-            // unchanged digest keeps its receipt (and delivery state) as is;
-            // an explicit opt-out clears the slot for the new generation.
-            let current = self.read_owner_rules_receipt(&agent.harness)?;
-            let retained = {
-                let store = self.inner.store.lock().await;
-                store.get_agent_owner_rules_delivery(agent_id)?
-            };
-            let unchanged = match (&retained, &current) {
-                (None, None) => true,
-                (Some(view), Some(want)) => view.digest == want.digest,
-                _ => false,
-            };
-            if unchanged {
-                return Ok::<_, Error>(());
-            }
-            let mut store = self.inner.store.lock().await;
-            if !store.record_resume_owner_rules(agent_id, agent.generation, current.as_ref())? {
-                let retained = store.get_agent_owner_rules_delivery(agent_id)?;
-                let matches = match (&retained, &current) {
-                    (None, None) => true,
-                    (Some(view), Some(want)) => view.digest == want.digest,
-                    _ => false,
-                };
-                if !matches {
-                    return Err(Error::new(
-                        ErrorCode::OwnerRulesUnavailable,
-                        "resume could not retain owner rules delivery",
-                    ));
-                }
-            }
-            Ok::<_, Error>(())
-        }
-        .await;
-        if let Err(error) = result {
-            self.reject_undispatched_error(id, &error).await;
-            return false;
-        }
-        true
+    /// Dispatch a Resume under the Store lock the caller holds. Settings
+    /// saves write the Owner-rules source under the same lock, so the
+    /// snapshot read here is the one current when the new generation
+    /// commits: its digest stays resolvable for the generation's first input,
+    /// and a refused dispatch writes nothing.
+    fn dispatch_resume_locked(
+        &self,
+        store: &mut eliot_store::Store,
+        id: &str,
+        command: &Command,
+        executable: Option<(&Agent, &RouteQualificationBinding)>,
+    ) -> Result<eliot_store::Change<Command>> {
+        let agent_id = command
+            .target
+            .as_deref()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "resume has no Agent target"))?;
+        let harness = store
+            .get_agent(agent_id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
+            .harness;
+        let owner_rules = self.read_owner_rules_receipt(&harness)?;
+        store.dispatch_resume(id, now_ms(), executable, owner_rules.as_ref())
     }
 
     /// Record A3's starting point in the final workspace before native start.
@@ -1012,8 +978,13 @@ impl Router {
                                 change.events,
                             )
                         }),
-                    Some(StartBinding::Resume(expected_agent, binding)) => store
-                        .dispatch_with_resume_executable(id, now_ms(), expected_agent, binding)
+                    Some(StartBinding::Resume(expected_agent, binding)) => self
+                        .dispatch_resume_locked(
+                            &mut store,
+                            id,
+                            command,
+                            Some((expected_agent, binding)),
+                        )
                         .map(|change| {
                             (
                                 change.value,
@@ -1063,6 +1034,15 @@ impl Router {
                             "force shutdown prevents coordination dispatch",
                         ))
                     }
+                    None if command.verb == "resume" => self
+                        .dispatch_resume_locked(&mut store, id, command, None)
+                        .map(|change| {
+                            (
+                                change.value,
+                                eliot_store::SendInput::default(),
+                                change.events,
+                            )
+                        }),
                     None if command.verb == "send" => store
                         .dispatch_with_context(id, now_ms(), |view, input| {
                             let text = crate::config::settings::owner_rules_for_delivery(
