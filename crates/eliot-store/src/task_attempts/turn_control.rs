@@ -17,6 +17,10 @@ pub struct TaskTurnAdmission {
     dispatch_digest: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction_text: Option<String>,
+    /// Sequence of this admission's Event, set in the admitting transaction.
+    /// Correction order keeps it after event retention prunes that Event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_seq: Option<i64>,
 }
 
 impl TaskTurnAdmission {
@@ -170,6 +174,7 @@ impl Store {
                 },
                 interrupt,
                 dispatch_digest,
+                admission_seq: None,
                 correction_text: None,
             };
             let retained = TaskTurnAdmission { correction_text, ..response.clone() };
@@ -281,13 +286,15 @@ fn turn_admission_on(
     task_id: &str,
     op_id: &str,
 ) -> Result<Option<TaskTurnAdmission>> {
-    let encoded: Option<String> =
-        db!(conn.query_row(
-        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND principal='owner'
+    let encoded: Option<String> = db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
+           AND (principal='owner' OR principal GLOB 'remote_access:*')
            AND method IN ('task.steer','task.interrupt')",
-        params![op_id, task_id],
-        |row| row.get(0),
-    ).optional());
+            params![op_id, task_id],
+            |row| row.get(0),
+        )
+        .optional());
     encoded.as_deref().map(decode).transpose()
 }
 
@@ -332,13 +339,21 @@ pub(super) fn retained_correction_on(
     conn: &Connection,
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
-) -> Result<(String, i64)> {
-    let (receipt, digest, control_seq): (String, Vec<u8>, i64) = db!(conn.query_row(
-        "SELECT receipt,digest,control_seq FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND principal='owner' AND method='task.steer'",
-        params![binding.envelope_id, scope.task],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ));
+) -> Result<(String, Option<i64>, i64)> {
+    // Order by the admission event both admission paths commit. Remote
+    // admissions skip the Owner control journal, so control_seq is NULL for
+    // them; the event sequence is the shared committed key.
+    let (receipt, digest, created_at, event_seq): (String, Vec<u8>, i64, Option<i64>) = db!(conn
+        .query_row(
+            "SELECT a.receipt,a.digest,a.created_at,
+                (SELECT MIN(e.seq) FROM events e WHERE e.kind='task.turn_control_admitted'
+                 AND json_extract(e.data,'$.scope.op_id')=a.id)
+             FROM task_admissions a WHERE a.id=?1 AND a.task_id=?2
+               AND (a.principal='owner' OR a.principal GLOB 'remote_access:*')
+               AND a.method='task.steer'",
+            params![binding.envelope_id, scope.task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ));
     let admission: TaskTurnAdmission = decode(&receipt)?;
     if digest != binding.envelope_digest
         || admission.receipt.scope.execution_scope() != scope.execution_scope()
@@ -347,9 +362,12 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
+    // The receipt keeps its admission position; receipts from earlier releases
+    // use their admission Event while retention keeps it.
     Ok((
         admission.correction_text.ok_or_else(invalid_receipt)?,
-        control_seq,
+        admission.admission_seq.or(event_seq),
+        created_at,
     ))
 }
 

@@ -1819,7 +1819,11 @@ async fn serve_connection_with_write_timeout(
                                 jsonrpc: "2.0".to_owned(),
                                 id: request.id,
                                 result: None,
-                                error: Some(rpc_error(error, &policy)),
+                                error: Some(rpc_error(
+                                    error,
+                                    &policy,
+                                    request.params["_auth"]["kind"].as_str() == Some("remote_mcp"),
+                                )),
                             }
                         }
                     };
@@ -2016,7 +2020,12 @@ fn redact_schema_strings(policy: &SecretPolicy, value: &mut Value) {
     }
 }
 
-fn rpc_error(mut error: Error, policy: &SecretPolicy) -> RpcError {
+fn rpc_error(mut error: Error, policy: &SecretPolicy, remote: bool) -> RpcError {
+    // Log the original error before crossing the wire. Unknown resources are
+    // authorization refusals for a remote caller, regardless of lookup order.
+    if remote && matches!(error.code, ErrorCode::NotAllowed | ErrorCode::NotFound) {
+        error = eliot_core::remote_scope_refusal();
+    }
     error.message = policy
         .redact_text(&error.message)
         .chars()

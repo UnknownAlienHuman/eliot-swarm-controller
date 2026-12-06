@@ -6212,6 +6212,17 @@ fn insert_write_receipt_tx(
     Ok(())
 }
 
+/// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
+fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
+         AND json_extract(data,'$.request_id')=?1 AND json_extract(data,'$.method')=?2)",
+        params![id, method],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 /// Check the shared ULID namespace at insertion, after authorization and exact
 /// replay. Derived and opaque IDs retain their own format rules.
 fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> {
@@ -6255,14 +6266,15 @@ fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> 
 }
 
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
-    // Older Task admissions and receipts whose shared binding aged out still
-    // reserve their ID. A retained shared binding takes precedence.
+    // Task operations keep their admissions after retention prunes the shared
+    // binding, so their IDs stay reserved. A retained shared binding takes precedence.
     connection
         .query_row(
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked')
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+                 'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6330,7 +6342,8 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked'))",
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.cancel', 'task.stop', 'task.resume', 'task.steer',
+                 'task.interrupt', 'task.gate.decide', 'task.manager.start', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),
         )

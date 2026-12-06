@@ -160,22 +160,25 @@ pub(super) fn pick_task_corrections_tx(
     for (row, (_, reason)) in outboxes.iter().enumerate() {
         for (index, delivery) in reason.corrections.iter().enumerate() {
             if delivery.rev == scope.rev && matches!(delivery.state, DeliveryState::Stored) {
-                let (text, control_seq) =
+                let (text, event_seq, created_at) =
                     super::turn_control::retained_correction_on(tx, scope, &delivery.envelope)?;
-                pending.push((control_seq, row, index, text));
+                pending.push((event_seq, created_at, row, index, text));
             }
         }
     }
     if pending.is_empty() {
         return Ok(request);
     }
-    pending.sort_unstable_by_key(|(control_seq, ..)| *control_seq);
+    // The admission sequence is unique and committed by both admission paths.
+    // Receipts keep it; only an earlier release's receipt whose Event aged out
+    // has none, and those sort first by admission time.
+    pending.sort_unstable_by_key(|(seq, created, ..)| (seq.is_some(), seq.unwrap_or(0), *created));
     let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut bytes = 0;
-    for (_, row, index, text) in pending.into_iter().take(32) {
+    for (_, _, row, index, text) in pending.into_iter().take(32) {
         bytes += text.len();
         if bytes > core::limits::MAX_TEXT_BYTES {
             break;
