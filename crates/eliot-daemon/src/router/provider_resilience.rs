@@ -298,13 +298,7 @@ impl Router {
 
     /// None means the retained source no longer identifies a quota target.
     async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<Option<bool>> {
-        let Some(agent) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .provider_hold_source_agent(hold)?
-        else {
+        let Some(agent) = self.inner.store.lock().await.quota_hold_target(hold)? else {
             return Ok(None);
         };
         let quota = self
@@ -348,38 +342,22 @@ impl Router {
             )
         })?;
         let retained = if candidate.route.is_none()
-            && hold.source.as_ref().is_some_and(|source| {
-                profile_id == crate::adhoc::adhoc_profile_name(&source.harness)
-            }) {
-            let agent = self
-                .inner
-                .store
-                .lock()
-                .await
-                .provider_hold_source_agent(hold)?
-                .filter(|agent| agent.profile == profile_id)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "ad hoc probe has no retained source generation",
-                    )
-                })?;
-            let binding: eliot_core::AcceptedRouteBinding = serde_json::from_value(
-                agent.profile_snapshot[eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD].clone(),
+            && let Some(source) = &hold.source
+            && profile_id == crate::adhoc::adhoc_profile_name(&source.harness)
+        {
+            Some(
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .retained_route_probe_profile(&candidate.scope, profile_id, &source.harness)?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Unavailable,
+                            "ad hoc probe has no retained profile for the exact Hold scope",
+                        )
+                    })?,
             )
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "ad hoc probe source has no accepted route binding",
-                )
-            })?;
-            if binding.scope()? != candidate.scope {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "ad hoc probe source does not match the exact Hold scope",
-                ));
-            }
-            Some((agent.profile_snapshot, binding))
         } else {
             None
         };

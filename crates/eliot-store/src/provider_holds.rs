@@ -453,11 +453,12 @@ fn record_task_hold_tx(
               source=CASE WHEN excluded.kind IN ('auth','model_removed')
                                 OR excluded.retry_after IS NOT NULL THEN excluded.source
                          ELSE provider_holds.source END
-         WHERE provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')
-           AND (excluded.kind IN ('auth','model_removed')
-                 OR ((provider_holds.probe_command IS NOT NULL
-                      OR provider_holds.task_probe_op IS NOT NULL)
-                    AND excluded.kind IN ('rate_limit','quota','outage','breaker')))
+          WHERE (provider_holds.kind='auth' AND excluded.kind='auth')
+             OR (provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')
+                 AND (excluded.kind IN ('auth','model_removed')
+                      OR ((provider_holds.probe_command IS NOT NULL
+                           OR provider_holds.task_probe_op IS NOT NULL)
+                          AND excluded.kind IN ('rate_limit','quota','outage','breaker'))))
          RETURNING kind,retry_after,next_probe_at,held_since",
             params![
                 scope,
@@ -1956,8 +1957,42 @@ impl Store {
             .collect())
     }
 
-    /// Read the last refusal's exact generation for a scoped provider check.
-    pub fn provider_hold_source_agent(&self, hold: &ProviderHold) -> Result<Option<Agent>> {
+    /// Find an exact retained Agent route without relying on provider event retention.
+    pub fn retained_route_probe_profile(
+        &self,
+        scope: &str,
+        profile: &str,
+        harness: &str,
+    ) -> Result<Option<(Value, core::AcceptedRouteBinding)>> {
+        self.ensure_committed_reads()?;
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT id,json_extract(profile_snapshot,'$.accepted_route_binding') FROM agents
+             WHERE harness=?1 AND profile=?2 AND observe_only=0
+               AND json_type(profile_snapshot,'$.accepted_route_binding')='object'
+             ORDER BY id DESC",
+            )
+            .map_err(sql_error!())?;
+        let mut rows = statement
+            .query(params![harness, profile])
+            .map_err(sql_error!())?;
+        while let Some(row) = rows.next().map_err(sql_error!())? {
+            let raw: String = row.get(1).map_err(sql_error!())?;
+            if let Ok(binding) = serde_json::from_str::<core::AcceptedRouteBinding>(&raw)
+                && binding.scope()? == scope
+                && let Some(agent) =
+                    load_agent_by_num(&self.connection, row.get(0).map_err(sql_error!())?)?
+                && !agent.is_automatic_provider_probe()
+            {
+                return Ok(Some((agent.profile_snapshot, binding)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the last refusal's exact generation for a passive quota check.
+    pub fn quota_hold_target(&self, hold: &ProviderHold) -> Result<Option<Agent>> {
         self.ensure_committed_reads()?;
         let binding: Option<(i64, i64)> = self
             .connection
@@ -3500,6 +3535,10 @@ fn has_intervening_task_refusal_tx(
     // A native Task terminal can be committed before the Hold projector
     // sees it. The authenticated event and frozen Attempt bind the refusal
     // to the exact route even in that window.
+    let fences_breaker_evidence = matches!(
+        hold.kind,
+        ProviderRestrictionKind::Breaker | ProviderRestrictionKind::Outage
+    );
     let mut statement = tx
         .prepare(
             "SELECT e.data,a.route_binding_json
@@ -3512,11 +3551,7 @@ fn has_intervening_task_refusal_tx(
         )
         .map_err(sql_error!())?;
     let mut rows = statement
-        .query(params![
-            accepted_seq,
-            terminal_seq,
-            hold.kind == ProviderRestrictionKind::Breaker
-        ])
+        .query(params![accepted_seq, terminal_seq, fences_breaker_evidence])
         .map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let raw_route: String = row.get(1).map_err(sql_error!())?;
@@ -3535,8 +3570,7 @@ fn has_intervening_task_refusal_tx(
             && (outcome.outcome == core::TurnOutcome::Failure
                 || outcome.provider_restriction().is_some());
         if !outcome.provider_policy_refusal()
-            && (provider_refusal
-                || (hold.kind == ProviderRestrictionKind::Breaker && outcome.breaker_failure()))
+            && (provider_refusal || (fences_breaker_evidence && outcome.breaker_failure()))
         {
             return Ok(true);
         }
