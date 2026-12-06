@@ -906,10 +906,10 @@ impl Store {
     }
 
     /// Whether any managed Agent turn or Task attempt is in flight, including
-    /// a dispatched turn-starting command whose turn is not yet observed and
-    /// an unknown turn of a live generation, whose native turn may still be
-    /// running. Reads only indexed Agent state, open commands, unknown turns
-    /// and Task attempt status.
+    /// a dispatched turn-starting command whose turn is not yet observed, an
+    /// unknown turn of a live generation, and an unresolved send whose
+    /// turn has not been associated. Reads only indexed Agent state, open
+    /// commands, unknown turns and Task attempt status.
     pub fn has_active_work(&self) -> Result<bool> {
         self.connection
             .query_row(
@@ -925,6 +925,11 @@ impl Store {
                                WHERE t.state = 'unknown'
                                  AND a.state IN ('starting', 'idle', 'busy', 'waiting')
                                  AND a.observe_only = 0)
+                     OR EXISTS(SELECT 1 FROM agents a
+                               JOIN commands c ON c.target = a.id AND c.generation = a.generation
+                               WHERE a.state = 'idle' AND a.observe_only = 0
+                                 AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                                 AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
                      OR EXISTS(SELECT 1 FROM task_attempts
                                WHERE status IN ('starting', 'running', 'stopping'))",
                 [],

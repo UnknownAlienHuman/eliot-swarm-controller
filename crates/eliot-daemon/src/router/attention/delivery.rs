@@ -151,6 +151,9 @@ pub(super) async fn persist_loss_delivery(
     if !resume_enabled {
         return Ok(());
     }
+    // Resume admission can keep failing while the account is full. Settle the
+    // notice first so the existing delivery retry can focus on Resume.
+    send_loss_notice(router, delivery).await?;
     if let Some(event_seq) = report.trigger_event_seq {
         router
             .resume_after_process_loss(
@@ -170,7 +173,6 @@ pub(super) async fn persist_loss_delivery(
             let _ = wait_for_applied(router, &command_id).await;
         }
     }
-    send_loss_notice(router, delivery).await?;
     Ok(())
 }
 
