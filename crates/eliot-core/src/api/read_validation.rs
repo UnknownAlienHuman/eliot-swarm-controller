@@ -13,7 +13,7 @@ use crate::{Command, CommandState, Error, Result, Turn};
 impl CommandGetRequest {
     pub fn validate_response(&self, response: &Command) -> Result<()> {
         if self.validate().is_err()
-            || !super::agent_lifecycle::same_mutation_id(&response.id, &self.id)
+            || response.id != self.id
             || response.generation.is_some_and(|generation| generation < 0)
             || response.config_revision < 0
             || response.state == CommandState::Unknown && response.turn_id.is_some()

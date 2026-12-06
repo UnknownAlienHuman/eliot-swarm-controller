@@ -1073,7 +1073,7 @@ impl GoalRoundCloseRequest {
     }
 
     pub fn validate_response(&self, response: &GoalRoundCloseResponse) -> Result<()> {
-        if super::agent_lifecycle::validate_ulid(&response.id.to_ascii_uppercase()).is_err()
+        if super::agent_lifecycle::validate_ulid(&response.id).is_err()
             || response.agent != self.agent
             || response.round != self.round
             || response.generation < 1
@@ -1156,7 +1156,7 @@ impl GoalRoundRequest {
 
     pub fn validate_response(&self, response: &GoalRoundResponse) -> Result<()> {
         if self.validate().is_err()
-            || !super::agent_lifecycle::same_mutation_id(&response.id, &self.id)
+            || response.id != self.id
             || response.view.agent != self.agent
             || response.view.mode != self.mode
             || response.view.validate().is_err()
@@ -1168,9 +1168,11 @@ impl GoalRoundRequest {
         }
         match response.outcome {
             GoalRoundOutcome::Continued => {
-                if response.command_id.as_deref().is_none_or(|id| {
-                    id.trim().is_empty() || super::agent_lifecycle::same_mutation_id(id, &self.id)
-                }) {
+                if response
+                    .command_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty() || id == self.id)
+                {
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         "goal.round continuation does not match the requested mutation",

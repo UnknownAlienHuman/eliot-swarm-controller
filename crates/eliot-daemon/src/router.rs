@@ -120,7 +120,7 @@ use eliot_store::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -309,7 +309,6 @@ struct RouterInner {
     data_root: PathBuf,
     stand_store_root: Option<PathBuf>,
     store: StoreHandle,
-    legacy_mutation_ids: BTreeMap<String, Option<String>>,
     autonomy_reader: Arc<tokio::sync::Semaphore>,
     agent_list_readers: Arc<tokio::sync::Semaphore>,
     projection_readers: Arc<eliot_store::ProjectionReaders>,
@@ -651,7 +650,7 @@ struct PendingEntry {
     branch: Result<Option<String>>,
 }
 
-/// Options for one wait snapshot.
+/// Digest options for one wait snapshot; the default is a plain wait.
 #[derive(Clone, Copy, Default)]
 struct WaitScope<'a> {
     /// Registration-time mask: masked entries read `not_visible`.
@@ -660,9 +659,6 @@ struct WaitScope<'a> {
     excerpt_recipient: Option<&'a str>,
     /// Fair water-fill excerpts instead of the first-come frame budget.
     fair_budget: bool,
-    /// Public waits accept external ULID aliases. Durable digests keep their
-    /// original exact lookup because their visibility mask was frozen on it.
-    command_aliases: Option<&'a Router>,
 }
 
 /// In-memory unknown marks captured before a snapshot's Store guard.
@@ -819,16 +815,14 @@ impl Router {
 
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
-        data_dir: &crate::platform::data_dir::DataDir,
+        data_root: std::path::PathBuf,
+        owner_token: String,
         store: StoreHandle,
         bus: Bus,
         mail: crate::config::MailConfig,
         config: &crate::config::DaemonConfig,
         agent_mcp_url: Option<String>,
-        legacy_mutation_ids: BTreeMap<String, Option<String>>,
     ) -> Result<Self> {
-        let data_root = data_dir.path().to_path_buf();
-        let owner_token = data_dir.owner_token().to_owned();
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
@@ -877,7 +871,6 @@ impl Router {
                 data_root,
                 stand_store_root,
                 store,
-                legacy_mutation_ids,
                 autonomy_reader: Arc::new(tokio::sync::Semaphore::new(1)),
                 agent_list_readers: Arc::new(tokio::sync::Semaphore::new(4)),
                 confirmed_stuck: Mutex::new(Arc::default()),
@@ -1173,7 +1166,7 @@ impl Router {
     async fn handle_authorized(
         &self,
         method: &str,
-        mut params: Value,
+        params: Value,
         principal: Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
@@ -1184,6 +1177,19 @@ impl Router {
         }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
+        if let Some(id) = auth::canonical_mutation_ulid(method, &params)?
+            && self
+                .inner
+                .store
+                .lock()
+                .await
+                .has_noncanonical_mutation_id(id)?
+        {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "mutation ULID conflicts with a retained noncanonical spelling; read the original receipt by its stored ID",
+            ));
+        }
         let _write = if method != "daemon.shutdown" && operation.mutates {
             let guard = self.inner.restart_writes.read().await;
             if self.is_restart_requested() {
@@ -1210,28 +1216,6 @@ impl Router {
         } else {
             None
         };
-        // Resolve the external operation key before admission, digesting and
-        // the Owner audit. Opaque shutdown IDs are a different namespace.
-        if method != "daemon.shutdown"
-            && eliot_core::api::discovery::is_mutation_id_method(method)
-            && let Some(id) = params.get("id").and_then(Value::as_str)
-            && let Ok(parsed) = ulid::Ulid::from_string(id)
-        {
-            let canonical = parsed.to_string();
-            let retained_id = match self.inner.legacy_mutation_ids.get(&canonical) {
-                Some(Some(retained)) => retained.as_str(),
-                Some(None) => {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "more than one retained operation uses this ULID",
-                    ));
-                }
-                None => canonical.as_str(),
-            };
-            if retained_id != id {
-                params["id"] = json!(retained_id);
-            }
-        }
         // var.set carries its audit in the var worker's group commit, so it
         // crosses one queue instead of two. Attempts refused before the
         // worker audit through the FIFO from the var.set handler.
@@ -2270,15 +2254,9 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        if let Some(mut scope) = request.task_configure_scope()? {
+        if let Some(scope) = request.task_configure_scope()? {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
-            // The scope mirrors the resolved op ID. Keep the rest of the
-            // Attempt fence exact and hash the original durable spelling.
-            if scope.op_id != request.id {
-                scope.op_id.clone_from(&request.id);
-                request.args["scope"]["op_id"] = json!(&scope.op_id);
-            }
             let effort = {
                 let store = self.inner.store.lock().await;
                 if let Some(value) = store.task_configure_replay(&request)? {
@@ -4777,25 +4755,6 @@ impl Router {
         self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
     }
 
-    fn read_command_by_id(&self, store: &eliot_store::Store, id: &str) -> Result<Option<Command>> {
-        if let Some(command) = store.get_command(id)? {
-            return Ok(Some(command));
-        }
-        let Ok(parsed) = ulid::Ulid::from_string(id) else {
-            return Ok(None);
-        };
-        let canonical = parsed.to_string();
-        let resolved = match self.inner.legacy_mutation_ids.get(&canonical) {
-            Some(Some(retained)) => retained.as_str(),
-            Some(None) => return Ok(None),
-            None => canonical.as_str(),
-        };
-        if resolved == id {
-            return Ok(None);
-        }
-        store.get_command(resolved)
-    }
-
     async fn command_get(
         &self,
         params: RpcParams<'_, eliot_core::api::CommandGetRequest>,
@@ -4806,7 +4765,7 @@ impl Router {
         let id = request.id.as_str();
         let mut command = {
             let store = self.inner.store.lock().await;
-            let mut command = self.read_command_by_id(&store, id)?.ok_or_else(|| {
+            let mut command = store.get_command(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
             })?;
             hierarchy::authorize_command_read(&store, principal, &command)?;
@@ -6677,10 +6636,7 @@ impl Router {
             request,
             principal,
             mailbox,
-            WaitScope {
-                command_aliases: Some(self),
-                ..WaitScope::default()
-            },
+            WaitScope::default(),
             &marks,
         )
     }
@@ -6717,7 +6673,6 @@ impl Router {
             hidden,
             excerpt_recipient,
             fair_budget,
-            command_aliases,
         } = scope;
         let unknown_causes = &marks.causes;
         let recipient_principal = match excerpt_recipient {
@@ -6732,7 +6687,7 @@ impl Router {
         let mut pending: Vec<PendingEntry> = Vec::with_capacity(request.total());
         let mut bounds: Vec<BoundTurn> = Vec::new();
         let mut watch_agents: HashSet<String> = HashSet::new();
-        let mut watch_commands: HashSet<String> = request.commands.iter().cloned().collect();
+        let watch_commands: HashSet<String> = request.commands.iter().cloned().collect();
         let leaf_entry = |kind: &'static str, id: String, leaf: String| PendingEntry {
             kind,
             id,
@@ -6747,11 +6702,7 @@ impl Router {
                 pending.push(leaf_entry("command", id.clone(), "not_visible".to_owned()));
                 continue;
             }
-            let command = match command_aliases {
-                Some(router) => router.read_command_by_id(store, id),
-                None => store.get_command(id),
-            }?;
-            let command = match command {
+            let command = match store.get_command(id)? {
                 Some(command) => command,
                 None => {
                     pending.push(leaf_entry("command", id.clone(), "not_found".to_owned()));
@@ -6766,9 +6717,6 @@ impl Router {
                     continue;
                 }
                 return Err(error);
-            }
-            if command.id != *id {
-                watch_commands.insert(command.id.clone());
             }
             if let Some(target) = command.target.as_deref() {
                 watch_agents.insert(target.to_owned());

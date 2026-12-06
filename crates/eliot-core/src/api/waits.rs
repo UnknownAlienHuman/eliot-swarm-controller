@@ -68,7 +68,7 @@ pub struct SwarmWaitRequest {
     #[serde(default, deserialize_with = "super::deserialize_string_list")]
     #[schemars(
         with = "super::string_list::StringListInput",
-        description = "One command ID or an array of IDs. External ULIDs accept any case. Derived IDs must match exactly. Results echo the supplied IDs."
+        description = "One command id or an array of command ids."
     )]
     pub commands: Vec<String>,
     #[serde(default)]

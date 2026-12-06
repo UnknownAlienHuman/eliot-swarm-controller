@@ -610,6 +610,9 @@ macro_rules! swarm_methods {
             CommandSubmit: "command.submit", $crate::api::CommandSubmitRequest => $crate::api::CommandSubmitResponse,
                 true, [Owner, Agent], false, 30, direct rpc_command_submit(request, principal, context),
                 "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
+            TaskAdmissionGet: "task.admission.get", $crate::api::CommandSubmitRequest => Option<$crate::api::CommandSubmitResponse>,
+                false, [Owner], false, 30, direct task_admission_get(request, principal),
+                "Read a retained Task-backed launch or configure receipt using the exact original command.submit request. Returns null for a retained ordinary launch; use command.get for it.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"launch","args":{"task_intake":true,"workspace":"C:/work/project"}};
             CommandGet: "command.get", $crate::api::CommandGetRequest => $crate::Command,
                 false, [Owner, Agent], false, 30, direct command_get(request, principal),
                 "Read a retained command in your authorized scope.", {"id":$crate::api::discovery::EXAMPLE_ID};

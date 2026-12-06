@@ -18,10 +18,7 @@ impl CommandSubmitRequest {
         let scope: crate::CommandScope = serde_json::from_value(raw.clone())
             .map_err(|_| Error::invalid_field("scope", "a Task command scope"))?;
         scope.validate()?;
-        if !super::agent_lifecycle::same_mutation_id(&scope.op_id, &self.id)
-            || self.has_agent_bindings()
-            || self.selector.is_some()
-        {
+        if scope.op_id != self.id || self.has_agent_bindings() || self.selector.is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Task configure requires its original operation ID and exact Attempt scope",

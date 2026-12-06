@@ -94,7 +94,6 @@ fn digest_results_locked(
         hidden: Some(&row.hidden),
         excerpt_recipient: Some(&row.parent),
         fair_budget: true,
-        ..WaitScope::default()
     };
     let mut request = wait_request_for_row(row);
     let mut results =
@@ -233,7 +232,6 @@ impl Router {
                 hidden: None,
                 excerpt_recipient: Some(&request.to),
                 fair_budget: true,
-                ..WaitScope::default()
             };
             let mut snapshot =
                 Self::wait_snapshot_locked(&store, &wait_request, principal, None, scope, &marks)?

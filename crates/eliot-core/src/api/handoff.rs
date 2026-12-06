@@ -1,5 +1,4 @@
 //! Owner task transfer to an existing Agent; ordinary commands own delivery.
-use super::agent_lifecycle::same_mutation_id;
 use super::{ClaimConflict, ReparentedAgent};
 use crate::ErrorCode;
 use crate::{CommandState, Error, Result, parse_agent_id};
@@ -50,7 +49,7 @@ impl HandoffRequest {
     }
 
     pub fn validate_response(&self, value: &HandoffResponse) -> Result<()> {
-        if !same_mutation_id(&value.id, &self.id)
+        if value.id != self.id
             || value.from != self.from
             || value.to != self.to
             || value.from_generation != self.from_generation

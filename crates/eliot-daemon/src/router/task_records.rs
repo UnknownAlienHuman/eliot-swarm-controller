@@ -18,6 +18,43 @@ use eliot_store::{
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 impl Router {
+    pub(super) async fn task_admission_get(
+        &self,
+        params: RpcParams<'_, CommandSubmitRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<Option<CommandSubmitResponse>>> {
+        require_owner(principal)?;
+        let mut request = params.decode()?;
+        request.validate()?;
+        let store = self.inner.store.lock().await;
+        let receipt = if request.task_configure_scope()?.is_some() {
+            store.task_configure_replay(&request)?
+        } else if request.verb == "launch" && take_task_launch_intake(&mut request.args, principal)
+        {
+            if let Some(receipt) = store.launch_task_receipt(&request)? {
+                return RpcReply::from_stored(task_launch_submit_result(receipt));
+            }
+            if store.get_command(&request.id)?.is_some_and(|command| {
+                command.method == "command.submit" && command.verb == "launch"
+            }) {
+                return task_reply(None);
+            }
+            None
+        } else {
+            return Err(Error::invalid_field(
+                "params.verb",
+                "the original Task-backed launch or configure submission",
+            ));
+        };
+        let receipt = receipt.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "Task admission receipt is not retained",
+            )
+        })?;
+        task_reply(Some(receipt))
+    }
+
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,

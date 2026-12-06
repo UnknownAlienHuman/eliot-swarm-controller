@@ -354,8 +354,10 @@ pub(crate) use read_and_print_or_human;
 pub(crate) fn mutation_id(supplied_id: Option<String>) -> Result<String, Failure> {
     let id = match supplied_id {
         Some(id) => {
-            Ulid::from_string(&id).map_err(|_| Failure::new(2, "--id must be a valid ULID"))?;
-            id.to_ascii_uppercase()
+            if !Ulid::from_string(&id).is_ok_and(|ulid| ulid.to_string() == id) {
+                return Err(Failure::for_mutation(CoreError::invalid_mutation_id()));
+            }
+            id
         }
         None => Ulid::generate().to_string(),
     };
@@ -465,6 +467,19 @@ async fn read_mutation(
     params: &Value,
     deadline: Instant,
 ) -> eliot_core::Result<Option<Value>> {
+    if name == "command.submit"
+        && ((params["verb"] == "launch" && params["args"]["task_intake"] == true)
+            || (params["verb"] == "configure" && params["args"].get("scope").is_some()))
+    {
+        match read_receipt(data_dir, "task.admission.get", params.clone(), deadline).await {
+            Ok(receipt) if !receipt.is_null() => return Ok(Some(receipt)),
+            // An ordinary launch has a command row. Older daemons and Agent
+            // callers use the ordinary command readback path.
+            Ok(_) => {}
+            Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::NotAllowed) => {}
+            Err(error) => return Err(error),
+        }
+    }
     match name {
         "launch.enqueue" => {
             let value =

@@ -1631,8 +1631,9 @@ pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
         return Some(TaskPlanSection::Proposals { after: None });
     }
     let selector = section.strip_prefix("plan:")?;
+    // This is a read selector. Validate the alphabet and keep the stored key's spelling.
     if let Some(after) = selector.strip_prefix("after:") {
-        validate_ulid(after).ok()?;
+        validate_ulid(&after.to_ascii_uppercase()).ok()?;
         return Some(TaskPlanSection::Proposals { after: Some(after) });
     }
     let (id, after) = if let Some((id, after)) = selector.split_once(':') {
@@ -1640,7 +1641,7 @@ pub fn task_plan_section(section: &str) -> Option<TaskPlanSection<'_>> {
     } else {
         (selector, 0)
     };
-    validate_ulid(id).ok()?;
+    validate_ulid(&id.to_ascii_uppercase()).ok()?;
     (after >= 0).then_some(TaskPlanSection::Proposal { id, after })
 }
 

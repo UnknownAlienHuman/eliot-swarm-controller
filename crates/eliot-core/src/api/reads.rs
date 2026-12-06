@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct CommandGetRequest {
     #[serde(deserialize_with = "required_command_id")]
     #[schemars(
-        description = "Nonblank command ID, at most 256 bytes. An external ULID may be read in any case. Derived IDs must match exactly."
+        description = "Exact nonblank command ID, at most 256 bytes; includes derived IDs and is preserved without normalization."
     )]
     pub id: String,
 }
@@ -200,7 +200,7 @@ impl AgentResultRequest {
 pub struct CommandChildrenRequest {
     #[serde(deserialize_with = "required_command_id")]
     #[schemars(
-        description = "Nonblank command ID, at most 256 bytes. An external ULID may be read in any case. Derived IDs must match exactly."
+        description = "Exact nonblank command ID, at most 256 bytes; includes derived IDs and is preserved without normalization."
     )]
     pub id: String,
     #[serde(

@@ -954,44 +954,6 @@ fn parse_command_state(state: &str) -> CommandState {
 }
 
 impl Store {
-    /// Load the pre-upgrade spellings of external IDs without changing row
-    /// keys, derived IDs or retained digests. The daemon loads this once,
-    /// after journal replay and before opening public admission.
-    pub fn legacy_mutation_ids(&self) -> Result<BTreeMap<String, Option<String>>> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "WITH legacy(id) AS (
-                SELECT id FROM commands WHERE length(id)=26 AND id <> upper(id)
-                UNION
-                SELECT id FROM writes WHERE length(id)=26 AND id <> upper(id)
-                UNION
-                SELECT id FROM task_admissions WHERE length(id)=26 AND id <> upper(id)
-             )
-             SELECT id,
-                    EXISTS(SELECT 1 FROM commands WHERE id=upper(legacy.id))
-                    OR EXISTS(SELECT 1 FROM writes WHERE id=upper(legacy.id))
-                    OR EXISTS(SELECT 1 FROM task_admissions WHERE id=upper(legacy.id))
-             FROM legacy",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })
-            .map_err(sql_error!())?;
-        let mut ids = BTreeMap::new();
-        for row in rows {
-            let (id, canonical_exists) = row.map_err(sql_error!())?;
-            if let Ok(parsed) = Ulid::from_string(&id) {
-                ids.entry(parsed.to_string())
-                    .and_modify(|spelling| *spelling = None)
-                    .or_insert_with(|| (!canonical_exists).then_some(id));
-            }
-        }
-        Ok(ids)
-    }
-
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_observer(path, |_| {})
     }
@@ -1144,9 +1106,41 @@ impl Store {
             remote_fence: None,
         };
         store.migrate()?;
+        // These partial indexes support refusal of case collisions with
+        // retained IDs. They contain only noncanonical keys and older
+        // readers can ignore them.
+        store
+            .connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
+                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
+            )
+            .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
+    }
+
+    /// Check for a conflicting legacy spelling without using it for replay.
+    pub fn has_noncanonical_mutation_id(&self, canonical_id: &str) -> Result<bool> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM commands WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM writes WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM task_admissions
+                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                )",
+            )
+            .map_err(sql_error!())?
+            .query_row([canonical_id], |row| row.get(0))
+            .map_err(sql_error!())
     }
 
     /// Install the owner `[daemon.limits]` fanout bounds loaded once at daemon
@@ -6309,7 +6303,7 @@ fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWrite
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit')
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6377,7 +6371,7 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit'))",
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),
         )
@@ -9120,9 +9114,7 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
 /// pruned under the former 24-hour policy. Exact retained bindings are read
 /// back before this check so an existing operation can still be settled.
 pub(crate) fn validate_external_call_id(connection: &Connection, id: &str, now: i64) -> Result<()> {
-    if validate_ulid(id)?.to_string() != id {
-        return Err(Error::invalid_mutation_id());
-    }
+    validate_ulid(id)?;
     let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
     let expired_through: i64 = connection
         .query_row(

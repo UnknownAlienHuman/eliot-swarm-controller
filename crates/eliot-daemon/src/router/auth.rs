@@ -85,6 +85,9 @@ impl Router {
         let mut owner_peer = None;
         let authenticated = match kind {
             "attempt" => {
+                // A retired Attempt may be authenticated by an exact retained
+                // operation. Reject a noncanonical ID before probing it.
+                let _ = canonical_mutation_ulid(method, &payload)?;
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
                 let verdict_replay = if method == "task.verdict" {
                     let store = self.inner.store.lock().await;
@@ -466,6 +469,27 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
         _ => return false,
     };
     auth.len() == fields.len() && fields.iter().all(|field| auth.contains_key(*field))
+}
+
+/// Validate the spelling of an external ULID, leaving opaque IDs to their
+/// method's own validator.
+pub(super) fn canonical_mutation_ulid<'a>(
+    method: &str,
+    params: &'a Value,
+) -> Result<Option<&'a str>> {
+    if method == "daemon.shutdown" || !eliot_core::api::discovery::is_mutation_id_method(method) {
+        return Ok(None);
+    }
+    let Some(id) = params.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Ok(ulid) = ulid::Ulid::from_string(id) else {
+        return Ok(None);
+    };
+    if ulid.to_string() != id {
+        return Err(Error::invalid_mutation_id());
+    }
+    Ok(Some(id))
 }
 
 pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitCommand) -> Result<()> {

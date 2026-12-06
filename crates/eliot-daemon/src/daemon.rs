@@ -581,17 +581,6 @@ async fn initialize_runtime(
     store.set_remote_access_grant_policy(move |identity| {
         crate::config::active_cloud_access_grant(&remote_access_root, identity)
     });
-    let (store, legacy_mutation_ids) = tokio::task::spawn_blocking(move || {
-        let ids = store.legacy_mutation_ids()?;
-        Ok::<_, Error>((store, ids))
-    })
-    .await
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "legacy mutation ID scan did not complete",
-        )
-    })??;
     let store = Arc::new(crate::rpc_latency::StoreLock::new(store));
     // Settle crash-left pending settings history rows once at startup: reads
     // never reconcile, so this plus the save path cover every pending row.
@@ -607,13 +596,13 @@ async fn initialize_runtime(
     let mail_config =
         crate::config::load_mail_config(data_dir.path()).map_err(startup_config_failure)?;
     let router = Router::new(
-        data_dir,
+        data_dir.path().to_path_buf(),
+        data_dir.owner_token().to_owned(),
         std::sync::Arc::clone(&store),
         bus.clone(),
         mail_config,
         &daemon_config,
         agent_mcp_url,
-        legacy_mutation_ids,
     )?;
 
     crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
