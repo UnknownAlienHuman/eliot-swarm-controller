@@ -1361,9 +1361,13 @@ fn required_result_checks(
          WHERE t.id=?1 AND (
              EXISTS (SELECT 1 FROM assignment_admissions source WHERE source.task_id=t.id)
              OR EXISTS (SELECT 1 FROM task_admissions source
-                 WHERE source.id=t.id AND source.method=?2)
+                 WHERE source.id=t.id AND source.method IN (?2,?3))
          )",
-            params![task, super::tasks::LAUNCH_TASK_CREATE_METHOD],
+            params![
+                task,
+                super::tasks::LAUNCH_TASK_CREATE_METHOD,
+                super::tasks::BOUND_LAUNCH_TASK_CREATE_METHOD,
+            ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
