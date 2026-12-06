@@ -198,6 +198,7 @@ pub(super) fn project_into(
     project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
+    project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
@@ -307,6 +308,12 @@ pub(crate) fn project_item(
         OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
         OwnerInboxKind::Agent => (project_resume_failures, subject),
         OwnerInboxKind::BlockedGoal => (project_goals, subject),
+        OwnerInboxKind::Handoff if subject.starts_with("refusal:") => {
+            let Some((_, seq)) = subject.rsplit_once(':') else {
+                return Ok(None);
+            };
+            (project_cyber_policy_refusals, seq)
+        }
         OwnerInboxKind::Handoff => (project_handoffs, subject),
         OwnerInboxKind::WorkNotInGit => (project_work_not_in_git, subject),
         OwnerInboxKind::LaunchQueue | OwnerInboxKind::Stuck => match subject.split_once(':') {
@@ -1813,7 +1820,7 @@ fn project_handoffs(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
-    _stats: &mut SwarmLiveness,
+    stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
@@ -1872,7 +1879,17 @@ fn project_handoffs(
                 a.harness, a.profile,
                 CASE WHEN json_type(a.profile_snapshot,'$.account') = 'text'
                     THEN json_extract(a.profile_snapshot,'$.account') END,
-                json_extract(e.data,'$.switch_command')
+                json_extract(e.data,'$.switch_command'),
+                CASE WHEN json_extract(e.data,'$.reason') = 'cyber_policy' THEN COALESCE(
+                    CASE WHEN json_type(e.data,'$.refusal_event_seq') = 'integer'
+                        THEN json_extract(e.data,'$.refusal_event_seq') END,
+                    (SELECT json_extract(queued.data,'$.refusal_event_seq')
+                       FROM events queued INDEXED BY events_agent
+                      WHERE queued.agent = e.agent AND queued.generation = e.generation
+                        AND queued.kind = 'handoff.queued' AND queued.seq < e.seq
+                        AND json_type(queued.data,'$.refusal_event_seq') = 'integer'
+                        AND json_extract(queued.data,'$.switch_command') = json_extract(e.data,'$.switch_command')
+                      ORDER BY queued.seq DESC LIMIT 1)) END
          FROM events e INDEXED BY events_kind
          JOIN agents a ON a.id = e.agent AND a.generation = e.generation
          WHERE e.kind = 'handoff.waiting' AND a.archived = 0
@@ -1894,13 +1911,9 @@ fn project_handoffs(
                           AND json_extract(withheld.data,'$.turn_id') <> ''
                           AND json_type(withheld.data,'$.task_command') = 'text'
                           AND json_extract(withheld.data,'$.task_command') <> ''
-                          AND withheld.seq < e.seq))
+                           AND withheld.seq < e.seq))
                 OR (json_extract(e.data,'$.reason') = 'cyber_policy'
-                    AND a.state IN ('idle','lost','failed')
-                    AND EXISTS(SELECT 1 FROM events refused INDEXED BY events_agent
-                        WHERE refused.agent = e.agent AND refused.generation = e.generation
-                          AND refused.kind = 'provider.cyber_policy_refused'
-                          AND refused.seq < e.seq)))
+                     AND e.source = 'daemon' AND a.state IN ('idle','lost','failed','stopped')))
            AND NOT EXISTS(SELECT 1 FROM events newer INDEXED BY events_agent
                WHERE newer.agent = a.id AND newer.generation = a.generation AND newer.seq > e.seq
                  AND newer.kind IN ('handoff.waiting','handoff.queued','handoff.settled'))
@@ -1956,12 +1969,34 @@ fn project_handoffs(
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (seq, since, agent, generation, message, reason, harness, profile, account, switch) =
-            row.map_err(sql_error!())?;
+        let (
+            seq,
+            since,
+            agent,
+            generation,
+            message,
+            reason,
+            harness,
+            profile,
+            account,
+            switch,
+            refusal,
+        ) = row.map_err(sql_error!())?;
+        if let Some(refusal) = refusal {
+            // Both kinds of wait can outlive the refusal event in the journal.
+            // Reuse the exact projection so a link alone never hides a wait.
+            let mut replacement = Vec::new();
+            project_cyber_policy_refusals(db, now, &mut replacement, stats, &[&refusal])?;
+            let subject = format!("refusal:a{agent}:g{generation}:{refusal}");
+            if replacement.iter().any(|item| item.subject == subject) {
+                continue;
+            }
+        }
         if reason == "provider_hold" && switch.is_none() {
             let Some(agent) = crate::load_agent_by_num(db, agent)? else {
                 continue;
@@ -1999,6 +2034,129 @@ fn project_handoffs(
             affected: 1,
         });
         items.push(projected);
+    }
+    Ok(())
+}
+
+/// A later turn changes handoff eligibility, but it does not answer the refusal.
+fn project_cyber_policy_refusals(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    let mut stmt = projection_query(
+        db,
+        "SELECT e.seq, e.ts, e.agent, e.generation, a.generation,
+                json_extract(e.data,'$.turn_id'), json_extract(e.data,'$.message'),
+                json_extract(wait.data,'$.message'), sw.state, json_extract(sw.outcome,'$.error_reason'),
+                EXISTS(SELECT 1 FROM goal_markers g WHERE g.agent = e.agent
+                       AND (g.state = 'running' OR (g.state = 'unknown'
+                            AND a.state NOT IN ('stopped','failed','lost')))),
+                later.seq IS NOT NULL, later_send.id,
+                (SELECT c.id FROM commands c INDEXED BY commands_target
+                 WHERE c.target = e.agent AND c.generation = e.generation
+                   AND c.verb = 'send' AND c.principal = 'owner' AND c.state IN ('accepted','queued')
+                   AND c.id IS NOT json_extract(e.data,'$.task_command')
+                 ORDER BY c.created_at, c.rowid LIMIT 1)
+         FROM events e INDEXED BY events_kind
+         JOIN agents a ON a.id = e.agent
+         LEFT JOIN events later ON later.seq = (
+             SELECT next.seq FROM events next INDEXED BY events_agent
+             WHERE next.agent = e.agent AND next.generation = e.generation AND next.seq > e.seq
+               AND next.kind IN ('turn.started','turn.completed')
+               AND json_extract(next.data,'$.turn_id') <> json_extract(e.data,'$.turn_id')
+             ORDER BY next.seq LIMIT 1)
+         LEFT JOIN commands later_send ON later_send.id = COALESCE(json_extract(later.data,'$.command_id'),
+                                                                    json_extract(later.cause,'$.command_id'))
+           AND later_send.target = e.agent AND later_send.generation = e.generation
+           AND later_send.turn_id = json_extract(later.data,'$.turn_id')
+           AND later_send.verb = 'send' AND later_send.principal = 'owner'
+           AND later_send.id IS NOT json_extract(e.data,'$.task_command')
+         LEFT JOIN events queued ON queued.seq = (
+             SELECT q.seq FROM events q INDEXED BY events_handoff_generation
+             WHERE q.agent = e.agent AND q.generation = e.generation AND q.seq > e.seq
+               AND q.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+               AND q.kind = 'handoff.queued' AND json_extract(q.data,'$.refusal_event_seq') = e.seq
+             ORDER BY q.seq DESC LIMIT 1)
+         LEFT JOIN commands sw ON sw.id = json_extract(queued.data,'$.switch_command')
+         LEFT JOIN events wait ON wait.seq = (
+             SELECT w.seq FROM events w INDEXED BY events_handoff_generation
+             WHERE w.agent = e.agent AND w.generation = e.generation AND w.seq > e.seq
+               AND w.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+               AND w.kind = 'handoff.waiting' AND json_extract(w.data,'$.reason') = 'cyber_policy'
+               AND (json_extract(w.data,'$.refusal_event_seq') = e.seq
+                    OR (json_extract(w.data,'$.refusal_event_seq') IS NULL
+                        AND json_extract(w.data,'$.switch_command') = json_extract(queued.data,'$.switch_command')))
+             ORDER BY w.seq DESC LIMIT 1)
+         WHERE e.kind = 'provider.cyber_policy_refused' AND e.source = 'daemon' AND a.archived = 0
+           AND json_type(e.data,'$.turn_id') = 'text'
+           AND NOT EXISTS(SELECT 1 FROM events settled INDEXED BY events_handoff_generation
+               WHERE settled.agent = e.agent AND settled.generation = e.generation
+                 AND settled.seq > queued.seq
+                 AND settled.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+                 AND settled.kind = 'handoff.settled' AND json_extract(settled.data,'$.state') = 'applied'
+                 AND json_extract(settled.data,'$.switch_command') = json_extract(queued.data,'$.switch_command'))",
+        "e.seq = CAST(?1 AS INTEGER)",
+        bindings,
+    )?;
+    let mut rows = stmt.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let seq: i64 = row.get(0).map_err(sql_error!())?;
+        let since: i64 = row.get(1).map_err(sql_error!())?;
+        let agent = super::format_agent_id(row.get(2).map_err(sql_error!())?);
+        let generation: i64 = row.get(3).map_err(sql_error!())?;
+        let current_generation: i64 = row.get(4).map_err(sql_error!())?;
+        let turn: String = row.get(5).map_err(sql_error!())?;
+        let native_message: Option<String> = row.get(6).map_err(sql_error!())?;
+        let wait_message: Option<String> = row.get(7).map_err(sql_error!())?;
+        let switch_state: Option<String> = row.get(8).map_err(sql_error!())?;
+        let switch_error: Option<String> = row.get(9).map_err(sql_error!())?;
+        let goal_round_open: bool = row.get(10).map_err(sql_error!())?;
+        let later_turn: bool = row.get(11).map_err(sql_error!())?;
+        let later_command: Option<String> = row.get(12).map_err(sql_error!())?;
+        let pending_send: Option<String> = row.get(13).map_err(sql_error!())?;
+        let (reason, blocks_work) = match switch_state.as_deref() {
+            Some("accepted" | "queued" | "dispatched") => {
+                ("Automatic handoff is in progress", false)
+            }
+            Some("unknown") => ("The automatic handoff outcome is unknown", true),
+            _ if later_turn => ("A later turn started on the source Agent", true),
+            _ if generation != current_generation => {
+                ("The source Agent moved to another generation", true)
+            }
+            _ if goal_round_open => ("The source Agent has an unresolved legacy Goal round", true),
+            _ => match wait_message.as_deref().or(switch_error.as_deref()) {
+                Some(message) => (message, true),
+                None if pending_send.is_some() => (
+                    "An independent Owner SEND is queued on the source Agent",
+                    false,
+                ),
+                None => ("No automatic handoff outcome has been recorded", false),
+            },
+        };
+        let mut choices = vec![action("inspect", "agent.get", json!({"id": agent}))];
+        if let Some(id) = pending_send.or(later_command) {
+            choices.push(action("inspect_command", "command.get", json!({"id": id})));
+        }
+        let mut notice = item(
+            OwnerInboxKind::Handoff,
+            format!("refusal:{agent}:g{generation}:{seq}"),
+            format!("event:{seq}"),
+            now,
+            since,
+            &format!("Provider cyber-policy refusal. {reason}"),
+            None,
+            choices,
+        );
+        notice.detail = Some(match native_message {
+            Some(message) => format!("{agent} generation {generation}, turn {turn}. {message}"),
+            None => format!("{agent} generation {generation}, turn {turn}"),
+        });
+        notice.blocks_work = blocks_work;
+        notice.outcome_unknown = switch_state.as_deref() == Some("unknown");
+        items.push(notice);
     }
     Ok(())
 }
