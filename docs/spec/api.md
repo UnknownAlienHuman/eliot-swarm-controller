@@ -3834,7 +3834,8 @@ its expiry or root, and exits 4.
 `stand down` accepts the local Owner or the current Agent generation that
 registered the stand, using the same ownership record as `stand prune`.
 This check also applies to offline Store copies, which have no live daemon
-to authenticate teardown.
+to authenticate teardown. The local Owner can tear down a registered stand
+even if the selected daemon data directory is unavailable.
 
 For a published stand, `stand down` requires the registry binding, stand
 marker and owner binding before any action. It refuses every daemon root the caller could resolve
