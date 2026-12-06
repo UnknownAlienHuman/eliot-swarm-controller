@@ -1811,13 +1811,32 @@ async fn serve_connection_with_write_timeout(
                             // rate-limited, at the refusal site; a line per
                             // poll would bury the log.
                             if !crate::router::is_interactive_desktop_refusal(&error) {
+                                let mut ids = [
+                                    ("principal", context.principal.as_str()),
+                                    ("method", context.method.as_str()),
+                                    ("", ""),
+                                ];
+                                let id_count = if context.method == "command.get"
+                                    && context.principal != "unauthenticated"
+                                    && let Some(command_id) = request
+                                        .params
+                                        .pointer("/_payload/id")
+                                        .and_then(Value::as_str)
+                                        .filter(|id| {
+                                            ulid::Ulid::from_string(
+                                                id.strip_suffix("/send").unwrap_or(id),
+                                            )
+                                            .is_ok()
+                                        }) {
+                                    ids[2] = ("command_id", command_id);
+                                    3
+                                } else {
+                                    2
+                                };
                                 logging::record(
                                     &policy,
                                     "rpc.error",
-                                    &[
-                                        ("principal", context.principal.as_str()),
-                                        ("method", context.method.as_str()),
-                                    ],
+                                    &ids[..id_count],
                                     Some(&error),
                                 );
                             }

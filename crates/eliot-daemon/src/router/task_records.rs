@@ -629,7 +629,9 @@ impl Router {
             self.flush_task_controls(&mut store)?;
             let change = admit(&mut store, &policy)?;
             self.flush_task_controls(&mut store)?;
-            store.ensure_task_control_durable()?;
+            store
+                .ensure_task_control_durable()
+                .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))?;
             self.publish_locked(&change.events);
             change
         };
@@ -653,7 +655,10 @@ impl Router {
                 Some(&error),
             );
         }
-        task_reply(self.read_task_turn_control(&change.value, None).await?)
+        self.read_task_turn_control(&change.value, None)
+            .await
+            .and_then(task_reply)
+            .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
     }
 
     pub(super) async fn task_turn_control_get(
