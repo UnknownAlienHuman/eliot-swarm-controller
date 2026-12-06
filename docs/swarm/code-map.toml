@@ -5622,12 +5622,18 @@ path = "plugins/muse/src/events/provider.rs"
 fate = "donor"
 stage = 12
 target = "plugins/muse-code.md"
-take = "проверка модели: что отвечает заказанная модель, из сырого живого потока"
-why = "в владении нового адаптера Muse по muse-code.md; проверка модели из старого адаптера"
-src = "reuse-map"
-edits = [
-  { stage = 12, what = "Pass exact Muse cancel and model evidence to the shared Runtime helpers.", refs = ["plugins/muse/src/events/provider.rs:5"], symbols = ["eliot_plugin::native_lifecycle::CancellationProof", "eliot_plugin::settle::ObservedModel"] },
-]
+take = "MSP live-log subscription, exact model evidence and normalization moved to events/model.rs."
+why = "Muse owns MSP wire decoding. Shared settlement classifies the exact observed model."
+src = "checked"
+
+[[entry]]
+path = "plugins/muse/src/events/model.rs"
+fate = "keep"
+stage = 12
+target = "plugins/muse-code.md"
+take = "Read and normalize MSP provider response model evidence. Annotate an exact terminal after mismatch."
+why = "Muse owns MSP model evidence and feeds the shared Runtime stop path."
+src = "checked"
 
 [[entry]]
 path = "plugins/muse/src/host/catalogue.rs"
@@ -5654,7 +5660,7 @@ src = "reuse-map"
 path = "plugins/muse/src/workflow_child.rs"
 fate = "delete"
 stage = 12
-why = "наблюдатель дочерних workflow Muse — часть плагина Muse (вызывается plugins/muse/src/events/mod.rs:2-3,36,4425,4445); «ритуала самопроверки» в спецификации нет (grep по docs/swarm пуст); плагин Muse Code — этап 12 (migration.md:39), на этапе 3 удалять рано"
+why = "The Muse event actor retains child revisions on the parent source. Historical synthetic child records remain readable."
 src = "checked"
 
 [[entry]]
@@ -6208,9 +6214,8 @@ take = "event actor/projection: dedupe full fact identity (method,cursor,item/re
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
 src = "checked"
 edits = [
-  { stage = 12, what = "Use shared containment timing and model classification. Keep the adapter terminal projection and its native evidence.", refs = ["plugins/muse/src/events/mod.rs:801", "plugins/muse/src/events/mod.rs:3695"], symbols = ["wait_for_containment_stop", "stop_after_cancel", "model_disposition"] },
-  { stage = 12, what = "Keep exact model verification and structured provider error mapping in the MSP adapter feeding the shared scoped runtime path.", refs = ["plugins/muse/src/events/mod.rs:1"], symbols = ["events::provider"] },
-  { stage = 12, what = "Move MSP native child facts to parent Attempt, session and turn source receipts under parent runtime custody, then retire the legacy child watcher.", refs = ["plugins/muse/src/events/mod.rs:5", "plugins/muse/src/events/mod.rs:37", "plugins/muse/src/events/mod.rs:4490", "plugins/muse/src/events/mod.rs:4493", "plugins/muse/src/events/mod.rs:4587", "plugins/muse/src/events/mod.rs:4619", "plugins/muse/src/events/mod.rs:4627", "plugins/muse/src/events/mod.rs:4655", "plugins/muse/src/events/mod.rs:4739"], symbols = ["workflow_child", "self::workflow_child::MAX_WORKFLOW_CHILDREN", "self::workflow_child::WORKFLOW_CHILD_FAMILIES", "self::workflow_child::WorkflowChildKey", "self::workflow_child::WorkflowChildState", "self::workflow_child::child_event_id", "self::workflow_child::complete_event_data", "self::workflow_child::is_workflow_item_frame", "self::workflow_child::muse_child_key", "self::workflow_child::should_bypass_parent_buffer", "self::workflow_child::start_event_data", "self::workflow_child::WorkflowChildState::new", "observe_rev", "WorkflowChildKey::build_registration", "WorkflowChildState::record_gap", "WorkflowChildKey::turn_id"] },
+  { stage = 12, what = "Retain native workflow-child revisions on the exact parent turn in the Agent source or Task Runtime journal.", symbols = ["EventProcessor::observe_workflow_item"] },
+  { stage = 12, what = "Read model evidence in the adapter and use shared settlement and Runtime containment. Keep the adapter terminal projection and its native evidence.", symbols = ["EventProcessor::observe_provider_model", "model_disposition", "wait_for_containment_stop", "stop_after_cancel"] },
 ]
 
 [[entry]]
