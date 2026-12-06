@@ -2786,10 +2786,14 @@ pub(super) fn terminal_tx(
         let Some(hold) = probe_hold(tx, command_id)? else {
             return Ok(events);
         };
+        // The probe claim and its SEND use the same admission timestamp.
+        // A newer refusal advances the Hold version even in the same tick.
+        let admitted_at = command.command.created_at;
         let successful = *state == TurnState::Completed
             && status.as_deref() == Some("completed")
             && restriction_value.is_none()
             && supports_turn_probe(hold.kind)
+            && hold.updated_at == admitted_at
             && !has_intervening_same_scope_restriction_tx(
                 tx,
                 &hold,
@@ -2804,8 +2808,9 @@ pub(super) fn terminal_tx(
                 .execute(
                     "DELETE FROM provider_holds
                      WHERE scope = ?1 AND state = 'probing' AND probe_command = ?2
+                       AND updated_at = ?3
                        AND kind IN ('rate_limit','quota','outage','breaker')",
-                    params![scope, command_id],
+                    params![scope, command_id, admitted_at],
                 )
                 .map_err(sql_error!())?;
             if changed != 1 {

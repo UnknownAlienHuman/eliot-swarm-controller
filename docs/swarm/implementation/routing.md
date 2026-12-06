@@ -81,7 +81,9 @@ Claim, start, resume и fallback учитывают все применимые 
 
 An unsupported automatic probe or a passive quota Hold that has lost its exact readback target leaves a scoped Owner Envelope. These outcomes do not count as provider attempts. An orphaned Task Hold without an isolated probe target keeps its Task trial deadline and surfaces the same Owner correction path. A new restriction cannot clear or reuse an in-flight claim, and a temporary reset cannot replace a retained auth or model restriction.
 
-A standalone probe can use a qualified built-in process profile. Its success clears the exact Hold and resets that route's breaker streak only when no newer applicable refusal was committed between probe admission and completion. The fence includes authenticated Task terminals before their Holds are projected.
+A standalone probe can use a qualified built-in process profile. Its success clears the exact claimed Hold and resets the route's breaker streak only if the Hold's evidence version still matches the probe SEND's admission stamp. A newer refusal changes the version even if its reporting Agent and Event are later deleted. Settlement also checks authenticated Task terminals that have yet to be projected.
+
+A standalone RateLimit or Quota probe can finish before an unclassified same-route Task failure is projected. The route can briefly admit work before the projector applies a Breaker Hold if the failure reaches the configured threshold.
 
 Когда ни один квалифицированный route не доступен, Task остаётся в held(provider) с одним Owner Envelope на эпизод ожидания. В нём названы провайдер, причина, следующая проба и действие: войти, восстановить квоту или добавить route. После восстановления причины действует прежний протокол hold_lifted. Hold version снимает успешная переквалификация, которая повторяется с тем же растущим интервалом; о провале владелец уведомлён сразу с причиной и версией, остальные харнессы продолжают.
 
