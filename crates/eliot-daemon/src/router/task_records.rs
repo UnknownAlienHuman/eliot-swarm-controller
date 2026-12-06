@@ -1328,7 +1328,7 @@ impl Router {
     ) -> Result<Option<TaskSecretScan>> {
         // Serialize receipt lookup and scanner execution in the repository's
         // existing check lane so simultaneous Tasks can reuse the receipt.
-        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let scan_lock = self.inner.workspaces.check_lock(&input.repo_common_dir);
         let _scan = scan_lock.lock().await;
         let prepared = match crate::git_integration::prepare_secret_scan(
             &input.worktree_path,

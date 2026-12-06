@@ -221,7 +221,7 @@ callers = ["src/router.rs", "src/router/organization.rs"]
 name = "checkpoint_restore_intents"
 owner = "src/work_truth.rs"
 legacy_writers = []
-callers = ["src/router/legacy_reset_settlement.rs", "src/router/owner_inbox.rs"]
+callers = ["src/router/owner_inbox.rs", "src/workspaces/legacy_reset_settlement.rs"]
 
 [[table]]
 name = "child_cleanup"

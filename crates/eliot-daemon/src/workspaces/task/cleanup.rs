@@ -11,9 +11,16 @@ use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
 impl WorkspaceManager {
     pub(crate) async fn cleanup_task_workspace(
         &self,
-        step: TaskCleanupStep,
+        task: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<()> {
+        let step = self
+            .inner
+            .store
+            .lock()
+            .await
+            .plan_task_cleanup(task, now_ms())?;
+        let Some(step) = step else { return Ok(()) };
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         events.extend(match result {
@@ -35,7 +42,8 @@ impl WorkspaceManager {
                     .defer_task_cleanup(&step.id, reason, now_ms())?
             }
         });
-        Ok(events)
+        self.inner.bus.publish(&events);
+        Ok(())
     }
 
     async fn drive_task_cleanup(

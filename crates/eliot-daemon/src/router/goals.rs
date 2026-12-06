@@ -722,7 +722,7 @@ impl Router {
         }
         drop(store);
         let workspace_permit = if let Some(workspace) = probe.workspace.as_deref() {
-            let lock = self.workspace_check_lock(workspace);
+            let lock = self.inner.workspaces.check_lock(workspace);
             Some(tokio::select! {
                 biased;
                 _ = wait_for_cancellation(&mut cancellation) => {
