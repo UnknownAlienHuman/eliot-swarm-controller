@@ -299,7 +299,6 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    dispatch_queue: command::DispatchQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -861,7 +860,6 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                dispatch_queue: command::DispatchQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -2403,8 +2401,10 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        if task_intake
-            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        if request.verb == "launch"
+            && let Some(receipt) = self
+                .admit_managed_goal_launch(&replay_request, principal, task_intake)
+                .await?
         {
             return Ok(task_launch_submit_result(receipt));
         }
@@ -2449,6 +2449,7 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
+                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2460,7 +2461,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
+                        plain_agent_launch,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -3757,6 +3758,33 @@ impl Router {
         Ok(identity.is_ok_and(|(root, _)| root == workspace))
     }
 
+    async fn resolve_launch_project(
+        &self,
+        principal: &Principal,
+        workspace: &std::path::Path,
+    ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
+        if matches!(principal, Principal::Owner) {
+            return Ok(crate::bootstrap::discover_project(
+                &self.inner.data_root,
+                &self.inner.store,
+                workspace,
+                &self.secret_policy_snapshot(),
+            )
+            .await?
+            .project);
+        }
+        let Some(project) =
+            crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace).await?
+        else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", &project)
+    }
+
     async fn freeze_launch_admission(
         &self,
         principal: &Principal,
@@ -3812,26 +3840,7 @@ impl Router {
                 launch.workspace.as_deref(),
                 "workspace",
             )?);
-            let registration = if matches!(principal, Principal::Owner) {
-                crate::bootstrap::discover_project(
-                    &self.inner.data_root,
-                    &self.inner.store,
-                    workspace,
-                    &self.secret_policy_snapshot(),
-                )
-                .await?
-                .project
-            } else {
-                match crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace)
-                    .await?
-                {
-                    Some(project) => {
-                        let store = self.inner.store.lock().await;
-                        store.get_project_registration("owner", &project)?
-                    }
-                    None => None,
-                }
-            };
+            let registration = self.resolve_launch_project(principal, workspace).await?;
             if let Some(project) = registration {
                 request.args["registered_project"] = json!(project.id);
                 registered_checkout = Some(project.checkout);
@@ -7758,14 +7767,7 @@ impl Router {
     }
 
     fn redact_native_value(&self, value: &mut Value) {
-        let secrets = self
-            .inner
-            .secrets
-            .lock_recover()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        crate::redaction::redact_outcome(value, &secrets);
+        crate::redaction::redact_registered_outcome(value, &self.inner.secrets);
     }
 
     pub(crate) async fn settle(
@@ -9217,6 +9219,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",
+        launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
         "project_transfer_launch",
         "profile_choice",

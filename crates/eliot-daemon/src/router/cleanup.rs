@@ -179,6 +179,8 @@ pub(super) struct AutomaticCleanupState {
     cache_pass: worktree_cache::CachePass,
     #[cfg(windows)]
     cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
+    #[cfg(windows)]
+    cache_pressure: Arc<tokio::sync::Mutex<()>>,
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
