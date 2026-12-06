@@ -917,7 +917,7 @@ macro_rules! swarm_methods {
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
                 true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
-                checked, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
+                checked, "Move Agent work to a new session; Owner anywhere, manager for a worker in scope. To start checked work in another Project, create a Task there.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
                 checked, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]};

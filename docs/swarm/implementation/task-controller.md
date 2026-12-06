@@ -85,6 +85,16 @@ returns `unsupported` before Workspace preparation. The Owner can
 choose a plain manager with an explicit policy opt-out. Exact retries of
 previously accepted manager launches return the original assignment receipt.
 
+Agent switch and Project transfer continue retained Agent work. A successor
+keeps a Goal already frozen in its admitted launch, and the same handoff or
+transfer Commit can move the retained source Goal. Preparing a successor
+does not create a Goal from current Project policy. An Agent switch into a
+different Project with a Goal check returns `unsupported` before dispatching
+the source Stop. Create a Task in the destination Project for checked work.
+The queue can still recover a launch intent accepted before the plain Agent
+decision was persisted. Its original admission and frozen successor launch
+remain under their existing IDs.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

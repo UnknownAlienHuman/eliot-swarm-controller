@@ -2578,6 +2578,10 @@ workspace/worktree/base overrides still use normal launch validation. The route
 preserves A's project authorization scope for handoff. The new Agent records the
 registration resolved from its workspace. No launch prompt or parent override is accepted.
 
+The handoff can carry the source's retained Goal. Switching into a different
+Project with a Goal check returns `unsupported` before the source Stop.
+Create a Task in that Project for checked work.
+
 A switch reusing its source's preset carries each frozen launch override into
 the successor unless the Owner supplies that selector. An explicit Owner switch
 to a different named profile of the same harness also carries the overrides,

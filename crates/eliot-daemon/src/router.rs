@@ -2488,7 +2488,6 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
-                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2500,7 +2499,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        plain_agent_launch,
+                        false,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -3603,7 +3602,7 @@ impl Router {
         project_authority_preverified: bool,
         submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
-        defer_launch_goal: bool,
+        legacy_queued_goal: bool,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
@@ -3707,7 +3706,9 @@ impl Router {
                             routing,
                         )
                         .await?;
-                    if !defer_launch_goal {
+                    if legacy_queued_goal {
+                        // Only launch intents queued before Task classification
+                        // still need to resolve a legacy launch Goal.
                         goals::launch::freeze_launch_goal(self, &mut request, principal).await?;
                     }
                     Ok(input)

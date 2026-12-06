@@ -429,7 +429,7 @@ impl Router {
                 owner_automation,
                 ..Default::default()
             },
-            plain_agent_launch,
+            !plain_agent_launch,
         )
         .await
     }
