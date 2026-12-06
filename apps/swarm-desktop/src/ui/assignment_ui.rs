@@ -311,13 +311,13 @@ impl DesktopApp {
                         project: project.clone(),
                         profile: profile.clone(),
                         adopt_worktree: None,
-                        no_policy: None,
+                        no_policy: Some("Owner chose a plain project manager in Desktop".into()),
                         goal: None,
                     })
                 };
                 self.run_assignment(
                     key,
-                    format!("Launch manager on {profile}"),
+                    format!("Launch plain manager on {profile}"),
                     request,
                     context,
                 );
@@ -955,7 +955,7 @@ impl DesktopApp {
                         KeyedView::new(
                             "approved",
                             controls::secondary(
-                                "Only profiles this project approves are listed (Settings › Projects).",
+                                "This starts a manager for the project team. Create a Task for work that needs the project's checks.",
                             )
                             .text_wrapping(TextWrapping::Wrap),
                         ),
@@ -967,11 +967,11 @@ impl DesktopApp {
                         controls::filled()
                             .element_ref(&self.dialog.primary)
                             .is_enabled(profile.is_some() && !busy)
-                            .automation_name("Launch manager")
+                            .automation_name("Launch plain manager")
                             .on_click(context.message(Message::Project(ProjectMsg::Assign(
                                 AssignMsg::LaunchConfirmed,
                             ))))
-                            .content(controls::label("Launch manager")),
+                            .content(controls::label("Launch plain manager")),
                     ),
                 );
                 (

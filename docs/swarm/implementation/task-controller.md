@@ -81,6 +81,13 @@ Provider quota governs admission. Goal usage is accounting only. Legacy cost
 caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
 blocked by old cost accounting while retaining its definition and usage history.
 
+The ProjectAssignment launch owns a manager lease for the project team. For
+managed planning, create an aggregate Task and call `task.manager.start`
+with its current revision. A lease launch with an explicit or inherited Goal
+returns `unsupported` before Workspace preparation. The Owner can
+choose a plain manager with an explicit policy opt-out. Exact retries of
+previously accepted manager launches return the original assignment receipt.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.
