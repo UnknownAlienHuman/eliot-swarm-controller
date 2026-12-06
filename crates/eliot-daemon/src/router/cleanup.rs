@@ -1994,29 +1994,11 @@ impl Router {
                 return Ok(plan);
             }
         }
-        if manual_listing
-            && page.snapshot_seq.is_none()
-            && (owner || request.scope == CleanupScope::SelfTree)
-        {
-            // Wait for discovery before freezing either scope. Fleet-wide
-            // discovery reports are visible only to the Owner.
-            let (snapshot, issues) = loop {
-                let ready = self.inner.cleanup_inventory_ready.notified();
-                let listing = timeout_at(lookup_deadline, self.inner.store.lock())
-                    .await
-                    .map_err(|_| lookup_timeout())?
-                    .start_cleanup_listing(owner);
-                match listing {
-                    Err(error)
-                        if error.failure_where.as_deref() == Some(CLEANUP_DISCOVERY_PENDING) =>
-                    {
-                        timeout_at(lookup_deadline, ready)
-                            .await
-                            .map_err(|_| error)?;
-                    }
-                    result => break result?,
-                }
-            };
+        if manual_listing && (owner || request.scope == CleanupScope::SelfTree) {
+            let (snapshot, issues) = timeout_at(lookup_deadline, self.inner.store.lock())
+                .await
+                .map_err(|_| lookup_timeout())?
+                .cleanup_listing_snapshot(page.snapshot_seq, owner)?;
             page.snapshot_seq = Some(snapshot);
             plan.inventory_issues = issues;
         }
@@ -3429,13 +3411,12 @@ impl Router {
                         "artifact directory was substituted",
                     ));
                 }
-                if artifact.is_owned_cleanup_child()
-                    && self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .cleanup_root_has_descendants(artifact)?
+                if self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .cleanup_root_has_descendants(artifact)?
                 {
                     return Err(Error::new(
                         ErrorCode::ArtifactRootHasDescendants,
@@ -3466,13 +3447,12 @@ impl Router {
                     "owned artifact contains a private daemon.lock marker",
                 ));
             }
-            if (artifact.state == "ownership_root" || artifact.is_owned_cleanup_child())
-                && self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .cleanup_root_has_descendants(artifact)?
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .cleanup_root_has_descendants(artifact)?
             {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,
@@ -3987,7 +3967,7 @@ impl Router {
                     "owned artifact root contains a private daemon.lock marker",
                 ));
             }
-            if owned_tree && store.cleanup_root_has_descendants(artifact)? {
+            if store.cleanup_root_has_descendants(artifact)? {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,
                     "owned artifact root still has retained descendants",
