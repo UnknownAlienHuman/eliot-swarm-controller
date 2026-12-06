@@ -4328,29 +4328,30 @@ impl Store {
             )?;
         }
         if current < AGENT_JOURNAL_CURSOR_VERSION {
+            // Keep the legacy cutoff and both version markers in one transaction.
+            // A restart must never mistake a partial upgrade for an existing 206 Store.
             self.migrate_sql(
-                "ALTER TABLE work_truth_cursor RENAME TO work_truth_cursor_legacy;
+                &format!(
+                    "ALTER TABLE work_truth_cursor RENAME TO work_truth_cursor_legacy;
                  CREATE TABLE work_truth_cursor (
                      id INTEGER PRIMARY KEY,
                      agent INTEGER UNIQUE REFERENCES agents(id) ON DELETE CASCADE,
                      seq INTEGER NOT NULL,
+                     legacy_readback_through INTEGER,
                      CHECK((id=1 AND agent IS NULL) OR (agent IS NOT NULL AND id=-agent))
                  );
-                 INSERT INTO work_truth_cursor(id,seq) SELECT id,seq FROM work_truth_cursor_legacy;
+                 INSERT INTO work_truth_cursor(id,seq,legacy_readback_through)
+                 SELECT id,seq,COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),seq)
+                 FROM work_truth_cursor_legacy;
                  DROP TABLE work_truth_cursor_legacy;
-                 ALTER TABLE git_checkpoints ADD COLUMN inherited_task_command TEXT;",
-                Some(AGENT_JOURNAL_CURSOR_VERSION),
+                 ALTER TABLE git_checkpoints ADD COLUMN inherited_task_command TEXT;
+                 INSERT INTO schema_migrations(version) VALUES ({AGENT_JOURNAL_CURSOR_VERSION});"
+                ),
+                Some(LEGACY_JOURNAL_READBACK_VERSION),
             )?;
-        }
-        if current < LEGACY_JOURNAL_READBACK_VERSION {
-            let cutoff = if current < AGENT_JOURNAL_CURSOR_VERSION {
-                "UPDATE work_truth_cursor SET legacy_readback_through=
-                    (SELECT seq FROM sqlite_sequence WHERE name='events') WHERE id=1;"
-            } else {
-                ""
-            };
+        } else if current < LEGACY_JOURNAL_READBACK_VERSION {
             self.migrate_sql(
-                &format!("ALTER TABLE work_truth_cursor ADD COLUMN legacy_readback_through INTEGER; {cutoff}"),
+                "ALTER TABLE work_truth_cursor ADD COLUMN legacy_readback_through INTEGER;",
                 Some(LEGACY_JOURNAL_READBACK_VERSION),
             )?;
         }
