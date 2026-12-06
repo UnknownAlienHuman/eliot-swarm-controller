@@ -13,7 +13,6 @@ use std::{
 use tokio::sync::broadcast;
 
 const JOURNAL_TEXT_BYTES: usize = 4 * 1024;
-const JOURNAL_BATCH: usize = 32;
 use eliot_core::api::MAX_TASK_SOURCES;
 const MAX_TASK_SOURCE_BYTES: u64 = 256 * 1024;
 /// A task text this short is a pointer: the file it names is the task.
@@ -34,12 +33,10 @@ pub(crate) async fn run_work_truth(
         let page = {
             let mut store = router.inner.store.lock().await;
             let bounds = store.event_bounds()?;
-            if cursor < bounds.pruned_through {
-                cursor = bounds.pruned_through;
-                store.advance_work_truth_cursor(cursor)?;
-            }
+            let previous = cursor;
+            cursor = cursor.max(bounds.pruned_through);
             let page = store.read_events(cursor, 128, Some(bounds.hi))?;
-            if page.is_empty() && cursor < bounds.hi {
+            if page.is_empty() && previous < bounds.hi {
                 cursor = bounds.hi;
                 store.advance_work_truth_cursor(cursor)?;
             }
@@ -51,13 +48,7 @@ pub(crate) async fn run_work_truth(
                     return Ok(());
                 }
                 if let Err(error) = router.record_work_fact(&event).await {
-                    if event.kind == "turn.completed" && event.source == "stream" {
-                        router
-                            .inner
-                            .store
-                            .lock()
-                            .await
-                            .advance_work_truth_cursor(cursor)?;
+                    if matches!(event.kind.as_str(), "turn.completed" | "turn.resolved") {
                         return Err(error);
                     }
                     crate::logging::record(
@@ -225,38 +216,35 @@ fn records_work(agent: &Agent) -> bool {
         && !agent.is_goal_auditor()
 }
 
-fn journal_entries(
-    agent: &Agent,
-    turns: &[JournalTurn],
+fn journal_entry(
+    agent: &str,
+    generation: i64,
+    profile: &str,
+    turn_id: &str,
+    turn: &JournalTurn,
     policy: &eliot_core::SecretPolicy,
 ) -> String {
-    let mut text = String::new();
-    for turn in turns {
-        let at = jiff::civil::date(1970, 1, 1)
-            .at(0, 0, 0, 0)
-            .checked_add(jiff::SignedDuration::from_millis(turn.completed_at))
-            .map_or_else(
-                |_| turn.completed_at.to_string(),
-                |at| {
-                    let precision = if at.subsec_nanosecond() == 0 { 0 } else { 3 };
-                    format!("{at:.precision$}+00:00")
-                },
-            );
-        let report = turn.final_text.as_deref().map_or_else(
-            || "(no final report)".to_owned(),
-            |report| {
-                eliot_core::bound_chars(
-                    &work_truth::redact_record(report, policy),
-                    JOURNAL_TEXT_BYTES,
-                )
+    let at = jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_millis(turn.completed_at))
+        .map_or_else(
+            |_| turn.completed_at.to_string(),
+            |at| {
+                let precision = if at.subsec_nanosecond() == 0 { 0 } else { 3 };
+                format!("{at:.precision$}+00:00")
             },
         );
-        text.push_str(&format!(
-            "## {at} {} generation {} on {} turn {} ({})\n{report}\n\n",
-            agent.id, agent.generation, agent.profile, turn.turn_id, turn.outcome
-        ));
-    }
-    text
+    let report = eliot_core::bound_chars(
+        &work_truth::redact_record(
+            turn.final_text.as_deref().unwrap_or("(no final report)"),
+            policy,
+        ),
+        JOURNAL_TEXT_BYTES,
+    );
+    format!(
+        "## {at} {agent} generation {generation} on {profile} turn {turn_id} ({})\n{report}\n\n",
+        turn.outcome
+    )
 }
 
 /// Absolute text-file paths a task names.
@@ -363,42 +351,59 @@ impl Router {
                 self.ensure_work_task(agent, generation, task_command.as_deref())
                     .await
             }
-            ("turn.completed", "stream") => self.record_completed_turn(agent, generation).await,
+            ("turn.completed" | "turn.resolved", _) => {
+                self.record_completed_turn(agent, generation, event).await
+            }
             _ => Ok(()),
         }
     }
 
-    async fn record_completed_turn(&self, agent: &str, generation: i64) -> Result<()> {
-        let (row, task_ref, turns) = {
-            let store = self.inner.store.lock().await;
-            let Some(row) = store
-                .get_agent(agent)?
-                .filter(|row| row.generation == generation && records_work(row))
-            else {
-                return Ok(());
-            };
-            let Some(task_ref) = store.work_task_ref(agent, generation)? else {
-                return Ok(());
-            };
-            let turns = store.journal_turns(agent, generation, JOURNAL_BATCH)?;
-            (row, task_ref, turns)
-        };
-        let Some(last) = turns.last() else {
+    async fn record_completed_turn(
+        &self,
+        agent: &str,
+        generation: i64,
+        event: &Event,
+    ) -> Result<()> {
+        let Some(turn_id) = event.data["turn_id"].as_str() else {
             return Ok(());
         };
-        let entries = journal_entries(&row, &turns, &self.secret_policy_snapshot());
+        let (row, task_ref, turn) = {
+            let store = self.inner.store.lock().await;
+            let (Some(row), Some(task_ref), Some(turn)) = (
+                store.get_agent(agent)?.filter(records_work),
+                store.work_task_ref(agent, generation)?,
+                store.journal_turn(agent, generation, turn_id)?,
+            ) else {
+                return Ok(());
+            };
+            (row, task_ref, turn)
+        };
+        let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
+        let entry = journal_entry(
+            agent,
+            generation,
+            profile,
+            turn_id,
+            &turn,
+            &self.secret_policy_snapshot(),
+        );
+        let key = eliot_core::api::inference::sha256_hex(
+            format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
+        );
         work_truth::append_journal(
             &self.inner.data_root,
-            row.workspace.as_deref().unwrap_or_default(),
             &task_ref,
-            &entries,
+            &entry,
+            &key,
+            turn.legacy_covered,
         )
         .await?;
-        let advanced = self.inner.store.lock().await.advance_journaled_through(
+        let advanced = self.inner.store.lock().await.settle_journal_turn(
             agent,
             generation,
             &task_ref,
-            last.completed_at,
+            turn.completed_at,
+            event.seq,
         )?;
         if !advanced {
             return Err(Error::new(

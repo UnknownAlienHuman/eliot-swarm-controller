@@ -117,10 +117,10 @@ fn interrupted_restore() -> Error {
 
 #[derive(Clone, Debug)]
 pub struct JournalTurn {
-    pub turn_id: String,
     pub outcome: String,
     pub completed_at: i64,
     pub final_text: Option<String>,
+    pub legacy_covered: bool,
 }
 
 /// Copy the already-bound Git task through a lifecycle change in the same
@@ -772,82 +772,65 @@ impl Store {
         Ok(true)
     }
 
-    /// Finished turns not yet written to the task journal.
-    pub fn journal_turns(
+    /// Read one closed projected turn and whether the legacy Git tip covers it.
+    pub fn journal_turn(
         &self,
         agent: &str,
         generation: i64,
-        limit: usize,
-    ) -> Result<Vec<JournalTurn>> {
+        turn_id: &str,
+    ) -> Result<Option<JournalTurn>> {
         self.ensure_committed_reads()?;
-        let num = parse_agent_id(agent)?;
-        let through: i64 = self
-            .connection
+        self.connection
             .query_row(
-                "SELECT journaled_through FROM git_checkpoints
-                 WHERE agent = ?1 AND generation = ?2",
-                params![num, generation],
-                |row| row.get(0),
+                "SELECT COALESCE(t.outcome, t.state), t.completed_at, t.final_text,
+                        COALESCE(t.completed_at <= c.journaled_through, 0)
+                 FROM turns AS t
+                 LEFT JOIN git_checkpoints AS c
+                   ON c.agent = t.agent AND c.generation = t.generation
+                 WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
+                   AND t.state <> 'running' AND t.completed_at IS NOT NULL",
+                params![parse_agent_id(agent)?, generation, turn_id],
+                |row| {
+                    Ok(JournalTurn {
+                        outcome: row.get(0)?,
+                        completed_at: row.get(1)?,
+                        final_text: row.get(2)?,
+                        legacy_covered: row.get(3)?,
+                    })
+                },
             )
             .optional()
-            .map_err(sql_error!())?
-            .unwrap_or(0);
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT turn_id, COALESCE(outcome, state), COALESCE(completed_at, 0), final_text
-                 FROM turns WHERE agent = ?1 AND generation = ?2 AND state <> 'running'
-                   AND COALESCE(completed_at, 0) > ?3
-                 ORDER BY completed_at, rowid LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map(params![num, generation, through, limit as i64], |row| {
-                Ok(JournalTurn {
-                    turn_id: row.get(0)?,
-                    outcome: row.get(1)?,
-                    completed_at: row.get(2)?,
-                    final_text: row.get(3)?,
-                })
-            })
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())
     }
 
-    /// Advance the ordinary Agent journal cursor only while its original
-    /// registered task ref remains current.
-    pub fn advance_journaled_through(
+    /// Settle a Git-proven turn against its original task ref and Store cursor.
+    pub fn settle_journal_turn(
         &mut self,
         agent: &str,
         generation: i64,
         expected_task_ref: &str,
-        through: i64,
+        completed_at: i64,
+        seq: i64,
     ) -> Result<bool> {
-        if expected_task_ref.is_empty() || through <= 0 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "journal cursor binding is invalid",
-            ));
-        }
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute(
-                "UPDATE git_checkpoints
-                 SET journaled_through = MAX(journaled_through, ?1)
+        self.task_write(|tx| {
+            let matched = db!(tx.execute(
+                "UPDATE git_checkpoints SET journaled_through = MAX(journaled_through, ?1)
                  WHERE agent = ?2 AND generation = ?3 AND task_ref = ?4",
                 params![
-                    through,
+                    completed_at,
                     parse_agent_id(agent)?,
                     generation,
                     expected_task_ref
                 ],
-            )
-            .map(|changed| changed == 1)
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result
+            )) == 1;
+            if matched {
+                db!(tx.execute(
+                    "UPDATE work_truth_cursor SET seq = MAX(seq, ?1) WHERE id = 1",
+                    [seq],
+                ));
+            }
+            Ok(matched)
+        })
     }
 
     pub fn agent_work_truth(
