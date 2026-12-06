@@ -147,8 +147,10 @@ pub async fn list_agents_by_row(
                 // still fails it.
                 if let Some(rows) = raw.get_mut("agents").and_then(Value::as_array_mut) {
                     for row in rows.iter_mut() {
-                        if serde_json::from_value::<eliot_core::api::AgentListRow>(row.clone())
-                            .is_err()
+                        if eliot_core::api::discovery::decode_reply_payload::<
+                            eliot_core::api::AgentListRow,
+                        >(row)
+                        .is_err()
                             && let Some(fields) = row.as_object_mut()
                             && fields.remove("observation").is_some()
                         {
@@ -161,7 +163,7 @@ pub async fn list_agents_by_row(
                         }
                     }
                 }
-                serde_json::from_value(raw)
+                eliot_core::api::discovery::decode_reply(method, &mut raw)
                     .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))?
             }
         };

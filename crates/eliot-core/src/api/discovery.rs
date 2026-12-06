@@ -226,19 +226,6 @@ pub fn decode_reply_payload<T: DeserializeOwned + JsonSchema>(
     decode_reply_with_schema(value, || Some(response_schema::<T>()))
 }
 
-/// Decode a redacted RPC error. Normalize stderr entries before decoding:
-/// optional diagnostics can be discarded even when decoding the Error succeeds.
-pub fn decode_error_reply(value: &mut Value) -> serde_json::Result<Error> {
-    if let Some(diagnostics) = value
-        .get_mut("diagnostics")
-        .filter(|value| value.as_array().is_some_and(|entries| !entries.is_empty()))
-    {
-        let schema = response_schema::<Vec<crate::StderrDiagnostic>>();
-        discard_reply_extensions(&schema, &schema, diagnostics);
-    }
-    decode_reply_payload(value)
-}
-
 fn decode_reply_with_schema<T: DeserializeOwned>(
     value: &mut Value,
     schema: impl FnOnce() -> Option<Value>,
@@ -296,25 +283,25 @@ fn discard_reply_extensions(root: &Value, schema: &Value, value: &mut Value) -> 
         let additional = shape
             .clone()
             .find_map(|schema| schema.get("additionalProperties"));
-        // Schemars opens a flattened enum's branch so its sibling fields
-        // are accepted by JSON Schema. Serde checks the remaining object
-        // against that variant, so keep the combined fields before decoding.
-        let flattened = additional.is_none()
-            && variant.get("properties").is_some()
-            && wrappers
-                .iter()
-                .any(|schema| schema.get("properties").is_some());
-        let closed = flattened
-            || additional == Some(&Value::Bool(false))
-                && (variant.get("properties").is_some()
-                    || variant.get("type").and_then(Value::as_str) == Some("object"));
+        // An omitted additionalProperties does not describe a map. Project a
+        // known object onto its members even when its generated schema is open.
+        // Flattened objects share members across the selected shape, and manual
+        // deserializers can reject extensions that their schema allowed.
+        let known_object = shape
+            .clone()
+            .any(|schema| schema.get("properties").is_some());
+        let preserve_extensions = match additional {
+            Some(Value::Bool(false)) => false,
+            Some(_) => true,
+            None => !known_object,
+        };
         object.retain(|key, item| {
             let property = shape
                 .clone()
                 .find_map(|schema| schema.get("properties")?.get(key));
             if let Some(property) = property {
                 changed |= discard_reply_extensions(root, property, item);
-            } else if closed {
+            } else if !preserve_extensions {
                 changed = true;
                 return false;
             } else if let Some(additional) = additional.filter(|node| node.is_object()) {
