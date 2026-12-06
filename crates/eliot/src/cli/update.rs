@@ -385,7 +385,10 @@ async fn run_update(
         &prepare,
         &commit,
         Duration::from_secs(wait_seconds),
-        interrupt,
+        DrainPolicy {
+            interrupt_on_deadline: interrupt,
+            reader_gate: None,
+        },
         &mut stopped,
     ))
     .await;
@@ -899,7 +902,15 @@ async fn finish_committed_restart(path: &Path, old: &DaemonInfo) -> Result<(), F
     exit
 }
 
-async fn retire_failed_candidate(path: &Path, candidate: &DaemonInfo) -> Result<(), Failure> {
+/// Retire a failed candidate. With `reader_gate`, the Restart commit waits
+/// until admission is closed and work drained, then proceeds only if that
+/// previous control reader reads the journal; otherwise the preparation is
+/// cancelled and the candidate keeps running.
+async fn retire_failed_candidate(
+    path: &Path,
+    candidate: &DaemonInfo,
+    reader_gate: Option<u8>,
+) -> Result<(), Failure> {
     check_same_daemon(path, candidate)?;
     if !daemon_alive(candidate).map_err(Failure::for_read)? {
         return Ok(());
@@ -919,7 +930,10 @@ async fn retire_failed_candidate(path: &Path, candidate: &DaemonInfo) -> Result<
         &prepare,
         &commit,
         wait,
-        false,
+        DrainPolicy {
+            interrupt_on_deadline: false,
+            reader_gate,
+        },
         &mut stopped,
     ))
     .await
@@ -984,13 +998,20 @@ async fn reconcile_preparation(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DrainPolicy {
+    interrupt_on_deadline: bool,
+    /// Commit only if this control reader reads the drained journal.
+    reader_gate: Option<u8>,
+}
+
 async fn quiesce(
     path: &Path,
     old: &DaemonInfo,
     prepare: &DaemonShutdownRequest,
     commit: &DaemonShutdownRequest,
     wait: Duration,
-    interrupt_on_deadline: bool,
+    policy: DrainPolicy,
     stopped: &mut Vec<StoppedAgent>,
 ) -> Result<(), Failure> {
     let mut signal = Box::pin(wait_for_update_cancel());
@@ -1010,7 +1031,7 @@ async fn quiesce(
         prepare.id
     );
     tokio::select! {
-        result = Box::pin(drain_prepared(path, old, commit, wait, interrupt_on_deadline, stopped)) => result,
+        result = Box::pin(drain_prepared(path, old, commit, wait, policy, stopped)) => result,
         interrupted = &mut signal => Err(update_cancel_failure(interrupted)),
     }
 }
@@ -1040,9 +1061,10 @@ async fn drain_prepared(
     old: &DaemonInfo,
     commit: &DaemonShutdownRequest,
     wait: Duration,
-    mut interrupt_on_deadline: bool,
+    policy: DrainPolicy,
     stopped: &mut Vec<StoppedAgent>,
 ) -> Result<(), Failure> {
+    let mut interrupt_on_deadline = policy.interrupt_on_deadline;
     let mut deadline = Instant::now() + wait;
     let mut next_report = Instant::now();
     let progress_request = DaemonRestartStatusRequest {
@@ -1076,11 +1098,19 @@ async fn drain_prepared(
         };
         let blocker = match blocker {
             Some(message) => message,
-            None => match call_shutdown(path, commit).await {
-                Ok(()) => return Ok(()),
-                Err(error) if error.code.as_deref() == Some("restart_busy") => error.message,
-                Err(error) => return Err(error),
-            },
+            None => {
+                // Admission is closed and admitted work drained: no frame
+                // can land between this read and the commit.
+                if let Some(reader) = policy.reader_gate {
+                    check_control_reader(path, reader)
+                        .map_err(|error| Failure::from_core(error, false))?;
+                }
+                match call_shutdown(path, commit).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.code.as_deref() == Some("restart_busy") => error.message,
+                    Err(error) => return Err(error),
+                }
+            }
         };
         if blocker
             .lines()
@@ -1673,22 +1703,21 @@ async fn rollback(
             // Keep the published candidate running if the previous release
             // cannot use the current Store. The backup predates admitted writes.
             preflight_store(path, previous.binary, None).await?;
-            // Nor if it cannot read the live control journal: keep the candidate.
-            check_control_reader(path, previous.control_reader)
-                .map_err(|error| Failure::from_core(error, false))?;
             if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
                 return Err(Failure::new(
                     4,
                     "the previous release binary changed during rollback preflight",
                 ));
             }
-            retire_failed_candidate(path, current).await?;
+            // Nor if it cannot read the live control journal, checked inside
+            // the drained restart fence so no frame lands after the check.
+            retire_failed_candidate(path, current, Some(previous.control_reader)).await?;
         }
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Published(_)) {
-            // The candidate may have admitted frames after the first check;
-            // with it gone and the lock held, this read of the tail is final.
+            // Backstop if the restart fence did not hold (an expired lease):
+            // never start the previous binary on an unreadable tail.
             check_control_reader(path, previous.control_reader).map_err(|error| {
                 Failure::from_core(error.with_where("update.rollback.journal_unreadable"), false)
             })?;
