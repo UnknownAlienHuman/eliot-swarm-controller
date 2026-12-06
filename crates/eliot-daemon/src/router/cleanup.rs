@@ -415,7 +415,11 @@ pub(super) fn prepare_chat_root(
     }
     let directory =
         match crate::stand_cleanup::prepare_stand_chat_directory(data_root, &parent, name, None)? {
-            Some(directory) => directory,
+            // A recorded root still passes the same private-directory check.
+            Some(directory) => {
+                private_chat_root(&directory.path)?;
+                directory
+            }
             None => Directory::open(&private_chat_root(path)?)?,
         };
     if directory.stand_chat_identity()?.is_none() {
@@ -854,13 +858,15 @@ impl Router {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat directory name absent"))?;
-            crate::stand_cleanup::prepare_stand_chat_directory(
+            let directory = crate::stand_cleanup::prepare_stand_chat_directory(
                 &self.inner.data_root,
                 &parent,
                 name,
                 Some(expected),
             )?
-            .ok_or_else(already_exists)?
+            .ok_or_else(already_exists)?;
+            private_chat_root(&directory.path)?;
+            directory
         } else {
             if !create_chat_directory(path)? {
                 return Err(already_exists());

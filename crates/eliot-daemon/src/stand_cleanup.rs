@@ -2392,7 +2392,7 @@ fn cleanup_derived_stand_chats(
     }
     let records = Directory::open(&records)?;
     let stand_identity = directory_identity(stand_root)?;
-    let mut roots = Vec::new();
+    let mut owned = Vec::new();
     for entry in records.entries().map_err(chat_cleanup_io)? {
         let entry = entry.map_err(chat_cleanup_io)?;
         let name = entry.file_name();
@@ -2408,9 +2408,13 @@ fn cleanup_derived_stand_chats(
                 unusable_record("stand chat ownership", &path, &detail)
             }
         })?;
-        if record.stand_identity != stand_identity {
-            continue;
+        if record.stand_identity == stand_identity {
+            owned.push(record);
         }
+    }
+    let managed = recorded_managed_paths(stand_root, &owned)?;
+    let mut roots = Vec::new();
+    for record in owned {
         if let Some(publication) = &record.publication
             && let Some(path) = record.path.parent()
             && let Some(parent) = open_chat_directory(path)?
@@ -2433,6 +2437,7 @@ fn cleanup_derived_stand_chats(
         if let Some(parent) = open_chat_directory(parent)?
             && parent.identity()? == *parent_identity
         {
+            refuse_nested_managed_path(&record.path, &managed)?;
             remove_recorded_stand_chat(parent, name, &record.identity, journal)?;
         }
     }
@@ -2443,6 +2448,71 @@ fn cleanup_derived_stand_chats(
             discard_unrecorded_chat_stages(&directory)?;
             remove_empty_chats_root(directory, &root.identity, journal)?;
         }
+    }
+    Ok(())
+}
+
+/// Paths the stand recorded as managed roots or chats: its own ownership
+/// records, the configured chats and artifact roots, and the Store's chat
+/// directories, artifact roots, managed worktrees and project registrations.
+/// Other artifacts (build, temp, scratch) are content a chat may contain.
+#[cfg(any(windows, target_os = "linux"))]
+fn recorded_managed_paths(
+    stand_root: &Path,
+    owned: &[StandChatOwnership],
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    const MANAGED_PURPOSES: [&str; 4] = [
+        "Swarm chat directory",
+        "Swarm artifact root",
+        "Swarm managed worktree",
+        "Project registration",
+    ];
+    let config = crate::config::load_daemon_config(stand_root)?;
+    let mut paths: Vec<PathBuf> = owned.iter().map(|record| record.path.clone()).collect();
+    paths.extend(
+        config
+            .chats_root
+            .iter()
+            .chain(&config.artifact_roots)
+            .map(PathBuf::from),
+    );
+    paths.extend(
+        Store::list_artifacts_readonly(&stand_root.join("eliot.db"))?
+            .into_iter()
+            .filter(|artifact| MANAGED_PURPOSES.contains(&artifact.purpose.as_str()))
+            .map(|artifact| PathBuf::from(artifact.path)),
+    );
+    paths
+        .into_iter()
+        .map(|path| Ok((managed_path_key(&path)?, path)))
+        .collect()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn managed_path_key(path: &Path) -> Result<PathBuf> {
+    eliot_client::data_dir::resolve_existing_prefix(path)
+        .map(|resolved| path_comparison_key(&resolved))
+        .map_err(chat_cleanup_io)
+}
+
+/// Never recursively remove a directory that contains another recorded
+/// managed root or chat; keep it with an error that names the nested path.
+#[cfg(any(windows, target_os = "linux"))]
+fn refuse_nested_managed_path(target: &Path, managed: &[(PathBuf, PathBuf)]) -> Result<()> {
+    let key = managed_path_key(target)?;
+    // A recorded path already gone (removed earlier in this teardown, or a
+    // stale row) cannot be deleted by the recursive removal.
+    if let Some((_, nested)) = managed.iter().find(|(nested_key, nested)| {
+        *nested_key != key && nested_key.starts_with(&key) && fs::symlink_metadata(nested).is_ok()
+    }) {
+        return Err(Error::new(
+            ErrorCode::ProtectedContent,
+            format!(
+                "stand chat {} contains the recorded managed path {}; teardown kept it",
+                target.display(),
+                nested.display()
+            ),
+        ));
     }
     Ok(())
 }

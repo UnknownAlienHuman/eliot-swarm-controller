@@ -457,6 +457,46 @@ impl Store {
         Ok(Some(event))
     }
 
+    /// Artifact rows of a stopped daemon's Store, read without a writer.
+    pub fn list_artifacts_readonly(db_path: &Path) -> Result<Vec<ArtifactView>> {
+        if !db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let connection = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql_error!())?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(sql_error!())?;
+        let table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !table_exists {
+            return Ok(Vec::new());
+        }
+        let mut statement = connection
+            .prepare("SELECT body FROM artifacts")
+            .map_err(sql_error!())?;
+        let bodies = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        bodies
+            .iter()
+            .map(|body| {
+                serde_json::from_str(body)
+                    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
+            })
+            .collect()
+    }
+
     pub fn known_artifact_path(&self, path: &str) -> Result<Option<ArtifactView>> {
         let body: Option<String> = self
             .connection
