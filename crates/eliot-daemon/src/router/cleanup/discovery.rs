@@ -14,6 +14,8 @@ const MAX_TAGGED_CACHES_PER_SLICE: usize = 8;
 
 #[cfg(target_os = "linux")]
 mod linux_cache;
+#[cfg(target_os = "linux")]
+pub(super) use linux_cache::recover_stages as recover_tagged_cache_stages;
 
 pub(super) struct TaggedWorktreeCache {
     pub(super) path: PathBuf,
@@ -165,8 +167,12 @@ impl PreparedTaggedCache {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
-        self.linux.remove()
+    pub(super) fn remove(
+        self,
+        worktrees: &Path,
+        owner: eliot_core::ExecutionScope,
+    ) -> std::result::Result<u64, (Box<Error>, u64)> {
+        self.linux.remove(worktrees, owner)
     }
 
     #[cfg(all(not(windows), not(target_os = "linux")))]

@@ -1,18 +1,21 @@
 //! Handle-relative preparation and removal of a tagged Linux cache.
 use super::TaggedWorktreeCache;
 use crate::platform::script_file::{
-    linux_capture_at, linux_clear_stage_fence, linux_removal_stage, linux_restore_at,
-    linux_unlink_at,
+    linux_capture_at, linux_clear_stage_fence, linux_remove_stage, linux_restore_at,
+    linux_unlink_at, private_linux_stage,
 };
-use eliot_core::{Error, ErrorCode};
+use eliot_core::{Error, ErrorCode, ExecutionScope};
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
+
+mod staging;
+use staging::{Stage, StageRecord, StageRoot};
 
 const TAG: &str = "CACHEDIR.TAG";
 const MAX_ENTRIES: usize = 100_000;
@@ -35,100 +38,69 @@ impl PreparedCache {
         self.bytes
     }
 
-    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
+    pub(super) fn remove(
+        self,
+        worktrees: &Path,
+        owner: ExecutionScope,
+    ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0;
-        self.remove_bound(&mut removed)
+        self.remove_bound(worktrees, owner, &mut removed)
             .map(|()| removed)
             .map_err(|error| (Box::new(error), removed))
     }
 
-    fn remove_bound(&self, removed: &mut u64) -> Result<(), Error> {
+    fn remove_bound(
+        &self,
+        worktrees: &Path,
+        owner: ExecutionScope,
+        removed: &mut u64,
+    ) -> Result<(), Error> {
         let (worktree, parent) = self.open_bound_parent()?;
         let current = open_dir_at(parent.as_raw_fd(), &self.root_name)?;
         self.verify_cache(&current)?;
-        let relative = self
-            .expected_cache
-            .strip_prefix(&self.expected_root)
-            .map_err(|_| refused("tagged cache is outside its worktree"))?;
-        let original = CString::new(relative.as_os_str().as_bytes())
-            .map_err(|_| refused("tagged cache path cannot be recorded for recovery"))?;
-        let (name, stage) =
-            linux_removal_stage(worktree.as_raw_fd(), &original).map_err(io_error)?;
-        let stage_path = self
-            .expected_root
-            .join(std::ffi::OsStr::from_bytes(name.as_bytes()));
-        let location = CacheLocation {
-            root: &self.root.file,
-            path: stage_path.join("entry"),
-        };
-        let captured = self
-            .verify_capture_parent(&parent, &stage)
-            .and_then(|()| check_removal_deadline(self.deadline))
-            .and_then(|()| {
-                linux_capture_at(
-                    parent.as_raw_fd(),
-                    &self.root_name,
-                    stage.as_raw_fd(),
-                    c"entry",
-                )
-                .map_err(|error| unavailable("tagged cache could not be moved into staging", error))
-            });
-        let result = match captured {
-            Ok(()) => {
-                let result = self.remove_staged(&parent, &stage, &location, removed);
-                if result.is_err()
-                    && descriptor_at(&stage, &stage_path)
-                    && self.origin_parent_matches(&parent).is_ok()
-                    && linux_restore_at(
-                        stage.as_raw_fd(),
-                        c"entry",
-                        parent.as_raw_fd(),
-                        &self.root_name,
-                    )
-                    .is_ok()
-                {
-                    // An interrupted run can retry from the old name when
-                    // restoration is durable and nothing filled that name.
-                    stage.sync_all().map_err(io_error)?;
-                    parent.sync_all().map_err(io_error)?;
-                }
-                result
+        let checkout = relative_bytes(&self.expected_root, worktrees)?;
+        let cache = relative_bytes(&self.expected_cache, &self.expected_root)?;
+        let root = StageRoot::open(worktrees, true)?
+            .ok_or_else(|| refused("managed cache staging root is unavailable"))?;
+        let stage = root.create(StageRecord {
+            checkout,
+            cache,
+            worktree_identity: creation_identity(&worktree)?,
+            parent_identity: creation_identity(&parent)?,
+            cache_identity: creation_identity(&self.root.file)?,
+            owner,
+        })?;
+        let captured = self.capture(&stage, &parent);
+        if let Err(error) = captured {
+            // Clear only an empty unapplied stage. If capture or sync was
+            // uncertain, the durable record lets recovery read it back.
+            if !entry_present(&stage)? {
+                stage.clear()?;
             }
-            Err(error) => Err(error),
-        };
-        if descriptor_at(&stage, &stage_path)
-            && stat_at_raw(stage.as_raw_fd(), c"entry")
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            let _ = linux_clear_stage_fence(worktree.as_raw_fd(), &name, &stage);
+            return Err(error);
         }
-        result
+        remove_captured(&stage, &self.root, self.deadline, removed)
     }
 
-    fn verify_capture_parent(&self, parent: &File, stage: &File) -> Result<(), Error> {
-        ensure_same_mount(stage, self.root_device, self.root_mount)?;
-        self.origin_parent_matches(parent)
-    }
-
-    fn remove_staged(
-        &self,
-        parent: &File,
-        stage: &File,
-        location: &CacheLocation<'_>,
-        removed: &mut u64,
-    ) -> Result<(), Error> {
-        stage.sync_all().map_err(io_error)?;
+    fn capture(&self, stage: &Stage, parent: &File) -> Result<(), Error> {
+        ensure_same_mount(&stage.directory, self.root_device, self.root_mount)?;
+        self.origin_parent_matches(parent)?;
+        stage.confirm_location()?;
+        check_removal_deadline(self.deadline)?;
+        linux_capture_at(
+            parent.as_raw_fd(),
+            &self.root_name,
+            stage.directory.as_raw_fd(),
+            c"entry",
+        )
+        .map_err(|error| unavailable("tagged cache could not be moved into staging", error))?;
+        stage.directory.sync_all().map_err(io_error)?;
         parent.sync_all().map_err(io_error)?;
         self.origin_parent_matches(parent)?;
-        let captured = open_dir_at(stage.as_raw_fd(), c"entry")?;
+        let captured = open_captured(stage)?;
         self.verify_cache(&captured)?;
-        location.confirm(&captured).map_err(io_error)?;
-        self.root
-            .remove_contents(true, self.deadline, removed, location)?;
-        location.confirm(&captured).map_err(io_error)?;
-        linux_unlink_at(stage.as_raw_fd(), c"entry", true)
-            .map_err(|error| unavailable("tagged cache directory could not be removed", error))?;
-        stage.sync_all().map_err(io_error)
+        self.root.checked_tag(&c_name(TAG.as_bytes())?)?;
+        stage.seal()
     }
 
     fn origin_parent_matches(&self, expected: &File) -> Result<(), Error> {
@@ -136,7 +108,7 @@ impl PreparedCache {
         if eliot_plugin::file_identity(&parent).map_err(io_error)?
             != eliot_plugin::file_identity(expected).map_err(io_error)?
         {
-            return Err(refused("tagged cache parent moved during removal"));
+            return Err(refused("tagged cache parent moved during capture"));
         }
         Ok(())
     }
@@ -146,27 +118,12 @@ impl PreparedCache {
         if identity(&root)? != self.expected_root_identity || is_stand(&root)? {
             return Err(refused("worktree cache root changed before removal"));
         }
-        let relative_parent = self
+        let relative = self
             .expected_cache
             .strip_prefix(&self.expected_root)
-            .ok()
-            .and_then(Path::parent)
-            .ok_or_else(|| refused("tagged cache escaped its worktree root"))?;
-        let mut current = root.try_clone().map_err(io_error)?;
-        ensure_same_mount(&current, self.root_device, self.root_mount)?;
-        for component in relative_parent.components() {
-            let Component::Normal(name) = component else {
-                return Err(refused("invalid tagged cache path before removal"));
-            };
-            current = open_dir_at(current.as_raw_fd(), &c_name(name.as_bytes())?)?;
-            ensure_same_mount(&current, self.root_device, self.root_mount)?;
-            if protected(&current)? {
-                return Err(refused(
-                    "tagged cache crosses a repository or stand boundary",
-                ));
-            }
-        }
-        Ok((root, current))
+            .map_err(|_| refused("tagged cache escaped its worktree root"))?;
+        let parent = walk_cache_parent(&root, relative, (self.root_device, self.root_mount))?;
+        Ok((root, parent))
     }
 
     fn verify_cache(&self, directory: &File) -> Result<(), Error> {
@@ -176,6 +133,199 @@ impl PreparedCache {
         }
         Ok(())
     }
+}
+
+fn relative_bytes(path: &Path, root: &Path) -> Result<Vec<u8>, Error> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| refused("cache capture escaped the managed worktrees root"))?;
+    Ok(relative.as_os_str().as_bytes().to_vec())
+}
+
+fn walk_cache_parent(root: &File, relative: &Path, boundary: (u64, u64)) -> Result<File, Error> {
+    let relative_parent = relative
+        .parent()
+        .ok_or_else(|| refused("cache capture has no original parent"))?;
+    let mut parent = root.try_clone().map_err(io_error)?;
+    ensure_same_mount(&parent, boundary.0, boundary.1)?;
+    for component in relative_parent.components() {
+        let Component::Normal(name) = component else {
+            return Err(refused("invalid original cache path"));
+        };
+        parent = open_dir_at(parent.as_raw_fd(), &c_name(name.as_bytes())?)?;
+        ensure_same_mount(&parent, boundary.0, boundary.1)?;
+        if protected(&parent)? {
+            return Err(refused(
+                "cache capture crosses a repository or stand boundary",
+            ));
+        }
+    }
+    Ok(parent)
+}
+
+fn entry_present(stage: &Stage) -> Result<bool, Error> {
+    stage.confirm_location()?;
+    match stat_at_raw(stage.directory.as_raw_fd(), c"entry") {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+fn open_captured(stage: &Stage) -> Result<File, Error> {
+    stage.confirm_location()?;
+    let captured = open_dir_at(stage.directory.as_raw_fd(), c"entry")?;
+    let (device, mount) = mount_boundary(&stage.directory)?;
+    ensure_same_mount(&captured, device, mount)?;
+    if creation_identity(&captured)? != stage.record.cache_identity {
+        return Err(refused(
+            "captured cache identity differs from the durable record",
+        ));
+    }
+    Ok(captured)
+}
+
+fn remove_captured(
+    stage: &Stage,
+    node: &Node,
+    deadline: Instant,
+    removed: &mut u64,
+) -> Result<(), Error> {
+    let location = CacheLocation {
+        root: &node.file,
+        path: stage.path.join("entry"),
+    };
+    location.confirm(&node.file).map_err(io_error)?;
+    if node.tag.is_some() {
+        node.remove_contents(true, deadline, removed, &location)?;
+    } else if !node.entries.is_empty() {
+        return Err(refused("remaining cache entries have no tag"));
+    }
+    let captured = open_captured(stage)?;
+    location.confirm(&captured).map_err(io_error)?;
+    linux_unlink_at(stage.directory.as_raw_fd(), c"entry", true)
+        .map_err(|error| unavailable("tagged cache directory could not be removed", error))?;
+    stage.directory.sync_all().map_err(io_error)?;
+    stage.clear()
+}
+
+pub(in crate::router::cleanup) struct StageRecovery {
+    pub(in crate::router::cleanup) owner: Option<ExecutionScope>,
+    pub(in crate::router::cleanup) worktree: PathBuf,
+    pub(in crate::router::cleanup) path: PathBuf,
+    pub(in crate::router::cleanup) bytes: u64,
+    pub(in crate::router::cleanup) error: Option<Error>,
+}
+
+pub(in crate::router::cleanup) fn recover_stages(
+    worktrees: &Path,
+    deadline: Instant,
+) -> Result<Vec<StageRecovery>, Error> {
+    let Some(root) = StageRoot::open(worktrees, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut results = Vec::new();
+    for name in root.entries()? {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let stage = match root.read(&name) {
+            Ok(stage) => stage,
+            Err(error) => {
+                if root.clear_abandoned_reservation(&name).unwrap_or(false) {
+                    continue;
+                }
+                results.push(StageRecovery {
+                    owner: None,
+                    worktree: PathBuf::new(),
+                    path: PathBuf::from(std::ffi::OsStr::from_bytes(name.as_bytes())),
+                    bytes: 0,
+                    error: Some(error),
+                });
+                continue;
+            }
+        };
+        let worktree = worktrees.join(relative_path(&stage.record.checkout));
+        let relative = relative_path(&stage.record.cache);
+        let mut bytes = 0;
+        let error = recover_stage(&stage, &worktree, relative, deadline, &mut bytes).err();
+        results.push(StageRecovery {
+            owner: Some(stage.record.owner),
+            path: worktree.join(relative),
+            worktree,
+            bytes,
+            error,
+        });
+    }
+    Ok(results)
+}
+
+fn recover_stage(
+    stage: &Stage,
+    worktree: &Path,
+    relative: &Path,
+    deadline: Instant,
+    removed: &mut u64,
+) -> Result<(), Error> {
+    if !entry_present(stage)? {
+        return stage.clear();
+    }
+    let sealed = stage.sealed()?;
+    let captured = open_captured(stage)?;
+    let location = CacheLocation {
+        root: &captured,
+        path: stage.path.join("entry"),
+    };
+    let boundary = mount_boundary(&captured)?;
+    let mut budget = MAX_ENTRIES;
+    let mut node = inspect_directory(
+        captured.try_clone().map_err(io_error)?,
+        None,
+        boundary,
+        deadline,
+        &mut budget,
+        0,
+        sealed.then_some(&location),
+    )?;
+    let tag_name = c_name(TAG.as_bytes())?;
+    node.tag = match open_file_at(captured.as_raw_fd(), &tag_name) {
+        Ok(file) => Some(file),
+        Err(error) if error.code == ErrorCode::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if !sealed {
+        verify_interrupted_source(stage, worktree, relative)?;
+        node.checked_tag(&tag_name)?;
+        stage.seal()?;
+    }
+    remove_captured(stage, &node, deadline, removed)
+}
+
+fn verify_interrupted_source(stage: &Stage, worktree: &Path, relative: &Path) -> Result<(), Error> {
+    let root = open_absolute(worktree)?;
+    if creation_identity(&root)? != stage.record.worktree_identity || is_stand(&root)? {
+        return Err(refused(
+            "original worktree for interrupted cache capture changed",
+        ));
+    }
+    let parent = walk_cache_parent(&root, relative, mount_boundary(&stage.directory)?)?;
+    let original_parent = worktree.join(
+        relative
+            .parent()
+            .ok_or_else(|| refused("cache parent missing"))?,
+    );
+    if creation_identity(&parent)? != stage.record.parent_identity
+        || !descriptor_at(&parent, &original_parent)
+    {
+        return Err(refused(
+            "original parent for interrupted cache capture changed",
+        ));
+    }
+    Ok(())
+}
+
+fn relative_path(bytes: &[u8]) -> &Path {
+    Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
 struct CacheLocation<'a> {
@@ -292,6 +442,7 @@ pub(super) fn prepare(
         deadline,
         &mut budget,
         0,
+        None,
     )?;
     tree.name = root_name.clone();
     tree.tag = Some(tag);
@@ -316,6 +467,7 @@ fn inspect_directory(
     deadline: Instant,
     budget: &mut usize,
     depth: usize,
+    recovery: Option<&CacheLocation<'_>>,
 ) -> Result<Node, Error> {
     if depth > MAX_DEPTH {
         return Err(refused("tagged cache directory depth limit exceeded"));
@@ -343,6 +495,13 @@ fn inspect_directory(
         if name_bytes
             .starts_with(crate::platform::script_file::LINUX_CLEANUP_STAGE_PREFIX.as_bytes())
         {
+            if let Some(location) = recovery {
+                restore_entry_stage(&file, &name, location)?;
+                return Err(Error::new(
+                    ErrorCode::Interrupted,
+                    "interrupted cache entry restored; retry with a fresh directory scan",
+                ));
+            }
             return Err(refused("tagged cache contains retained cleanup staging"));
         }
         if depth == 0 && name_bytes == TAG.as_bytes() {
@@ -371,6 +530,7 @@ fn inspect_directory(
                     deadline,
                     budget,
                     depth + 1,
+                    recovery,
                 )?;
                 node.name = name;
                 entries.push(Entry::Directory(node));
@@ -404,6 +564,76 @@ fn inspect_directory(
         tag: None,
         entries,
     })
+}
+
+fn restore_entry_stage(
+    parent: &File,
+    name: &CStr,
+    location: &CacheLocation<'_>,
+) -> Result<(), Error> {
+    let stage = open_dir_at(parent.as_raw_fd(), name)?;
+    let (device, mount) = mount_boundary(parent)?;
+    ensure_same_mount(&stage, device, mount)?;
+    if !private_linux_stage(&stage).map_err(io_error)? {
+        return Err(refused("retained cache entry stage is not private"));
+    }
+    if !staging::valid_stage_name(name.to_bytes()) {
+        return Err(refused("retained cache entry stage has an unknown name"));
+    }
+    let mut has_record = false;
+    let mut has_entry = false;
+    for entry in
+        std::fs::read_dir(format!("/proc/self/fd/{}", stage.as_raw_fd())).map_err(io_error)?
+    {
+        let entry = entry.map_err(io_error)?;
+        match entry.file_name().as_bytes() {
+            b".eliot-stand.json" => has_record = true,
+            b"entry" => has_entry = true,
+            _ => {
+                return Err(refused(
+                    "retained cache entry stage has unexpected contents",
+                ));
+            }
+        }
+    }
+    if !has_record && !has_entry {
+        location.confirm(&stage).map_err(io_error)?;
+        linux_remove_stage(parent.as_raw_fd(), name, &stage).map_err(io_error)?;
+        return parent.sync_all().map_err(io_error);
+    }
+    let marker =
+        crate::platform::script_file::linux_open_file_at(stage.as_raw_fd(), c".eliot-stand.json")
+            .map_err(io_error)?;
+    ensure_same_mount(&marker, device, mount)?;
+    let meta = marker.metadata().map_err(io_error)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+        || meta.uid() != stage.metadata().map_err(io_error)?.uid()
+        || meta.len() > 255
+    {
+        return Err(refused("retained cache entry record is invalid"));
+    }
+    if !has_entry {
+        location.confirm(&stage).map_err(io_error)?;
+        return linux_clear_stage_fence(parent.as_raw_fd(), name, &stage).map_err(io_error);
+    }
+    let mut bytes = Vec::new();
+    marker.take(256).read_to_end(&mut bytes).map_err(io_error)?;
+    let original = c_name(&bytes)?;
+    location.confirm(&stage).map_err(io_error)?;
+    match stat_at_raw(stage.as_raw_fd(), c"entry") {
+        Ok(_) => {
+            linux_restore_at(stage.as_raw_fd(), c"entry", parent.as_raw_fd(), &original).map_err(
+                |error| unavailable("interrupted cache entry could not be restored", error),
+            )?;
+            stage.sync_all().map_err(io_error)?;
+            parent.sync_all().map_err(io_error)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
+    }
+    linux_clear_stage_fence(parent.as_raw_fd(), name, &stage).map_err(io_error)
 }
 
 impl Node {
@@ -648,6 +878,16 @@ pub(super) fn mount_boundary(file: &File) -> Result<(u64, u64), Error> {
 fn identity(file: &File) -> Result<String, Error> {
     serde_json::to_string(&eliot_plugin::file_identity(file).map_err(io_error)?)
         .map_err(|_| refused("tagged cache identity is unavailable"))
+}
+
+fn creation_identity(file: &File) -> Result<String, Error> {
+    let birth = file
+        .metadata()
+        .and_then(|metadata| metadata.created())
+        .map_err(io_error)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| refused("cache directory creation time is unavailable"))?;
+    Ok(format!("{}:{}", identity(file)?, birth.as_nanos()))
 }
 
 fn c_name(bytes: &[u8]) -> Result<CString, Error> {

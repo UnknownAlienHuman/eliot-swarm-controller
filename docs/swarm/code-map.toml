@@ -2528,6 +2528,15 @@ why = "дескрипторная проверка границ монтиров
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/cleanup/discovery/linux_cache/staging.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "durable private journal for interrupted Linux cache reclamation"
+why = "staged cache recovery requires a bounded, location-pinned record under the managed worktrees root"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/cleanup/jobs.rs"
 fate = "rewrite"
 stage = 12

@@ -131,7 +131,7 @@ pub(crate) fn linux_restore_at(
 }
 
 #[cfg(target_os = "linux")]
-fn require_private_staging_parent(parent: &File) -> io::Result<()> {
+pub(crate) fn require_private_staging_parent(parent: &File) -> io::Result<()> {
     let meta = parent.metadata()?;
     if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -143,7 +143,7 @@ fn require_private_staging_parent(parent: &File) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn private_linux_stage(directory: &File) -> io::Result<bool> {
+pub(crate) fn private_linux_stage(directory: &File) -> io::Result<bool> {
     let metadata = directory.metadata()?;
     // mkdir inherits setgid from its parent. It grants no group access when
     // the directory's permission bits are still 0700.
@@ -152,11 +152,7 @@ fn private_linux_stage(directory: &File) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_create_stage(
-    parent: RawFd,
-    name: &CStr,
-    captured_name: Option<&CStr>,
-) -> io::Result<File> {
+pub(crate) fn linux_create_private_dir_at(parent: RawFd, name: &CStr) -> io::Result<File> {
     let parent_file = linux_open_dir_at(parent, c".")?;
     require_private_staging_parent(&parent_file)?;
     if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } < 0 {
@@ -169,44 +165,56 @@ fn linux_create_stage(
             "cache staging directory is not private",
         ));
     }
-    // This marker is deliberately not a valid stand registration. Existing
-    // cache and cleanup readers treat its presence as a protected boundary,
-    // so a crash cannot expose retained staged entries to older cleaners.
-    let marker_name = c".eliot-stand.json";
-    let marker_fd = unsafe {
-        libc::openat(
-            stage.as_raw_fd(),
-            marker_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-    };
-    if marker_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut marker = unsafe { File::from_raw_fd(marker_fd) };
-    if let Some(captured_name) = captured_name {
-        marker.write_all(captured_name.to_bytes())?;
-    }
-    marker.sync_all()?;
-    stage.sync_all()?;
     parent_file.sync_all()?;
     Ok(stage)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_remove_stage(parent: RawFd, name: &CStr, stage: &File) {
-    let Ok(actual) = linux_open_dir_at(parent, name) else {
-        return;
+pub(crate) fn linux_create_exclusive_file_at(parent: RawFd, name: &CStr) -> io::Result<File> {
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600,
+        )
     };
-    let (Ok(a), Ok(b)) = (actual.metadata(), stage.metadata()) else {
-        return;
-    };
-    if a.dev() == b.dev() && a.ino() == b.ino() && a.uid() == unsafe { libc::geteuid() } {
-        unsafe {
-            libc::unlinkat(parent, name.as_ptr(), libc::AT_REMOVEDIR);
-        }
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_create_stage(
+    parent: RawFd,
+    name: &CStr,
+    captured_name: Option<&CStr>,
+) -> io::Result<File> {
+    let stage = linux_create_private_dir_at(parent, name)?;
+    // Existing cache and cleanup readers treat this marker as a protected
+    // boundary, so a crash cannot expose staged entries to older cleaners.
+    let mut marker = linux_create_exclusive_file_at(stage.as_raw_fd(), c".eliot-stand.json")?;
+    if let Some(captured_name) = captured_name {
+        marker.write_all(captured_name.to_bytes())?;
+    }
+    marker.sync_all()?;
+    stage.sync_all()?;
+    Ok(stage)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_remove_stage(parent: RawFd, name: &CStr, stage: &File) -> io::Result<()> {
+    let actual = linux_open_dir_at(parent, name)?;
+    let a = actual.metadata()?;
+    let b = stage.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) || !private_linux_stage(&actual)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cache staging directory changed before final removal",
+        ));
+    }
+    linux_unlink_at(parent, name, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -214,7 +222,7 @@ pub(crate) fn linux_clear_stage_fence(parent: RawFd, name: &CStr, stage: &File) 
     let marker_name = c".eliot-stand.json";
     linux_unlink_at(stage.as_raw_fd(), marker_name, false)?;
     stage.sync_all()?;
-    linux_remove_stage(parent, name, stage);
+    linux_remove_stage(parent, name, stage)?;
     linux_open_dir_at(parent, c".")?.sync_all()?;
     Ok(())
 }

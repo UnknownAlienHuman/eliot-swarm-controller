@@ -89,15 +89,19 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
-On Linux, cleanup moves the whole cache into private staging under the verified
-worktree root before it removes any contents. It compares the captured root
-with the pinned root and checks the staged location and parent immediately
-before each unlink. An observed move stops further removal. A rename between
-the location check and its unlink can still race that one unlink.
-On failure, cleanup can restore the capture only to a
-vacant name under the still-bound original parent. After a crash or a failed
-restoration, the protected stage retains any remaining capture and records
-the original worktree-relative path for recovery.
+On Linux, cleanup atomically moves the whole cache to a daemon-owned stage
+under the managed worktrees root, beside the checkouts and on the same mount.
+Before the move, a synced protected record binds the original worktree,
+parent, cache identity, and relative paths. Cleanup verifies the captured
+identity and durably marks the stage ready before any unlink. Checkout moves
+leave this stage in place, and Git status for the checkout does not include it.
+After restart, bounded maintenance reads the record and finishes an exact
+ready capture. An unsealed capture requires fresh proof of its recorded
+worktree, original parent, and cache tag before it can be marked ready.
+An interrupted entry move can restore its original name inside the detached
+cache only when that name is vacant. Cleanup preserves a captured file when
+its identity is uncertain or its original name was reused. Older in-checkout
+stage markers are retained as recovery evidence.
 An owner-only staging directory may inherit setgid from its parent.
 Maintenance releases a Git lock left by cleanup only if the retained ownership
 record matches the lock inode
