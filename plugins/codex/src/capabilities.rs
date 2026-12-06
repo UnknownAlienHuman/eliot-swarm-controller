@@ -89,6 +89,7 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        windows_powershell_custody: true,
         task_route_minimum: Some([0, 172, 0]),
         task_hook_surfaces: if cfg!(windows) {
             &[

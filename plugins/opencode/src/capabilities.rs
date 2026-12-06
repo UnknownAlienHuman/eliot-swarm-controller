@@ -16,6 +16,7 @@ pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json"
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        windows_powershell_custody: true,
         launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
             launch: true,
             resume: true,

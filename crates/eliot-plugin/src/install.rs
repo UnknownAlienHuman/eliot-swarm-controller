@@ -296,6 +296,101 @@ pub fn path_search_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH").map_or_else(Vec::new, |paths| std::env::split_paths(&paths).collect())
 }
 
+/// Derive a Windows harness PATH in which PowerShell discovery selects a
+/// desktop executable. MSIX app activation can put an alias target outside the
+/// caller's Job even if that Job forbids breakaway.
+#[cfg(windows)]
+pub fn windows_powershell(path: &std::ffi::OsStr) -> core::Result<(PathBuf, std::ffi::OsString)> {
+    let mut dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && !windows_apps_path(dir))
+        .filter(|dir| {
+            ["pwsh.exe", "powershell.exe"].into_iter().all(|name| {
+                let file = dir.join(name);
+                match fs::symlink_metadata(&file) {
+                    Ok(_) => unpackaged_shell(&file),
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                }
+            })
+        })
+        .collect();
+    // Codex 0.174.0 prefers pwsh on PATH, then its standard install paths.
+    let standard_pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
+    let shell = dirs
+        .iter()
+        .map(|dir| dir.join("pwsh.exe"))
+        .chain(std::env::var_os("ProgramFiles").map(|root| {
+            PathBuf::from(root).join(r"PowerShell\7\pwsh.exe")
+        }))
+        .chain([standard_pwsh.to_path_buf()])
+        .find(|file| unpackaged_shell(file))
+        .or_else(|| {
+            // An accessible MSIX target at Codex's absolute pwsh fallback
+            // would still take precedence over the built-in PowerShell.
+            if standard_pwsh.is_file() {
+                return None;
+            }
+            windows_system_directory()
+                .map(|root| root.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .filter(|file| unpackaged_shell(file))
+        })
+        .ok_or_else(|| {
+            core::Error::new(
+                ErrorCode::ProcessCustodyConflict,
+                "Windows shell custody gap: no unpackaged PowerShell is available to the harness. Install desktop PowerShell or restore Windows PowerShell.",
+            )
+        })?;
+    let shell_dir = shell.parent().expect("an absolute shell file has a parent");
+    dirs.retain(|dir| !dir.as_os_str().eq_ignore_ascii_case(shell_dir.as_os_str()));
+    let path =
+        std::env::join_paths(std::iter::once(shell_dir).chain(dirs.iter().map(PathBuf::as_path)))
+            .map_err(|_| {
+            core::Error::new(
+                ErrorCode::ProfileError,
+                "Cannot construct the Windows harness PATH",
+            )
+        })?;
+    Ok((shell, path))
+}
+
+#[cfg(windows)]
+fn windows_apps_path(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+}
+
+#[cfg(windows)]
+fn unpackaged_shell(file: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    // App execution aliases are reparse points. Canonicalization also detects
+    // directory links into WindowsApps and resolves ordinary file links.
+    file.is_absolute()
+        && fs::canonicalize(file).is_ok_and(|resolved| {
+            !windows_apps_path(&resolved)
+                && fs::symlink_metadata(resolved).is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                })
+        })
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Read the host's Windows system directory from the OS."
+)]
+fn windows_system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: the writable UTF-16 buffer has the length supplied to Windows.
+    let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (size > 0 && size < buffer.len())
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size])))
+}
+
 /// Native executable file name for `stem` on this platform: `stem.exe` on
 /// Windows, the bare stem on Unix.
 pub fn native_exe_name(stem: &str) -> String {

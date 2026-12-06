@@ -7833,8 +7833,21 @@ fn target_environment(
             metadata_secrets.push(value.to_string_lossy().into_owned());
         }
     }
+    let variables = shared.variables;
+    #[cfg(windows)]
+    let variables = {
+        let path = eliot_plugin::native_cli::unique_environment_value(&variables, "PATH")
+            .map(OsStr::to_os_string)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        let (_, path) = eliot_plugin::install::windows_powershell(&path)?;
+        let mut variables = variables;
+        variables.retain(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
+        variables.push((OsString::from("PATH"), path));
+        variables
+    };
     Ok(TargetEnvironment {
-        variables: shared.variables,
+        variables,
         secrets: shared.secrets,
         metadata_secrets,
     })

@@ -59,6 +59,45 @@ use crate::native::{
 const ELIOT_CONTEXT_PLUGIN: &str = include_str!("eliot-context.ts");
 const ELIOT_CONTEXT_PLUGIN_FILE: &str = "eliot-context.ts";
 
+/// Set the Windows local shell in the same native config layer as an inline
+/// override. A typed local provider still discards caller config overrides.
+#[cfg(windows)]
+fn windows_shell_environment(
+    environment: &[(OsString, OsString)],
+    local_provider: bool,
+) -> Result<(OsString, String)> {
+    use eliot_plugin::native_cli::unique_environment_value;
+
+    let path = unique_environment_value(environment, "PATH").unwrap_or_default();
+    let (executable, path) = eliot_plugin::install::windows_powershell(path)?;
+    let existing = (!local_provider)
+        .then(|| unique_environment_value(environment, "OPENCODE_CONFIG_CONTENT"))
+        .flatten();
+    let mut config = serde_json::Map::new();
+    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
+        let invalid = || {
+            Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode inline config must be a JSON object to select the Windows shell",
+            )
+        };
+        let text = existing.to_str().ok_or_else(invalid)?;
+        let text = eliot_core::strip_jsonc_trailing_commas(&eliot_core::strip_jsonc_comments(text));
+        config = serde_json::from_str(&text).map_err(|_| invalid())?;
+    }
+    let executable = executable.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "OpenCode Windows shell path is not UTF-8",
+        )
+    })?;
+    config.insert(
+        "shell".into(),
+        serde_json::Value::String(executable.to_owned()),
+    );
+    Ok((path, serde_json::Value::Object(config).to_string()))
+}
+
 /// Use the frozen allowlist independently of the assembled environment.
 pub(crate) fn validate_local_provider(
     provider: &LocalProvider,
@@ -397,6 +436,9 @@ impl OwnedServer {
             .map(|scope| SessionStore::retained(scope, &data_dir))
             .transpose()?;
         let local_provider = launch.local_provider.is_some();
+        #[cfg(windows)]
+        let (shell_path, shell_config) =
+            windows_shell_environment(&launch.environment, local_provider)?;
         let store = retained.unwrap_or_else(|| {
             if local_provider {
                 SessionStore::Isolated
@@ -612,10 +654,16 @@ impl OwnedServer {
         // leak its own credential through the retained tails.
         let mut capture = secrets.to_vec();
         capture.push(password.clone());
+        #[cfg(windows)]
+        capture.push(shell_config.clone());
         let capture = SecretPolicy::new(capture);
         let http = OpenCodeHttp::new(port, password.clone(), &native_directory)?;
 
         let mut command = context.command(&launch.program);
+        #[cfg(windows)]
+        command
+            .env("PATH", shell_path)
+            .env("OPENCODE_CONFIG_CONTENT", shell_config);
         command
             .arg("serve")
             .arg("--hostname")
