@@ -166,8 +166,9 @@ pub(super) fn reserve_task_probe_tx(
     tx: &Transaction<'_>,
     hold: &str,
     scope: &core::CommandScope,
+    overlap: Option<(&str, i64)>,
     now: i64,
-) -> Result<()> {
+) -> Result<Option<core::Event>> {
     let changed = tx
         .execute(
             "UPDATE provider_holds SET task_probe_op=?2,next_probe_at=NULL,updated_at=?3
@@ -182,7 +183,64 @@ pub(super) fn reserve_task_probe_tx(
             "Task provider probe fence changed",
         ));
     }
-    Ok(())
+    overlap
+        .map(|(route, version)| {
+            super::insert_daemon_event(
+                tx,
+                now,
+                "provider.hold_probe_started",
+                "provider",
+                None,
+                None,
+                json!({"scope":hold,"reason":"task_account_auth_with_due_route",
+                   "probe":scope,"route_scope":route,"route_updated_at":version}),
+            )
+        })
+        .transpose()
+}
+
+/// A verified Account Auth trial may use a route with its own due recovery.
+/// The route Hold continues to apply to ordinary work and keeps its own claim.
+pub(super) fn task_auth_probe_overlap_on(
+    conn: &Connection,
+    binding: &core::AcceptedRouteBinding,
+    account_hold: &str,
+    route_hold: &str,
+    now: i64,
+) -> Result<Option<i64>> {
+    let account = core::AcceptedRouteBinding::account_scope(&binding.account_id);
+    if account_hold != account {
+        return Ok(None);
+    }
+    let route = binding.scope()?;
+    conn.query_row(
+        "SELECT route.updated_at FROM provider_holds account
+         JOIN provider_holds route ON route.scope=?3
+         WHERE account.scope=?2 AND account.kind='auth' AND account.task_only=1
+           AND account.state='held' AND account.task_probe_op IS NULL
+           AND account.probe_outcome_unknown=0 AND account.retry_after IS NULL
+           AND account.next_probe_at=account.updated_at AND account.next_probe_at<=?4
+           AND (route.scope=?1 OR route.mapped_scope=?1)
+           AND route.state='held' AND route.retry_after IS NULL
+           AND route.task_probe_op IS NULL AND route.probe_outcome_unknown=0
+           AND route.next_probe_at<=?4
+           AND route.kind IN ('auth','rate_limit','quota','outage','breaker')
+           AND (route.task_only=1 OR route.automatic_probes<?5)
+           AND NOT EXISTS (
+             SELECT 1 FROM provider_holds other WHERE other.scope NOT IN (?2,?3)
+               AND (other.scope IN (?1,?2) OR other.mapped_scope IN (?1,?2))
+           )",
+        params![
+            route,
+            account,
+            route_hold,
+            now,
+            core::MAX_AUTOMATIC_PROVIDER_PROBES
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_error!())
 }
 
 pub(super) fn task_route_hold_on(
@@ -193,17 +251,35 @@ pub(super) fn task_route_hold_on(
     let route = binding.scope()?;
     let account = core::AcceptedRouteBinding::account_scope(&binding.account_id);
     conn.query_row(
-        "SELECT scope,retry_after FROM provider_holds
-         WHERE (scope IN (?1,?2) OR mapped_scope IN (?1,?2))
-           AND NOT EXISTS (
-             SELECT 1 FROM task_runtime_intents probe
+        "WITH owned_probe AS (
+             SELECT probe.op_id,probe.created_at,h.scope,h.kind,h.updated_at
+             FROM task_runtime_intents probe
+             JOIN provider_holds h ON h.task_probe_op=probe.op_id
              JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.rev AND t.gen=probe.gen
                  AND t.current_attempt_id=probe.attempt_id AND t.status='running'
-             WHERE probe.op_id=provider_holds.task_probe_op AND probe.scope_json=?3
+             WHERE probe.scope_json=?3
                AND probe.state IN ('planned','sending','applied')
+         )
+         SELECT h.scope,h.retry_after FROM provider_holds h
+         WHERE (h.scope IN (?1,?2) OR h.mapped_scope IN (?1,?2))
+           AND NOT EXISTS (
+             SELECT 1 FROM owned_probe p WHERE p.scope=h.scope OR (
+               p.scope=?2 AND p.kind='auth' AND p.updated_at=p.created_at
+               AND (h.scope=?1 OR h.mapped_scope=?1)
+               AND h.state='held' AND h.retry_after IS NULL AND h.task_probe_op IS NULL
+               AND h.probe_outcome_unknown=0 AND h.next_probe_at<=p.created_at
+               AND EXISTS (
+                 SELECT 1 FROM events e
+                 WHERE CAST(json_extract(e.data,'$.scope') AS TEXT)=p.scope
+                   AND e.kind='provider.hold_probe_started'
+                   AND json_extract(e.data,'$.reason')='task_account_auth_with_due_route'
+                   AND json_extract(e.data,'$.probe.op_id')=p.op_id
+                   AND json_extract(e.data,'$.route_scope')=h.scope
+                   AND json_extract(e.data,'$.route_updated_at')=h.updated_at)
+             )
            )
-         ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END,
-                  scope LIMIT 1",
+         ORDER BY CASE WHEN h.scope=?1 OR h.mapped_scope=?1 THEN 0 ELSE 1 END,
+                  h.scope LIMIT 1",
         params![route, account, command.map(encode_json).transpose()?],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -395,23 +471,33 @@ pub(super) fn task_turn_start_receipt_pending(
     .map_err(sql_error!())
 }
 
+struct TaskHoldEvidence<'a> {
+    kind: ProviderRestrictionKind,
+    restriction: Option<&'a ProviderRestriction>,
+    terminal_seq: Option<i64>,
+}
+
 fn record_task_hold_tx(
     tx: &Transaction<'_>,
     scope: &str,
     route: &core::AcceptedRouteBinding,
-    kind: ProviderRestrictionKind,
-    auth: Option<&ProviderRestriction>,
+    evidence: TaskHoldEvidence<'_>,
     policy: &core::api::ProbeDefinition,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    let TaskHoldEvidence {
+        kind,
+        restriction,
+        terminal_seq,
+    } = evidence;
     let source = ProviderHoldSource {
         harness: route.harness.clone(),
-        code: auth.and_then(|restriction| restriction.code.clone()),
-        http_status: auth.and_then(|restriction| restriction.http_status),
+        code: restriction.and_then(|restriction| restriction.code.clone()),
+        http_status: restriction.and_then(|restriction| restriction.http_status),
         model_mismatch: None,
         quota_model: None,
     };
-    let until = auth
+    let until = restriction
         .and_then(|restriction| restriction.retry_after)
         .filter(|at| {
             matches!(
@@ -421,12 +507,33 @@ fn record_task_hold_tx(
                 && *at <= now.saturating_add(core::MAX_PROVIDER_RESET_HORIZON_MS)
         });
     let next = (until.is_none() && !is_permanent(kind)).then(|| task_probe_at(now, 0, policy));
-    let changed = tx
-        .execute(
+    let account = scope.starts_with("account-id:");
+    // A timed refusal cannot replace Auth or shorten a cooldown. A new
+    // account refusal also fences any already-admitted account probe.
+    let retained: Option<(String, Option<i64>, Option<i64>, i64)> = tx
+        .query_row(
             "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since,
              next_probe_at,source,task_only)
          VALUES (?1,?2,?3,'held',?4,?4,?5,?6,1)
-         ON CONFLICT(scope) DO NOTHING",
+         ON CONFLICT(scope) DO UPDATE SET
+             kind=CASE WHEN excluded.kind='auth'
+                            OR excluded.retry_after>COALESCE(provider_holds.retry_after,0)
+                       THEN excluded.kind ELSE provider_holds.kind END,
+             source=CASE WHEN excluded.kind='auth'
+                              OR excluded.retry_after>COALESCE(provider_holds.retry_after,0)
+                         THEN excluded.source ELSE provider_holds.source END,
+             retry_after=CASE WHEN excluded.kind='auth' THEN NULL
+                              ELSE MAX(excluded.retry_after,COALESCE(provider_holds.retry_after,0)) END,
+             next_probe_at=NULL,
+             updated_at=MAX(excluded.updated_at,provider_holds.updated_at+1)
+         WHERE ?7 AND provider_holds.kind NOT IN ('model_removed','model_mismatch')
+           AND (excluded.kind='auth' OR (
+                excluded.kind='quota' AND excluded.retry_after IS NOT NULL
+                  AND provider_holds.kind<>'auth'
+                  AND (excluded.retry_after>COALESCE(provider_holds.retry_after,0)
+                       OR provider_holds.task_probe_op IS NOT NULL
+                       OR provider_holds.probe_command IS NOT NULL)))
+         RETURNING kind,retry_after,next_probe_at,held_since",
             params![
                 scope,
                 kind.as_str(),
@@ -434,19 +541,38 @@ fn record_task_hold_tx(
                 now,
                 next,
                 encode_json(&source)?,
+                account,
             ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
+        .optional()
         .map_err(sql_error!())?;
-    if changed == 0 {
+    let Some((retained_kind, retry_after, next_probe_at, held_since)) = retained else {
         return Ok(None);
+    };
+    if account
+        && super::coordination::owner_wait_delivery_on(tx, &format!("hold:{scope}"))?.is_some()
+        && let Some(hold) = get(tx, scope)?
+    {
+        sync_hold_wait_tx(tx, &hold, Some(route), now)?;
     }
     // Task Holds are staged before the replacement controller evaluates the
     // fallback chain. Publish the Owner wait only after every eligible route
     // has been exhausted, so an available route never creates a false stop.
-    super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
-        "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next,
-        "held_since":now,"task_route":true,
-    })).map(Some)
+    super::insert_daemon_event(
+        tx,
+        now,
+        "provider.hold_updated",
+        "provider",
+        None,
+        None,
+        json!({
+            "scope":scope,"kind":retained_kind,"source":source,"retry_after":retry_after,
+            "next_probe_at":next_probe_at,"held_since":held_since,"task_route":true,
+            "task_terminal_seq":terminal_seq,
+        }),
+    )
+    .map(Some)
 }
 
 pub(super) fn record_task_launch_hold_tx(
@@ -470,7 +596,12 @@ pub(super) fn record_task_launch_hold_tx(
         http_status: None,
     };
     let policy = task_probe_policy(tx)?;
-    let event = record_task_hold_tx(tx, &scope, route, kind, Some(&restriction), &policy, now)?;
+    let evidence = TaskHoldEvidence {
+        kind,
+        restriction: Some(&restriction),
+        terminal_seq: None,
+    };
+    let event = record_task_hold_tx(tx, &scope, route, evidence, &policy, now)?;
     Ok(Change {
         value: scope,
         events: event.into_iter().collect(),
@@ -483,6 +614,7 @@ fn settle_task_provider_probe_tx(
     route: &core::AcceptedRouteBinding,
     outcome: &TaskTurnOutcome,
     policy: &core::api::ProbeDefinition,
+    seq: i64,
     now: i64,
 ) -> Result<Change<Option<TaskProviderTransition>>> {
     let binding = &outcome.runtime_id;
@@ -526,16 +658,7 @@ fn settle_task_provider_probe_tx(
         });
     }
     let lifted = outcome.outcome == core::TurnOutcome::Success
-        && tx
-            .execute(
-                "DELETE FROM provider_holds
-         WHERE scope=?1 AND task_probe_op=?2
-           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
-                params![hold, binding],
-            )
-            .map_err(sql_error!())?
-            == 1;
-    let mut wait_scope = hold.to_owned();
+        && delete_current_task_probe_hold_tx(tx, hold, binding)?;
     if lifted {
         close_hold_wait_tx(tx, hold, now)?;
         tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [hold])
@@ -556,22 +679,45 @@ fn settle_task_provider_probe_tx(
             && let Some(account) = account_restriction_scope(route, restriction, now)
             && account != hold
         {
+            let evidence = TaskHoldEvidence {
+                kind: restriction.kind,
+                restriction: Some(restriction),
+                terminal_seq: Some(seq),
+            };
             events.extend(record_task_hold_tx(
-                tx,
-                &account,
-                route,
-                restriction.kind,
-                Some(restriction),
-                policy,
-                now,
+                tx, &account, route, evidence, policy, now,
             )?);
-            wait_scope = account;
+            if delete_current_task_probe_hold_tx(tx, hold, binding)? {
+                close_hold_wait_tx(tx, hold, now)?;
+                events.push(super::insert_daemon_event(
+                    tx,
+                    now,
+                    "provider.hold_cleared",
+                    "provider",
+                    None,
+                    None,
+                    json!({"scope":hold,"reason":"superseded_by_account_hold",
+                           "account_scope":account,"probe":outcome.scope}),
+                )?);
+            } else {
+                events.push(release_superseded_task_probe_tx(
+                    tx,
+                    hold,
+                    &outcome.scope,
+                    policy,
+                    now,
+                )?);
+            }
+            return Ok(Change {
+                value: Some(TaskProviderTransition::Held {
+                    scope: account,
+                    attempts: vec![outcome.scope.clone()],
+                }),
+                events,
+            });
         }
-        // The qualifying refusal can widen the wait, while settlement still
-        // uses the exact scope and operation that admitted the probe.
-        let auth = wait_scope == hold
-            && restriction
-                .is_some_and(|restriction| restriction.kind == ProviderRestrictionKind::Auth);
+        let auth = restriction
+            .is_some_and(|restriction| restriction.kind == ProviderRestrictionKind::Auth);
         events.push(reschedule_task_probe_tx(
             tx,
             hold,
@@ -582,10 +728,16 @@ fn settle_task_provider_probe_tx(
         )?);
     }
     let transition = if lifted {
-        TaskProviderTransition::ProbeSucceeded
+        match task_route_hold_on(tx, route, None)? {
+            Some((scope, _)) => TaskProviderTransition::Held {
+                scope,
+                attempts: vec![outcome.scope.clone()],
+            },
+            None => TaskProviderTransition::ProbeSucceeded,
+        }
     } else {
         TaskProviderTransition::Held {
-            scope: wait_scope,
+            scope: hold.to_owned(),
             attempts: vec![outcome.scope.clone()],
         }
     };
@@ -593,6 +745,44 @@ fn settle_task_provider_probe_tx(
         value: Some(transition),
         events,
     })
+}
+
+fn delete_current_task_probe_hold_tx(tx: &Transaction<'_>, hold: &str, op: &str) -> Result<bool> {
+    tx.execute(
+        "DELETE FROM provider_holds WHERE scope=?1 AND task_probe_op=?2
+           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+        params![hold, op],
+    )
+    .map(|changed| changed == 1)
+    .map_err(sql_error!())
+}
+
+fn release_superseded_task_probe_tx(
+    tx: &Transaction<'_>,
+    hold: &str,
+    scope: &core::CommandScope,
+    policy: &core::api::ProbeDefinition,
+    now: i64,
+) -> Result<core::Event> {
+    tx.execute(
+        "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                next_probe_at=CASE WHEN next_probe_at IS NULL AND retry_after IS NULL
+                                       AND kind IN ('rate_limit','quota','outage','breaker')
+                                  THEN ?3
+                                  ELSE next_probe_at END
+         WHERE scope=?1 AND task_probe_op=?2",
+        params![hold, scope.op_id, task_probe_at(now, 0, policy)],
+    )
+    .map_err(sql_error!())?;
+    super::insert_daemon_event(
+        tx,
+        now,
+        "provider.hold_probe_finished",
+        "provider",
+        None,
+        None,
+        json!({"scope":hold,"reason":"superseded_evidence","probe":scope}),
+    )
 }
 
 pub(super) fn release_unsent_task_probe_tx(
@@ -628,15 +818,21 @@ fn reschedule_task_probe_tx(
     policy: &core::api::ProbeDefinition,
     now: i64,
 ) -> Result<core::Event> {
-    let attempts: u32 = tx
+    let (attempts, claim_is_current, kind): (u32, bool, String) = tx
         .query_row(
-            "SELECT probe_attempts FROM provider_holds WHERE scope=?1 AND task_probe_op=?2",
+            "SELECT probe_attempts,
+                    updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2),kind
+             FROM provider_holds WHERE scope=?1 AND task_probe_op=?2",
             params![hold, &scope.op_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(sql_error!())?;
+    if !claim_is_current {
+        return release_superseded_task_probe_tx(tx, hold, scope, policy, now);
+    }
     let attempts = attempts.saturating_add(1);
-    let next = (!auth).then(|| task_probe_at(now, attempts, policy));
+    let needs_login = auth || (hold.starts_with("account-id:") && kind == "auth");
+    let next = (!needs_login).then(|| task_probe_at(now, attempts, policy));
     tx.execute(
         "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
                 kind=CASE WHEN ?5 THEN 'auth' ELSE kind END,
@@ -709,7 +905,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         .optional()
         .map_err(sql_error!())?;
     if let Some(held) = trial {
-        return settle_task_provider_probe_tx(tx, &held, &route, outcome, policy, now);
+        return settle_task_provider_probe_tx(tx, &held, &route, outcome, policy, seq, now);
     }
     if !outcome.current || !(current || auxiliary) {
         return Ok(Change {
@@ -793,7 +989,12 @@ pub(super) fn apply_task_turn_outcome_tx(
     let hold_scope = restriction
         .and_then(|restriction| account_restriction_scope(&route, restriction, now))
         .unwrap_or_else(|| route_scope.clone());
-    let event = record_task_hold_tx(tx, &hold_scope, &route, kind, restriction, policy, now)?;
+    let evidence = TaskHoldEvidence {
+        kind,
+        restriction,
+        terminal_seq: Some(seq),
+    };
+    let event = record_task_hold_tx(tx, &hold_scope, &route, evidence, policy, now)?;
     let mut attempts = vec![scope.clone()];
     if kind == ProviderRestrictionKind::Breaker && event.is_some() {
         attempts.extend(failed_task_turns_on_route(
@@ -2901,6 +3102,9 @@ fn record_restriction_tx(
     let (automatic_probes, probe_outcome_unknown) = current.as_ref().map_or((0, false), |hold| {
         (hold.automatic_probes, hold.probe_outcome_unknown)
     });
+    let versioned_evidence_at = current
+        .as_ref()
+        .map_or(now, |hold| now.max(hold.updated_at.saturating_add(1)));
     let (probe_command, state, attempts, held_since) = match current {
         Some(hold) => {
             let attempts: i64 = tx
@@ -2950,7 +3154,12 @@ fn record_restriction_tx(
         next_probe_at,
         probe_command: probe_command.clone(),
         state,
-        updated_at: now,
+        // Task settlement compares this version to the exact claim's timestamp.
+        updated_at: if active_task_probe {
+            versioned_evidence_at
+        } else {
+            now
+        },
         held_since,
         automatic_probes,
         probe_outcome_unknown,
@@ -3233,6 +3442,20 @@ fn has_intervening_same_scope_restriction_tx(
             "provider probe terminal event was not stored before settlement",
         )
     })?;
+    if scope.starts_with("account-id:")
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_kind
+             WHERE kind='provider.hold_updated' AND seq>?1 AND seq<?2
+               AND json_extract(data,'$.scope')=?3
+               AND json_extract(data,'$.task_terminal_seq')>?1)",
+                params![accepted_seq, terminal_seq, scope],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error!())?
+    {
+        return Ok(true);
+    }
     let mut after = accepted_seq;
     loop {
         let candidates = {
