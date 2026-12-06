@@ -6489,14 +6489,12 @@ impl CodexPlugin {
                 let result = unknown_control("Codex turn/interrupt outcome is unknown");
                 Ok(result)
             }
-            Ok(_) => {
-                let result = json!({
-                    "state": "applied",
-                    "command_id": params.command_id,
-                    "turn_id": params.turn_id,
-                });
-                Ok(result)
-            }
+            // The daemon owns settlement on the committed turn terminal.
+            Ok(_) => Ok(json!({
+                "state": "acknowledged",
+                "command_id": params.command_id,
+                "turn_id": params.turn_id,
+            })),
         }
     }
 

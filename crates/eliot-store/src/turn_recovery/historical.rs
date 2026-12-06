@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_events::settle_acknowledged_interrupts_tx;
 use eliot_core::api::TurnResolveStatus;
 
 const PAGE: usize = 4;
@@ -53,8 +54,8 @@ impl Store {
         Ok((turns, next))
     }
 
-    /// Settle only the captured historical turn. The current agent, command
-    /// state and custody are independent of the native history outcome.
+    /// Settle the captured historical turn and any interrupt acknowledged for
+    /// that exact turn. Agent state and custody remain independent.
     pub fn settle_historical_turn(
         &mut self,
         captured: &HistoricalTurn,
@@ -115,7 +116,7 @@ impl Store {
                 data["native_event_seq"] = json!(seq);
                 data["evidence"] = json!("retained_native_terminal");
             }
-            let event = insert_daemon_event(
+            let mut events = vec![insert_daemon_event(
                 &tx,
                 now,
                 "turn.resolved",
@@ -123,9 +124,19 @@ impl Store {
                 Some(num),
                 Some(captured.generation),
                 data,
-            )?;
+            )?];
+            for receipt in settle_acknowledged_interrupts_tx(
+                &tx,
+                num,
+                captured.generation,
+                &captured.turn_id,
+                outcome,
+                now,
+            )? {
+                events.push(receipt.commit(&tx, num, captured.generation, now)?);
+            }
             commit_transaction(tx, &self.write_faulted)?;
-            Ok(vec![event])
+            Ok(events)
         })();
         self.fault_on_persistence_error(&result);
         result
