@@ -4,6 +4,13 @@ use eliot_core::{is_attachment_verb, is_request_reply_verb};
 
 mod targetless;
 
+pub(super) type RenderOwnerRules<'a> = dyn Fn(&OwnerRulesDeliveryView, &str) -> Result<String> + 'a;
+
+pub(super) struct SendDispatch<'a> {
+    pub(super) input: &'a mut SendInput,
+    pub(super) render_owner_rules: &'a RenderOwnerRules<'a>,
+}
+
 pub const HARNESS_UPGRADE_PRINCIPAL: &str = "swarm:harness_upgrade";
 
 pub(super) fn harness_upgrade_idle_on(
@@ -726,12 +733,12 @@ fn queue_repository_write_tx(
 fn dispatch_send_tx(
     tx: &Transaction<'_>,
     id: &str,
-    command: &CommandRecord,
+    command: &mut CommandRecord,
     agent: &Agent,
     agent_num: i64,
     command_generation: i64,
     now: i64,
-    input: Option<&mut SendInput>,
+    send: Option<SendDispatch<'_>>,
     events: &mut Vec<Event>,
 ) -> Result<Option<Command>> {
     if command_generation != agent.generation {
@@ -787,7 +794,14 @@ fn dispatch_send_tx(
             .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))?;
         return Ok(Some(queued.command));
     }
-    let claimed_input = if input.is_some() {
+    let claimed_input = if let Some(send) = &send {
+        bind_send_owner_rules_tx(
+            tx,
+            agent_num,
+            &mut command.command,
+            send.render_owner_rules,
+            now,
+        )?;
         context::claim_next_input_tx(tx, agent_num, agent, &command.command, now, events)?
     } else {
         SendInput::default()
@@ -827,8 +841,8 @@ fn dispatch_send_tx(
         id,
         json!({"command_id": id, "verb": "send"}),
     )?);
-    if let Some(output) = input {
-        *output = claimed_input;
+    if let Some(send) = send {
+        *send.input = claimed_input;
     }
     Ok(None)
 }
@@ -1500,14 +1514,14 @@ impl Store {
         now: i64,
         native_store: Option<(&Agent, &core::ProfileStoreResult)>,
         resume_executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
-        input: Option<&mut SendInput>,
+        send: Option<SendDispatch<'_>>,
         resume_owner_rules: Option<ResumeOwnerRules<'_>>,
     ) -> Result<Change<Command>> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let command = load_dispatchable_tx(&tx, id)?;
+        let mut command = load_dispatchable_tx(&tx, id)?;
         if remote_managers::is_remote(&command.command.principal) {
             let remote = command_cause_tx(&tx, id)?.and_then(|cause| cause.remote_call);
             remote_managers::check_command(
@@ -1638,12 +1652,12 @@ impl Store {
             "send" => dispatch_send_tx(
                 &tx,
                 id,
-                &command,
+                &mut command,
                 &agent,
                 agent_num,
                 command_generation,
                 now,
-                input,
+                send,
                 &mut events,
             )?,
             "stop" => {

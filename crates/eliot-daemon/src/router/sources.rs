@@ -254,11 +254,11 @@ impl Router {
                 .store
                 .lock()
                 .await
-                .get_agent_owner_rules_offer(agent_id)?
+                .get_agent_owner_rules_delivery(agent_id)?
         } else {
             None
         };
-        let (revision, digest, text) = if let Some((view, _)) = retained {
+        let (revision, digest, text) = if let Some(view) = retained {
             if view.method != OwnerRulesDeliveryMethod::FirstInput
                 || matches!(
                     view.status,
