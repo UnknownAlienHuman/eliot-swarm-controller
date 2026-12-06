@@ -855,16 +855,13 @@ impl WorkspaceGit {
         readback.unwrap_or_else(unknown_workspace_readback)
     }
 
-    /// Resume-only readback. A changed checkout must agree with its Git
+    /// Resume-only readback. A clean changed checkout must agree with its Git
     /// registration and have native evidence for each switch from the prior branch.
-    /// Its uncommitted work stays for the next generation only when it matches
-    /// `observed_dirty`, the digest last observed while the prior generation
-    /// owned the worktree. The frozen branch remains the cleanup identity.
+    /// The frozen branch remains the cleanup identity.
     pub(crate) async fn inspect_resume_retained<F>(
         &self,
         preparation: &WorkspacePreparation,
         prior_drift: Option<&eliot_core::WorkspaceBranchDrift>,
-        observed_dirty: Option<&str>,
         lookup: impl Fn(String, i64) -> F,
     ) -> WorkspaceCreationOutcome
     where
@@ -998,7 +995,7 @@ impl WorkspaceGit {
                 drift
             };
             if branch_drift.is_some() {
-                self.require_observed_dirty(&subject, observed_dirty, deadline)
+                self.require_workspace_clean(&subject, deadline, true)
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -1265,7 +1262,7 @@ impl WorkspaceGit {
             .await?;
         let root = &subject.target.root;
         if scratch.is_empty() {
-            if self.has_extra_files(root, deadline).await? {
+            if self.has_extra_files(root, deadline, false).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
@@ -1627,16 +1624,7 @@ impl WorkspaceGit {
         )
     }
 
-    /// Read the subject's Git status with the same identity checks either way.
-    /// `untracked` uses the monitor's observation listing, so its dirty digest
-    /// is comparable with recorded observations; otherwise cleanup's
-    /// tracked-only listing.
-    async fn subject_snapshot(
-        &self,
-        subject: &Subject,
-        deadline: Instant,
-        untracked: bool,
-    ) -> Result<eliot_core::GitSnapshot> {
+    async fn require_tracked_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
         let path = path_text(&subject.target.root)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1648,16 +1636,7 @@ impl WorkspaceGit {
                     "scratch observation clock is unavailable",
                 )
             })?;
-        let probe = async {
-            if untracked {
-                self.git
-                    .probe(&path, None, Some(&subject.head), &[], now)
-                    .await
-            } else {
-                self.git.probe_cleanup(&path, &subject.head, now).await
-            }
-        };
-        let snapshot = timeout_at(deadline, probe)
+        let snapshot = timeout_at(deadline, self.git.probe_cleanup(&path, &subject.head, now))
             .await
             .map_err(|_| problem(ErrorCode::Unavailable, "scratch Git coverage timed out"))??;
         if !snapshot.complete
@@ -1669,41 +1648,6 @@ impl WorkspaceGit {
                 "scratch Git coverage is incomplete or changed identity",
             ));
         }
-        Ok(snapshot)
-    }
-
-    /// After an attributed branch switch, keep only the uncommitted work the
-    /// prior generation was last observed with: the tracked and untracked
-    /// dirty state must match that observation's digest. An edit made after
-    /// the generation exited changes the digest and is refused as before.
-    async fn require_observed_dirty(
-        &self,
-        subject: &Subject,
-        observed: Option<&str>,
-        deadline: Instant,
-    ) -> Result<()> {
-        let snapshot = self.subject_snapshot(subject, deadline, true).await?;
-        if snapshot.dirty.is_empty() {
-            return Ok(());
-        }
-        let current = snapshot
-            .work
-            .as_ref()
-            .and_then(|work| work.dirty_digest.as_deref());
-        if current.is_some() && current == observed {
-            return Ok(());
-        }
-        Err(problem(
-            ErrorCode::Dirty,
-            &format!(
-                "worktree changes at {} differ from the prior generation's last observed work; commit or stash them before retrying",
-                subject.target.root.display()
-            ),
-        ))
-    }
-
-    async fn require_tracked_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
-        let snapshot = self.subject_snapshot(subject, deadline, false).await?;
         if !snapshot.dirty.is_empty() {
             return Err(problem(
                 ErrorCode::Dirty,
@@ -2474,8 +2418,20 @@ impl WorkspaceGit {
     }
 
     async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+        self.require_workspace_clean(subject, deadline, false).await
+    }
+
+    async fn require_workspace_clean(
+        &self,
+        subject: &Subject,
+        deadline: Instant,
+        resume: bool,
+    ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        if self.has_extra_files(&subject.target.root, deadline).await? {
+        if self
+            .has_extra_files(&subject.target.root, deadline, resume)
+            .await?
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
@@ -2484,7 +2440,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn has_extra_files(&self, root: &Path, deadline: Instant) -> Result<bool> {
+    async fn has_extra_files(&self, root: &Path, deadline: Instant, resume: bool) -> Result<bool> {
         for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
             // Only presence matters. An ignored build directory does not need
             // a path record for every file to keep the checkout.
@@ -2494,11 +2450,9 @@ impl WorkspaceGit {
             if output.code != 0 {
                 return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
             }
-            if output
-                .stdout
-                .split(|byte| *byte == 0)
-                .any(|path| !path.is_empty())
-            {
+            if output.stdout.split(|byte| *byte == 0).any(|path| {
+                !path.is_empty() && !(resume && args.contains(&"--ignored") && path == b"target/")
+            }) {
                 return Ok(true);
             }
         }

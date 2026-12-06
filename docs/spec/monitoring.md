@@ -470,11 +470,8 @@ A terminal Agent may resume its retained managed worktree after a local branch s
 only when the exact registered path still belongs to that workspace, the repository
 and reciprocal Git registration still match, and the registry branch agrees with
 symbolic `HEAD`. A changed branch requires attribution to the preceding
-generation. Its uncommitted tracked and untracked changes stay in place for the
-resumed generation only when their paths, statuses and content match the dirty
-digest last observed while the preceding generation owned the worktree. Any
-other uncommitted change, including an edit made after that generation exited,
-still blocks the readback. Ignored files are not part of this check.
+generation and a clean tracked state. Git-ignored `target/` can remain during
+this readback. Untracked and other ignored files still block it.
 With Git 2.54 or newer, the managed Agent's process environment registers a
 reference-transaction hook. It captures the committed HEAD target and matching
 reflog entry in the exact worktree's Git metadata. When Resume prepares the
@@ -509,7 +506,7 @@ frozen cleanup identity. Resume starts on the observed branch. Native receipts
 require recognized shell syntax and foreground execution. A matching different Agent bound to the same
 worktree is named with its generation;
 OS Git changes without a matching native principal remain explicitly external or
-unattributed. A detached or inconsistent HEAD, duplicate or incomplete
+unattributed. A dirty checkout, detached or inconsistent HEAD, duplicate or incomplete
 registration, or changed owner or path remains refused, with both branch names in the
 reason when both were observed.
 Recovery of a pending Resume reuses the same checkout and attribution checks

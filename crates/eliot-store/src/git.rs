@@ -268,12 +268,6 @@ impl Store {
     }
 
     /// Commit OIDs already observed and committed for this live Git binding.
-    /// The dirty-state digest last observed for this workspace, if any. It is
-    /// written only while a generation's Git source observes the worktree.
-    pub fn workspace_dirty_digest(&self, workspace: &str) -> Result<Option<String>> {
-        Ok(load_git_work_state(&self.connection, workspace)?.and_then(|row| row.dirty_digest))
-    }
-
     pub fn observed_git_commits(
         &self,
         agent: &str,
