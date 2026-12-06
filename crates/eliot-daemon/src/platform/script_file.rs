@@ -571,15 +571,7 @@ impl Directory {
     /// filesystems without a creation time cannot authorize later reclamation.
     #[cfg(windows)]
     pub(crate) fn creation_identity(&self) -> Result<String> {
-        let created = self
-            .handle()
-            .metadata()
-            .map_err(io)?
-            .created()
-            .map_err(io)?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| refused())?;
-        Ok(format!("{}:{}", self.identity()?, created.as_nanos()))
+        creation_identity(self.handle(), &self.identity()?)
     }
 
     fn stage_file(&self) -> Result<StagedFile> {
@@ -942,6 +934,17 @@ struct StandTreeScan<'a> {
 
 #[cfg(windows)]
 impl CleanupTree {
+    pub(crate) fn creation_identity(&self) -> Result<String> {
+        let root = match self.entries.last() {
+            Some(CleanupEntry::Plain(root, _))
+            | Some(CleanupEntry::CacheRoot {
+                directory: root, ..
+            }) => root,
+            _ => return Err(refused()),
+        };
+        creation_identity(root, &self.identity)
+    }
+
     pub(crate) fn open(
         parent: std::sync::Arc<Directory>,
         path: &Path,
@@ -1447,6 +1450,18 @@ impl CleanupTree {
         }
         Ok(success_bytes.unwrap_or(removed))
     }
+}
+
+#[cfg(windows)]
+fn creation_identity(directory: &File, identity: &str) -> Result<String> {
+    let created = directory
+        .metadata()
+        .map_err(io)?
+        .created()
+        .map_err(io)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| refused())?;
+    Ok(format!("{identity}:{}", created.as_nanos()))
 }
 
 #[cfg(windows)]
