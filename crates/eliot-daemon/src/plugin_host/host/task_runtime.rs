@@ -1567,6 +1567,7 @@ impl PluginHost {
             #[cfg(windows)]
             identity.host_boot_id.clone(),
         )?;
+        #[cfg(target_os = "linux")]
         if !super::is_retained_runtime(&identity)? {
             return Ok(None);
         }
@@ -1943,7 +1944,7 @@ impl PluginHost {
         };
         self.require_local_task_custody(&intent.custody_namespace)
             .await?;
-        if !super::is_retained_runtime(identity)? {
+        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
             return Ok(false);
         }
         self.terminate_detached_runtime(

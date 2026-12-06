@@ -747,6 +747,17 @@ impl Job {
         Self::new_with_leaf_limit(false, Some(name))
     }
 
+    pub(crate) fn assign_current_process(&self) -> Result<()> {
+        // SAFETY: the Job is owned and the pseudo-handle denotes this Runtime.
+        if unsafe { AssignProcessToJobObject(self.handle, GetCurrentProcess()) } == 0 {
+            return Err(io_error(
+                "assign Runtime root to its named Job",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new_leaf() -> Result<Self> {
         Self::new_with_leaf_limit(true, None)
     }

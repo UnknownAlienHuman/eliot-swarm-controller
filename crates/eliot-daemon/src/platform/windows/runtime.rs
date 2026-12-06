@@ -95,13 +95,18 @@ impl DetachedProcess {
         }
     }
 
-    pub(crate) fn terminate(&self, job_name: &str) -> Result<()> {
+    pub(crate) fn require_named_job(&self, job_name: &str) -> Result<()> {
         if !super::process_in_named_job(job_name, &self.handle)? {
             return Err(custody_error(
                 ErrorCode::ProcessCustodyUnproven,
                 "The exact Windows Runtime is outside its named Job",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn terminate(&self, job_name: &str) -> Result<()> {
+        self.require_named_job(job_name)?;
         // SAFETY: the exact identity was verified when this handle was opened;
         // the named Job check proved membership on this same pinned handle.
         if unsafe { TerminateProcess(self.handle.raw(), 1) } == 0 {
@@ -274,6 +279,7 @@ impl Bootstrap {
         if process.try_wait()?.is_some() {
             return Err(runtime_exited());
         }
+        process.require_named_job(&self.job_name)?;
         if pipe_server_pid(&stream)? != identity.pid {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
@@ -321,8 +327,12 @@ where
         start_time: super::process_start_time(pid)?,
     };
     let endpoint = bootstrap.pipe_name()?;
-    let server = super::create_pipe_server(&endpoint, true)?;
     let job = super::Job::new_named_kill_on_close(&bootstrap.job_name)?;
+    job.assign_current_process()?;
+    // This executable is itself a Job member. Keep its ownership handle
+    // until Windows closes it on process exit, after normal Runtime shutdown.
+    let job = std::mem::ManuallyDrop::new(job);
+    let server = super::create_pipe_server(&endpoint, true)?;
     let hello = Hello {
         binding: bootstrap.binding.clone(),
         process,

@@ -330,11 +330,10 @@ impl OwnedChild {
         identity: eliot_core::ProcessIdentity,
         job_name: String,
     ) -> Result<Self> {
+        let process = super::windows::runtime::DetachedProcess::open(identity)?;
+        process.require_named_job(&job_name)?;
         Ok(Self {
-            windows: WindowsChild::Runtime {
-                job_name,
-                process: super::windows::runtime::DetachedProcess::open(identity)?,
-            },
+            windows: WindowsChild::Runtime { job_name, process },
             observation: std::sync::Mutex::new(None),
             local_custody: None,
         })

@@ -1411,6 +1411,9 @@ impl PluginHost {
 
     #[cfg(windows)]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
+        if !self.detached_runtime_enabled(&agent.harness) {
+            return Ok(None);
+        }
         let namespace = {
             let store = self.state.store.lock().await;
             let Some(namespace) =
@@ -1424,9 +1427,6 @@ impl PluginHost {
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
         };
-        if !is_retained_runtime(&identity)? {
-            return Ok(None);
-        }
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,
@@ -1539,6 +1539,7 @@ impl PluginHost {
             #[cfg(windows)]
             identity.host_boot_id.clone(),
         )?;
+        #[cfg(target_os = "linux")]
         if !is_retained_runtime(&identity)? {
             return Err(missing());
         }
@@ -2962,8 +2963,8 @@ impl PluginHost {
             )?;
             snapshot
         };
-        if let Some(identity) = self.agent_plugin_identity(agent).await?
-            && is_retained_runtime(&identity)?
+        if self.detached_runtime_enabled(&agent.harness)
+            && let Some(identity) = self.agent_plugin_identity(agent).await?
         {
             let key = AgentKey {
                 id: agent.id.clone(),
@@ -3722,8 +3723,8 @@ impl PluginHost {
             .close_drained_generation_job(agent)
             .await?
         {
-            if let Some(identity) = self.agent_plugin_identity(agent).await?
-                && is_retained_runtime(&identity)?
+            if self.detached_runtime_enabled(&agent.harness)
+                && let Some(identity) = self.agent_plugin_identity(agent).await?
             {
                 let scope = ExecutionScope::AgentGeneration {
                     agent_id: agent.id.clone(),
