@@ -1669,10 +1669,14 @@ impl PluginHost {
                 .await
         }
         .await;
+        #[cfg(windows)]
+        let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
+        #[cfg(target_os = "linux")]
+        let detached = !matches!(super::is_retained_runtime(identity), Ok(false));
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
             && error.code != ErrorCode::ProcessCustodyForeign
-            && !matches!(super::is_retained_runtime(identity), Ok(false))
+            && detached
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
@@ -1835,11 +1839,11 @@ impl PluginHost {
         #[cfg(windows)]
         self.require_local_task_custody(namespace).await?;
         let owner = scope.execution_scope();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         let detached = super::is_retained_runtime(identity)?;
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(target_os = "linux"))]
         let detached = false;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         if detached {
             self.terminate_detached_runtime(
                 &owner,
@@ -1909,8 +1913,7 @@ impl PluginHost {
             return Ok(exit_code);
         }
 
-        // The Store-backed check above already proved the detached root and
-        // the Runtime-owned Job closed. The legacy Task Job contains its root.
+        // The Linux detached path already checked its container namespace.
         if detached {
             return Ok(None);
         }

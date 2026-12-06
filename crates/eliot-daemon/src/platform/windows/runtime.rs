@@ -5,7 +5,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use eliot_client::platform::windows::ProcessHandle;
-use eliot_core::{Error, ErrorCode, ProcessIdentity, ProcessState, Result};
+use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use tokio::process::{Child, Command};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemTimeOfDayInformation,
@@ -351,49 +351,6 @@ where
         result = adapter => result,
         result = driver => result,
     }
-}
-
-/// Classifies by the exact root's live kernel Job membership, never its
-/// persisted boot marker. Missing or reused exact roots remain Runtime records
-/// so retirement can drain their sources and prove closure from Job custody.
-pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
-    if identity.pid == 0 || identity.start_time == 0 {
-        return Err(Error::new(
-            ErrorCode::ProcessIdentity,
-            "Retained Runtime identity is incomplete",
-        ));
-    }
-    match super::open_observed_process(identity.pid) {
-        Ok((process, creation, _, _)) => {
-            if eliot_client::platform::windows::filetime_ticks(creation) != identity.start_time
-                || eliot_client::platform::windows::observed_process_state(&process)?
-                    == ProcessState::Exited
-            {
-                return Ok(true);
-            }
-            process_outside_all_jobs(&process)
-        }
-        Err(error) => {
-            if !super::process_snapshot_contains_identity(identity.pid, identity.start_time)? {
-                Ok(true)
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-fn process_outside_all_jobs(process: &ProcessHandle) -> Result<bool> {
-    let mut in_job = 0;
-    // SAFETY: the pinned handle is for the exact process birth; a null Job asks
-    // the kernel about membership in any Job.
-    if unsafe { IsProcessInJob(process.raw(), std::ptr::null_mut(), &mut in_job) } == 0 {
-        return Err(io_error(
-            "inspect retained Runtime Job membership",
-            io::Error::last_os_error(),
-        ));
-    }
-    Ok(in_job == 0)
 }
 
 /// Stop an exact recorded Runtime without relying on its control pipe. The

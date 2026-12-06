@@ -70,9 +70,6 @@ use ulid::Ulid;
 pub(crate) use source_intake::task_turn_capture;
 pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
-#[cfg(windows)]
-use runtime_platform::is_retained_runtime;
-
 #[cfg(target_os = "linux")]
 fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
     Ok(runtime_platform::is_retained_runtime(identity))
@@ -1464,10 +1461,15 @@ impl PluginHost {
                         ErrorCode::ProcessIdentity,
                         "Retained Agent has more than one plugin root",
                     );
-                    if let Some(identity) = [&previous, &record.identity]
+                    #[cfg(windows)]
+                    let runtime = self
+                        .detached_runtime_enabled(&agent.harness)
+                        .then_some(&previous);
+                    #[cfg(target_os = "linux")]
+                    let runtime = [&previous, &record.identity]
                         .into_iter()
-                        .find(|item| !matches!(is_retained_runtime(item), Ok(false)))
-                    {
+                        .find(|item| !matches!(is_retained_runtime(item), Ok(false)));
+                    if let Some(identity) = runtime {
                         let scope = ExecutionScope::AgentGeneration {
                             agent_id: agent.id.clone(),
                             generation: agent.generation,
