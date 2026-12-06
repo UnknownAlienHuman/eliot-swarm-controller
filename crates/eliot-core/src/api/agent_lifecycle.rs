@@ -12,6 +12,16 @@ pub(super) fn validate_ulid(id: &str) -> Result<()> {
         Err(Error::new(ErrorCode::Invalid, "id must be a ULID"))
     }
 }
+
+/// External ULIDs can read a legacy operation whose retained spelling differs.
+/// Derived and opaque IDs still require an exact match.
+pub(super) fn same_mutation_id(left: &str, right: &str) -> bool {
+    left == right
+        || (left.len() == 26
+            && left.eq_ignore_ascii_case(right)
+            && matches!(left.as_bytes().first(), Some(b'0'..=b'7'))
+            && validate_ulid(&left.to_ascii_uppercase()).is_ok())
+}
 use serde::{Deserialize, Serialize};
 
 #[derive(

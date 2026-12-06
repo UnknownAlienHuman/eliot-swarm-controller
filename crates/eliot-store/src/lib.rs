@@ -954,6 +954,41 @@ fn parse_command_state(state: &str) -> CommandState {
 }
 
 impl Store {
+    /// Load the pre-upgrade spellings of external IDs without changing row
+    /// keys, derived IDs or retained digests. The daemon loads this once,
+    /// after journal replay and before opening public admission.
+    pub fn legacy_mutation_ids(&self) -> Result<BTreeMap<String, Option<String>>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "WITH legacy(id) AS (
+                SELECT id FROM commands WHERE length(id)=26 AND id <> upper(id)
+                UNION
+                SELECT id FROM writes WHERE length(id)=26 AND id <> upper(id)
+             )
+             SELECT id,
+                    EXISTS(SELECT 1 FROM commands WHERE id=upper(legacy.id))
+                    OR EXISTS(SELECT 1 FROM writes WHERE id=upper(legacy.id))
+             FROM legacy",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })
+            .map_err(sql_error!())?;
+        let mut ids = BTreeMap::new();
+        for row in rows {
+            let (id, canonical_exists) = row.map_err(sql_error!())?;
+            if let Ok(parsed) = Ulid::from_string(&id) {
+                ids.entry(parsed.to_string())
+                    .and_modify(|spelling| *spelling = None)
+                    .or_insert_with(|| (!canonical_exists).then_some(id));
+            }
+        }
+        Ok(ids)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_observer(path, |_| {})
     }
@@ -9082,7 +9117,9 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
 /// pruned under the former 24-hour policy. Exact retained bindings are read
 /// back before this check so an existing operation can still be settled.
 pub(crate) fn validate_external_call_id(connection: &Connection, id: &str, now: i64) -> Result<()> {
-    validate_ulid(id)?;
+    if validate_ulid(id)?.to_string() != id {
+        return Err(Error::invalid_mutation_id());
+    }
     let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
     let expired_through: i64 = connection
         .query_row(

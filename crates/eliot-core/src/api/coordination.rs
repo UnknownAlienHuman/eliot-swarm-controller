@@ -200,7 +200,12 @@ impl MailSendRequest {
         }
         for (summary, recipient) in response.deliveries.iter().zip(self.to.iter()) {
             if summary.recipient != *recipient
-                || summary.delivery_id != format!("{}/{}", self.id, recipient)
+                || !summary
+                    .delivery_id
+                    .split_once('/')
+                    .is_some_and(|(id, agent)| {
+                        super::agent_lifecycle::same_mutation_id(id, &self.id) && agent == recipient
+                    })
                 || summary.recipient_generation < 0
             {
                 return Err(unproven());

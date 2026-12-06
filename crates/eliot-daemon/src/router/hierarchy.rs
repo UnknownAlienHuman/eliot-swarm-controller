@@ -696,7 +696,7 @@ impl Router {
         request.validate()?;
         let id = request.id.as_str();
         let store = self.inner.store.lock().await;
-        let Some(parent) = store.get_command(id)? else {
+        let Some(parent) = self.read_command_by_id(&store, id)? else {
             // No parent row to authorize against. Only the Owner, who is
             // authorized for every command, may learn whether the id may
             // have been pruned; anyone else reads `not_found`, so an

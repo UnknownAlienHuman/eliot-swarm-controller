@@ -1,4 +1,5 @@
 //! Pure checks of mutation replies, not permission to retry or settle an effect.
+use super::agent_lifecycle::same_mutation_id;
 use super::{
     CommandSubmitRequest, CommandSubmitResponse, DaemonShutdownRequest, DaemonShutdownResponse,
     ShutdownMode,
@@ -15,7 +16,7 @@ impl CommandSubmitRequest {
                 .and_then(|value| value.get("task"))
         {
             if self.args["task_intake"] != true
-                || response.command_id != self.id
+                || !same_mutation_id(&response.command_id, &self.id)
                 || response.state != CommandState::Applied
                 || response.agent.is_some()
                 || response.generation.is_some()
@@ -28,7 +29,7 @@ impl CommandSubmitRequest {
             return Ok(());
         }
         if self.task_configure_scope()?.is_some() {
-            if response.command_id != self.id
+            if !same_mutation_id(&response.command_id, &self.id)
                 || response.agent.is_some()
                 || response.generation.is_some()
                 || response.linked_command.is_some()
@@ -47,7 +48,7 @@ impl CommandSubmitRequest {
             "git.fetch" | "git.integrate" | "notify" | "emit"
         ) {
             if self.validate().is_err()
-                || response.command_id != self.id
+                || !same_mutation_id(&response.command_id, &self.id)
                 || response.agent.is_some()
                 || response.generation.is_some()
                 || response.linked_command.is_some()
@@ -59,7 +60,7 @@ impl CommandSubmitRequest {
         // A selector parent is targetless: no concrete Agent, no generation,
         // no linked input. Its members read back via command.children.
         if self.selector.is_some() {
-            if response.command_id != self.id
+            if !same_mutation_id(&response.command_id, &self.id)
                 || response.agent.is_some()
                 || response.generation.is_some()
                 || response.linked_command.is_some()
@@ -71,7 +72,7 @@ impl CommandSubmitRequest {
         // Every other currently admitted verb resolves a concrete Agent.
         // Generation 0 is valid before dispatch or after failed workspace
         // preparation.
-        if response.command_id != self.id
+        if !same_mutation_id(&response.command_id, &self.id)
             || response
                 .agent
                 .as_ref()
@@ -98,7 +99,7 @@ impl CommandSubmitRequest {
         match (&response.linked_command, requires_linked_input) {
             (Some(linked), required)
                 if (required || may_continue_with_linked_input)
-                    && linked.strip_suffix("/send") == Some(self.id.as_str()) => {}
+                    && linked.strip_suffix("/send") == Some(response.command_id.as_str()) => {}
             (None, false) => {}
             _ => return Err(binding_mismatch()),
         }

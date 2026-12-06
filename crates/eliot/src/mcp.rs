@@ -59,6 +59,9 @@ const SEARCH_TOOL: &str = "swarm_search";
 const RUN_TOOL: &str = "swarm_run";
 const READ_TOOL: &str = "swarm_read";
 const SEARCH_LIMIT: usize = 10;
+/// Leave room for the JSON-RPC result envelope when accepting a stdio frame.
+const MCP_RESPONSE_ENVELOPE_RESERVE_BYTES: usize = 16 * 1024;
+const MCP_RECEIPT_STATE_MAX_BYTES: usize = 512;
 const SEARCH_DESCRIPTION: &str = "Find registered Swarm operations visible to your identity, with summaries and full argument schemas.";
 const RUN_DESCRIPTION: &str = "Call a registered Swarm operation with inherited authentication. Omit a mutation id to mint one; retain it for same-id readback after an uncertain outcome. Never retry a mutation automatically.";
 const READ_DESCRIPTION: &str = "Call a read-only registered Swarm operation with inherited authentication. Mutations and unknown methods are refused with not_allowed; allowed reads use the same Grant and audit path as swarm_run.";
@@ -110,7 +113,9 @@ pub async fn run_stdio(
     let (stdin, stdout) = rmcp::transport::io::stdio();
     let stdout = bounded_io::BoundedLineWriter::new(stdout, eliot_client::MAX_RPC_FRAME_BYTES);
     let transport = rmcp::transport::async_rw::AsyncRwTransport::new(stdin, stdout)
-        .with_max_line_length(eliot_client::MAX_RPC_FRAME_BYTES);
+        .with_max_line_length(
+            eliot_client::MAX_RPC_FRAME_BYTES.saturating_sub(MCP_RESPONSE_ENVELOPE_RESERVE_BYTES),
+        );
     let service = rmcp::service::serve_server(handler, transport)
         .await
         .map_err(|_| "mcp stdio initialization failed".to_owned())?;
@@ -197,6 +202,7 @@ impl ServerHandler for EliotMcpHandler {
         let agent_identity = agent_http
             .then(|| context_agent_http_identity(&context))
             .flatten();
+        let bound_stdio_response = !http && !agent_http;
         async move {
             let caller = if http {
                 let (Some(remote), Some(credential)) =
@@ -230,11 +236,29 @@ impl ServerHandler for EliotMcpHandler {
                 }
                 let result = search_methods(&data_dir, &parsed.query, caller).await;
                 return match result {
-                    Ok(value) => Ok(CallToolResult::structured(value).into()),
+                    Ok(value) => {
+                        let response = CallToolResult::structured(value);
+                        if bound_stdio_response && !mcp_response_fits(&response, &request_id) {
+                            let error = eliot_core::Error::new(
+                                ErrorCode::FrameTooLarge,
+                                "method search response exceeded the frame limit",
+                            );
+                            Ok(CallToolResult::structured_error(mcp_error_value(
+                                &error,
+                                &request_id,
+                                None,
+                                true,
+                            ))
+                            .into())
+                        } else {
+                            Ok(response.into())
+                        }
+                    }
                     Err(error) => Ok(CallToolResult::structured_error(mcp_error_value(
                         &error,
                         &request_id,
                         None,
+                        bound_stdio_response,
                     ))
                     .into()),
                 };
@@ -253,6 +277,7 @@ impl ServerHandler for EliotMcpHandler {
                     &error,
                     &request_id,
                     None,
+                    bound_stdio_response,
                 ))
                 .into());
             }
@@ -278,6 +303,7 @@ impl ServerHandler for EliotMcpHandler {
                     &error,
                     &request_id,
                     output_id.as_ref(),
+                    bound_stdio_response,
                 ))
                 .into());
             }
@@ -285,12 +311,44 @@ impl ServerHandler for EliotMcpHandler {
             match result {
                 Ok(value) => {
                     let output = success_output(&parsed.command, &value, output_id.as_ref(), http);
-                    Ok(CallToolResult::structured(output).into())
+                    let response = CallToolResult::structured(output);
+                    if bound_stdio_response && !mcp_response_fits(&response, &request_id) {
+                        let mutation_outcome = output_id.is_some();
+                        let error = eliot_core::Error::new(
+                            if mutation_outcome {
+                                ErrorCode::Unknown
+                            } else {
+                                ErrorCode::FrameTooLarge
+                            },
+                            if mutation_outcome {
+                                "MCP response exceeded the frame limit after dispatch; read back using the same id"
+                            } else {
+                                "MCP response exceeded the frame limit"
+                            },
+                        );
+                        let mut error_value =
+                            mcp_error_value(&error, &request_id, output_id.as_ref(), true);
+                        if mutation_outcome
+                            && let Some(receipt) = response
+                                .structured_content
+                                .as_ref()
+                                .and_then(|output| bounded_receipt_state(&output["result"]))
+                        {
+                            error_value["receipt"] = receipt;
+                            if !mcp_error_response_fits(&error_value, &request_id) {
+                                error_value.as_object_mut().map(|map| map.remove("receipt"));
+                            }
+                        }
+                        Ok(CallToolResult::structured_error(error_value).into())
+                    } else {
+                        Ok(response.into())
+                    }
                 }
                 Err(error) => Ok(CallToolResult::structured_error(mcp_error_value(
                     &error,
                     &request_id,
                     output_id.as_ref(),
+                    bound_stdio_response,
                 ))
                 .into()),
             }
@@ -380,6 +438,7 @@ fn mcp_error_value(
     error: &eliot_core::Error,
     request_id: &Value,
     caller_id: Option<&Value>,
+    require_bounded_response: bool,
 ) -> Value {
     let mut budget = eliot_core::MAX_STDERR_DIAGNOSTIC_BYTES;
     loop {
@@ -400,6 +459,24 @@ fn mcp_error_value(
             return value;
         }
         if value.get("diagnostics").is_none() || budget == 0 {
+            if require_bounded_response {
+                let mut fallback = json!({
+                    "code": error.code,
+                    "message": "MCP error response exceeded the frame limit",
+                });
+                if let Some(id) = caller_id {
+                    fallback["id"] = id.clone();
+                }
+                if mcp_error_response_fits(&fallback, request_id) {
+                    return fallback;
+                }
+                // Stdio admission reserves enough room for this compact response.
+                let mut minimal = json!({"code": error.code});
+                if let Some(id) = caller_id {
+                    minimal["id"] = id.clone();
+                }
+                return minimal;
+            }
             return value;
         }
         budget /= 2;
@@ -410,18 +487,54 @@ fn mcp_error_value(
 /// the echoed request id plus the duplicated error text) against the frame
 /// bound, including the trailing newline.
 fn mcp_error_response_fits(error_value: &Value, request_id: &Value) -> bool {
-    let Ok(result_value) =
-        serde_json::to_value(CallToolResult::structured_error(error_value.clone()))
-    else {
-        return false;
+    mcp_response_fits(
+        &CallToolResult::structured_error(error_value.clone()),
+        request_id,
+    )
+}
+
+fn mcp_response_fits(result: &CallToolResult, request_id: &Value) -> bool {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: &'a CallToolResult,
+    }
+    let envelope = Envelope {
+        jsonrpc: "2.0",
+        id: request_id,
+        result,
     };
-    let envelope = json!({
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "result": result_value,
-    });
     serde_json::to_vec(&envelope)
         .is_ok_and(|bytes| bytes.len().saturating_add(1) <= eliot_client::MAX_RPC_FRAME_BYTES)
+}
+
+/// Keep only a small, generic projection of state from a mutation receipt.
+/// The full successful result may exceed the MCP frame limit, but a bounded
+/// state field helps the caller choose the right same-id readback.
+fn bounded_receipt_state(result: &Value) -> Option<Value> {
+    let object = result.as_object()?;
+    let mut state = Map::new();
+    for field in ["state", "status", "outcome", "next_action"] {
+        let Some(value) = object.get(field) else {
+            continue;
+        };
+        if !value.is_null()
+            && !value.is_object()
+            && !value.is_array()
+            && serde_json::to_vec(value)
+                .is_ok_and(|encoded| encoded.len() <= MCP_RECEIPT_STATE_MAX_BYTES)
+        {
+            state.insert(field.to_owned(), value.clone());
+        }
+    }
+    state.insert("daemon_returned".to_owned(), Value::Bool(true));
+    if serde_json::to_vec(&state)
+        .map_or(true, |encoded| encoded.len() > MCP_RECEIPT_STATE_MAX_BYTES)
+    {
+        state.retain(|key, _| key == "daemon_returned");
+    }
+    Some(Value::Object(state))
 }
 
 /// Search only methods visible to this authenticated caller. `api.methods`
