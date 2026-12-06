@@ -1522,18 +1522,7 @@ impl WorkspaceManager {
         } else {
             profile
         };
-        let automatic = matches!(
-            command.args["cleanup_mode"].as_str(),
-            Some("automatic" | "automatic_early")
-        );
-        let verified_tip = if automatic {
-            let Some(tip) = expected_tip else {
-                return removal_refused(
-                    "source_integrity",
-                    "automatic worktree plan has no tip",
-                    "git_prepare",
-                );
-            };
+        let verified_tip = if let Some(tip) = cleanup_plan_tip(command) {
             tip.to_owned()
         } else {
             let preflight = match timeout_at(
@@ -1624,15 +1613,24 @@ impl WorkspaceManager {
             {
                 return removal_preflight_error(&error, "merge_proof");
             }
-        } else if (automatic || manager_removing_present)
+        } else if manager_removing_present
+            && cleanup_plan_tip(command).is_none()
             && let Err(error) = git
                 .require_automatic_removal_merge(preparation, expected_tip, deadline)
                 .await
         {
             return removal_preflight_error(&error, "merge_proof");
         }
-        let mutator = if let Some(mutator) = missing_mutator {
-            mutator
+        let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
+            (mutator, expected_tip.to_owned())
+        } else if cleanup_plan_tip(command).is_some() {
+            match git
+                .prepare_terminal_cleanup(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => return removal_preflight_error(&error, "content_proof"),
+            }
         } else {
             // Read the actual checkout under the removal gate before reserving
             // the write. Git still performs ordinary non-force removal.
@@ -1642,7 +1640,7 @@ impl WorkspaceManager {
             )
             .await
             {
-                Ok(Ok(mutator)) => mutator,
+                Ok(Ok(mutator)) => (mutator, expected_tip.to_owned()),
                 Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
                 Err(_) => return removal_unknown("workspace_remove_deadline"),
             }
@@ -1665,7 +1663,7 @@ impl WorkspaceManager {
         let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
             &command.id,
             preparation,
-            Some(expected_tip),
+            Some(&launch_tip),
             now_ms(),
         );
         match reservation {
@@ -1686,13 +1684,13 @@ impl WorkspaceManager {
         }
         if early_reclaim {
             match git
-                .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
                 .await
             {
                 Ok(true) => {}
                 Ok(false) => {
                     let archive = match git
-                        .prepare_early_reclaim_archive(preparation, expected_tip, deadline)
+                        .prepare_early_reclaim_archive(preparation, &launch_tip, deadline)
                         .await
                     {
                         Ok(archive) => archive,
@@ -1720,7 +1718,7 @@ impl WorkspaceManager {
                         return removal_unknown("workspace_removal_marker_changed");
                     }
                     match git
-                        .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                        .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
                         .await
                     {
                         Ok(true) => {}
@@ -1762,7 +1760,7 @@ impl WorkspaceManager {
         // absence and retained-branch readback can establish successful removal.
         timeout_at(
             deadline,
-            git.inspect_removal(preparation, RemovalBranch::At(expected_tip)),
+            git.inspect_removal(preparation, RemovalBranch::At(&launch_tip)),
         )
         .await
         .unwrap_or_else(|_| removal_unknown("workspace_removal_unconfirmed"))
@@ -3128,6 +3126,15 @@ fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOut
             )),
         }
     }
+}
+
+fn cleanup_plan_tip(command: &CoreCommand) -> Option<&str> {
+    // Manual and automatic plans both pin a checkout tip. Launch-refusal
+    // cleanup also pins a tip but must keep its frozen creation check.
+    if command.args.get("refused_launch_command").is_some() {
+        return None;
+    }
+    command.args["expected_tip"].as_str()
 }
 
 fn creation_rollback_failed(
