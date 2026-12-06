@@ -301,18 +301,28 @@ pub fn path_search_dirs() -> Vec<PathBuf> {
 /// caller's Job even if that Job forbids breakaway.
 #[cfg(windows)]
 pub fn windows_powershell(path: &std::ffi::OsStr) -> core::Result<(PathBuf, std::ffi::OsString)> {
-    let mut dirs: Vec<_> = std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute() && !windows_apps_path(dir))
-        .filter(|dir| {
-            ["pwsh.exe", "powershell.exe"].into_iter().all(|name| {
-                let file = dir.join(name);
-                match fs::symlink_metadata(&file) {
-                    Ok(_) => unpackaged_shell(&file),
-                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-                }
+    let mut path_dirs = std::env::split_paths(path).peekable();
+    let controller = std::env::current_exe().ok();
+    let controller_dir = controller.as_deref().and_then(Path::parent);
+    let leading_controller = path_dirs
+        .peek()
+        .filter(|first| {
+            controller_dir.is_some_and(|dir| {
+                core::workspace_path_key(&first.to_string_lossy())
+                    == core::workspace_path_key(&dir.to_string_lossy())
             })
         })
-        .collect();
+        .cloned();
+    let mut dirs: Vec<_> = path_dirs.filter(|dir| safe_shell_directory(dir)).collect();
+    if leading_controller
+        .as_ref()
+        .is_some_and(|dir| dirs.first() != Some(dir))
+    {
+        return Err(core::Error::new(
+            ErrorCode::ProcessCustodyConflict,
+            "Windows shell custody gap: filtering unsafe PowerShell aliases would remove the controller directory from PATH",
+        ));
+    }
     // Codex 0.174.0 prefers pwsh on PATH, then its standard install paths.
     let standard_pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
     let shell = dirs
@@ -340,16 +350,38 @@ pub fn windows_powershell(path: &std::ffi::OsStr) -> core::Result<(PathBuf, std:
             )
         })?;
     let shell_dir = shell.parent().expect("an absolute shell file has a parent");
-    dirs.retain(|dir| !dir.as_os_str().eq_ignore_ascii_case(shell_dir.as_os_str()));
-    let path =
-        std::env::join_paths(std::iter::once(shell_dir).chain(dirs.iter().map(PathBuf::as_path)))
-            .map_err(|_| {
-            core::Error::new(
-                ErrorCode::ProfileError,
-                "Cannot construct the Windows harness PATH",
-            )
-        })?;
+    if !dirs
+        .iter()
+        .any(|dir| dir.as_os_str().eq_ignore_ascii_case(shell_dir.as_os_str()))
+    {
+        if !safe_shell_directory(shell_dir) {
+            return Err(core::Error::new(
+                ErrorCode::ProcessCustodyConflict,
+                "Windows shell custody gap: the PowerShell directory contains an unsafe alias",
+            ));
+        }
+        dirs.push(shell_dir.to_owned());
+    }
+    let path = std::env::join_paths(dirs).map_err(|_| {
+        core::Error::new(
+            ErrorCode::ProfileError,
+            "Cannot construct the Windows harness PATH",
+        )
+    })?;
     Ok((shell, path))
+}
+
+#[cfg(windows)]
+fn safe_shell_directory(dir: &Path) -> bool {
+    dir.is_absolute()
+        && !windows_apps_path(dir)
+        && ["pwsh.exe", "powershell.exe"].into_iter().all(|name| {
+            let file = dir.join(name);
+            match fs::symlink_metadata(&file) {
+                Ok(_) => unpackaged_shell(&file),
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+        })
 }
 
 #[cfg(windows)]

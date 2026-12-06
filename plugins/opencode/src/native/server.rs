@@ -72,30 +72,127 @@ fn windows_shell_environment(
     let (executable, path) = eliot_plugin::install::windows_powershell(path)?;
     let existing = (!local_provider)
         .then(|| unique_environment_value(environment, "OPENCODE_CONFIG_CONTENT"))
-        .flatten();
-    let mut config = serde_json::Map::new();
-    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
-        let invalid = || {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode inline config must be a JSON object to select the Windows shell",
-            )
-        };
-        let text = existing.to_str().ok_or_else(invalid)?;
-        let text = eliot_core::strip_jsonc_trailing_commas(&eliot_core::strip_jsonc_comments(text));
-        config = serde_json::from_str(&text).map_err(|_| invalid())?;
-    }
+        .flatten()
+        .filter(|value| !value.is_empty());
     let executable = executable.to_str().ok_or_else(|| {
         Error::new(
             ErrorCode::ProfileError,
             "OpenCode Windows shell path is not UTF-8",
         )
     })?;
-    config.insert(
-        "shell".into(),
-        serde_json::Value::String(executable.to_owned()),
-    );
-    Ok((path, serde_json::Value::Object(config).to_string()))
+    let value = serde_json::Value::String(executable.to_owned()).to_string();
+    let config = match existing {
+        Some(config) => config
+            .to_str()
+            .and_then(|text| inline_shell_config(text, &value)),
+        None => Some(format!("{{\"shell\":{value}}}")),
+    }
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "OpenCode inline config must be a JSON object to select the Windows shell",
+        )
+    })?;
+    Ok((path, config))
+}
+
+/// Edit only the top-level shell value. OpenCode permission objects are
+/// ordered rules, so a map round trip could change which rule wins.
+#[cfg(windows)]
+fn inline_shell_config(text: &str, shell: &str) -> Option<String> {
+    use serde::de::IgnoredAny;
+
+    let json = mask_jsonc_trivia(text.as_bytes())?;
+    let json = std::str::from_utf8(&json).ok()?.trim_ascii_end();
+    serde_json::from_str::<IgnoredAny>(json).ok()?;
+    let object = json.trim_ascii_start();
+    let open = json.len() - object.len();
+    let close = json.len().checked_sub(1)?;
+    let mut fields = object
+        .strip_prefix('{')?
+        .strip_suffix('}')?
+        .trim_ascii_start();
+    let has_fields = !fields.is_empty();
+    let mut shell_values = Vec::new();
+    while !fields.is_empty() {
+        let mut key = serde_json::Deserializer::from_str(fields).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        let value = fields[key.byte_offset()..]
+            .trim_ascii_start()
+            .strip_prefix(':')?
+            .trim_ascii_start();
+        let mut value_stream = serde_json::Deserializer::from_str(value).into_iter::<IgnoredAny>();
+        value_stream.next()?.ok()?;
+        let consumed = value_stream.byte_offset();
+        if name == "shell" {
+            let start = close - value.len();
+            shell_values.push(start..start + consumed);
+        }
+        fields = value[consumed..].trim_ascii_start();
+        if !fields.is_empty() {
+            fields = fields.strip_prefix(',')?.trim_ascii_start();
+        }
+    }
+
+    let mut config = text.to_owned();
+    if shell_values.is_empty() {
+        let comma = if has_fields { "," } else { "" };
+        config.insert_str(open + 1, &format!("\"shell\":{shell}{comma}"));
+    } else {
+        for range in shell_values.into_iter().rev() {
+            config.replace_range(range, shell);
+        }
+    }
+    Some(config)
+}
+
+/// Mask JSONC comments and trailing commas for Serde. Every byte position
+/// still refers to the original source.
+#[cfg(windows)]
+fn mask_jsonc_trivia(source: &[u8]) -> Option<Vec<u8>> {
+    let mut json = source.to_vec();
+    let mut offset = 0;
+    let mut comma = None;
+    while offset < source.len() {
+        let tail = &source[offset..];
+        match tail {
+            [b'/', b'/', rest @ ..] => {
+                let len = rest
+                    .iter()
+                    .position(|byte| matches!(byte, b'\r' | b'\n'))
+                    .unwrap_or(rest.len());
+                json[offset..offset + len + 2].fill(b' ');
+                offset += len + 2;
+            }
+            [b'/', b'*', rest @ ..] => {
+                let len = rest.windows(2).position(|pair| pair == b"*/")? + 4;
+                json[offset..offset + len].fill(b' ');
+                offset += len;
+            }
+            [b'"', ..] => {
+                let mut string =
+                    serde_json::Deserializer::from_slice(tail).into_iter::<serde::de::IgnoredAny>();
+                string.next()?.ok()?;
+                offset += string.byte_offset();
+                comma = None;
+            }
+            [byte, ..] => {
+                match byte {
+                    b',' => comma = Some(offset),
+                    b'}' | b']' => {
+                        if let Some(comma) = comma.take() {
+                            json[comma] = b' ';
+                        }
+                    }
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    _ => comma = None,
+                }
+                offset += 1;
+            }
+            [] => break,
+        }
+    }
+    Some(json)
 }
 
 /// Use the frozen allowlist independently of the assembled environment.
