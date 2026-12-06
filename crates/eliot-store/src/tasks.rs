@@ -2164,10 +2164,22 @@ fn control_submission_method(method: &str) -> &str {
     }
 }
 
+/// `task.adopt` response as releases before the adoption `state` field
+/// encoded it (e1adfd20d): same field order, no `state`, both ids required.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreStateAdoptResponse {
+    id: String,
+    task_id: String,
+    attempt_id: String,
+    start_id: String,
+}
+
 /// Outcome digest of a `task.adopt` result as a binary predating the adoption
 /// `state` field encoded it: `state` removed from the response and from the
-/// adopted/pending event data, then re-encoded through the same structs so
-/// field order matches the original bytes. Claim-event bytes are untouched:
+/// adopted/pending event data, the response re-encoded through its old shape
+/// so the bytes match the original. Only an admitted adoption existed then, so
+/// a response without both ids cannot match. Claim-event bytes are untouched:
 /// the claim flow did not change across the releases that wrote adopt frames.
 fn adopt_compat_outcome(response: &impl serde::Serialize, events: &[Event]) -> Result<String> {
     let mut response_value = serde_json::to_value(response)
@@ -2188,8 +2200,8 @@ fn adopt_compat_outcome(response: &impl serde::Serialize, events: &[Event]) -> R
             }
         }
     }
-    let response: core::api::TaskAdoptResponse = serde_json::from_value(response_value)
-        .map_err(|_| control_error("Task adoption replay response changed shape"))?;
+    let response: PreStateAdoptResponse = serde_json::from_value(response_value)
+        .map_err(|_| control_error(CONTROL_REPLAY_MISMATCH))?;
     let events: Vec<Event> = serde_json::from_value(events_value)
         .map_err(|_| control_error("Task adoption replay events changed shape"))?;
     Ok(core::task_revision_digest(
