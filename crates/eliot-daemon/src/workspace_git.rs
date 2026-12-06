@@ -13,6 +13,7 @@ use eliot_core::{
 };
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -265,6 +266,16 @@ pub(crate) struct TerminalCleanupCommand {
     pub(crate) command: Command,
     #[cfg(windows)]
     pub(crate) caches: Option<TerminalCleanupCaches>,
+}
+
+pub(crate) struct WorktreeRetirement {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The workspace owner runs the prepared retirement ref transaction."
+    )]
+    pub(crate) command: Command,
+    pub(crate) input: String,
+    pub(crate) commits: BTreeSet<String>,
 }
 
 /// Stop-time WIP coverage for Task worktree removal: the checkout keeps the
@@ -1579,41 +1590,6 @@ impl WorkspaceGit {
                     "recorded launch branch is missing; cannot certify its removal receipt",
                 )
             })?;
-        let reflog_commits = cleanup_head_reflog(&subject.target)?;
-        let mut commits = reflog_commits.clone();
-        commits.insert(subject.head.clone());
-        let surviving_refs = self
-            .cleanup_surviving_refs(&subject.source, deadline)
-            .await?;
-        if let Some(orphan) = self
-            .unretained_cleanup_commit(&subject, &commits, &surviving_refs, deadline)
-            .await?
-        {
-            return Err(problem(
-                ErrorCode::MergeProofUnavailable,
-                &format!("commit {orphan} in this worktree's HEAD history has no surviving ref"),
-            ));
-        }
-        if self
-            .cleanup_surviving_refs(&subject.source, deadline)
-            .await?
-            != surviving_refs
-            || self
-                .branch_oid(
-                    &subject.source.root,
-                    &preparation.requested_branch,
-                    deadline,
-                )
-                .await?
-                .as_deref()
-                != Some(launch_tip.as_str())
-            || cleanup_head_reflog(&subject.target)? != reflog_commits
-        {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree history or repository refs changed during cleanup preflight",
-            ));
-        }
         self.confirm_subject_mode(preparation, &subject, deadline, true)
             .await?;
         Ok(TerminalCleanup {
@@ -1722,86 +1698,6 @@ impl WorkspaceGit {
             .filter(|(path, _)| directories.contains(path))
             .collect();
         Ok(TerminalCleanupCaches { git, directories })
-    }
-
-    async fn cleanup_surviving_refs(
-        &self,
-        source: &Repository,
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
-        self.read(
-            &source.root,
-            &[
-                "for-each-ref",
-                "--format=%(objectname)%09%(symref)",
-                "refs/heads",
-                "refs/tags",
-                "refs/remotes",
-            ],
-            deadline,
-        )
-        .await
-    }
-
-    async fn unretained_cleanup_commit(
-        &self,
-        subject: &Subject,
-        commits: &BTreeSet<String>,
-        surviving_refs: &[u8],
-        deadline: Instant,
-    ) -> Result<Option<String>> {
-        let unavailable = || {
-            problem(
-                ErrorCode::MergeProofUnavailable,
-                "surviving-ref containment proof is unavailable",
-            )
-        };
-        if subject
-            .source
-            .common_dir
-            .join("info/grafts")
-            .try_exists()
-            .map_err(|_| unavailable())?
-        {
-            return Err(unavailable());
-        }
-        let mut revisions = String::new();
-        for commit in commits {
-            revisions.push_str(commit);
-            revisions.push('\n');
-        }
-        let refs = std::str::from_utf8(surviving_refs).map_err(|_| unavailable())?;
-        for line in refs.lines() {
-            let (oid, symbolic) = line.split_once('\t').ok_or_else(unavailable)?;
-            if !is_git_oid(oid) {
-                return Err(unavailable());
-            }
-            if symbolic.is_empty() {
-                revisions.push('^');
-                revisions.push_str(oid);
-                revisions.push('\n');
-            }
-        }
-        let output = self
-            .git
-            .workspace_input_command(
-                &subject.target.root,
-                &["rev-list", "--max-count=1", "--stdin"],
-                revisions.as_bytes(),
-                deadline,
-            )
-            .await?;
-        if output.code != 0 {
-            return Err(unavailable());
-        }
-        if output.stdout.is_empty() {
-            return Ok(None);
-        }
-        let oid = line(&output.stdout)?;
-        if !is_git_oid(&oid) {
-            return Err(unavailable());
-        }
-        Ok(Some(oid))
     }
 
     /// Prove the checkout matches a scanned stop-time WIP commit: the real
@@ -2165,6 +2061,116 @@ impl WorkspaceGit {
             ));
         }
         Ok(())
+    }
+
+    /// Pin every worktree-local history root, including both sides of each
+    /// retained reflog entry. Ordinary refs can be pruned by external Git.
+    pub(crate) async fn prepare_retirement(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+    ) -> Result<WorktreeRetirement> {
+        let subject = self.subject_inner(preparation, deadline, true).await?;
+        let commits = Self::retirement_commits(&subject, expected_tip)?;
+        let prefix = format!(
+            "refs/eliot/retired/{}-{}/",
+            preparation.agent, preparation.target_generation,
+        );
+        let binding = GitBinding {
+            git_dir: &subject.source.git_dir,
+            common_dir: &subject.source.common_dir,
+        };
+        let existing = self
+            .git
+            .workspace_command_bound(
+                &subject.source.root,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%09%(objectname)%09%(symref)",
+                    &prefix,
+                ],
+                binding,
+                deadline,
+            )
+            .await?;
+        let invalid = || {
+            problem(
+                ErrorCode::ArchiveCollision,
+                "worktree retirement refs are invalid",
+            )
+        };
+        if existing.code != 0 {
+            return Err(invalid());
+        }
+        let mut verified = BTreeSet::new();
+        for entry in std::str::from_utf8(&existing.stdout)
+            .map_err(|_| invalid())?
+            .lines()
+        {
+            let (name, value) = entry.split_once('\t').ok_or_else(invalid)?;
+            let oid = name.strip_prefix(&prefix).ok_or_else(invalid)?;
+            let (target, symbolic) = value.split_once('\t').ok_or_else(invalid)?;
+            if target != oid || !symbolic.is_empty() || !is_git_oid(oid) {
+                return Err(invalid());
+            }
+            verified.insert(oid);
+        }
+        // One transaction handles retries and refuses collisions without
+        // replacing any ref. A successful exit proves all pins were installed.
+        let mut input = String::new();
+        for oid in &commits {
+            let action = if verified.contains(oid.as_str()) {
+                "verify"
+            } else {
+                "create"
+            };
+            writeln!(input, "option no-deref\n{action} {prefix}{oid} {oid}")
+                .expect("writing to a String is infallible");
+        }
+        let command = self
+            .git
+            .prepare_workspace_command(
+                &subject.source.root,
+                &["-c", "core.fsync=reference", "update-ref", "--stdin"],
+                binding,
+                deadline,
+            )
+            .await?;
+        Ok(WorktreeRetirement {
+            command,
+            input,
+            commits,
+        })
+    }
+
+    pub(crate) async fn confirm_retired_history(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        commits: &BTreeSet<String>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let subject = self.subject_inner(preparation, deadline, true).await?;
+        if Self::retirement_commits(&subject, expected_tip)? != *commits {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "worktree HEAD reflog changed during retirement",
+            ));
+        }
+        Ok(())
+    }
+
+    fn retirement_commits(subject: &Subject, expected_tip: &str) -> Result<BTreeSet<String>> {
+        if subject.head != expected_tip {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "worktree tip moved during retirement",
+            ));
+        }
+        let mut commits = cleanup_head_reflog(&subject.target)?;
+        commits.insert(subject.head.clone());
+        Ok(commits)
     }
 
     #[expect(

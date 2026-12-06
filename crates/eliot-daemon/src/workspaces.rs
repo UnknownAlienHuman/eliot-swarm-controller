@@ -9,7 +9,7 @@ use crate::{
     platform::{CustodyObserver, OwnedChild, worktree_guard::WorktreeWriteGuard},
     router::SecretSet,
     setup,
-    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit},
+    workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
@@ -39,7 +39,7 @@ use std::{
 )]
 use tokio::process::Command;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
     time::{Instant, sleep_until, timeout_at},
 };
@@ -156,6 +156,12 @@ struct RunResult {
     // Empty known owned scope, not a universal descendant-exit proof on Unix.
     quiescent: bool,
     code: &'static str,
+}
+
+enum WorkspaceRun<'a> {
+    Ordinary,
+    Retirement(&'a str),
+    Removal(&'a WorkspacePreparation, &'a str),
 }
 
 struct State {
@@ -662,6 +668,7 @@ impl WorkspaceManager {
                                                     "workspace_create",
                                                     None,
                                                 ),
+                                                WorkspaceRun::Ordinary,
                                             )
                                             .await;
                                         let outcome = self
@@ -824,6 +831,7 @@ impl WorkspaceManager {
                                 "setup",
                                 Some(current.setup_index),
                             ),
+                            WorkspaceRun::Ordinary,
                         )
                         .await;
                     let _gate = slot.gate.clone().lock_owned().await;
@@ -1062,6 +1070,7 @@ impl WorkspaceManager {
                     "workspace_rollback",
                     None,
                 ),
+                WorkspaceRun::Ordinary,
             )
             .await;
         if !result.quiescent {
@@ -1636,6 +1645,7 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "owner_read"),
             }
         }
+        let present = missing_mutator.is_none();
         let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
             (mutator, expected_tip.to_owned())
         } else if cleanup_plan_tip(command).is_some() {
@@ -1666,55 +1676,9 @@ impl WorkspaceManager {
                 Err(_) => return removal_unknown("workspace_remove_deadline"),
             }
         };
-        let reserved_at = now_ms();
-        let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
-            &command.id,
-            preparation,
-            Some(&launch_tip),
-            reserved_at,
-        );
-        match reservation {
-            Err(error) => return removal_preflight_error(&error, "git_reservation"),
-            Ok(WorkspaceGitReservation::Deferred) => {
-                return slot.refuse_removal(
-                    &command.id,
-                    preparation,
-                    "repository_busy",
-                    "another Git operation holds the repository write fence",
-                    "git_reservation",
-                );
-            }
-            Ok(WorkspaceGitReservation::MayHaveBegun) => {
-                return removal_unknown("workspace_removal_may_have_begun");
-            }
-            Ok(WorkspaceGitReservation::Reserved) => {}
-        }
-        if cleanup_plan_tip(command).is_some()
-            && let Err(error) = git
-                .confirm_reserved_terminal_cleanup(preparation, expected_tip, &launch_tip, deadline)
-                .await
-        {
-            if self
-                .inner
-                .store
-                .lock()
-                .await
-                .release_workspace_removal_before_spawn(
-                    &command.id,
-                    preparation,
-                    &launch_tip,
-                    reserved_at,
-                )
-                .is_err()
-            {
-                return removal_unknown("workspace_removal_marker_changed");
-            }
-            return removal_refused(
-                error.code.as_str(),
-                &error.message,
-                "reserved_content_proof",
-            );
-        }
+        // Dispatch already reserves the repository. Only starting native
+        // removal needs the crash marker. Ref transactions are additive and
+        // can be repeated after a restart without changing the checkout.
         if early_reclaim {
             match git
                 .early_reclaim_archive_matches(preparation, &launch_tip, deadline)
@@ -1741,6 +1705,7 @@ impl WorkspaceManager {
                                 "workspace_archive",
                                 None,
                             ),
+                            WorkspaceRun::Ordinary,
                         )
                         .await;
                     if !result.quiescent {
@@ -1768,6 +1733,66 @@ impl WorkspaceManager {
                 Err(error) => return removal_preflight_error(&error, "archive_ref"),
             }
         }
+        if present {
+            let WorktreeRetirement {
+                command: retire,
+                input,
+                commits,
+            } = match git
+                .prepare_retirement(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(retirement) => retirement,
+                Err(error) => return removal_preflight_error(&error, "retirement_refs"),
+            };
+            let result = self
+                .run_owned(
+                    slot,
+                    retire,
+                    deadline,
+                    gate,
+                    WorkspaceProcessContext::new(
+                        preparation,
+                        &command.id,
+                        "workspace_archive",
+                        None,
+                    ),
+                    WorkspaceRun::Retirement(&input),
+                )
+                .await;
+            if !result.quiescent {
+                return removal_unknown(result.code);
+            }
+            if !matches!(result.state, RunState::Exited(0)) {
+                return removal_refused(
+                    "archive_ref_unwritten",
+                    "Git did not confirm the worktree retirement refs",
+                    "retirement_refs",
+                );
+            }
+            gate = slot.gate.clone().lock_owned().await;
+            if self.require_removing(preparation, command).await.is_err() {
+                return removal_unknown("workspace_removal_marker_changed");
+            }
+            if cleanup_plan_tip(command).is_some()
+                && let Err(error) = git
+                    .confirm_reserved_terminal_cleanup(
+                        preparation,
+                        expected_tip,
+                        &launch_tip,
+                        deadline,
+                    )
+                    .await
+            {
+                return removal_preflight_error(&error, "reserved_content_proof");
+            }
+            if let Err(error) = git
+                .confirm_retired_history(preparation, expected_tip, &commits, deadline)
+                .await
+            {
+                return removal_preflight_error(&error, "retirement_refs");
+            }
+        }
         let result = self
             .run_owned(
                 slot,
@@ -1775,6 +1800,7 @@ impl WorkspaceManager {
                 deadline,
                 gate,
                 WorkspaceProcessContext::new(preparation, &command.id, "workspace_remove", None),
+                WorkspaceRun::Removal(preparation, &launch_tip),
             )
             .await;
         if result.code == "workspace_process_not_started" {
@@ -1785,6 +1811,16 @@ impl WorkspaceManager {
                 "the owned Git worktree removal process did not start",
                 "git_spawn",
             );
+        }
+        if result.code == "workspace_remove_repository_busy" {
+            return removal_refused(
+                "repository_busy",
+                "another Git operation holds the repository write fence",
+                "git_reservation",
+            );
+        }
+        if result.code == "workspace_removal_marker_changed" {
+            return removal_unknown(result.code);
         }
         if !result.quiescent {
             return removal_unknown(result.code);
@@ -2196,6 +2232,24 @@ impl WorkspaceManager {
                             .lock()
                             .await
                             .set_workspace_removal_write_guard(preparation, id, None)?;
+                    }
+                    if preparation.outcome.as_ref().is_some_and(|outcome| {
+                        outcome["reason"] == "daemon_restart"
+                            && outcome["native_git_write_dispatched"].as_bool() == Some(false)
+                    }) {
+                        let _gate = slot.gate.clone().lock_owned().await;
+                        let change = self.inner.store.lock().await.settle_workspace_removal(
+                            id,
+                            preparation.target_generation,
+                            removal_refused(
+                                "workspace_git_not_dispatched",
+                                "The daemon restarted before Git worktree removal started.",
+                                "restart_readback",
+                            ),
+                            now_ms(),
+                        )?;
+                        self.publish(&change.events);
+                        return Ok(None);
                     }
                     let branch = preparation
                         .outcome
@@ -2789,6 +2843,7 @@ impl WorkspaceManager {
         deadline: Instant,
         gate: OwnedMutexGuard<()>,
         context: WorkspaceProcessContext,
+        run: WorkspaceRun<'_>,
     ) -> RunResult {
         // Pair the close flag with cleanup's gate, rather than checking once
         // before an await. Hold through observation preparation and active
@@ -2822,12 +2877,47 @@ impl WorkspaceManager {
             drop(gate);
             return result;
         }
+        let input = match run {
+            WorkspaceRun::Retirement(input) => Some(input),
+            _ => None,
+        };
         command
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if context.role == "workspace_remove" {
+        if let WorkspaceRun::Removal(preparation, launch_tip) = run {
+            let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
+                &context.command_id,
+                preparation,
+                Some(launch_tip),
+                now_ms(),
+            );
+            let code = match reservation {
+                Ok(WorkspaceGitReservation::Reserved) => None,
+                Ok(WorkspaceGitReservation::Deferred) => Some("workspace_remove_repository_busy"),
+                Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
+                    Some("workspace_removal_marker_changed")
+                }
+            };
+            if let Some(code) = code {
+                let _ = self
+                    .inner
+                    .monitoring
+                    .workspace_process_unavailable(&context)
+                    .await;
+                let result = RunResult {
+                    state: RunState::Interrupted,
+                    quiescent: true,
+                    code,
+                };
+                *slot.last.lock_recover() = Some(result);
+                return result;
+            }
             slot.note_removal_effect(&context.command_id);
         }
         let mut child = match OwnedChild::spawn(command) {
@@ -2853,6 +2943,7 @@ impl WorkspaceManager {
         let observer = child.observer().ok();
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
+        let stdin = child.take_stdin();
         let (cancel, mut cancellation) = watch::channel(false);
         let (done, done_rx) = watch::channel(None);
         *slot.active.lock_recover() = Some(ActiveRun {
@@ -2879,8 +2970,23 @@ impl WorkspaceManager {
         }
         let result = if let (Some(stdout), Some(stderr)) = (stdout, stderr) {
             let capture = async {
-                let (_, _, status) =
-                    tokio::try_join!(drain_bounded(stdout), drain_bounded(stderr), child.wait(),)?;
+                let write = async {
+                    if let Some(input) = input {
+                        let mut stdin = stdin.ok_or_else(|| {
+                            problem(ErrorCode::Unavailable, "workspace Git stdin is unavailable")
+                        })?;
+                        stdin.write_all(input.as_bytes()).await.map_err(|_| {
+                            problem(ErrorCode::Unavailable, "workspace Git stdin failed")
+                        })?;
+                    }
+                    Ok::<_, Error>(())
+                };
+                let (_, _, (), status) = tokio::try_join!(
+                    drain_bounded(stdout),
+                    drain_bounded(stderr),
+                    write,
+                    child.wait(),
+                )?;
                 Ok::<_, Error>(status)
             };
             let captured = tokio::select! {

@@ -2899,51 +2899,6 @@ impl Store {
         Ok(WorkspaceGitReservation::Reserved)
     }
 
-    /// The caller holds the removal gate and has tried no native Git write.
-    /// Restore only the exact reservation acquired for the refused proof.
-    pub fn release_workspace_removal_before_spawn(
-        &mut self,
-        command_id: &str,
-        expected: &WorkspacePreparation,
-        removal_tip: &str,
-        reserved_at: i64,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let workspace =
-                load_workspace(&tx, parse_agent_id(&expected.agent)?)?.ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "workspace preparation was not found")
-                })?;
-            let mut reserved = expected.clone();
-            set_workspace_git_effect_marker(&mut reserved, Some(removal_tip), reserved_at)?;
-            let outcome = expected.outcome.as_ref();
-            if workspace != reserved
-                || expected.phase != WorkspacePhase::Removing
-                || outcome.and_then(|value| value["stage"].as_str()) != Some("removal")
-                || outcome.and_then(|value| value["command_id"].as_str()) != Some(command_id)
-                || outcome.and_then(|value| value["native_git_write_dispatched"].as_bool())
-                    != Some(false)
-                || !load_command_record(&tx, command_id)?
-                    .is_some_and(|command| command.state == CommandState::Dispatched)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "workspace removal reservation changed",
-                ));
-            }
-            let mut released = expected.clone();
-            released.updated_at = reserved_at;
-            persist_workspace(&tx, &workspace, &released)?;
-            commit_transaction(tx, &self.write_faulted)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     pub fn settle_workspace_creation(
         &mut self,
         command: &str,
