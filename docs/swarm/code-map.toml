@@ -2442,7 +2442,7 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/router/legacy_reset_settlement.rs"
+path = "crates/eliot-daemon/src/workspaces/legacy_reset_settlement.rs"
 fate = "keep"
 stage = 12
 target = "operations.md"

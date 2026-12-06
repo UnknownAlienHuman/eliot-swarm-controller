@@ -590,7 +590,7 @@ async fn check_after_edit(
 ) -> CheckDisposition {
     let event_seq = edit.seq;
     let expected_workspace = edit.workspace.clone();
-    let lock = router.workspace_check_lock(&expected_workspace);
+    let lock = router.inner.workspaces.check_lock(&expected_workspace);
     let _permit = tokio::select! {
         biased;
         _ = wait_for_cancellation(&mut shutdown) => {
