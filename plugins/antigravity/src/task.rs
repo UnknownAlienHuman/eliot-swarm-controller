@@ -468,7 +468,10 @@ impl TaskRuntime {
                 "Antigravity Task input revision is older than the acknowledged revision",
             ));
         }
-        self.source.require_settled().await?;
+        self.source
+            .require_settled()
+            .await
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         if !self.session.task_is_idle().await {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,

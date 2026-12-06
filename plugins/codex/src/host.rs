@@ -3327,7 +3327,10 @@ impl CodexPlugin {
         })
     }
 
-    async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
+    async fn task_correction_boundary(
+        session: &TaskSession,
+        previous: Option<&str>,
+    ) -> Result<bool> {
         let current = session.event_turn.borrow().clone();
         if matches!(current, TaskEventTurn::Pending) {
             return Err(Error::new(
@@ -3336,6 +3339,9 @@ impl CodexPlugin {
             ));
         }
         let status = if let TaskEventTurn::Bound { turn_id, .. } = &current {
+            if previous != Some(turn_id) {
+                return Ok(false);
+            }
             let thread_id = session.native_ref.clone();
             let Some(turn) = find_owned_turn(
                 &session.client,
@@ -3360,23 +3366,27 @@ impl CodexPlugin {
                 })?
                 .to_owned()
         } else if session.resumed {
-            let Some((_, status)) =
-                read_latest_turn_status(&session.client, &session.native_ref, None, true).await?
+            let Some((turn_id, status)) =
+                read_latest_turn_status(&session.client, &session.native_ref, previous, true)
+                    .await?
             else {
-                return Ok(None);
+                return Ok(previous.is_none());
             };
+            if previous.is_some_and(|id| id != turn_id) {
+                return Ok(false);
+            }
             status
         } else {
-            return Ok(None);
+            return Ok(previous.is_none());
         };
         match status.as_str() {
-            "completed" | "interrupted" | "failed" => Ok(Some(match current {
+            "completed" | "interrupted" | "failed" => Ok(match current {
                 TaskEventTurn::Bound { turn_id, .. } => {
                     session.completed_turn.borrow().as_ref() == Some(&turn_id)
                 }
                 _ => true,
-            })),
-            "inProgress" => Ok(Some(false)),
+            }),
+            "inProgress" => Ok(false),
             _ => Err(Error::new(
                 ErrorCode::NativeReadback,
                 "Codex Task prior turn has an unrecognized native status",
@@ -3705,6 +3715,7 @@ impl CodexPlugin {
             json!([
                 params.text,
                 params.config,
+                params.previous_turn_id,
                 params.corrections,
                 params.correction_texts
             ])
@@ -3739,8 +3750,8 @@ impl CodexPlugin {
                 ));
             }
             if !matches!(
-                Self::task_turn_is_terminal(session).await,
-                Ok(None | Some(true))
+                Self::task_correction_boundary(session, params.previous_turn_id.as_deref()).await,
+                Ok(true)
             ) {
                 return Err(Error::new(
                     ErrorCode::NativeNotDispatched,
