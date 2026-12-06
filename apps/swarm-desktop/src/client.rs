@@ -1296,11 +1296,11 @@ pub async fn organization_changes(data_dir: &Path, after: i64) -> Result<(Vec<Or
     let mut cursor = after;
     for _ in 0..ORGANIZATION_PAGES {
         let page = events_read(data_dir, cursor, EVENT_SCAN_ROWS, &filter).await?;
-        for event in page.events {
+        for mut event in page.events {
             let change: OrganizationChangedEvent =
-                serde_json::from_value(event.data).map_err(|_| {
-                    Error::new(ErrorCode::Unknown, "organization change event is malformed")
-                })?;
+                eliot_core::api::discovery::decode_event_payload(&mut event.data).map_err(
+                    |_| Error::new(ErrorCode::Unknown, "organization change event is malformed"),
+                )?;
             change.validate()?;
             rows.extend(change.rows);
         }
