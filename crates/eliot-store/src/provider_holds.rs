@@ -308,6 +308,13 @@ impl TaskTurnOutcome {
             self.origin.as_deref() == Some("provider") && restriction.validate().is_ok()
         })
     }
+
+    fn breaker_failure(&self) -> bool {
+        self.outcome == core::TurnOutcome::Failure
+            && self.provider_restriction.is_none()
+            && self.origin.as_deref() != Some("provider")
+            && !self.provider_policy_refusal()
+    }
 }
 
 pub(super) enum TaskProviderTransition {
@@ -433,7 +440,8 @@ fn record_task_hold_tx(
              next_probe_at,source,task_only)
          VALUES (?1,?2,?3,'held',?4,?4,?5,?6,1)
          ON CONFLICT(scope) DO UPDATE SET
-             kind=CASE WHEN excluded.kind IN ('auth','model_removed') THEN excluded.kind
+              kind=CASE WHEN excluded.kind IN ('auth','model_removed')
+                              OR excluded.retry_after IS NOT NULL THEN excluded.kind
                        ELSE provider_holds.kind END,
              retry_after=CASE WHEN excluded.kind IN ('auth','model_removed') THEN NULL
                 ELSE COALESCE(MAX(provider_holds.retry_after,excluded.retry_after),
@@ -442,11 +450,13 @@ fn record_task_hold_tx(
              next_probe_at=CASE WHEN provider_holds.task_probe_op IS NULL
                                   AND provider_holds.probe_command IS NULL
                                 THEN excluded.next_probe_at ELSE NULL END,
-             source=CASE WHEN excluded.kind IN ('auth','model_removed') THEN excluded.source
+              source=CASE WHEN excluded.kind IN ('auth','model_removed')
+                                OR excluded.retry_after IS NOT NULL THEN excluded.source
                          ELSE provider_holds.source END
          WHERE provider_holds.kind NOT IN ('auth','model_removed','model_mismatch')
            AND (excluded.kind IN ('auth','model_removed')
-                OR (provider_holds.probe_command IS NOT NULL
+                 OR ((provider_holds.probe_command IS NOT NULL
+                      OR provider_holds.task_probe_op IS NOT NULL)
                     AND excluded.kind IN ('rate_limit','quota','outage','breaker')))
          RETURNING kind,retry_after,next_probe_at,held_since",
             params![
@@ -783,9 +793,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         && restriction.is_none();
     let kind = if provider_outage {
         Some(ProviderRestrictionKind::Outage)
-    } else if outcome.outcome == core::TurnOutcome::Failure
-        && outcome.provider_restriction.is_none()
-    {
+    } else if outcome.breaker_failure() {
         let count: i64 = tx
             .query_row(
                 "INSERT INTO provider_route_streaks(scope,failed_turns) VALUES (?1,1)
@@ -1948,8 +1956,8 @@ impl Store {
             .collect())
     }
 
-    /// Read the last refusal's exact generation for a passive quota check.
-    pub fn quota_hold_target(&self, hold: &ProviderHold) -> Result<Option<Agent>> {
+    /// Read the last refusal's exact generation for a scoped provider check.
+    pub fn provider_hold_source_agent(&self, hold: &ProviderHold) -> Result<Option<Agent>> {
         self.ensure_committed_reads()?;
         let binding: Option<(i64, i64)> = self
             .connection
@@ -2743,20 +2751,19 @@ pub(super) fn terminal_tx(
         let Some(hold) = probe_hold(tx, command_id)? else {
             return Ok(events);
         };
-        let scope = hold.scope;
-
         let successful = *state == TurnState::Completed
             && status.as_deref() == Some("completed")
             && restriction_value.is_none()
             && supports_turn_probe(hold.kind)
             && !has_intervening_same_scope_restriction_tx(
                 tx,
-                &scope,
+                &hold,
                 command_id,
                 agent_num,
                 generation,
                 native_event,
             )?;
+        let scope = hold.scope;
         if successful {
             let changed = tx
                 .execute(
@@ -3337,12 +3344,13 @@ fn standalone_probe_harnesses() -> Vec<&'static str> {
 
 fn has_intervening_same_scope_restriction_tx(
     tx: &Transaction<'_>,
-    scope: &str,
+    hold: &ProviderHold,
     probe_command: &str,
     probe_agent: i64,
     generation: i64,
     terminal: &core::NativeEvent,
 ) -> Result<bool> {
+    let scope = hold.scope.as_str();
     let accepted_seq: Option<i64> = tx
         .query_row(
             "SELECT MIN(seq) FROM events
@@ -3388,7 +3396,7 @@ fn has_intervening_same_scope_restriction_tx(
             "provider probe terminal event was not stored before settlement",
         )
     })?;
-    if has_intervening_task_refusal_tx(tx, scope, accepted_seq, terminal_seq)? {
+    if has_intervening_task_refusal_tx(tx, hold, accepted_seq, terminal_seq)? {
         return Ok(true);
     }
     let mut after = accepted_seq;
@@ -3457,10 +3465,11 @@ fn has_intervening_same_scope_restriction_tx(
 
 fn has_intervening_task_refusal_tx(
     tx: &Transaction<'_>,
-    scope: &str,
+    hold: &ProviderHold,
     accepted_seq: i64,
     terminal_seq: i64,
 ) -> Result<bool> {
+    let scope = hold.scope.as_str();
     let route_scope: String = tx
         .query_row(
             "SELECT COALESCE(mapped_scope,scope) FROM provider_holds WHERE scope=?1",
@@ -3498,11 +3507,16 @@ fn has_intervening_task_refusal_tx(
            ON a.task_id=e.task_id AND a.gen=e.task_gen AND a.attempt_id=e.attempt_id
          WHERE e.seq>?1 AND e.seq<?2 AND e.kind='turn.completed'
            AND e.source='runtime' AND e.native_id IS NOT NULL AND e.current=1
-           AND json_extract(e.data,'$.origin')='provider'",
+           AND (json_extract(e.data,'$.origin')='provider'
+                OR (?3 AND json_extract(e.data,'$.outcome')='failure'))",
         )
         .map_err(sql_error!())?;
     let mut rows = statement
-        .query(params![accepted_seq, terminal_seq])
+        .query(params![
+            accepted_seq,
+            terminal_seq,
+            hold.kind == ProviderRestrictionKind::Breaker
+        ])
         .map_err(sql_error!())?;
     while let Some(row) = rows.next().map_err(sql_error!())? {
         let raw_route: String = row.get(1).map_err(sql_error!())?;
@@ -3517,9 +3531,12 @@ fn has_intervening_task_refusal_tx(
                 "Committed Task turn outcome is invalid",
             )
         })?;
-        if !outcome.provider_policy_refusal()
+        let provider_refusal = outcome.origin.as_deref() == Some("provider")
             && (outcome.outcome == core::TurnOutcome::Failure
-                || outcome.provider_restriction().is_some())
+                || outcome.provider_restriction().is_some());
+        if !outcome.provider_policy_refusal()
+            && (provider_refusal
+                || (hold.kind == ProviderRestrictionKind::Breaker && outcome.breaker_failure()))
         {
             return Ok(true);
         }

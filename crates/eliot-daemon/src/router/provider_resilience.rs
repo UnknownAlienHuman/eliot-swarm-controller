@@ -267,7 +267,7 @@ impl Router {
                 }
                 continue;
             }
-            match self.start_provider_probe(&candidate).await {
+            match self.start_provider_probe(&candidate, hold).await {
                 Ok(work) => started.push(work),
                 Err(error) => {
                     let reason = match error.code.as_str() {
@@ -298,7 +298,13 @@ impl Router {
 
     /// None means the retained source no longer identifies a quota target.
     async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<Option<bool>> {
-        let Some(agent) = self.inner.store.lock().await.quota_hold_target(hold)? else {
+        let Some(agent) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .provider_hold_source_agent(hold)?
+        else {
             return Ok(None);
         };
         let quota = self
@@ -333,6 +339,7 @@ impl Router {
     async fn start_provider_probe(
         &self,
         candidate: &ProviderProbeCandidate,
+        hold: &eliot_core::ProviderHold,
     ) -> Result<ProviderProbeWork> {
         let profile_id = candidate.profile.as_deref().ok_or_else(|| {
             Error::new(
@@ -340,6 +347,42 @@ impl Router {
                 "provider probe has no exact profile target",
             )
         })?;
+        let retained = if candidate.route.is_none()
+            && hold.source.as_ref().is_some_and(|source| {
+                profile_id == crate::adhoc::adhoc_profile_name(&source.harness)
+            }) {
+            let agent = self
+                .inner
+                .store
+                .lock()
+                .await
+                .provider_hold_source_agent(hold)?
+                .filter(|agent| agent.profile == profile_id)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "ad hoc probe has no retained source generation",
+                    )
+                })?;
+            let binding: eliot_core::AcceptedRouteBinding = serde_json::from_value(
+                agent.profile_snapshot[eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD].clone(),
+            )
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::ProfileError,
+                    "ad hoc probe source has no accepted route binding",
+                )
+            })?;
+            if binding.scope()? != candidate.scope {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "ad hoc probe source does not match the exact Hold scope",
+                ));
+            }
+            Some((agent.profile_snapshot, binding))
+        } else {
+            None
+        };
         let profile = if let Some(binding) = candidate.route.as_ref() {
             if binding.process_profile_id != profile_id {
                 return Err(Error::new(
@@ -382,6 +425,8 @@ impl Router {
                 )
             })?;
             self.task_process_profile(binding, executable)?
+        } else if let Some((snapshot, _)) = &retained {
+            snapshot.clone()
         } else {
             self.resolve_profile_cached(profile_id)?
         };
@@ -417,14 +462,21 @@ impl Router {
 
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
         request.args = json!({"chat":true, "text":eliot_core::PROVIDER_PROBE_PROMPT});
-        if let Some(binding) = candidate.route.as_ref()
+        let binding = candidate
+            .route
+            .as_ref()
+            .or_else(|| retained.as_ref().map(|(_, binding)| binding));
+        if let Some(binding) = binding
             && profile_id == crate::adhoc::adhoc_profile_name(harness)
         {
-            // The built-in profile is selected through qualified ad-hoc
-            // intake. Its route-bound snapshot is installed below.
             request.args["harness"] = json!(harness);
             request.args["cmd"] = profile["cmd"].clone();
             request.args["model"] = json!(binding.model);
+            if let Some((source, _)) = &retained
+                && let Some(auth) = source["auth_integration"].as_str()
+            {
+                request.args["auth"] = json!(auth);
+            }
         } else {
             request.args["profile"] = json!(profile_id);
         }
@@ -456,6 +508,19 @@ impl Router {
                     "provider probe route process profile is not an object",
                 )
             })?;
+        } else if let Some((source, _)) = retained {
+            if source["cmd_version"].as_str().is_some()
+                && snapshot.get("cmd_version") != source.get("cmd_version")
+            {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "ad hoc probe executable version changed since the refusal",
+                ));
+            }
+            // Store admission rechecks the ordinary Agent digest from the
+            // fresh isolated launch. Do not substitute the Task profile digest.
+            let key = eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD;
+            snapshot.insert(key.to_owned(), source[key].clone());
         }
         snapshot.insert(
             eliot_core::PROVIDER_PROBE_LAUNCH_ARG.to_owned(),
