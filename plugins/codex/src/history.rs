@@ -85,14 +85,19 @@ pub(crate) async fn task_read(
     .await?;
     let result = read_task_turn(&native.client(), &request).await;
     let cleanup = discovery::finish_reader(&mut native, Some(drainer)).await;
-    let outcome = result?;
+    let (outcome, matched_turn_id) = result?;
     cleanup?;
-    Ok(json!({
+    let mut envelope = json!({
         "native_scope": request.native_scope,
         "native_ref": request.native_ref,
         "turn_id": request.turn_id,
         "outcome": outcome,
-    }))
+    });
+    if let Some(detector_op_id) = request.detector_op_id {
+        envelope["detector_op_id"] = json!(detector_op_id);
+        envelope["matched_turn_id"] = json!(matched_turn_id);
+    }
+    Ok(envelope)
 }
 
 fn prepend_history_overrides(args: &mut Vec<OsString>) {
@@ -117,13 +122,29 @@ fn prepend_history_overrides(args: &mut Vec<OsString>) {
 async fn read_task_turn(
     client: &NativeClient,
     request: &NativeTurnEvidenceRequest,
-) -> Result<Option<TurnResolveStatus>> {
+) -> Result<(Option<TurnResolveStatus>, Option<String>)> {
     let thread = host::read_owned_thread(client, &request.native_ref).await?;
     if thread.pointer("/status/type").and_then(Value::as_str) != Some("notLoaded") {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Codex Task history thread/read did not return notLoaded",
         ));
+    }
+    if let Some(operation_id) = request.detector_op_id.as_deref() {
+        if operation_id.trim().is_empty() || operation_id.contains('\0') {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex Task detector operation ID is invalid",
+            ));
+        }
+        let matched = host::find_task_detector_turn(
+            client,
+            &request.native_ref,
+            operation_id,
+            &request.turn_id,
+        )
+        .await?;
+        return Ok((None, matched));
     }
     let Some(turn) = host::find_owned_turn(
         client,
@@ -133,13 +154,13 @@ async fn read_task_turn(
     )
     .await?
     else {
-        return Ok(None);
+        return Ok((None, None));
     };
     match turn.get("status").and_then(Value::as_str) {
-        Some("completed") => Ok(Some(TurnResolveStatus::Completed)),
-        Some("failed") => Ok(Some(TurnResolveStatus::Failed)),
-        Some("interrupted") => Ok(Some(TurnResolveStatus::Interrupted)),
-        Some("inProgress") | None => Ok(None),
+        Some("completed") => Ok((Some(TurnResolveStatus::Completed), None)),
+        Some("failed") => Ok((Some(TurnResolveStatus::Failed), None)),
+        Some("interrupted") => Ok((Some(TurnResolveStatus::Interrupted), None)),
+        Some("inProgress") | None => Ok((None, None)),
         Some(_) => Err(Error::new(
             ErrorCode::NativeReadback,
             "Codex Task history turn has an unknown status",

@@ -7263,7 +7263,7 @@ pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) ->
     Ok(response.thread)
 }
 
-async fn find_task_detector_turn(
+pub(super) async fn find_task_detector_turn(
     client: &NativeClient,
     thread_id: &str,
     operation_id: &str,
