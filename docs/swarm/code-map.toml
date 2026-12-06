@@ -423,13 +423,10 @@ src = "checked"
 
 [[entry]]
 path = "apps/swarm-desktop/src/scripts.rs"
-fate = "keep"
-stage = 0
-target = "operations.md"
-take = "keep is_terminal for ui.rs/chat_ui callers and the positive-list, env_clear editor launcher only if workflow editing keeps Open in editor; remove timer/script Run presentation with scripts_ui at stage12"
-why = "is_terminal has callers outside scripts_ui; timers_in/running_timers/outcome_line are script-run UI only. Editor helpers accept only absolute approved .exe and a small GUI environment, so they are not arbitrary script execution"
+fate = "delete"
+stage = 12
+why = "The retired script UI left one chat guard. Chat uses the shared command predicate and still reports unknown outcomes immediately."
 src = "checked"
-edits = [{ stage = 12, what = "remove script timer and Run status helpers with the script screen; migrate is_terminal only if client state exposes a shared terminal predicate", refs = ["apps/swarm-desktop/src/scripts.rs:21-67", "apps/swarm-desktop/src/scripts.rs:189-226", "apps/swarm-desktop/src/ui/scripts_ui.rs:198-202", "apps/swarm-desktop/src/ui/scripts_ui.rs:282", "apps/swarm-desktop/src/ui/scripts_ui.rs:379", "apps/swarm-desktop/src/ui.rs:908", "apps/swarm-desktop/src/ui/chat_ui.rs:1300"], symbols = ["running_timers", "editor_executable", "editor_command", "is_terminal", "outcome_line"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/state.rs"
