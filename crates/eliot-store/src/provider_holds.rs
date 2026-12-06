@@ -706,14 +706,18 @@ pub(super) fn apply_task_turn_outcome_tx(
                     .and_then(core::FailureOrigin::parse),
                 Some(
                     core::FailureOrigin::Swarm
-                        | core::FailureOrigin::Harness
                         | core::FailureOrigin::HarnessContractMismatch
                         | core::FailureOrigin::Environment
                 )
-            ))
+            )
+            || outcome
+                .native_error
+                .as_ref()
+                .and_then(|error| error.code.as_deref())
+                == Some("model_mismatch"))
     {
-        // Positively local failures are not route evidence: they neither
-        // accrue toward the breaker nor clear unattributed failures.
+        // Positively local failures are not route evidence. A bare Harness
+        // origin also labels unmapped native errors and can still accrue.
         return Ok(Change {
             value: None,
             events: Vec::new(),
@@ -910,7 +914,9 @@ fn failed_task_turns_on_route(
                AND json_extract(e.data,'$.outcome')='failure'
                AND (json_extract(e.data,'$.origin') IS NULL
                  OR json_extract(e.data,'$.origin') NOT IN
-                   ('swarm','harness','harness_contract_mismatch','environment','local','provider_policy'))
+                   ('swarm','harness_contract_mismatch','environment','local','provider_policy'))
+               AND COALESCE(json_extract(e.data,'$.native_error.code'), '')
+                   NOT IN ('model_mismatch','cyber_policy')
              ORDER BY t.id",
         )
         .map_err(sql_error!())?;

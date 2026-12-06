@@ -902,8 +902,9 @@ impl Store {
             .transpose()
     }
 
-    /// Latest-turn cyber-policy refusals of idle or ended Agents. The daemon
-    /// decides the one allowed hop and records a waiting reason otherwise.
+    /// Latest-turn cyber-policy refusals of idle or ended project Agents
+    /// outside chats. The daemon decides the one allowed hop and records a
+    /// waiting reason otherwise.
     fn cyber_policy_handoff_candidates(
         &self,
         now: i64,
@@ -920,8 +921,8 @@ impl Store {
                  JOIN turns t ON t.agent = a.id AND t.generation = a.generation
                    AND t.turn_id = json_extract(e.data, '$.turn_id')
                  WHERE e.kind = ?2 AND e.source = 'daemon'
-                   AND a.state IN ('idle','lost','failed')
-                   AND a.observe_only = 0 AND a.archived = 0
+                   AND a.state IN ('idle','lost','failed') AND a.chat = 0
+                   AND a.observe_only = 0 AND a.archived = 0 AND a.project <> ''
                    AND NOT EXISTS(SELECT 1 FROM agent_successors s
                                   WHERE s.agent = a.id AND s.generation = a.generation)
                    AND t.insertion_seq = (

@@ -212,7 +212,8 @@ fn recover_before_source_stop(
         "handoff",
         Some(source),
         Some(generation),
-        json!({"reason": reason, "kind": kind, "message": message, "withheld_routes_blocked": false}),
+        json!({"reason": reason, "kind": kind, "message": message,
+            "switch_command": parent.id, "withheld_routes_blocked": false}),
     )?);
     Ok(true)
 }
