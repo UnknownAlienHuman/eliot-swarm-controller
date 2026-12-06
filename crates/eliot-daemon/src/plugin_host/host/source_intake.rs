@@ -52,6 +52,11 @@ struct BatchIntake<'a> {
     journal: Option<&'a journal::Journal>,
 }
 
+struct RejectedBatchGap {
+    gap: SourceGap,
+    retained_frame: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ReadyToolBatches {
     queue: Mutex<Vec<QueuedToolBatch>>,
@@ -724,16 +729,28 @@ async fn dispatch_agent_request(
             }
         }
     };
-    let result = if let Some(gap) = rejected_batch {
+    let result = if let Some(RejectedBatchGap {
+        gap,
+        retained_frame,
+    }) = rejected_batch
+    {
         let child_rejection =
             gap.agent_id != binding.agent_id || gap.generation != binding.generation;
-        if persist_rejected_batch_gap(store, bus, binding, gap, request_deadline).await {
+        let gap_deadline = if child_rejection {
+            request_deadline
+        } else {
+            // The producer's rejected batch may need the full reply grace to
+            // record its gap before the connection is retired.
+            reply_deadline
+        };
+        if persist_rejected_batch_gap(store, bus, binding, gap, gap_deadline).await {
             result
-        } else if child_rejection {
+        } else if child_rejection && retained_frame {
             // The rejected child batch is still retained by the producer. A
             // failed gap write cannot settle that frame, even when the batch
             // itself got a definite no-write refusal such as SQLite Busy.
-            // Keep the parent connection available for exact-frame retry.
+            // Keep the parent connection available for exact-frame retry only
+            // when the Runtime proved ownership of that journal frame.
             Err(Error::new(
                 ErrorCode::Unknown,
                 "native child batch gap outcome is unknown",
@@ -1175,7 +1192,7 @@ async fn put_events(
     binding: source_handoff::SourceBinding<'_>,
     intake: BatchIntake<'_>,
     until: Instant,
-    rejected: &mut Option<SourceGap>,
+    rejected: &mut Option<RejectedBatchGap>,
 ) -> Result<Value> {
     let invalid_batch = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
     let runtime_source_frame = params
@@ -1194,12 +1211,6 @@ async fn put_events(
     let guard_policy = intake.policy;
     let gap = batch_gap(&params).ok_or_else(invalid_batch)?;
     let is_child = gap.agent_id != binding.agent_id || gap.generation != binding.generation;
-    // An exact retained child frame must retry the same secondary gap after
-    // an uncertain write. Its batch digest is fixed across reattachments.
-    let stable_child_gap_id = (is_child && runtime_source_frame.is_some()).then(|| {
-        let bytes = digest[..16].try_into().expect("fixed batch digest prefix");
-        Ulid::from_bytes(bytes).to_string()
-    });
     let subject = binding.expected_subject()?;
     if let Some(frame) = runtime_source_frame {
         let proved = match intake.journal {
@@ -1228,6 +1239,13 @@ async fn put_events(
             ));
         }
     }
+    let retained_frame = runtime_source_frame.is_some();
+    // An exact retained child frame must retry the same secondary gap after
+    // an uncertain write. Its batch digest is fixed across reattachments.
+    let stable_child_gap_id = (is_child && retained_frame).then(|| {
+        let bytes = digest[..16].try_into().expect("fixed batch digest prefix");
+        Ulid::from_bytes(bytes).to_string()
+    });
     if is_child && subject.is_some() {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -1249,7 +1267,11 @@ async fn put_events(
                 error.code.as_str(),
                 credentials,
                 stable_child_gap_id.as_deref(),
-            );
+            )
+            .map(|gap| RejectedBatchGap {
+                gap,
+                retained_frame,
+            });
             return Err(error);
         }
     };
@@ -1329,7 +1351,11 @@ async fn put_events(
                     error.code.as_str(),
                     credentials,
                     stable_child_gap_id.as_deref(),
-                );
+                )
+                .map(|gap| RejectedBatchGap {
+                    gap,
+                    retained_frame,
+                });
                 return Err(error);
             }
         }
@@ -1531,7 +1557,11 @@ async fn put_events(
                         == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION);
                 if !closed_child_source {
                     *rejected =
-                        rejection_gap(gap, &cause, credentials, stable_child_gap_id.as_deref());
+                        rejection_gap(gap, &cause, credentials, stable_child_gap_id.as_deref())
+                            .map(|gap| RejectedBatchGap {
+                                gap,
+                                retained_frame,
+                            });
                 }
             }
             match error.code.as_str() {
