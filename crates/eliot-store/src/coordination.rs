@@ -249,6 +249,10 @@ fn retained_write_binding(
     if old_principal != principal || old_method != method || old_digest != payload_digest {
         return Err(Error::new(ErrorCode::IdConflict, conflict_message));
     }
+    // A remote manager's receipt also carries `owner`; only that caller reads it back.
+    if principal == "owner" && super::tasks::remote_receipt_on(connection, id, method)? {
+        return Err(Error::new(ErrorCode::IdConflict, conflict_message));
+    }
     Ok(Some(old_result))
 }
 
@@ -1807,6 +1811,7 @@ impl Store {
                     MAIL_SEND_METHOD,
                     &request.to,
                     request.reply_to_delivery.as_deref(),
+                    (&request.id, payload_digest),
                 )
             })
             .transpose()?;

@@ -708,10 +708,23 @@ impl VerifiedRemoteScope {
 
 impl RemoteFence {
     pub(super) fn receipt_principal(&self) -> String {
-        // The verified Access identity owns the retry binding. The delegated
-        // Owner principal is only the business authority used by the handler.
-        // Keep this value derivable without retaining issuer or subject.
-        self.identity.principal()
+        // Receipts keep the delegated Owner principal that every release
+        // reads, so a rollback interprets them as before. The retained
+        // `remote.mutation` Event holds the verified identity digest.
+        "owner".to_owned()
+    }
+
+    /// The receipt binding belongs to this caller: an `owner` receipt with this
+    /// identity's `remote.mutation` Event, or an identity-principal receipt.
+    fn owns_binding(
+        &self,
+        conn: &Connection,
+        id: &str,
+        method: &str,
+        principal: &str,
+    ) -> Result<bool> {
+        Ok(principal == self.identity.principal()
+            || principal == "owner" && self.has_audit_provenance(conn, id, method)?)
     }
 
     pub(super) fn replay<T: serde::de::DeserializeOwned>(
@@ -734,10 +747,9 @@ impl RemoteFence {
         };
         if bound_method == method
             && bound_digest == digest
-            && (principal == self.identity.principal()
-                || principal == "owner" && self.has_audit_provenance(conn, id, method)?)
+            && self.owns_binding(conn, id, method, &principal)?
         {
-            return replay(conn, id, &principal, method, digest);
+            return replay_bound_with(conn, id, &principal, method, digest, serde_json::from_value);
         }
         Err(Error::new(
             ErrorCode::IdConflict,
@@ -770,8 +782,7 @@ impl RemoteFence {
         };
         if bound_method == method
             && bound_digest == digest
-            && (principal == self.identity.principal()
-                || principal == "owner" && self.has_audit_provenance(conn, id, method)?)
+            && self.owns_binding(conn, id, method, &principal)?
         {
             return Ok(Some(result));
         }
@@ -779,6 +790,24 @@ impl RemoteFence {
             ErrorCode::IdConflict,
             "write id is already bound to another principal, method, or payload",
         ))
+    }
+
+    /// Whether this caller holds the write receipt for `id` with this method and
+    /// payload. Never an error, so it reveals nothing before the scope check.
+    fn holds_write_tx(
+        &self,
+        conn: &Connection,
+        id: &str,
+        method: &str,
+        digest: &[u8],
+    ) -> Result<bool> {
+        let Some((principal, bound_method, bound_digest, _)) = super::write_binding(conn, id)?
+        else {
+            return Ok(false);
+        };
+        Ok(bound_method == method
+            && bound_digest == digest
+            && self.owns_binding(conn, id, method, &principal)?)
     }
 
     /// A remote principal acts only through [`Store::as_remote_manager`].
@@ -799,6 +828,7 @@ impl RemoteFence {
         method: &str,
         agents: &[String],
         reply_to_delivery: Option<&str>,
+        (id, digest): (&str, &[u8]),
     ) -> Result<VerifiedRemoteScope> {
         let mut participants = agents.to_vec();
         if let Some(reply) = reply_to_delivery {
@@ -810,12 +840,18 @@ impl RemoteFence {
                 )
                 .optional()
                 .map_err(sql_error!())?;
-            let Some((sender, recipient)) = source else {
-                return Err(remote_scope_refusal());
-            };
-            participants.push(super::format_agent_id(recipient));
-            if sender != "owner" && sender != core::api::SWARM_MAIL_SENDER {
-                participants.push(sender);
+            match source {
+                Some((sender, recipient)) => {
+                    participants.push(super::format_agent_id(recipient));
+                    if sender != "owner" && sender != core::api::SWARM_MAIL_SENDER {
+                        participants.push(sender);
+                    }
+                }
+                // Retention removed the replied-to delivery. This caller's
+                // readback of its committed reply is scoped by its recipients;
+                // a new reply cannot be scoped and is refused.
+                None if self.holds_write_tx(tx, id, method, digest)? => {}
+                None => return Err(remote_scope_refusal()),
             }
         }
         self.verify_tx(tx, method, RemoteScope::Agents(&participants))
@@ -873,6 +909,16 @@ impl RemoteFence {
                     )?);
                 }
                 task_disables_review = definition["review"] == Value::Bool(false);
+                if method == TASK_GATE_DECIDE
+                    && let (Some(task), Some(gate)) = (
+                        payload.get("task_id").and_then(Value::as_str),
+                        payload.get("gate_id").and_then(Value::as_str),
+                    )
+                {
+                    for dependency in dependency_gate_depends_tx(tx, task, gate)? {
+                        projects.push(remote_task_project_tx(tx, &dependency)?);
+                    }
+                }
             }
             RemoteScope::Agents(agents) => {
                 for agent in agents {
@@ -957,6 +1003,37 @@ fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
         })
         .optional());
     project.ok_or_else(remote_scope_refusal)
+}
+
+/// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
+pub(super) fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
+         AND json_extract(data,'$.request_id')=?1 AND json_extract(data,'$.method')=?2)",
+        params![id, method],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
+/// Dependencies proposed by Dependency Gate `gate` of `task`. The retained
+/// `task.dependency_proposed` Event keeps them after the decision.
+fn dependency_gate_depends_tx(tx: &Transaction<'_>, task: &str, gate: &str) -> Result<Vec<String>> {
+    let raw: Option<String> = db!(tx
+        .query_row(
+            "SELECT json_extract(data,'$.subject.depends') FROM events
+             WHERE kind='task.dependency_proposed' AND json_extract(data,'$.id')=?1
+               AND json_extract(data,'$.task_id')=?2
+             ORDER BY seq DESC LIMIT 1",
+            params![gate, task],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    raw.as_deref()
+        .map(decode)
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 fn remote_scope_refusal() -> Error {
@@ -3150,6 +3227,24 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) fn replay_with<T>(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
+) -> Result<Option<T>> {
+    // A remote manager's receipt also carries `owner`; only that caller reads it back.
+    if principal == "owner" && remote_receipt_on(conn, id, method)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task operation id is already bound to another principal, method or request",
+        ));
+    }
+    replay_bound_with(conn, id, principal, method, digest, decode_response)
+}
+
+fn replay_bound_with<T>(
     conn: &Connection,
     id: &str,
     principal: &str,
