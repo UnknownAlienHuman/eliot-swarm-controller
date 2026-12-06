@@ -151,6 +151,8 @@ pub struct DaemonInfo {
     pub diagnostic_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_protocol: Option<u64>,
+    #[serde(default)]
+    pub supports_rpc_intent: bool,
 }
 
 pub const READ_ONLY_STAND_STORE: &str = ".eliot-stand-read-only.db";

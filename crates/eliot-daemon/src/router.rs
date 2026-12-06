@@ -336,6 +336,7 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
+    dispatch_queue: command::DispatchQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -895,6 +896,7 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
+                dispatch_queue: command::DispatchQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -958,9 +960,13 @@ impl Router {
             .get_mut("_auth")
             .and_then(Value::as_object_mut)
             .and_then(|auth| auth.remove("swarm_mcp_call_id"));
+        let intent = wire_params
+            .as_object_mut()
+            .and_then(|envelope| envelope.remove(eliot_core::rpc::DAEMON_RPC_INTENT_FIELD));
         let (principal, params, owner_peer) = self.authenticate(method, wire_params, peer).await?;
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
+        validate_rpc_intent(method, intent)?;
         let owner_process = (matches!(principal, Principal::Owner)
             && registered_method(method).is_some_and(|method| method.mutates))
         .then(|| self.owner_process(owner_peer.as_ref()));
@@ -2656,7 +2662,9 @@ impl Router {
     async fn flush_command_submissions(&self) {
         use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
 
-        let mut store = self.inner.store.lock().await;
+        // Group acquisition on behalf of the batch: outside the leader's
+        // own timing scope, since every item reports its own wait.
+        let mut store = self.inner.store.lock_for_group().await;
         let acquired_at = std::time::Instant::now();
         let mut batch: Vec<PendingCommandSubmission> = {
             let mut pending = self.inner.command_submits.pending.lock_recover();
@@ -9438,6 +9446,30 @@ fn require_owner(principal: &Principal) -> Result<()> {
             "method requires the owner principal",
         ))
     }
+}
+
+fn validate_rpc_intent(method: &str, intent: Option<Value>) -> Result<()> {
+    use eliot_core::rpc::{RpcIntent, requires_explicit_write_intent};
+
+    let intent = intent
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid daemon RPC intent"))?;
+    let operation = registered_method(method);
+    if intent == Some(RpcIntent::Read) && operation.is_none_or(|method| method.mutates) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "method is not a read-only Swarm operation",
+        ));
+    }
+    if intent.is_none() && operation.is_some() && requires_explicit_write_intent(method) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "method requires explicit write intent. Update the Swarm CLI or restart MCP with the current Swarm binary",
+        )
+        .with_where("daemon.rpc.intent"));
+    }
+    Ok(())
 }
 
 fn diagnostic_principal(principal: &Principal) -> String {

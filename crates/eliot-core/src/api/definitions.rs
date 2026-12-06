@@ -210,6 +210,19 @@ pub struct RouteQualificationBinding {
 }
 
 impl RouteQualificationBinding {
+    pub fn accepted_route(&self, routes_rev: i64) -> Option<crate::AcceptedRouteBinding> {
+        Some(crate::AcceptedRouteBinding {
+            route_id: self.target.route_id.clone(),
+            routes_rev,
+            harness: self.target.harness.clone(),
+            verified_version: self.version.clone()?,
+            model: self.target.model.clone(),
+            account_id: self.target.account_id.clone(),
+            process_profile_id: self.target.process_profile_id.clone(),
+            process_profile_rev: self.target.process_profile_rev.clone()?,
+        })
+    }
+
     pub fn task_hook_surface(&self) -> Option<TaskHookSurface> {
         let version = self.version.as_deref()?;
         super::HarnessCapabilities::of(&self.target.harness)

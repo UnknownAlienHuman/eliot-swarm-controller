@@ -35,6 +35,17 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.dependency_proposed','task.dependency_edit_rejected',
     'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected'
 )";
+const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
+    SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
+      AND state IN ('dispatched','unknown')
+)";
+const RULE_EVENT_PIN: &str = "SELECT MIN(pin) FROM (
+    SELECT current_cursor AS pin FROM rule_state WHERE enabled = 1
+    UNION ALL
+    SELECT retiring_cursor FROM rule_state
+    WHERE enabled = 1 AND retiring_cursor IS NOT NULL AND retire_through IS NOT NULL
+)";
+const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints";
 const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
 /// Process, command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
@@ -288,7 +299,8 @@ impl Store {
     }
 
     /// Delete one bounded batch of expired history. Event pruning removes an
-    /// expired contiguous prefix below every live cursor; exited child rows
+    /// expired contiguous prefix below every live cursor and revisits released
+    /// interrupt ACKs already below the replay floor. Exited child rows
     /// use their own shorter cutoff and remain protected while live or while
     /// their generation holds capacity. Command pruning removes whole closed
     /// child-sets leaf-first; mail pruning preserves ordinary unread rows and
@@ -437,13 +449,15 @@ impl Store {
                     "rule history coverage is absent",
                 )
             })?;
+        let released_acks = prune_released_interrupt_acks_tx(&tx, pruned_through, cutoff)?;
+        let prunable = prunable_event_predicate();
         // Bound the sequence range before applying the age and source pins.
         // A large expired prefix must not be scanned again on every batch.
         let batch_end: Option<i64> = tx
             .query_row(
                 &format!(
                     "SELECT MAX(seq) FROM (
-                         SELECT seq FROM events WHERE seq > ?1 AND {PRUNABLE_EVENT_KIND}
+                         SELECT seq FROM events WHERE seq > ?1 AND {prunable}
                          ORDER BY seq LIMIT ?2
                      )"
                 ),
@@ -453,14 +467,14 @@ impl Store {
             .map_err(sql_error!())?;
         let Some(batch_end) = batch_end else {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((0, pruned_through));
+            return Ok((released_acks, pruned_through));
         };
         let end = event_prune_end(&tx, pruned_through, batch_end, cutoff)?.end;
         if end <= pruned_through {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((0, pruned_through));
+            return Ok((released_acks, pruned_through));
         }
-        let filter = format!("seq > ?1 AND seq <= ?2 AND {PRUNABLE_EVENT_KIND}");
+        let filter = format!("seq > ?1 AND seq <= ?2 AND {prunable}");
         let last_deleted: Option<i64> = tx
             .query_row(
                 &format!("SELECT MAX(seq) FROM events WHERE {filter}"),
@@ -470,7 +484,7 @@ impl Store {
             .map_err(sql_error!())?;
         let Some(last_deleted) = last_deleted else {
             commit_transaction(tx, &self.write_faulted)?;
-            return Ok((0, pruned_through));
+            return Ok((released_acks, pruned_through));
         };
         db!(crate::event_coverage::record_event_pruning_tx(
             &tx,
@@ -494,7 +508,7 @@ impl Store {
             ));
         }
         commit_transaction(tx, &self.write_faulted)?;
-        Ok((deleted as i64, last_deleted))
+        Ok((released_acks + deleted as i64, last_deleted))
     }
 
     fn prune_commands(&mut self, cutoff: i64) -> Result<i64> {
@@ -892,6 +906,55 @@ struct EventPruneBoundary {
     blocker: Option<&'static str>,
 }
 
+fn prunable_event_predicate() -> String {
+    format!("{PRUNABLE_EVENT_KIND} AND NOT ({PINNED_INTERRUPT_ACK})")
+}
+
+fn expired_interrupt_ack_predicate() -> String {
+    format!(
+        "kind='command.interrupt_acknowledged' AND source='daemon' AND native_id IS NULL
+         AND seq<=:ack_end AND ts<=:ack_cutoff
+         AND NOT ({PINNED_INTERRUPT_ACK})"
+    )
+}
+
+fn released_interrupt_ack_end(db: &Connection, pruned_through: i64) -> Result<i64> {
+    let rule: Option<i64> = db!(db.query_row(RULE_EVENT_PIN, [], |row| row.get(0)));
+    let trigger: Option<i64> = if has_trigger_checkpoints(db)? {
+        db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)))
+    } else {
+        None
+    };
+    Ok(rule
+        .into_iter()
+        .chain(trigger)
+        .fold(pruned_through, i64::min))
+}
+
+fn prune_released_interrupt_acks_tx(
+    tx: &Transaction<'_>,
+    pruned_through: i64,
+    cutoff: i64,
+) -> Result<i64> {
+    if pruned_through == 0 {
+        return Ok(0);
+    }
+    // Prefix pruning may pass an unresolved ACK. Revisit only this event kind
+    // below the floor once its command releases it, even if the prefix is idle.
+    let ack_end = released_interrupt_ack_end(tx, pruned_through)?;
+    let expired = expired_interrupt_ack_predicate();
+    let filter = format!(
+        "seq IN (SELECT seq FROM events INDEXED BY events_kind
+                 WHERE {expired} ORDER BY seq LIMIT {RETENTION_BATCH_ENTRIES})"
+    );
+    let bindings = rusqlite::named_params! { ":ack_end": ack_end, ":ack_cutoff": cutoff };
+    db!(crate::event_coverage::record_event_pruning_tx(
+        tx, &filter, bindings,
+    ));
+    let deleted = db!(tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings));
+    Ok(deleted as i64)
+}
+
 /// Expired contiguous prefix below every live cursor. The blocker explains
 /// the first row that prevents advancing the exclusive replay floor.
 fn event_prune_end(
@@ -906,13 +969,8 @@ fn event_prune_end(
     // generation. A source with no established cursor has no cursor pin.
     let (rule, git): (Option<i64>, Option<i64>) = tx
         .query_row(
-            "SELECT (SELECT MIN(pin) FROM (
-                 SELECT current_cursor AS pin FROM rule_state WHERE enabled = 1
-                 UNION ALL
-                 SELECT retiring_cursor FROM rule_state
-                 WHERE enabled = 1
-                   AND retiring_cursor IS NOT NULL AND retire_through IS NOT NULL
-             )), (
+            &format!(
+                "SELECT ({RULE_EVENT_PIN}), (
                  SELECT MIN(e.seq) - 1 FROM events e
                  CROSS JOIN source_state s
                     ON s.agent = e.agent AND s.generation = e.generation AND s.source = 'git'
@@ -927,7 +985,8 @@ fn event_prune_end(
                    AND (json_array_length(e.data, '$.changed_paths') > 0
                         OR json_extract(e.data, '$.changed_paths_truncated') = 1
                         OR json_extract(e.data, '$.redacted') = 1)
-             )",
+             )"
+            ),
             params![pruned_through, batch_end],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -941,11 +1000,7 @@ fn event_prune_end(
         }
     }
     if has_trigger_checkpoints(tx)? {
-        let trigger_pin: Option<i64> = db!(tx.query_row(
-            "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints",
-            [],
-            |row| row.get(0),
-        ));
+        let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
         if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
             end = pin;
             blocker = Some("trigger");

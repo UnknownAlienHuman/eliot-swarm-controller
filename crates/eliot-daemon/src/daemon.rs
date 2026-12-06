@@ -74,7 +74,8 @@ pub struct StoreCompactionOutcome {
     pub freelist_pages: u64,
 }
 
-pub(crate) fn require_local_store_owner(operation: &str) -> Result<()> {
+/// Refuse offline Store operations from an inherited managed context.
+pub fn require_local_store_owner(operation: &str) -> Result<()> {
     if eliot_client::inherited_non_owner_context() {
         return Err(Error::new(
             ErrorCode::NotAllowed,

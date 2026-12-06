@@ -386,7 +386,7 @@ pub const MAX_COMMAND_SUBMIT_GROUP: usize = 8;
 pub const MAX_COMMAND_SUBMIT_QUEUE: usize = 128;
 mod digests;
 mod dispatch;
-pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
+pub use dispatch::{GroupedUserEventOutcome, HARNESS_UPGRADE_PRINCIPAL, MAX_DISPATCH_GROUP};
 mod event_coverage;
 mod fleet;
 mod git;
@@ -474,8 +474,8 @@ pub use task_integration::{
     TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{
-    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
-    TaskExportNotice,
+    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskControlReader, TaskCyberPolicyRefusal,
+    TaskExport, TaskExportNotice, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
@@ -491,6 +491,55 @@ pub use background_wakes::{
     BackgroundWakeToolWindow,
 };
 mod workspace;
+
+/// Freeze the Owner-rules snapshot of `generation` inside the transaction
+/// that commits that generation, so the column always describes the Agent's
+/// current generation. An unchanged digest keeps the stored receipt, delivery
+/// state and input binding; a changed digest stores the pending view, and
+/// `None` clears the slot.
+pub(crate) fn freeze_generation_owner_rules_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_num: i64,
+    generation: i64,
+    view: Option<&OwnerRulesDeliveryView>,
+) -> Result<()> {
+    let retained: Option<String> = db!(tx.query_row(
+        "SELECT owner_rules_delivery FROM agents WHERE id = ?1 AND generation = ?2",
+        params![agent_num, generation],
+        |row| row.get(0),
+    ));
+    let retained = retained
+        .as_deref()
+        .map(decode_owner_rules_delivery)
+        .transpose()?;
+    let unchanged = match (&retained, view) {
+        (None, None) => true,
+        (Some(stored), Some(view)) => stored.view.digest == view.digest,
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    let encoded = view
+        .map(|view| {
+            encode_json(&StoredOwnerRulesDelivery {
+                view: view.clone(),
+                input_command_id: None,
+            })
+        })
+        .transpose()?;
+    let changed = db!(tx.execute(
+        "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2 AND generation = ?3",
+        params![encoded, agent_num, generation],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Agent generation changed before its owner rules were frozen",
+        ));
+    }
+    Ok(())
+}
 
 fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> {
     let stored: StoredOwnerRulesDelivery = serde_json::from_str(value).map_err(|_| {
@@ -758,7 +807,8 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: String,
+    pub profile: Option<String>,
+    pub route: Option<core::AcceptedRouteBinding>,
 }
 
 /// Maximum due probes admitted by one daemon maintenance pass.
@@ -2083,7 +2133,7 @@ impl Store {
                 events: change.events,
             });
         }
-        let result = self.dispatch_inner(id, now, None, None, None);
+        let result = self.dispatch_inner(id, now, None, None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -2102,7 +2152,7 @@ impl Store {
             ));
         }
         let mut input = SendInput::default();
-        let result = self.dispatch_inner(id, now, None, None, Some(&mut input));
+        let result = self.dispatch_inner(id, now, None, None, Some(&mut input), None);
         self.fault_on_persistence_error(&result);
         let change = result?;
         Ok(Change {
@@ -2124,23 +2174,36 @@ impl Store {
         binding: &core::ProfileStoreResult,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
-        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None);
+        let result =
+            self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
 
-    /// Refresh the executable pinned by an ordinary Agent's retained route
-    /// while atomically dispatching its exact admitted Resume.
-    pub fn dispatch_with_resume_executable(
+    /// Dispatch an exact admitted Resume. The same transaction that commits
+    /// its new generation freezes `owner_rules` (the current settings
+    /// snapshot, `None` for no rules) and, for an ordinary Agent's retained
+    /// route, refreshes its pinned executable. A refused dispatch leaves the
+    /// previous generation's Owner-rules receipt unchanged.
+    pub fn dispatch_resume(
         &mut self,
         id: &str,
         now: i64,
-        expected_agent: &Agent,
-        qualification: &core::api::RouteQualificationBinding,
+        executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
+        owner_rules: Option<&OwnerRulesDeliveryView>,
     ) -> Result<Change<Command>> {
+        if let Some(view) = owner_rules {
+            view.validate()?;
+        }
         self.ensure_writer_healthy()?;
-        let result =
-            self.dispatch_inner(id, now, None, Some((expected_agent, qualification)), None);
+        let result = self.dispatch_inner(
+            id,
+            now,
+            None,
+            executable,
+            None,
+            Some(dispatch::ResumeOwnerRules(owner_rules)),
+        );
         self.fault_on_persistence_error(&result);
         result
     }
@@ -2357,44 +2420,6 @@ impl Store {
                 ],
             )
             .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        Ok(result? == 1)
-    }
-
-    /// Freeze the current owner-rules snapshot for a resumed generation,
-    /// replacing any retained receipt (or clearing the slot when the
-    /// settings supply no rules). Each generation freezes at its own start;
-    /// the previous generation's delivery records stay in its command
-    /// history and are never rewritten here.
-    pub fn record_resume_owner_rules(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        view: Option<&OwnerRulesDeliveryView>,
-    ) -> Result<bool> {
-        if let Some(view) = view {
-            view.validate()?;
-        }
-        self.ensure_writer_healthy()?;
-        let result = match view {
-            Some(view) => {
-                let stored = StoredOwnerRulesDelivery {
-                    view: view.clone(),
-                    input_command_id: None,
-                };
-                self.connection.execute(
-                    "UPDATE agents SET owner_rules_delivery = ?1
-             WHERE id = ?2 AND generation = ?3",
-                    params![encode_json(&stored)?, parse_agent_id(agent)?, generation],
-                )
-            }
-            None => self.connection.execute(
-                "UPDATE agents SET owner_rules_delivery = NULL
-             WHERE id = ?1 AND generation = ?2 AND owner_rules_delivery IS NOT NULL",
-                params![parse_agent_id(agent)?, generation],
-            ),
-        }
-        .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         Ok(result? == 1)
     }

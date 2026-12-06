@@ -37,6 +37,7 @@ impl Router {
         let mut workers = JoinSet::new();
         let mut running = HashMap::new();
         let mut last_repository = None;
+        let mut last_recovery_repository = None;
         let mut next_check = Instant::now();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         let recovered = self
@@ -54,24 +55,24 @@ impl Router {
                     }
                 }
                 Some(joined) = workers.join_next(), if !workers.is_empty() => {
-                    let (repository, result) = joined.map_err(|_| {
+                    let repository = joined.map_err(|_| {
                         Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
                     })?;
                     running.remove(&repository);
-                    result?;
                 }
                 () = tokio::time::sleep_until(next_check) => {
-                    self.schedule_publication(&shutdown, &mut workers, &mut running, &mut last_repository).await?;
+                    self.schedule_publication(
+                        &shutdown, &mut workers, &mut running, &mut last_repository,
+                        &mut last_recovery_repository,
+                    ).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
             }
         }
         while let Some(result) = workers.join_next().await {
-            result
-                .map_err(|_| {
-                    Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
-                })?
-                .1?;
+            result.map_err(|_| {
+                Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
+            })?;
         }
         Ok(())
     }
@@ -79,9 +80,10 @@ impl Router {
     async fn schedule_publication(
         &self,
         shutdown: &watch::Receiver<bool>,
-        workers: &mut JoinSet<(String, Result<()>)>,
+        workers: &mut JoinSet<String>,
         running: &mut HashMap<String, bool>,
         last_repository: &mut Option<String>,
+        last_recovery_repository: &mut Option<String>,
     ) -> Result<()> {
         let (recovery, work) = {
             let mut store = self.inner.store.lock().await;
@@ -93,24 +95,30 @@ impl Router {
             let recovery = if running.values().any(|recovering| *recovering) {
                 None
             } else {
-                store.expired_origin_step(now)?
+                store.expired_origin_step(now, last_recovery_repository.as_deref())?
             };
             (
                 recovery,
                 store.task_publication_work(last_repository.as_deref())?,
             )
         };
-        let recovery = recovery.map(|step| TaskPublicationWork::Step(Box::new(step)));
         for work in recovery.into_iter().chain(work) {
             if running.len() >= MAX_REPOSITORIES {
                 break;
             }
             let (repository, recovering) = match &work {
-                TaskPublicationWork::Step(step) => {
-                    (&step.transport.common_dir, step.origin_wait_expired)
-                }
+                TaskPublicationWork::Step {
+                    common_dir,
+                    recovering,
+                    ..
+                } => (common_dir, *recovering),
                 TaskPublicationWork::Candidate { common_dir, .. } => (common_dir, false),
             };
+            // Rotation must advance even if this Step cannot be decoded or its
+            // repository already has a worker.
+            if recovering {
+                *last_recovery_repository = Some(repository.clone());
+            }
             if running.contains_key(repository) {
                 continue;
             }
@@ -124,21 +132,43 @@ impl Router {
             let router = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {
-                let result = match work {
-                    TaskPublicationWork::Step(step) => {
-                        router.advance_publication(*step, shutdown).await
+                let (id, result) = match work {
+                    TaskPublicationWork::Step { id, .. } => {
+                        let step = router.inner.store.lock().await.integration_step(&id);
+                        let result = match step {
+                            Ok(step) if step.transport.common_dir == repository => {
+                                router.advance_publication(step, shutdown).await
+                            }
+                            Ok(_) => Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Publication Step and frozen transport name different repositories",
+                            )),
+                            Err(error) => Err(error),
+                        };
+                        (id, result)
                     }
                     TaskPublicationWork::Candidate {
                         task_id,
                         project_id,
                         ..
                     } => {
-                        router
+                        let result = router
                             .start_publication(&task_id, &project_id, &repository, shutdown)
-                            .await
+                            .await;
+                        (task_id, result)
                     }
                 };
-                (repository, result)
+                if let Err(error) = result {
+                    // Keep the repository's journal fence. A failed operation
+                    // must not drop publication workers for other repositories.
+                    crate::logging::record(
+                        &router.secret_policy_snapshot(),
+                        "task.publication_failed",
+                        &[("operation", &id)],
+                        Some(&error),
+                    );
+                }
+                repository
             });
         }
         Ok(())

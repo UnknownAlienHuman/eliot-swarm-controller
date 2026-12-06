@@ -229,26 +229,37 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             blocker: None,
         },
     };
-    let (deleted, projected): (i64, i64) = db
+    let prunable = prunable_event_predicate();
+    let (prefix_deleted, projected): (i64, i64) = db
         .query_row(
             &format!(
                 "SELECT count(*),COALESCE(MAX(seq),?1) FROM events
-                 WHERE seq>?1 AND seq<=?2 AND {PRUNABLE_EVENT_KIND}"
+                 WHERE seq>?1 AND seq<=?2 AND {prunable}"
             ),
             params![current, boundary.end],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql_error!())?;
-    let (total, oldest): (i64, Option<i64>) = db
+    let ack_end = match cutoff {
+        Some(_) => released_interrupt_ack_end(db, current)?,
+        None => 0,
+    };
+    let expired_ack = expired_interrupt_ack_predicate();
+    let (total, oldest, released_acks): (i64, Option<i64>, i64) = db
         .query_row(
             &format!(
-                "SELECT count(*),min(CASE WHEN seq<=?1 OR seq>?2 OR NOT ({PRUNABLE_EVENT_KIND})
-                          THEN ts END) FROM events"
+                "SELECT count(*),min(CASE WHEN (seq<=:current OR seq>:projected OR NOT ({prunable}))
+                          AND NOT ({expired_ack}) THEN ts END),
+                        count(CASE WHEN {expired_ack} THEN 1 END) FROM events"
             ),
-            params![current, projected],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            rusqlite::named_params! {
+                ":current": current, ":projected": projected,
+                ":ack_end": ack_end, ":ack_cutoff": cutoff.unwrap_or_default(),
+            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(sql_error!())?;
+    let deleted = prefix_deleted + released_acks;
     let first_kept = db
         .query_row(
             "SELECT seq,ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1",
@@ -270,11 +281,9 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             "below_current_floor",
             count(
                 db,
-                &format!(
-                    "SELECT count(*) FROM events WHERE seq<=?1 AND ts<=?2 AND {PRUNABLE_EVENT_KIND}"
-                ),
+                &format!("SELECT count(*) FROM events WHERE seq<=?1 AND ts<=?2 AND {prunable}"),
                 params![current, cutoff],
-            )?,
+            )? - released_acks,
         );
         protect(
             &mut result,
@@ -287,6 +296,15 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
                 [cutoff],
             )?,
         );
+        protect(
+            &mut result,
+            "pending_interrupt",
+            count(
+                db,
+                &format!("SELECT count(*) FROM events WHERE ts<=?1 AND {PINNED_INTERRUPT_ACK}"),
+                [cutoff],
+            )?,
+        );
     }
     if let (Some(cutoff), Some(reason)) = (cutoff, boundary.blocker) {
         protect(
@@ -294,9 +312,7 @@ fn events(db: &Connection, current: i64, cutoff: Option<i64>) -> Result<EventPre
             reason,
             count(
                 db,
-                &format!(
-                    "SELECT count(*) FROM events WHERE seq>?1 AND ts<=?2 AND {PRUNABLE_EVENT_KIND}"
-                ),
+                &format!("SELECT count(*) FROM events WHERE seq>?1 AND ts<=?2 AND {prunable}"),
                 params![projected, cutoff],
             )?,
         );

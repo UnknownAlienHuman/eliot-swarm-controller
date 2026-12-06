@@ -1137,7 +1137,9 @@ available through the authenticated private `source.state` request only; public 
 The daemon defaults to a 30-day Event window. Task Stop, Verdict and Gate
 facts remain available by their original Event sequence after the general
 replay floor advances. A pending firing pins its original Event and admission
-receipt until settlement.
+receipt until settlement. An interrupt acknowledgement remains available while
+its command is unresolved. Once released and expired, it can be pruned below
+the existing replay floor with the usual replay coverage and consumer pins.
 
 The [physical retention increment](../roadmap.md#l7--qualification-repair-and-release)
 is implemented by daemon maintenance through the existing Store writer. The following
