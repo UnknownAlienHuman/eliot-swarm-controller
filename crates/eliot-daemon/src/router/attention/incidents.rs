@@ -3,7 +3,10 @@
 use super::{
     ActiveIncident, AgentKey, AttentionReport, AttentionState, CapturedAgent, FrozenReport,
     IncidentKey, IncidentKind, NativeStatus, ReportContext, ReportPhase, Router,
-    delivery::{NoticeDelivery, attention_thread, persist_and_notify, persist_loss_delivery},
+    delivery::{
+        NoticeDelivery, attention_thread, persist_and_notify, persist_loss_delivery,
+        persist_report_event,
+    },
     observe::{build_report, child_capture_is_current, process_observation, source_is_unhealthy},
 };
 use crate::common::now_ms;
@@ -256,7 +259,19 @@ pub(super) async fn report_cleared_incidents(
 
     for (key, incident) in &candidates {
         if incident.incident_delivery.is_some() {
-            let _ = deliver_active_incident(router, state, key).await?;
+            if key.kind == IncidentKind::SourceUnhealthy
+                && incident_condition_cleared(key, incident, captured)
+            {
+                // Preserve the incident fact, but do not deliver a stale
+                // warning after this same-generation observation proves
+                // recovery. The recovery report below is the user-facing
+                // notification for the settled episode.
+                if let Some(delivery) = &incident.incident_delivery {
+                    persist_report_event(router, delivery).await?;
+                }
+            } else {
+                let _ = deliver_active_incident(router, state, key).await?;
+            }
         }
     }
 
