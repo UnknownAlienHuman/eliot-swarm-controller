@@ -12,7 +12,8 @@ use eliot_plugin::native_stdio::{
 };
 use serde_json::Value;
 
-use crate::native::types::is_not_admitted;
+use crate::native::types::{NativeTurnCancelParams, NativeTurnCancelResult, is_not_admitted};
+use tokio::time::Instant;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MuseStdioConfig;
@@ -124,3 +125,27 @@ impl NativeStdioConfig for MuseStdioConfig {
 pub(crate) type NativeClient = StdioClient<MuseStdioConfig>;
 pub(crate) type NativeProcess = StdioProcess<MuseStdioConfig>;
 pub(crate) use eliot_plugin::native_stdio::{NativeFrame, NativeLaunch, StreamState};
+
+/// An exact cancellation acknowledgement proves admission only.
+pub(crate) async fn cancel_exact_turn(
+    native: &NativeClient,
+    session: &str,
+    turn: &str,
+    deadline: Instant,
+) -> bool {
+    let command_id = crate::host::new_command_id();
+    let params = NativeTurnCancelParams {
+        command_id: command_id.clone(),
+        session_id: session.to_owned(),
+        turn_id: Some(turn.to_owned()),
+    };
+    let Ok(params) = serde_json::to_value(params) else {
+        return false;
+    };
+    let Ok(reply) = native.call("turn/cancel", params, deadline).await else {
+        return false;
+    };
+    serde_json::from_value::<NativeTurnCancelResult>(reply).is_ok_and(|ack| {
+        ack.command_id == command_id && ack.turn_id == turn && ack.status == "accepted"
+    })
+}

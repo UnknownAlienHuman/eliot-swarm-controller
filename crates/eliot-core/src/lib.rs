@@ -3578,16 +3578,6 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
         }
         // Store verifies the original terminal turn before merging usage.
         "turn.usage" => {}
-        // Store proves that the observed workflow belongs to this generation's turn.
-        WORKFLOW_CHILD_EVENT => {
-            let (session, _) = workflow_child_parent(&event.data)?;
-            if agent.native_ref.as_deref() != Some(session) {
-                return Err(bad_state(
-                    event,
-                    "workflow child names another native session",
-                ));
-            }
-        }
         "session.context.compacted" => {
             if event.data.get("turn_id").is_some() {
                 require_live_turn(agent, event)?;
@@ -3625,7 +3615,8 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
     Ok((next, effects))
 }
 
-pub const WORKFLOW_CHILD_EVENT: &str = "turn.workflow_child";
+/// Advisory code carried by the existing rollback-compatible native warning.
+pub const MUSE_WORKFLOW_CHILD_CODE: &str = "muse_workflow_child";
 
 /// Parent binding of an observational workflow revision. A child has no
 /// independent control, turn, or session identity in Swarm.

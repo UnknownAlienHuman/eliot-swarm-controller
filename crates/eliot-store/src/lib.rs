@@ -8088,8 +8088,7 @@ pub fn family_for_kind(kind: &str) -> Result<&'static str> {
         | "turn.unknown"
         | "turn.input_bound"
         | "turn.model_observed"
-        | "turn.notice"
-        | core::WORKFLOW_CHILD_EVENT => Ok("turn"),
+        | "turn.notice" => Ok("turn"),
         "message.completed" => Ok("message"),
         "tool.started"
         | "tool.completed"

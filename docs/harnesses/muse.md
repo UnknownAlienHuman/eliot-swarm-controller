@@ -844,9 +844,11 @@ only, and no `serve` isolation flag for MCP sources was observed, so no
 ## Workflow children (native, observe-only)
 
 Muse emits workflow item revisions on its parent session. Swarm records each
-child revision as `turn.workflow_child` on the parent source, with the exact
-session, turn, workflow run, item revision, child ID, native status and signed
-attempt number. The fact identity incorporates the MSP method and view cursor.
+child revision on the parent source using the existing `session.native_warning`
+advisory envelope with code `muse_workflow_child`. Its bounded message contains
+the exact session, turn, workflow run, item revision, child ID, native status and
+signed attempt number. The fact identity incorporates the MSP method and view
+cursor. The previous daemon can settle this advisory with the original receipt.
 An explicit native terminal is recorded when present. A late revision can
 observe an already completed parent turn with a start receipt in the same
 Runtime. It does not settle a new turn or start another Agent. Existing
@@ -855,9 +857,10 @@ observe-only Agent records remain readable.
 The wire supplies no independent child session or turn ID. The adapter records
 an unclassified observation when it cannot bind a frame to a turn of the current
 Runtime, including late revisions from an earlier generation of a resumed MSP
-session. Children have no control verbs and stop with the owning Runtime. Swarm
-keeps lifecycle metadata only. It excludes transcript composites, result
-references and child usage from these facts.
+session. The Store also retains only an unclassified advisory if its original
+parent proof is absent. Children have no control verbs and stop with the owning
+Runtime. Swarm keeps lifecycle metadata only. It excludes transcript composites,
+result references and child usage from these facts.
 
 ## Route and final checks
 

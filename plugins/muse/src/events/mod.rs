@@ -32,7 +32,7 @@ use tokio::{
 
 use self::model::model_terminal;
 use crate::native::{
-    NativeClient, NativeFrame, StreamState, native_error_code,
+    NativeClient, NativeFrame, StreamState, cancel_exact_turn, native_error_code,
     requests::{
         describe_request, is_newer_approval_requirement, public_request_view,
         refresh_offer_from_raw, reply_for, same_approval_offer,
@@ -56,6 +56,7 @@ use crate::native::{
 const CONTROL_QUEUE: usize = 16;
 const MAX_MESSAGES_AWAITING_MODEL: usize = 128;
 const MAX_PENDING_NATIVE_TURN_STARTS: usize = 1;
+const MODEL_CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_PENDING_REQUESTS: usize = 128;
 const MUSE_NATIVE_TURN_TRIGGER: &str = "muse.turn/started";
 const RESOLVED_REQUEST_HISTORY: usize = 128;
@@ -3720,14 +3721,38 @@ impl EventProcessor {
                 self.status.provider_model_turn = None;
                 self.messages = TurnMessages::default();
 
-                self.status.contain_runtime = true;
-                return self
-                    .commit_event(
+                // The exact native cancel must be able to reach Muse even
+                // while the daemon cannot acknowledge the model hold.
+                let native = self.native.clone();
+                let cancel = cancel_exact_turn(
+                    &native,
+                    signal.session_id,
+                    signal.turn_id,
+                    Instant::now() + MODEL_CANCEL_DEADLINE,
+                );
+                tokio::pin!(cancel);
+                let (committed, cancelled) = {
+                    let commit = self.commit_event(
                         "turn.model_observed",
                         native_id,
                         json!({ "turn_id": signal.turn_id, "model_mismatch": mismatch }),
-                    )
-                    .await;
+                    );
+                    tokio::pin!(commit);
+                    tokio::select! {
+                        biased;
+                        cancelled = &mut cancel => (commit.await, Some(cancelled)),
+                        committed = &mut commit => (committed, None),
+                    }
+                };
+                let cancelled = match cancelled {
+                    Some(cancelled) => cancelled,
+                    None => self.inbox.await_reply(cancel).await,
+                };
+                if !cancelled {
+                    eprintln!("Muse did not confirm exact model-mismatch cancellation");
+                }
+                self.status.contain_runtime = true;
+                return committed;
             }
         }
         self.flush_observed_messages(signal.turn_id).await
@@ -4735,6 +4760,7 @@ impl EventProcessor {
                 .await;
         }
 
+        let policy = SecretPolicy::new(self.secrets.iter().cloned());
         let mut invalid_child = false;
         for child in &item.children {
             let mut data = json!({
@@ -4754,6 +4780,12 @@ impl EventProcessor {
                 invalid_child = true;
                 continue;
             }
+            policy.redact_values(&mut data);
+            let message = data.to_string();
+            if message.len() > eliot_core::MAX_NATIVE_WARNING_BYTES {
+                invalid_child = true;
+                continue;
+            }
             let identity = json!([
                 method,
                 notification.view_cursor,
@@ -4769,12 +4801,24 @@ impl EventProcessor {
                 "muse-workflow:{}",
                 eliot_core::task_revision_digest(identity.to_string().as_bytes()),
             );
-            self.commit_event(eliot_core::WORKFLOW_CHILD_EVENT, native_id, data)
-                .await?;
+            // Use the existing advisory envelope so a disconnected Runtime
+            // can retain this observation even across a daemon downgrade.
+            self.commit_event(
+                eliot_core::NATIVE_WARNING_EVENT,
+                native_id,
+                json!({
+                    "thread_id": session,
+                    "code": eliot_core::MUSE_WORKFLOW_CHILD_CODE,
+                    "count": 1,
+                    "message": message,
+                    "truncated": false,
+                }),
+            )
+            .await?;
         }
         if invalid_child {
             return self
-                .record_gap("Muse workflow child identity is invalid")
+                .record_unclassified_native("muse.workflow.child", "invalid_or_oversized")
                 .await;
         }
         Ok(())
