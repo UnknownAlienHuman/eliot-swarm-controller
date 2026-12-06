@@ -1709,7 +1709,12 @@ impl Router {
                 if let Some(admission) = admission
                     && command_needs_worker(&admission.command)
                 {
-                    if admission.command.verb == "resume" {
+                    if admission.command.state == CommandState::Dispatched
+                        && is_user_event_verb(&admission.command.verb)
+                    {
+                        self.execute_user_event_command(&id, &admission.command.verb, None)
+                            .await;
+                    } else if admission.command.verb == "resume" {
                         let target = admission
                             .command
                             .target
