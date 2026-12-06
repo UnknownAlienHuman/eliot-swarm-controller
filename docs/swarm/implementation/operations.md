@@ -54,9 +54,13 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
 The daemon checks the Store and destination volumes before new launches, turns,
-and build-capable checks. Below the accepted reserve, it holds new effects and
-records one Owner Envelope per affected volume. The queued work checks the
-reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+and build-capable checks. On Windows, a volume below the accepted reserve first
+gets a bounded reclamation pass over measured tagged caches in eligible Agent
+worktrees on that volume, largest first. The daemon rechecks free space before
+each removal and before it decides whether to hold. If the volume remains below
+reserve, it holds new effects and records one Owner Envelope per affected volume.
+Queued work checks the reserve again on retry. Stop, cancel, and readback can
+still reconcile custody.
 
 `swarm status` and `swarm doctor` share the disk report. The managed total is
 the logical size of the daemon's artifact, worktree, and plugin directories.
@@ -86,9 +90,11 @@ custody evidence.
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
 Cleanup pins the current HEAD and both commit IDs in every retained HEAD
-reflog record under `refs/eliot/retired/` before removing the checkout.
-Those refs preserve the commits across pruning of ordinary tracking refs.
-The recorded launch branch identifies the removal receipt.
+reflog record before removing the checkout. Worktrees in the same common Git
+directory share one immutable `refs/eliot/retired/commits/<oid>` pin per
+commit. The pins survive pruning of ordinary tracking refs. Older per-Agent
+retirement refs remain in place. The recorded launch branch identifies the
+removal receipt.
 
 Cleanup clears verified tagged caches with the guarded cache remover. It
 rechecks the checkout's content and pinned history under the repository write
@@ -122,6 +128,15 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
+The reserve-triggered pass uses the same terminal Agent and writer custody
+checks as maintenance. Live Agents keep their caches, including when idle.
+In Windows stand qualification with Codex 0.174.0, Windows activated Microsoft
+Store PowerShell outside the Agent Job even though the Job denied breakaway.
+The shell's build worker was outside Swarm's process custody, so Job membership
+alone could not establish that a live Agent's cache was free of writers.
+The worker also survived Stop. Terminal eligibility relies on the custody Swarm
+records and cannot establish the exit of a worker outside that custody.
+
 Linux skips tagged worktree cache cleanup.
 
 On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
@@ -137,7 +152,7 @@ event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
 worktree, reads the measured bytes, and checks that source and refs survive.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/workspaces/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 

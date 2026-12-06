@@ -5,8 +5,8 @@ use eliot_core::{
     Error, Result,
     api::{
         LIVENESS_MAIL_THREAD_PREFIX, MailMode, MailSendRequest, OwnerDecideRequest,
-        OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
-        OwnerInboxResponse, SWARM_MAIL_SENDER, discovery::decode_params,
+        OwnerDecideResponse, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
+        SWARM_MAIL_SENDER, discovery::decode_params,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -18,10 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-struct DecisionBinding {
-    item: OwnerInboxItemRef,
-    action_id: String,
-}
+use crate::rpc_latency::command_submissions::OwnerDecisionBinding as DecisionBinding;
 
 tokio::task_local! {
     static OWNER_DECISION: DecisionBinding;
@@ -31,10 +28,12 @@ tokio::task_local! {
 /// Store writer. Direct calls continue to use their normal admission rules.
 pub(crate) fn check_binding(store: &Store) -> Result<()> {
     OWNER_DECISION
-        .try_with(|binding| {
-            store.check_owner_decision(&binding.item, &binding.action_id, super::now_ms())
-        })
+        .try_with(|binding| binding.check(store))
         .unwrap_or(Ok(()))
+}
+
+pub(super) fn current_binding() -> Option<DecisionBinding> {
+    OWNER_DECISION.try_with(Clone::clone).ok()
 }
 
 impl Router {
@@ -222,7 +221,10 @@ impl Router {
                             .await
                             .map(RpcReply::into_value),
                         "checkpoint.restore.release" => {
-                            self.release_legacy_reset_fence(&action.args, principal)
+                            require_owner(principal)?;
+                            self.inner
+                                .workspaces
+                                .release_legacy_reset_fence(&action.args)
                                 .await
                         }
                         "workspace.verify_work_commit" => {

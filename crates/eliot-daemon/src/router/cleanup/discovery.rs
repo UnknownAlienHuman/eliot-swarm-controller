@@ -320,10 +320,7 @@ impl Router {
             .store
             .lock()
             .await
-            .record_cleanup_discovery_slice(issues, complete);
-        if complete {
-            self.inner.cleanup_inventory_ready.notify_waiters();
-        }
+            .record_cleanup_discovery_slice(issues, complete)?;
         result
     }
 
