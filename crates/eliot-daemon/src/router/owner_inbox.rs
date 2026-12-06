@@ -222,7 +222,10 @@ impl Router {
                             .await
                             .map(RpcReply::into_value),
                         "checkpoint.restore.release" => {
-                            self.release_legacy_reset_fence(&action.args, principal)
+                            require_owner(principal)?;
+                            self.inner
+                                .workspaces
+                                .release_legacy_reset_fence(&action.args)
                                 .await
                         }
                         "workspace.verify_work_commit" => {

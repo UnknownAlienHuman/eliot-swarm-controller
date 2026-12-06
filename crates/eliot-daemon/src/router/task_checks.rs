@@ -245,9 +245,10 @@ impl Router {
 
     async fn lock_check_cargo_target(&self, key: String) -> Result<CargoCheckTarget> {
         let path = task_publication::check_cargo_target(&self.inner.data_root, &key)?;
-        let lock = self.workspace_check_lock(path.to_str().ok_or_else(|| {
+        let target_path = path.to_str().ok_or_else(|| {
             Error::new(ErrorCode::Invalid, "Cargo check target path is not UTF-8")
-        })?);
+        })?;
+        let lock = self.inner.workspaces.check_lock(target_path);
         let permit = Arc::new(lock.lock_owned().await);
         Ok(CargoCheckTarget { key, path, permit })
     }

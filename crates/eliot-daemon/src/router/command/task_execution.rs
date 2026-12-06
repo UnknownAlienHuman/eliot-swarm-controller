@@ -3,6 +3,7 @@
 use crate::common::now_ms;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use crate::router::{Principal, Router};
+use crate::workspaces::WorkspaceManager;
 use eliot_core::api::{
     ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
@@ -101,6 +102,7 @@ impl Router {
 
     pub(crate) async fn run_task_controller(
         &self,
+        workspaces: &WorkspaceManager,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut events = self.subscribe_events();
@@ -209,6 +211,7 @@ impl Router {
                                 continue;
                             }
                             let router = self.clone();
+                            let workspaces = workspaces.clone();
                             let work = dispatch.clone();
                             let task = key.clone();
                             let check_shutdown = shutdown.clone();
@@ -218,8 +221,8 @@ impl Router {
                                     TaskDispatch::CloudPoll(scope) => router.poll_cloud_runtime(&scope, check_shutdown).await,
                                     TaskDispatch::Result => router.drive_task_result(&task, check_shutdown).await,
                                     TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await,
-                                    TaskDispatch::Cleanup => router.cleanup_terminal_task_workspace(&task, check_shutdown).await,
-                                    TaskDispatch::InfraProbe => router.probe_task_infra(&task, check_shutdown).await,
+                                    TaskDispatch::Cleanup => workspaces.cleanup_task_workspace(&task, check_shutdown).await,
+                                    TaskDispatch::InfraProbe => workspaces.probe_task_infra(&task, check_shutdown).await,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
                                 }
                             });
@@ -353,39 +356,6 @@ impl Router {
             }
         }
         Ok(None)
-    }
-
-    async fn probe_task_infra(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
-        let (probe, kind) = {
-            let store = self.inner.store.lock().await;
-            let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
-                return Ok(());
-            };
-            (probe, store.task_definition(task)?.0.kind)
-        };
-        let outcome = match &probe.registration {
-            Some(registration) => {
-                self.inner
-                    .workspaces
-                    .probe_task_workspace_base(&probe.scope, registration, kind, shutdown.clone())
-                    .await
-            }
-            None => Err(Error::new(
-                ErrorCode::Unavailable,
-                "Restore the Task's registered Project before retrying the base fetch",
-            )),
-        };
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        let failure = outcome.err().map(|error| {
-            self.secret_policy_snapshot()
-                .redact_bounded(&error.message, 4096)
-        });
-        let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_infra_probe(&probe, failure.as_deref(), now_ms())?;
-        self.publish_locked(&events);
-        Ok(())
     }
 
     async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {
@@ -1091,28 +1061,6 @@ impl Router {
         drop(store);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
             self.inner.plugin_host.retire_task_plugin(scope, identity);
-        }
-        Ok(())
-    }
-
-    async fn cleanup_terminal_task_workspace(
-        &self,
-        task: &str,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let step = self
-            .inner
-            .store
-            .lock()
-            .await
-            .plan_task_cleanup(task, now_ms())?;
-        if let Some(step) = step {
-            let events = self
-                .inner
-                .workspaces
-                .cleanup_task_workspace(step, shutdown)
-                .await?;
-            self.publish_locked(&events);
         }
         Ok(())
     }

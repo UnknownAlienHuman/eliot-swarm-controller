@@ -1248,7 +1248,7 @@ impl Router {
         publication_text: Option<&TaskPublicationText>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<eliot_core::api::SecretScanKey>> {
-        let lock = self.workspace_check_lock(&step.transport.common_dir);
+        let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
         let _guard = lock.lock().await;
         let Ok(scan) =
             prepare_secret_scan(&step.transport.canonical_checkout, base, tree, oid).await

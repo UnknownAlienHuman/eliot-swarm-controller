@@ -30,7 +30,6 @@ mod insertion_facts;
 mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
-mod legacy_reset_settlement;
 mod loss_recovery;
 mod organization;
 mod overview;
@@ -358,7 +357,6 @@ struct RouterInner {
     shutdown_ready: AtomicBool,
     progress: watch::Sender<u64>,
     operation_cancellation: watch::Sender<bool>,
-    workspace_check_locks: Mutex<HashMap<PathBuf, std::sync::Weak<AsyncMutex<()>>>>,
     inference_ops: AsyncMutex<()>,
     inference_runner: AsyncMutex<()>,
     inference_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -797,24 +795,6 @@ macro_rules! dispatch_rpc {
 }
 
 impl Router {
-    fn workspace_check_lock(&self, workspace: &str) -> Arc<AsyncMutex<()>> {
-        let path = eliot_core::display_path(workspace);
-        let key = if cfg!(windows) {
-            path.replace('/', "\\").to_ascii_lowercase()
-        } else {
-            path.to_string()
-        };
-        let key = eliot_client::normalize_identity_data_dir(std::path::Path::new(&key));
-        let mut locks = self.inner.workspace_check_locks.lock_recover();
-        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-            return lock;
-        }
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::new(AsyncMutex::new(()));
-        locks.insert(key, Arc::downgrade(&lock));
-        lock
-    }
-
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
         data_root: std::path::PathBuf,
@@ -824,7 +804,7 @@ impl Router {
         mail: crate::config::MailConfig,
         config: &crate::config::DaemonConfig,
         agent_mcp_url: Option<String>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, WorkspaceManager)> {
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
@@ -861,7 +841,7 @@ impl Router {
             Arc::clone(&acl_notices),
         );
         let catalog_cache = Mutex::new(catalog::CatalogCache::new(&data_root));
-        Ok(Self {
+        let router = Self {
             inner: Arc::new(RouterInner {
                 projection_readers: Arc::new(eliot_store::ProjectionReaders::new(
                     data_root.join("eliot.db"),
@@ -901,7 +881,7 @@ impl Router {
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
-                workspaces,
+                workspaces: workspaces.clone(),
                 workspace_recovery_error: Mutex::new(None),
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
                 previous_crash: Mutex::new(None),
@@ -929,7 +909,6 @@ impl Router {
                 shutdown_ready: AtomicBool::new(false),
                 progress,
                 operation_cancellation,
-                workspace_check_locks: Mutex::new(HashMap::new()),
                 inference_ops: AsyncMutex::new(()),
                 inference_runner: AsyncMutex::new(()),
                 inference_workers: Mutex::new(HashMap::new()),
@@ -943,7 +922,8 @@ impl Router {
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
                 recent_patch_reads: Default::default(),
             }),
-        })
+        };
+        Ok((router, workspaces))
     }
 
     async fn handle(
