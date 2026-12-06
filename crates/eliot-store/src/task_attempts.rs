@@ -1641,27 +1641,28 @@ pub(super) mod runtime {
             .map(decode_runtime_json)
             .transpose()?;
         let reason = TaskIntentReason::read(reason)?;
-        let revision_digest = if intent_kind == TaskIntentKind::RevisionChanged {
-            match reason.reason {
-                Some(ref digest) => {
-                    eliot_core::TaskRevisionChangedParams {
-                        scope: scope.clone(),
-                        task_md_digest: digest.clone(),
+        let revision_digest =
+            if intent_kind == TaskIntentKind::RevisionChanged && !reason.revision_input {
+                match reason.reason {
+                    Some(ref digest) => {
+                        eliot_core::TaskRevisionChangedParams {
+                            scope: scope.clone(),
+                            task_md_digest: digest.clone(),
+                        }
+                        .validate()?;
+                        Some(digest.clone())
                     }
-                    .validate()?;
-                    Some(digest.clone())
+                    None if matches!(dispatch.as_str(), "planned" | "superseded") => None,
+                    None => {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task revision intent has no task.md digest",
+                        ));
+                    }
                 }
-                None if matches!(dispatch.as_str(), "planned" | "superseded") => None,
-                None => {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task revision intent has no task.md digest",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         Ok(Some(TaskRuntimeIntent {
             scope: scope.clone(),
             project_id,
