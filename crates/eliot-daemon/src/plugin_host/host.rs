@@ -9,6 +9,7 @@ use crate::platform::windows::runtime as runtime_platform;
 use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
+mod active_turn_recovery;
 mod actor;
 mod discovery;
 mod mcp_sources;
@@ -789,6 +790,7 @@ struct HostState {
     startup_closed: AtomicBool,
     observers: Mutex<HashMap<AgentKey, Arc<observation::ObserverEntry>>>,
     readers: Mutex<HashMap<String, discovery::Reader>>,
+    turn_history_unsupported: Mutex<active_turn_recovery::TurnHistoryUnsupported>,
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
@@ -1838,6 +1840,7 @@ impl PluginHost {
                 startup_closed: AtomicBool::new(false),
                 observers: Mutex::new(HashMap::new()),
                 readers: Mutex::new(HashMap::new()),
+                turn_history_unsupported: Mutex::default(),
                 discovery_closed: AtomicBool::new(false),
                 reader_slots: Arc::new(Semaphore::new(discovery::MAX_READERS)),
                 launch_reader_slots: Arc::new(Semaphore::new(discovery::MAX_LAUNCH_READERS)),

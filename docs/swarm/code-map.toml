@@ -2058,7 +2058,7 @@ take = "spawn в `env_clear` + минимальном allowlist; crash nonce т�
 why = "новый runtime заменяет плагинный RPC, но это per-agent authority boundary. Сохранять clean process env, spawn/crash attribution и proof полей generation/command/turn; заменить старую protocol-specific валидацию на CommandScope/Receipt contract, а не удалить validation целиком"
 src = "checked"
 edits = [
-  { stage = 12, what = "Move host discovery and observation callers to bounded read-only session inventory. Keep scoped source intake for managed Runtime sessions.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:13", "crates/eliot-daemon/src/plugin_host/host.rs:16"] },
+  { stage = 12, what = "Move host discovery and observation callers to bounded read-only session inventory. Keep scoped source intake for managed Runtime sessions.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:14", "crates/eliot-daemon/src/plugin_host/host.rs:17"] },
   { stage = 6, what = "Keep scoped bootstrap credentials, crash binding and exact command validation across detached launch. Retire the launcher update hook. Pass journal evidence to the existing native-child and source-handoff owners.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:981", "crates/eliot-daemon/src/plugin_host/host.rs:2290", "crates/eliot-daemon/src/plugin_host/host.rs:4411", "crates/eliot-daemon/src/plugin_host/host.rs:4701", "crates/eliot-daemon/src/plugin_host/host.rs:4771", "crates/eliot-daemon/src/plugin_host/host.rs:4776"], symbols = ["crash_nonce", "plugin_command", "validate_agent_command_result", "validate_start_result", "validate_configure_result"] },
   { stage = 2, what = "Carry the persisted Task start fence through the plugin host to Codex, retaining custody and authenticated receipts. Reuse the explicit environment boundary for the selected Task adapter and leave AgentGeneration starts available.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:565", "crates/eliot-daemon/src/plugin_host/host.rs:2155", "crates/eliot-daemon/src/plugin_host/host.rs:2599"], symbols = ["PluginHost::start", "initialize_agent"] },
   { stage = 12, what = "Remove in-memory legacy completion rule interests. Publish scoped Event facts for the trigger scheduler to match against accepted definitions.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:679", "crates/eliot-daemon/src/plugin_host/host.rs:1567"], symbols = ["crate::automation::CompletionRuleInterest"] },
@@ -2321,7 +2321,7 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/router/attention/recovery.rs"
+path = "crates/eliot-daemon/src/plugin_host/host/active_turn_recovery.rs"
 fate = "rewrite"
 stage = 7
 target = "task-controller.md"
