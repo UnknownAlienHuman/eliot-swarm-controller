@@ -349,7 +349,7 @@ enum Control {
     },
     ReplaceTransport {
         native: NativeClient,
-        frames: Box<NativeFrameReceiver<NativeFrame>>,
+        frames: NativeFrameReceiver<NativeFrame>,
         stream: watch::Receiver<StreamState>,
         reply: oneshot::Sender<Result<()>>,
     },
@@ -622,7 +622,7 @@ impl EventHandle {
     ) -> Result<()> {
         self.send(|reply| Control::ReplaceTransport {
             native,
-            frames: Box::new(frames),
+            frames,
             stream,
             reply,
         })
@@ -3308,7 +3308,7 @@ async fn run(
                             Err(Error::new(ErrorCode::Unknown, "Codex old event stream has not drained"))
                         };
                         if result.is_ok() {
-                            frames = *replacement;
+                            frames = replacement;
                             stream = replacement_stream;
                             processor.native = native;
                             processor.stop_drain = StopDrain::default();

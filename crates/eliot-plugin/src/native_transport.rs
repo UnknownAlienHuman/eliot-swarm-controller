@@ -990,6 +990,11 @@ pub enum PumpAction<Frame> {
 /// the number of outstanding requests by waiting for each response. Sequence
 /// numbers preserve their wire order relative to bounded notifications.
 pub struct NativeFrameReceiver<Frame> {
+    // Native startup futures transfer this receiver through several frames.
+    queues: Box<NativeFrameQueues<Frame>>,
+}
+
+struct NativeFrameQueues<Frame> {
     frames: mpsc::Receiver<(u64, Frame)>,
     requests: mpsc::UnboundedReceiver<(u64, Frame)>,
     frame_pending: Option<(u64, Frame)>,
@@ -998,26 +1003,30 @@ pub struct NativeFrameReceiver<Frame> {
 
 impl<Frame> NativeFrameReceiver<Frame> {
     pub fn try_recv(&mut self) -> Option<Frame> {
-        if self.frame_pending.is_none() {
-            self.frame_pending = self.frames.try_recv().ok();
+        let queues = &mut *self.queues;
+        if queues.frame_pending.is_none() {
+            queues.frame_pending = queues.frames.try_recv().ok();
         }
-        if self.request_pending.is_none() {
-            self.request_pending = self.requests.try_recv().ok();
+        if queues.request_pending.is_none() {
+            queues.request_pending = queues.requests.try_recv().ok();
         }
         // A request can arrive after the first frame probe. Its earlier
         // notifications have already been queued by the same pump.
-        if self.frame_pending.is_none() && self.request_pending.is_some() {
-            self.frame_pending = self.frames.try_recv().ok();
+        if queues.frame_pending.is_none() && queues.request_pending.is_some() {
+            queues.frame_pending = queues.frames.try_recv().ok();
         }
-        let take_request = match (self.frame_pending.as_ref(), self.request_pending.as_ref()) {
+        let take_request = match (
+            queues.frame_pending.as_ref(),
+            queues.request_pending.as_ref(),
+        ) {
             (Some((frame_seq, _)), Some((request_seq, _))) => request_seq < frame_seq,
             (None, Some(_)) => true,
             _ => false,
         };
         if take_request {
-            self.request_pending.take().map(|(_, frame)| frame)
+            queues.request_pending.take().map(|(_, frame)| frame)
         } else {
-            self.frame_pending.take().map(|(_, frame)| frame)
+            queues.frame_pending.take().map(|(_, frame)| frame)
         }
     }
 
@@ -1026,35 +1035,36 @@ impl<Frame> NativeFrameReceiver<Frame> {
             if let Some(frame) = self.try_recv() {
                 return Some(frame);
             }
-            let frame_open = !self.frames.is_closed() || !self.frames.is_empty();
-            let requests_open = !self.requests.is_closed() || !self.requests.is_empty();
+            let queues = &mut *self.queues;
+            let frame_open = !queues.frames.is_closed() || !queues.frames.is_empty();
+            let requests_open = !queues.requests.is_closed() || !queues.requests.is_empty();
             if !frame_open && !requests_open {
                 return None;
             }
             tokio::select! {
-                item = self.frames.recv(), if frame_open => {
-                    self.frame_pending = item;
+                item = queues.frames.recv(), if frame_open => {
+                    queues.frame_pending = item;
                 }
-                item = self.requests.recv(), if requests_open => {
-                    self.request_pending = item;
+                item = queues.requests.recv(), if requests_open => {
+                    queues.request_pending = item;
                 }
             }
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.frame_pending.is_none()
-            && self.request_pending.is_none()
-            && self.frames.is_empty()
-            && self.requests.is_empty()
+        self.queues.frame_pending.is_none()
+            && self.queues.request_pending.is_none()
+            && self.queues.frames.is_empty()
+            && self.queues.requests.is_empty()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.frames.is_closed() && self.requests.is_closed()
+        self.queues.frames.is_closed() && self.queues.requests.is_closed()
     }
 
     pub fn notification_capacity(&self) -> usize {
-        self.frames.max_capacity()
+        self.queues.frames.max_capacity()
     }
 }
 
@@ -1924,10 +1934,12 @@ where
         transport,
         pending,
         NativeFrameReceiver {
-            frames: frame_rx,
-            requests: request_rx,
-            frame_pending: None,
-            request_pending: None,
+            queues: Box::new(NativeFrameQueues {
+                frames: frame_rx,
+                requests: request_rx,
+                frame_pending: None,
+                request_pending: None,
+            }),
         },
         stream_rx,
     ))

@@ -2342,7 +2342,7 @@ impl CodexPlugin {
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
-            "task.start" => self.task_start(&request.params, client).await,
+            "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.start_readback" => self.task_start_readback(&request.params),
             "task.revision_ready" => self.task_revision_ready(&request.params).await,
             "task.revision_changed" => self.task_revision_changed(&request.params, client).await,
