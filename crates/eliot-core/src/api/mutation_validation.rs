@@ -21,8 +21,8 @@ impl CommandSubmitRequest {
                 || response.agent.is_some()
                 || response.generation.is_some()
                 || response.linked_command.is_some()
-                || task["id"].as_str() != Some(self.id.as_str())
-                || task["task_id"].as_str() != Some(self.id.as_str())
+                || task["id"].as_str() != Some(response.command_id.as_str())
+                || task["task_id"].as_str() != Some(response.command_id.as_str())
             {
                 return Err(binding_mismatch());
             }

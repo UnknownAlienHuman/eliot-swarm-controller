@@ -651,7 +651,7 @@ struct PendingEntry {
     branch: Result<Option<String>>,
 }
 
-/// Digest options for one wait snapshot; the default is a plain wait.
+/// Options for one wait snapshot.
 #[derive(Clone, Copy, Default)]
 struct WaitScope<'a> {
     /// Registration-time mask: masked entries read `not_visible`.
@@ -660,6 +660,9 @@ struct WaitScope<'a> {
     excerpt_recipient: Option<&'a str>,
     /// Fair water-fill excerpts instead of the first-come frame budget.
     fair_budget: bool,
+    /// Public waits accept external ULID aliases. Durable digests keep their
+    /// original exact lookup because their visibility mask was frozen on it.
+    command_aliases: Option<&'a Router>,
 }
 
 /// In-memory unknown marks captured before a snapshot's Store guard.
@@ -6674,7 +6677,10 @@ impl Router {
             request,
             principal,
             mailbox,
-            WaitScope::default(),
+            WaitScope {
+                command_aliases: Some(self),
+                ..WaitScope::default()
+            },
             &marks,
         )
     }
@@ -6711,6 +6717,7 @@ impl Router {
             hidden,
             excerpt_recipient,
             fair_budget,
+            command_aliases,
         } = scope;
         let unknown_causes = &marks.causes;
         let recipient_principal = match excerpt_recipient {
@@ -6725,7 +6732,7 @@ impl Router {
         let mut pending: Vec<PendingEntry> = Vec::with_capacity(request.total());
         let mut bounds: Vec<BoundTurn> = Vec::new();
         let mut watch_agents: HashSet<String> = HashSet::new();
-        let watch_commands: HashSet<String> = request.commands.iter().cloned().collect();
+        let mut watch_commands: HashSet<String> = request.commands.iter().cloned().collect();
         let leaf_entry = |kind: &'static str, id: String, leaf: String| PendingEntry {
             kind,
             id,
@@ -6740,7 +6747,11 @@ impl Router {
                 pending.push(leaf_entry("command", id.clone(), "not_visible".to_owned()));
                 continue;
             }
-            let command = match store.get_command(id)? {
+            let command = match command_aliases {
+                Some(router) => router.read_command_by_id(store, id),
+                None => store.get_command(id),
+            }?;
+            let command = match command {
                 Some(command) => command,
                 None => {
                     pending.push(leaf_entry("command", id.clone(), "not_found".to_owned()));
@@ -6755,6 +6766,9 @@ impl Router {
                     continue;
                 }
                 return Err(error);
+            }
+            if command.id != *id {
+                watch_commands.insert(command.id.clone());
             }
             if let Some(target) = command.target.as_deref() {
                 watch_agents.insert(target.to_owned());

@@ -533,7 +533,7 @@ async fn read_mutation(
                     .and_then(Value::as_str)
                     .is_some_and(|value| !value.trim().is_empty())
             {
-                let query = CommandChildrenRequest::new(id);
+                let query = CommandChildrenRequest::new(&command.id);
                 let children =
                     read_receipt(data_dir, "command.children", json!(query), deadline).await?;
                 let children: CommandChildrenResponse =
@@ -541,10 +541,11 @@ async fn read_mutation(
                         CoreError::new(ErrorCode::Unknown, "invalid linked command readback")
                     })?;
                 query.validate_response(&children)?;
+                let expected = format!("{}/send", command.id);
                 children
                     .children
                     .into_iter()
-                    .find(|child| child.verb == "send" && child.id == format!("{id}/send"))
+                    .find(|child| child.verb == "send" && child.id == expected)
                     .map(|child| child.id)
             } else {
                 None

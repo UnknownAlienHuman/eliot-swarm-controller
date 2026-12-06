@@ -1,4 +1,5 @@
 //! Owner launch-plus-handoff. Native launch and task delivery remain separate facts.
+use super::agent_lifecycle::same_mutation_id;
 use super::{HandoffRequest, HandoffResponse};
 use crate::ErrorCode;
 use crate::{CommandState, Error, Result};
@@ -186,12 +187,12 @@ impl SwitchRequest {
     }
 
     pub fn validate_response(&self, value: &SwitchResponse) -> Result<()> {
-        if value.id != self.id
+        if !same_mutation_id(&value.id, &self.id)
             || value.from != self.from
             || value.from_generation != self.from_generation
             || value.launch_command == value.handoff_command
-            || value.launch_command == self.id
-            || value.handoff_command == self.id
+            || same_mutation_id(&value.launch_command, &value.id)
+            || same_mutation_id(&value.handoff_command, &value.id)
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

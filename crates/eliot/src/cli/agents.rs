@@ -1098,7 +1098,7 @@ pub(crate) async fn run_switch(
         && coordination_pending(response.state)
     {
         let command = WaitClient::Caller(&data_dir)
-            .command(&request.id, deadline)
+            .command(&response.id, deadline)
             .await?;
         let state = command.state;
         response = coordination_outcome(command, "swarm.switch")?;
