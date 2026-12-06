@@ -3810,7 +3810,6 @@ impl PluginHost {
             )?;
             (namespace, guard)
         };
-        let runtime_missing = !self.controls_generation(&agent.id, agent.generation);
         let already_exited = self
             .state
             .monitoring
@@ -3863,7 +3862,7 @@ impl PluginHost {
             "native_session_end_observed": false,
             "native_stop_reason": "native_session_end_unobserved",
         });
-        if runtime_missing && already_exited {
+        if already_exited {
             outcome["stop_basis"] = json!("runtime_already_exited");
         }
         Ok((outcome, Some(guard)))
