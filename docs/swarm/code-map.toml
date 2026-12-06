@@ -2742,8 +2742,8 @@ path = "crates/eliot-daemon/src/router/goals/launch.rs"
 fate = "keep"
 stage = 5
 target = "plugins/checks.md"
-take = "Agent launch Goal freeze and policy validation."
-why = "Launch admission must bind the same approved project policy at every existing entry point."
+take = "Resolve approved policy for Task intake and keep the Agent Goal freeze for retained launches during drain."
+why = "New managed direct and queued launches must admit a Task or return a refusal. The retained Agent queue still needs its existing policy reader."
 src = "checked"
 
 [[entry]]
@@ -2841,7 +2841,7 @@ path = "crates/eliot-daemon/src/router/launch_queue.rs"
 fate = "rewrite"
 stage = 4
 target = "task-controller.md"
-take = "Preserve interactive arbitration, project-manager launch, committed pressure, same-intent replay and route digest fencing."
+take = "Preserve interactive plain-Agent arbitration, retained launch replay and route digest fencing. Route new managed Goals to Task admission before enqueuing an Agent."
 why = "Only folder launch preparation and its new waits move to Task. Interactive Agent and project-manager callers still use the launch queue and qualified Holds."
 src = "checked"
 edits = [
@@ -3193,6 +3193,7 @@ take = "Separate durable task.list/task.get from legacy binding.list/binding.get
 why = "Binding handlers authorize retained Agent work and read the Store work-record index or pinned Git sections."
 src = "checked"
 edits = [
+  { stage = 7, what = "Classify explicit and inherited launch Goals before Agent admission. Bind the compatible registered checkout and approved check to the Task receipt, or return an explicit refusal.", symbols = ["admit_managed_goal_launch"] },
   { stage = 12, what = "Extend committed Task detail with retained Attempt history and exact Stop WIP receipts." },
   { stage = 11, what = "Feed the verified provider OID and original import outcome into the same Candidate and secret scan path as local work. Keep the existing checking and review gates.", refs = ["crates/eliot-daemon/src/router/task_records.rs:728", "crates/eliot-daemon/src/router/task_records.rs:942"], symbols = ["drive_task_result", "ensure_task_secret_scan"] },
   { stage = 4, what = "Verify and run required checks on the frozen base for no-change submissions. Route authenticated Verdicts through the shared Store settlement.", symbols = ["observe_task_done", "drive_task_check", "task_verdict"] },

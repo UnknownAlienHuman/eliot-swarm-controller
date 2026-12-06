@@ -1572,14 +1572,15 @@ process statistics nor model progress.
 
 ## Command admission
 
-A direct Owner CLI or Fluent launch with a compatible registered Git Project
-Goal returns the admitted Task receipt, including its `task_id`. Read and
-control it with `swarm task` or open its Fluent Task detail. The
-`command.submit` launch opts into this response with `args.task_intake` and
-returns the retained receipt in `outcome.task`. The same Owner opt-in on
-`launch.enqueue` admits the Goal to the Task scheduler and returns an admitted
-intent with `task_id`. `launch.intent.get` recovers that receipt by the original
-launch ID. Previously queued Agent launches retain their exact command receipts.
+A new direct or queued launch with an explicit or inherited managed Goal
+requires a compatible registered Git Project and an Owner caller that accepts
+Task receipts. `command.submit` declares this with `args.task_intake` and
+returns the retained receipt in `outcome.task`. The same opt-in on
+`launch.enqueue` returns an admitted intent with `task_id`. Read and control
+the result with `swarm task` or open its Fluent Task detail. Unsupported
+mappings return `unsupported` before Agent admission. `launch.intent.get`
+recovers the receipt by the original launch ID. Previously accepted Agent
+launches retain their exact receipts.
 
 `swarm launch --queue` calls `launch.enqueue` with a mutation ID and ordinary launch
 arguments. `args.goal`, when present, is a partial Goal object. The Owner may
@@ -1591,8 +1592,9 @@ execution project or policy. A same-project switch retains the opt-out reason.
 Ordinary launch arguments reach direct and queued admission. Executable check
 overrides and escalation require Owner authority. A queued intent has no Agent or command until
 admitted. Exact retry
-returns the current intent. When admission succeeds, the receipt gives the
-ordinary launch command ID. Use `swarm launch-queue [INTENT]` for exact readback or
+returns the current intent. When admission succeeds, a plain launch receipt
+gives the Agent launch command ID and a managed receipt gives the Task ID.
+Use `swarm launch-queue [INTENT]` for exact readback or
 the pending page. The queue reports the wait code, scope and actor who can
 change that scope. `project.overview` reports live harnesses, active turns, queued
 work and retained unknown reservations as distinct counts.
