@@ -22,6 +22,8 @@ pub(crate) const RETENTION_TICK_TIME_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const PROVIDER_HOLD_INTERVAL: Duration = Duration::from_secs(1);
 /// A held or lost session waits at most this long for its successor.
 const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
+/// A newly running turn holds the host awake within this interval.
+const POWER_HOLD_INTERVAL: Duration = Duration::from_secs(5);
 
 fn maintenance_join_error(task: &str, error: &tokio::task::JoinError) -> Error {
     let (code, reason) = if error.is_cancelled() {
@@ -52,6 +54,7 @@ pub(crate) async fn run(
             initial,
             shutdown.clone()
         ),
+        run_power_hold(store.clone(), Arc::clone(&policy), shutdown.clone()),
         run_provider_maintenance(
             store,
             router.clone(),
@@ -194,6 +197,62 @@ async fn run_harness_check_maintenance(
                 continue;
             }
         }
+    }
+}
+
+/// Keep Windows out of idle sleep while any Agent turn or Task attempt is in
+/// flight; a sleeping host freezes native harnesses and their provider streams.
+/// Other platforms have no daemon power request.
+async fn run_power_hold(
+    store: crate::rpc_latency::StoreHandle,
+    policy: Arc<SecretPolicy>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let mut request = match crate::platform::windows::SystemPowerRequest::new(
+            "Eliot Swarm: an Agent turn is running",
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                logging::record(
+                    &policy,
+                    "daemon.power_request_unavailable",
+                    &[],
+                    Some(&error),
+                );
+                return Ok(());
+            }
+        };
+        let mut ticker = tokio::time::interval(POWER_HOLD_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let active = store.lock().await.has_active_work();
+                    match active.and_then(|active| request.hold(active)) {
+                        Ok(()) => failing = false,
+                        Err(error) if !failing => {
+                            failing = true;
+                            logging::record(&policy, "daemon.power_request_failed", &[], Some(&error));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (store, policy, POWER_HOLD_INTERVAL);
+        while shutdown.changed().await.is_ok() && !*shutdown.borrow() {}
+        Ok(())
     }
 }
 

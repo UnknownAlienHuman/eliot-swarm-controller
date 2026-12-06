@@ -470,8 +470,9 @@ A terminal Agent may resume its retained managed worktree after a local branch s
 only when the exact registered path still belongs to that workspace, the repository
 and reciprocal Git registration still match, and the registry branch agrees with
 symbolic `HEAD`. A changed branch requires attribution to the preceding
-generation and a clean tracked state. Git-ignored `target/` can remain during
-this readback. Untracked and other ignored files still block it.
+generation. Its uncommitted tracked, untracked and ignored files are the prior
+generation's work in progress and stay in place for the resumed generation, as
+on an unchanged branch.
 With Git 2.54 or newer, the managed Agent's process environment registers a
 reference-transaction hook. It captures the committed HEAD target and matching
 reflog entry in the exact worktree's Git metadata. When Resume prepares the
@@ -506,7 +507,7 @@ frozen cleanup identity. Resume starts on the observed branch. Native receipts
 require recognized shell syntax and foreground execution. A matching different Agent bound to the same
 worktree is named with its generation;
 OS Git changes without a matching native principal remain explicitly external or
-unattributed. A dirty checkout, detached or inconsistent HEAD, duplicate or incomplete
+unattributed. A detached or inconsistent HEAD, duplicate or incomplete
 registration, or changed owner or path remains refused, with both branch names in the
 reason when both were observed.
 Recovery of a pending Resume reuses the same checkout and attribution checks
@@ -1324,7 +1325,7 @@ are per kind under [daemon attention](configuration.md#automatic-attention-setti
 | --- | --- |
 | `no_progress` | Read native status, queue one short question for the bound turn, and route one attention notice. With `interrupt = true`, wait another full quiet window before interrupting and routing the notice. A newer Owner send or steer bound to that turn vetoes the automatic interrupt. |
 | `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
-| Process loss | After exact custody exit and reader drain, reopen the retained idle session without input once. Startup uses the existing promptless restart reconciliation and honors `on_restart`. Unresolved work stays fenced. |
+| Process loss | After exact custody exit and reader drain, reopen the retained idle session without input once. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Startup uses the existing promptless restart reconciliation and honors `on_restart`. Unresolved work stays fenced. |
 | Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If the hold's automatic probe budget is exhausted or a probe stays unresolved, send one Owner notice. |
 
 | Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |

@@ -1989,3 +1989,84 @@ pub(crate) fn check_executable_image(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Process-wide power request that keeps Windows out of idle sleep while set.
+/// A user-initiated sleep, lid close or hibernate still proceeds.
+pub(crate) struct SystemPowerRequest {
+    handle: OwnedHandle,
+    held: bool,
+}
+
+/// `ExecutionRequired` keeps the process running on Modern Standby hosts and
+/// acts as `SystemRequired` on S3 hosts, so both are set and cleared together.
+const POWER_REQUESTS: [windows_sys::Win32::System::Power::POWER_REQUEST_TYPE; 2] = [
+    windows_sys::Win32::System::Power::PowerRequestSystemRequired,
+    windows_sys::Win32::System::Power::PowerRequestExecutionRequired,
+];
+
+impl SystemPowerRequest {
+    pub(crate) fn new(reason: &str) -> Result<Self> {
+        use windows_sys::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+        let mut text: Vec<u16> = OsStr::new(reason).encode_wide().chain(Some(0)).collect();
+        let context = REASON_CONTEXT {
+            Version: windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: text.as_mut_ptr(),
+            },
+        };
+        // SAFETY: the context and its NUL-terminated reason outlive the call.
+        let handle = unsafe { windows_sys::Win32::System::Power::PowerCreateRequest(&context) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io_error(
+                "create the system power request",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: PowerCreateRequest returned a new handle that only this wrapper owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Self {
+            handle,
+            held: false,
+        })
+    }
+
+    /// Set or clear the request; repeating the current state is a no-op.
+    pub(crate) fn hold(&mut self, held: bool) -> Result<()> {
+        if held == self.held {
+            return Ok(());
+        }
+        let raw = self.handle.as_raw_handle();
+        for request in POWER_REQUESTS {
+            // SAFETY: `raw` is the live power request handle owned by `self`.
+            let done = unsafe {
+                if held {
+                    windows_sys::Win32::System::Power::PowerSetRequest(raw, request)
+                } else {
+                    windows_sys::Win32::System::Power::PowerClearRequest(raw, request)
+                }
+            };
+            if done == 0 {
+                return Err(io_error(
+                    if held {
+                        "set the system power request"
+                    } else {
+                        "clear the system power request"
+                    },
+                    std::io::Error::last_os_error(),
+                ));
+            }
+        }
+        self.held = held;
+        Ok(())
+    }
+}
+
+impl Drop for SystemPowerRequest {
+    fn drop(&mut self) {
+        // Closing the handle also cancels the request; clear it first anyway.
+        let _ = self.hold(false);
+    }
+}

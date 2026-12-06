@@ -855,8 +855,9 @@ impl WorkspaceGit {
         readback.unwrap_or_else(unknown_workspace_readback)
     }
 
-    /// Resume-only readback. A clean changed checkout must agree with its Git
+    /// Resume-only readback. A changed checkout must agree with its Git
     /// registration and have native evidence for each switch from the prior branch.
+    /// Uncommitted work of the prior generation stays in place for the next one.
     /// The frozen branch remains the cleanup identity.
     pub(crate) async fn inspect_resume_retained<F>(
         &self,
@@ -994,18 +995,6 @@ impl WorkspaceGit {
                 }
                 drift
             };
-            if branch_drift.is_some() {
-                self.require_workspace_clean(&subject, deadline, true)
-                    .await
-                    .map_err(|mut error| {
-                        error.message = format!(
-                            "{}; original branch '{}' and observed branch '{}'",
-                            error.message, preparation.requested_branch, observed
-                        )
-                        .into();
-                        error
-                    })?;
-            }
             self.confirm_subject_mode(preparation, &subject, deadline, true)
                 .await?;
             Ok::<_, Error>(WorkspaceCreationOutcome::Verified {
@@ -1262,7 +1251,7 @@ impl WorkspaceGit {
             .await?;
         let root = &subject.target.root;
         if scratch.is_empty() {
-            if self.has_extra_files(root, deadline, false).await? {
+            if self.has_extra_files(root, deadline).await? {
                 return Err(problem(
                     ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
@@ -2418,20 +2407,8 @@ impl WorkspaceGit {
     }
 
     async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
-        self.require_workspace_clean(subject, deadline, false).await
-    }
-
-    async fn require_workspace_clean(
-        &self,
-        subject: &Subject,
-        deadline: Instant,
-        resume: bool,
-    ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        if self
-            .has_extra_files(&subject.target.root, deadline, resume)
-            .await?
-        {
+        if self.has_extra_files(&subject.target.root, deadline).await? {
             return Err(problem(
                 ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
@@ -2440,7 +2417,7 @@ impl WorkspaceGit {
         Ok(())
     }
 
-    async fn has_extra_files(&self, root: &Path, deadline: Instant, resume: bool) -> Result<bool> {
+    async fn has_extra_files(&self, root: &Path, deadline: Instant) -> Result<bool> {
         for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
             // Only presence matters. An ignored build directory does not need
             // a path record for every file to keep the checkout.
@@ -2450,9 +2427,11 @@ impl WorkspaceGit {
             if output.code != 0 {
                 return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
             }
-            if output.stdout.split(|byte| *byte == 0).any(|path| {
-                !path.is_empty() && !(resume && args.contains(&"--ignored") && path == b"target/")
-            }) {
+            if output
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|path| !path.is_empty())
+            {
                 return Ok(true);
             }
         }
