@@ -978,6 +978,85 @@ pub(crate) async fn task_record_text(
     (!text.trim().is_empty()).then_some(text)
 }
 
+fn journal_metadata<'a>(journal: &str, message: &'a str) -> Result<(Vec<&'a str>, usize)> {
+    let mut lines = message.trim_end().lines();
+    match lines.next() {
+        Some(JOURNAL_LEDGER_HEADER) => {
+            let legacy = lines
+                .clone()
+                .next()
+                .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES));
+            let n = if let Some(legacy) = legacy {
+                lines.next();
+                legacy
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| journal.get(..*n).is_some())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "legacy journal boundary is invalid",
+                        )
+                    })?
+            } else {
+                0
+            };
+            Ok((lines.collect(), n))
+        }
+        Some("eliot task record") => Ok((Vec::new(), journal.len())),
+        _ => Err(Error::new(
+            ErrorCode::Unavailable,
+            "task record metadata is unexpected",
+        )),
+    }
+}
+
+/// Match the legacy writer's exact text suffix, including later members of its batch.
+pub(crate) async fn legacy_journal_contains(
+    data_root: &Path,
+    references: &[String],
+    entries: &[String],
+) -> Result<bool> {
+    let mut batch = String::new();
+    let ends: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            batch.push_str(entry);
+            batch.len()
+        })
+        .take_while(|end| *end <= MAX_JOURNAL_BYTES)
+        .collect();
+    if ends.is_empty() {
+        return Ok(false);
+    }
+    let git = GitProbe::new()?;
+    let root = crate::work_truth_repo::existing(data_root).await?;
+    for reference in references {
+        let deadline = Instant::now() + GIT_TIME;
+        let _lane = crate::work_truth_repo::read_lane(deadline).await?;
+        let oid = match read_task_definition_ref(&git, &root, reference, deadline).await? {
+            TaskDefinitionRef::Absent => continue,
+            TaskDefinitionRef::Oid(oid) => oid,
+            TaskDefinitionRef::Unexpected => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "legacy journal ref is invalid",
+                ));
+            }
+        };
+        let journal = task_inputs::task_blob(&git, &root, &oid, "journal.md", deadline).await?;
+        let message = task_message(&git, &root, &oid, deadline).await?;
+        let (_, legacy_bytes) = journal_metadata(&journal, &message)?;
+        if ends
+            .iter()
+            .any(|&end| journal[..legacy_bytes].ends_with(&batch[..end]))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Publish one ordinary Agent turn and its readback key in the same Git ref update.
 pub(crate) async fn append_journal(
     data_root: &Path,
@@ -999,38 +1078,7 @@ pub(crate) async fn append_journal(
     };
     let mut journal = task_inputs::task_blob(&git, &root, &parent, "journal.md", deadline).await?;
     let previous_message = task_message(&git, &root, &parent, deadline).await?;
-    let mut lines = previous_message.trim_end().lines();
-    let (mut keys, mut legacy_bytes): (Vec<_>, _) = match lines.next() {
-        Some(JOURNAL_LEDGER_HEADER) => {
-            let legacy = lines
-                .clone()
-                .next()
-                .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES));
-            let n = if let Some(legacy) = legacy {
-                lines.next();
-                legacy
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| journal.get(..*n).is_some())
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "legacy journal boundary is invalid",
-                        )
-                    })?
-            } else {
-                0
-            };
-            (lines.collect(), n)
-        }
-        Some("eliot task record") => (Vec::new(), journal.len()),
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "task record metadata is unexpected",
-            ));
-        }
-    };
+    let (mut keys, mut legacy_bytes) = journal_metadata(&journal, &previous_message)?;
     if keys.contains(&key) {
         return Ok(());
     }

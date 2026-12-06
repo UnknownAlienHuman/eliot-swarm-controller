@@ -125,6 +125,11 @@ pub struct JournalTurn {
     pub legacy_covered: bool,
 }
 
+pub struct LegacyJournalReadback {
+    pub references: Vec<String>,
+    pub turns: Vec<(String, JournalTurn)>,
+}
+
 /// Copy the already-bound Git task through a lifecycle change in the same
 /// transaction. Command and event retention cannot change this binding.
 pub(super) fn inherit_work_task_tx(
@@ -897,6 +902,64 @@ impl Store {
             )
             .optional()
             .map_err(sql_error!())
+    }
+
+    /// Rematerialize a suffix of the old exporter’s 32-turn batch at cutover.
+    pub fn legacy_journal_readback(
+        &self,
+        event: &Event,
+        turn_id: &str,
+        destination: Option<&str>,
+    ) -> Result<Option<LegacyJournalReadback>> {
+        self.ensure_committed_reads()?;
+        let in_legacy_window: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_truth_cursor
+                WHERE id=1 AND ?1>seq AND ?1<=legacy_readback_through)",
+            [event.seq],
+            |row| row.get(0),
+        ));
+        if !in_legacy_window {
+            return Ok(None);
+        }
+        let agent = parse_agent_id(event.agent.as_deref().unwrap_or_default())?;
+        let mut refs = db!(self.connection.prepare_cached(
+            "SELECT task_ref FROM (
+                SELECT task_ref FROM git_checkpoints WHERE agent=?1 AND generation=?2
+                UNION SELECT task_ref FROM git_work_tasks WHERE agent=?1 AND generation=?2
+             ) WHERE task_ref IS NOT NULL AND task_ref IS NOT ?3",
+        ));
+        let references = db!(refs
+            .query_map(params![agent, event.generation, destination], |row| row
+                .get(0)))
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .map_err(sql_error!())?;
+        if references.is_empty() {
+            return Ok(None);
+        }
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT t.turn_id,COALESCE(t.outcome,t.state),t.completed_at,t.final_text
+             FROM turns t JOIN turns first ON first.agent=t.agent AND first.generation=t.generation
+             WHERE first.agent=?1 AND first.generation=?2 AND first.turn_id=?3
+               AND t.state<>'running' AND (t.completed_at,t.rowid)>=(first.completed_at,first.rowid)
+             ORDER BY t.completed_at,t.rowid LIMIT 32",
+        ));
+        let turns = db!(
+            query.query_map(params![agent, event.generation, turn_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    JournalTurn {
+                        command: None,
+                        outcome: row.get(1)?,
+                        completed_at: row.get(2)?,
+                        final_text: row.get(3)?,
+                        legacy_covered: false,
+                    },
+                ))
+            })
+        )
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+        Ok(Some(LegacyJournalReadback { references, turns }))
     }
 
     /// Settle a Git-proven turn against its original task ref and Store cursor.

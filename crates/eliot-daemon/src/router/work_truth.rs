@@ -440,6 +440,33 @@ impl Router {
             }
             (row, turn, command, reference)
         };
+        let policy = self.secret_policy_snapshot();
+        let legacy = self.inner.store.lock().await.legacy_journal_readback(
+            event,
+            turn_id,
+            task_ref.as_deref(),
+        )?;
+        if let Some(legacy) = legacy {
+            let profile = event
+                .subject
+                .as_ref()
+                .filter(|_| row.generation != generation)
+                .map_or(&row.profile, |subject| &subject.profile);
+            let entries = legacy
+                .turns
+                .iter()
+                .map(|(id, turn)| journal_entry(agent, generation, profile, id, turn, &policy))
+                .collect::<Vec<_>>();
+            if work_truth::legacy_journal_contains(
+                &self.inner.data_root,
+                &legacy.references,
+                &entries,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+        }
         let task_ref = if let Some(task_ref) = task_ref {
             task_ref
         } else if let Some(command) = command.as_deref() {
@@ -456,14 +483,7 @@ impl Router {
             return Ok(Some("turn_without_generation_journal"));
         };
         let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
-        let entry = journal_entry(
-            agent,
-            generation,
-            profile,
-            turn_id,
-            &turn,
-            &self.secret_policy_snapshot(),
-        );
+        let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
         let key = eliot_core::api::inference::sha256_hex(
             format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
         );

@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = AGENT_JOURNAL_CURSOR_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = LEGACY_JOURNAL_READBACK_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -96,6 +96,7 @@ const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
 const CLEANUP_LISTING_INDEX_VERSION: i64 = 204;
 const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
 const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
+const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -4339,6 +4340,18 @@ impl Store {
                  DROP TABLE work_truth_cursor_legacy;
                  ALTER TABLE git_checkpoints ADD COLUMN inherited_task_command TEXT;",
                 Some(AGENT_JOURNAL_CURSOR_VERSION),
+            )?;
+        }
+        if current < LEGACY_JOURNAL_READBACK_VERSION {
+            let cutoff = if current < AGENT_JOURNAL_CURSOR_VERSION {
+                "UPDATE work_truth_cursor SET legacy_readback_through=
+                    (SELECT seq FROM sqlite_sequence WHERE name='events') WHERE id=1;"
+            } else {
+                ""
+            };
+            self.migrate_sql(
+                &format!("ALTER TABLE work_truth_cursor ADD COLUMN legacy_readback_through INTEGER; {cutoff}"),
+                Some(LEGACY_JOURNAL_READBACK_VERSION),
             )?;
         }
         Ok(())
