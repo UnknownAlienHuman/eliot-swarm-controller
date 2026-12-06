@@ -6849,19 +6849,7 @@ fn continue_parked_task_tx(
             |row| row.get(0)
         )
         .optional());
-    let overlap = match (probe_hold, provider_hold.as_deref()) {
-        (Some(account), Some(route)) => provider_holds::task_auth_probe_overlap_on(
-            tx,
-            &attempt.route_binding,
-            account,
-            route,
-            now,
-        )?
-        .map(|version| (route, version)),
-        _ => None,
-    };
-    let has_blocker = provider_hold.is_some() && overlap.is_none();
-    if has_blocker && (route_qualification.is_none() || adopted.is_some()) {
+    if provider_hold.is_some() && (route_qualification.is_none() || adopted.is_some()) {
         return Ok(Vec::new());
     }
     let blocked: bool = db!(tx.query_row(
@@ -6908,12 +6896,7 @@ fn continue_parked_task_tx(
     };
     let transition = reduce_task_execution(state, &event)?;
     let mut events = admission_gate::supersede_provider_gate_tx(tx, task, now)?;
-    let wait = if has_blocker {
-        provider_hold.as_deref()
-    } else {
-        probe_hold
-    };
-    super::tasks::set_provider_wait_tx(tx, task, wait)?;
+    super::tasks::set_provider_wait_tx(tx, task, provider_hold.as_deref().or(probe_hold))?;
     events.extend(persist_task_execution_transition_tx(
         tx,
         &transition,
@@ -6940,13 +6923,11 @@ fn continue_parked_task_tx(
             params![task, attempt.id, encode_json(qualification)?],
         ));
     }
-    if has_blocker {
+    if provider_hold.is_some() {
         return Ok(events);
     }
     if let Some(hold) = probe_hold {
-        events.extend(provider_holds::reserve_task_probe_tx(
-            tx, hold, &scope, overlap, now,
-        )?);
+        super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
     }
     // The terminal receipt that led to the Hold remains committed in events.
     // Reset only the dispatch slot on this reaped endpoint.
