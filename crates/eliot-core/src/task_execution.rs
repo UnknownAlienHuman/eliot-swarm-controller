@@ -2055,9 +2055,14 @@ pub fn reduce_task_execution(
                 return Err(invalid_transition("Task is not awaiting analysis"));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Analyst || attempt.status != AttemptStatus::Starting {
+            if attempt.role != AttemptRole::Analyst
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
                 return Err(invalid_transition(
-                    "Analysis claim TTL requires the starting analyst",
+                    "Analysis TTL requires the live analyst assignment",
                 ));
             }
             ATTEMPT_STOP.apply(&mut attempt.status)?;

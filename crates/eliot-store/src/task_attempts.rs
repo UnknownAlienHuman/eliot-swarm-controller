@@ -1268,7 +1268,8 @@ pub(super) mod runtime {
         WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
             OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
-            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst' AND a.status='starting'))
+            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
+                AND a.status IN ('starting','running')))
           AND i.state IN ('planned','sending','unknown','applied','refused')
           AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id)";
@@ -3175,7 +3176,9 @@ pub(super) mod runtime {
             }
             if stop_reason.reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| {
-                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                    let detail = if scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP) {
+                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
+                    } else if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
                         super::super::check_runs::MISSING_REPORT_DETAIL
                     } else {
                         "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
@@ -3834,9 +3837,11 @@ pub(super) mod runtime {
                         exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                         runtime_exited: false,
                     },
-                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
-                        if state.held_reason.as_deref() == Some("analysis") =>
-                    {
+                    (
+                        TaskStatus::Held,
+                        AttemptRole::Analyst,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) if state.held_reason.as_deref() == Some("analysis") => {
                         TaskExecutionEvent::AnalystExpired {
                             scope: scope.clone(),
                             stop_op_id: stop_op_id.to_owned(),
@@ -6515,6 +6520,7 @@ impl Store {
                     }
                     None => {}
                 }
+                events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;

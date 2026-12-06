@@ -578,6 +578,14 @@ impl Router {
                 }
                 Err(_) => (TaskDispatchState::Unknown, None),
             }
+        } else if self
+            .inner
+            .plugin_host
+            .prove_task_detector_steer_unsent(steer)
+            .await
+            .unwrap_or(false)
+        {
+            (TaskDispatchState::Refused, None)
         } else {
             match self
                 .inner

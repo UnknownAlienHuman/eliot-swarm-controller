@@ -202,12 +202,15 @@ impl Store {
             ));
             let (transition, verdict, subject) = match request.kind {
                 TaskVerdictKind::Analysis => {
+                    if now >= attempt.deadline_ms {
+                        return Err(Error::new(ErrorCode::StaleSubject, "Analyst assignment has expired"));
+                    }
                     let subject = active_analyst_subject(tx,scope,&request.subject)?;
                     let workflow = task_verdict_workflow(tx,&scope.task)?;
                     let gate = match request.verdict {
                         _ if workflow.gate.analysis_verdict == "owner" => Some("analysis_verdict".to_owned()),
                         TaskVerdictDecision::Replace | TaskVerdictDecision::RestartClean
-                            if workflow.gate.replace_executor == "owner" => Some("replace_executor".to_owned()),
+                            if !aggregate || workflow.gate.replace_executor == "owner" => Some("replace_executor".to_owned()),
                         _ => None,
                     };
                     let transition = reduce_task_execution(&state,&TaskExecutionEvent::AnalysisVerdictAccepted {
@@ -1442,6 +1445,66 @@ pub(super) fn replacement_proposal_on(
     ).optional()))
 }
 
+/// A prior release could close an automatic replacement verdict and publish
+/// Ready before reserving the next Attempt. Recover only that exact outcome.
+pub(super) fn recover_legacy_replacement_tx(
+    tx: &Transaction<'_>,
+    task: &core::api::TaskSummary,
+    now: i64,
+) -> Result<Option<Event>> {
+    if task.status != TaskStatus::Ready
+        || task.mode != core::api::TaskMode::Direct
+        || task.r#gen == 0
+    {
+        return Ok(None);
+    }
+    let pending: Option<(String, String)> = db!(tx.query_row(
+        "SELECT s.packet_digest,s.verdict FROM task_analysis_subjects s
+         JOIN tasks t ON t.id=s.task_id AND t.current_attempt_id=s.analyst_attempt_id
+         JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.role='analyst' AND a.status='stopped'
+         WHERE s.task_id=?1 AND s.rev=?2 AND s.gen=?3 AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.gate') IS NULL
+           AND json_extract(s.verdict,'$.request.verdict') IN ('replace','restart_clean')
+           AND EXISTS(SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+             AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+             AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+             AND json_extract(e.data,'$.status')='ready')",
+        params![task.task_id, task.rev, task.r#gen],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional());
+    let Some((packet, raw)) = pending else {
+        return Ok(None);
+    };
+    let verdict: RecordedVerdict = runtime::decode_runtime_json(&raw)?;
+    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
+    let scope = CommandScope {
+        op_id: format!("verdict-stop-{}", verdict.request.id),
+        task: task.task_id.clone(),
+        rev: task.rev,
+        r#gen: task.r#gen,
+        attempt_id: verdict.author_attempt_id,
+    };
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET closed_at=NULL WHERE packet_digest=?1",
+        [&packet],
+    ));
+    state.status = TaskStatus::Held;
+    hold_analysis_replacement_tx(tx, &mut state, &packet, now)?;
+    insert_daemon_event(
+        tx,
+        now,
+        "task.verdict_gate",
+        "task",
+        None,
+        None,
+        json!({
+            "scope": scope, "gate": "replace_executor", "verdict_id": verdict.request.id,
+            "subject": verdict.request.subject,
+        }),
+    )
+    .map(Some)
+}
+
 pub(super) fn apply_replacement_proposal_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -1509,7 +1572,15 @@ pub(super) fn apply_replacement_proposal_tx(
     ));
     state.held_reason = Some("analysis".to_owned());
     super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
-    let events = resolve_analysis_stop_tx(tx, &scope, now)?;
+    // The replacement admission has already approved this proposal. Apply it
+    // directly rather than treating the now-cleared Gate as a legacy verdict.
+    let proposal = analysis_proposal_on(tx, &scope)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "Replacement verdict is no longer pending",
+        )
+    })?;
+    let events = apply_analysis_proposal_tx(tx, &state, &scope, proposal, now)?;
     if load_task_execution_state_on(tx, &scope.task)?.status != TaskStatus::Ready {
         return Err(Error::new(
             ErrorCode::StaleSubject,
@@ -1524,7 +1595,7 @@ pub(super) fn resolve_analysis_stop_tx(
     scope: &CommandScope,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let mut state = load_task_execution_state_on(tx, &scope.task)?;
     if state.status != TaskStatus::Held
         || state.held_reason.as_deref() != Some("analysis")
         || state.current_attempt.as_ref().is_none_or(|attempt| {
@@ -1539,6 +1610,13 @@ pub(super) fn resolve_analysis_stop_tx(
         return Ok(Vec::new());
     };
     if proposal.verdict.gate.is_some() {
+        return Ok(Vec::new());
+    }
+    if is_replacement(proposal.verdict.request.verdict)
+        && task_summary(tx, &scope.task)?.mode == core::api::TaskMode::Direct
+    {
+        // A previous release could commit an ungated verdict before its stop settled.
+        hold_analysis_replacement_tx(tx, &mut state, &proposal.packet, now)?;
         return Ok(Vec::new());
     }
     apply_analysis_proposal_tx(tx, &state, scope, proposal, now)
@@ -1695,18 +1773,28 @@ pub(crate) fn apply_analysis_gate_tx(
         );
     }
     if is_replacement(proposal.verdict.request.verdict)
-        && task_verdict_workflow(tx, task)?.gate.replace_executor == "owner"
+        && (super::super::tasks::task_summary(tx, task)?.mode == core::api::TaskMode::Direct
+            || task_verdict_workflow(tx, task)?.gate.replace_executor == "owner")
     {
-        db!(tx.execute(
-            "UPDATE task_analysis_subjects SET verdict=json_set(verdict,'$.gate','replace_executor')
-             WHERE packet_digest=?1 AND closed_at IS NULL",
-            [&proposal.packet],
-        ));
-        state.held_reason = Some("gate:replace_executor".to_owned());
-        super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
+        hold_analysis_replacement_tx(tx, &mut state, &proposal.packet, now)?;
         return Ok(Vec::new());
     }
     apply_analysis_proposal_tx(tx, &state, &scope, proposal, now)
+}
+
+fn hold_analysis_replacement_tx(
+    tx: &Transaction<'_>,
+    state: &mut TaskExecutionState,
+    packet: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET verdict=json_set(verdict,'$.gate','replace_executor')
+         WHERE packet_digest=?1 AND closed_at IS NULL",
+        [packet],
+    ));
+    state.held_reason = Some("gate:replace_executor".to_owned());
+    super::super::tasks::apply_task_execution_state_tx(tx, state, now)
 }
 
 fn split_plan_for_verdict_on(
