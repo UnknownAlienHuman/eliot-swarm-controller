@@ -1,7 +1,7 @@
 //! Freezes detector evidence with the native completion and owns its outbox.
 
 use super::{runtime::require_native_key, *};
-use crate::tasks::PENDING_TASK_DONE;
+use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE};
 use eliot_core::{TaskDetectorAction, TaskDetectorCounters, TaskTurnSnapshot};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ pub(super) fn task_detector_steer_dispatch_sql() -> String {
              AND m.owner_wait_closed_at IS NULL
          ) THEN s.updated_at ELSE s.updated_at+30000 END AS deadline
          FROM task_detector_steers s WHERE s.state IN ('planned','sending','unknown')
-           AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE}
+           AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
                           AND t.id=s.task_id AND a.attempt_id=s.attempt_id)"
     )
 }
