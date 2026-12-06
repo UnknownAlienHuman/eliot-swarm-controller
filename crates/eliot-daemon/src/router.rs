@@ -5244,7 +5244,7 @@ impl Router {
         #[cfg(windows)]
         let windows_shell_issue = tokio::task::spawn_blocking(|| {
             let path = std::env::var_os("PATH").unwrap_or_default();
-            eliot_plugin::install::windows_powershell(&path)
+            eliot_plugin::install::windows_command_path(&path, true)
                 .err()
                 .map(|error| *error.message)
         })

@@ -1560,6 +1560,7 @@ impl PluginHost {
             self.state.stand_store_root.as_deref(),
             agent,
             &agent_token,
+            false,
         )?;
         let source_credentials = source_secret_snapshot(
             &agent.profile_snapshot,
@@ -1939,6 +1940,7 @@ impl PluginHost {
             self.state.stand_store_root.as_deref(),
             &agent,
             &agent_token,
+            true,
         )?;
         if self
             .state
@@ -3576,6 +3578,13 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {
+            command.env(
+                "PATH",
+                eliot_plugin::install::windows_command_path(&path, false)?,
+            );
+        }
         // The install launcher reads this interval outside the profile's
         // credential-bearing pass_env. A malformed value uses its default.
         for setting in
@@ -5545,6 +5554,7 @@ fn build_target_environment(
     stand_store_root: Option<&Path>,
     agent: &Agent,
     agent_token: &str,
+    command_capable: bool,
 ) -> Result<(Value, Value)> {
     let mut environment = validate_managed_start_profile(agent)?;
     let mut mcp_environment = Map::new();
@@ -5607,7 +5617,10 @@ fn build_target_environment(
             "1".to_owned(),
         );
     }
-    prepend_controller_path(&mut environment)?;
+    prepare_target_path(
+        &mut environment,
+        command_capable.then_some(agent.harness.as_str()),
+    )?;
     crate::config::verify_stand_native_route(
         stand_store_root,
         &agent.harness,
@@ -5617,7 +5630,10 @@ fn build_target_environment(
     Ok((Value::Object(environment), Value::Object(mcp_environment)))
 }
 
-fn prepend_controller_path(environment: &mut Map<String, Value>) -> Result<()> {
+fn prepare_target_path(
+    environment: &mut Map<String, Value>,
+    _command_harness: Option<&str>,
+) -> Result<()> {
     let executable = std::env::current_exe().map_err(|error| {
         Error::new(
             ErrorCode::PlatformIo,
@@ -5664,20 +5680,27 @@ fn prepend_controller_path(environment: &mut Map<String, Value>) -> Result<()> {
     if let Some(existing) = existing_path.filter(|path| !path.is_empty()) {
         entries.extend(std::env::split_paths(existing));
     }
-    let path_value = std::env::join_paths(entries)
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                "controller directory path cannot be represented in PATH",
-            )
-        })?
-        .into_string()
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                "managed target PATH is not valid Unicode",
-            )
-        })?;
+    let path = std::env::join_paths(entries).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "controller directory path cannot be represented in PATH",
+        )
+    })?;
+    #[cfg(windows)]
+    let path = if let Some(harness) = _command_harness {
+        eliot_plugin::install::windows_command_path(
+            &path,
+            HarnessCapabilities::of(harness).windows_powershell_custody,
+        )?
+    } else {
+        path
+    };
+    let path_value = path.into_string().map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "managed target PATH is not valid Unicode",
+        )
+    })?;
     insert_environment(environment, "PATH", path_value);
     Ok(())
 }

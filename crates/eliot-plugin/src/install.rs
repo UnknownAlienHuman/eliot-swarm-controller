@@ -296,98 +296,58 @@ pub fn path_search_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH").map_or_else(Vec::new, |paths| std::env::split_paths(&paths).collect())
 }
 
-/// Derive a Windows harness PATH in which PowerShell discovery selects a
-/// desktop executable. MSIX app activation can put an alias target outside the
-/// caller's Job even if that Job forbids breakaway.
+/// Remove Windows app execution alias directories from a managed child PATH.
 #[cfg(windows)]
-pub fn windows_powershell(path: &std::ffi::OsStr) -> core::Result<(PathBuf, std::ffi::OsString)> {
-    let mut path_dirs = std::env::split_paths(path).peekable();
-    let controller = std::env::current_exe().ok();
-    let controller_dir = controller.as_deref().and_then(Path::parent);
-    let leading_controller = path_dirs
-        .peek()
-        .filter(|first| {
-            controller_dir.is_some_and(|dir| {
-                core::workspace_path_key(&first.to_string_lossy())
-                    == core::workspace_path_key(&dir.to_string_lossy())
-            })
+pub fn windows_command_path(
+    path: &std::ffi::OsStr,
+    require_powershell: bool,
+) -> core::Result<std::ffi::OsString> {
+    let dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| !windows_apps_path(dir))
+        .collect();
+    if require_powershell
+        && !dirs
+            .iter()
+            .map(|dir| dir.join("pwsh.exe"))
+            .any(|file| unpackaged_shell(&file))
+        && !windows_system_directory().is_some_and(|dir| {
+            unpackaged_shell(&dir.join(r"WindowsPowerShell\v1.0\powershell.exe"))
         })
-        .cloned();
-    let mut dirs: Vec<_> = path_dirs.filter(|dir| safe_shell_directory(dir)).collect();
-    if leading_controller
-        .as_ref()
-        .is_some_and(|dir| dirs.first() != Some(dir))
     {
         return Err(core::Error::new(
-            ErrorCode::ProcessCustodyConflict,
-            "Windows shell custody gap: filtering unsafe PowerShell aliases would remove the controller directory from PATH",
+            ErrorCode::NativeNotDispatched,
+            "Windows shell custody gap: no unpackaged PowerShell is available. Install desktop PowerShell on PATH or restore Windows PowerShell.",
         ));
     }
-    // Codex 0.174.0 prefers pwsh on PATH, then its standard install paths.
-    let standard_pwsh = Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe");
-    let shell = dirs
-        .iter()
-        .map(|dir| dir.join("pwsh.exe"))
-        .chain(std::env::var_os("ProgramFiles").map(|root| {
-            PathBuf::from(root).join(r"PowerShell\7\pwsh.exe")
-        }))
-        .chain([standard_pwsh.to_path_buf()])
-        .find(|file| unpackaged_shell(file))
-        .or_else(|| {
-            // An accessible MSIX target at Codex's absolute pwsh fallback
-            // would still take precedence over the built-in PowerShell.
-            if standard_pwsh.is_file() {
-                return None;
-            }
-            windows_system_directory()
-                .map(|root| root.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .filter(|file| unpackaged_shell(file))
-        })
-        .ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::ProcessCustodyConflict,
-                "Windows shell custody gap: no unpackaged PowerShell is available to the harness. Install desktop PowerShell or restore Windows PowerShell.",
-            )
-        })?;
-    let shell_dir = shell.parent().expect("an absolute shell file has a parent");
-    if !dirs
-        .iter()
-        .any(|dir| dir.as_os_str().eq_ignore_ascii_case(shell_dir.as_os_str()))
-    {
-        if !safe_shell_directory(shell_dir) {
-            return Err(core::Error::new(
-                ErrorCode::ProcessCustodyConflict,
-                "Windows shell custody gap: the PowerShell directory contains an unsafe alias",
-            ));
-        }
-        dirs.push(shell_dir.to_owned());
-    }
-    let path = std::env::join_paths(dirs).map_err(|_| {
+    std::env::join_paths(dirs).map_err(|_| {
         core::Error::new(
-            ErrorCode::ProfileError,
+            ErrorCode::NativeNotDispatched,
             "Cannot construct the Windows harness PATH",
         )
-    })?;
-    Ok((shell, path))
-}
-
-#[cfg(windows)]
-fn safe_shell_directory(dir: &Path) -> bool {
-    dir.is_absolute()
-        && !windows_apps_path(dir)
-        && ["pwsh.exe", "powershell.exe"].into_iter().all(|name| {
-            let file = dir.join(name);
-            match fs::symlink_metadata(&file) {
-                Ok(_) => unpackaged_shell(&file),
-                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            }
-        })
+    })
 }
 
 #[cfg(windows)]
 fn windows_apps_path(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+    path.is_absolute()
+        && path.ancestors().any(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+                && dir.parent().is_some_and(|parent| {
+                    let key = core::workspace_path_key(&parent.to_string_lossy()).into_owned();
+                    // A private stand can replace LOCALAPPDATA while retaining the
+                    // ordinary user's WindowsApps entry in the incoming PATH.
+                    key.ends_with("/appdata/local/microsoft")
+                        || std::env::var_os("LOCALAPPDATA").is_some_and(|root| {
+                            let microsoft = PathBuf::from(root).join("Microsoft");
+                            core::workspace_path_key(&microsoft.to_string_lossy()) == key
+                        })
+                        || ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+                            .into_iter()
+                            .filter_map(std::env::var_os)
+                            .any(|root| core::workspace_path_key(&root.to_string_lossy()) == key)
+                })
+        })
 }
 
 #[cfg(windows)]
@@ -395,16 +355,12 @@ fn unpackaged_shell(file: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    // App execution aliases are reparse points. Canonicalization also detects
-    // directory links into WindowsApps and resolves ordinary file links.
-    file.is_absolute()
-        && fs::canonicalize(file).is_ok_and(|resolved| {
-            !windows_apps_path(&resolved)
-                && fs::symlink_metadata(resolved).is_ok_and(|metadata| {
-                    metadata.is_file()
-                        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                })
-        })
+    fs::canonicalize(file).is_ok_and(|resolved| {
+        !windows_apps_path(&resolved)
+            && fs::symlink_metadata(resolved).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+    })
 }
 
 #[cfg(windows)]

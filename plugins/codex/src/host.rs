@@ -3209,10 +3209,7 @@ impl CodexPlugin {
             cwd: workspace.clone(),
             environment: target.variables,
         };
-        let launch = command_launch(crate::discovery::pinned_launch_for_binding(
-            &launch,
-            &frozen_store,
-        )?)?;
+        let launch = crate::discovery::pinned_launch_for_binding(&launch, &frozen_store)?;
         let mut native =
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
@@ -4715,10 +4712,7 @@ impl CodexPlugin {
             cwd: plan.workspace.clone(),
             environment: plan.environment.clone(),
         };
-        let launch = command_launch(crate::discovery::pinned_launch_for_binding(
-            &launch,
-            &plan.frozen_store,
-        )?)?;
+        let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
         let mut native = NativeProcess::spawn_backpressured(
             launch.clone(),
             SecretPolicy::new(plan.secrets.iter().cloned()),
@@ -6133,7 +6127,7 @@ impl CodexPlugin {
         let retained_turn = latest.as_ref().map(|(id, _)| id.as_str());
         verify_resume_preflight(client, thread_id, retained_turn, false).await?;
         let mut replacement = NativeProcess::spawn_backpressured(
-            command_launch(session.launch.clone())?,
+            session.launch.clone(),
             SecretPolicy::new(session.secrets.iter().cloned()),
         )
         .await?;
@@ -7844,26 +7838,6 @@ fn target_environment(
         secrets: shared.secrets,
         metadata_secrets,
     })
-}
-
-/// Apply shell custody only to app-servers that can accept native commands.
-/// Read-only app-servers must remain usable even when a shell is unavailable.
-fn command_launch(launch: NativeLaunch) -> Result<NativeLaunch> {
-    #[cfg(windows)]
-    let launch = {
-        let mut launch = launch;
-        let path = eliot_plugin::native_cli::unique_environment_value(&launch.environment, "PATH")
-            .map(OsStr::to_os_string)
-            .or_else(|| std::env::var_os("PATH"))
-            .unwrap_or_default();
-        let (_, path) = eliot_plugin::install::windows_powershell(&path)?;
-        launch
-            .environment
-            .retain(|(name, _)| !name.eq_ignore_ascii_case("PATH"));
-        launch.environment.push((OsString::from("PATH"), path));
-        launch
-    };
-    Ok(launch)
 }
 
 fn frozen_store_binding(profile: &serde_json::Map<String, Value>) -> Result<NativeStoreBinding> {
