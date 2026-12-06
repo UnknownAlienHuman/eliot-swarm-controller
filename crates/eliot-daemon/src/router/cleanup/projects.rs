@@ -63,6 +63,7 @@ impl Router {
                 bytes: None,
                 verdict: verdict.to_owned(),
                 reason,
+                detail: None,
             });
         }
         Ok((items, Some(revision.clone())))

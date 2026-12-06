@@ -522,7 +522,7 @@ impl Router {
                 "kept" => sweep.kept += 1,
                 _ => sweep.unknown += 1,
             }
-            let data = json!({
+            let mut data = json!({
                 "artifact_id": item.artifact.id,
                 "agent": item.artifact.agent,
                 "generation": item.artifact.generation,
@@ -533,6 +533,9 @@ impl Router {
                 "bytes": measured,
                 "bytes_reclaimed": reclaimed,
             });
+            if let Some(detail) = &item.detail {
+                data["detail"] = json!(detail);
+            }
             let needs_measurement = wants_measurement && sample.is_none();
             if needs_measurement || state.directory_measurements.contains_key(&item.artifact.id) {
                 let pending = needs_measurement.then(|| (plan.plan_id.clone(), data.clone()));
@@ -2166,7 +2169,6 @@ impl Router {
                         .map(|artifact| {
                             self.classify_manual_cleanup(
                                 artifact.artifact,
-                                principal,
                                 deadline.min(call_deadline),
                             )
                         })
@@ -2182,6 +2184,7 @@ impl Router {
                     bytes: None,
                     verdict: "keep".to_owned(),
                     reason: "agent_not_quiescent".to_owned(),
+                    detail: None,
                 };
                 let ownership_root = auto_cleanup
                     && candidate.artifact.kind == ArtifactKind::Other
@@ -2255,7 +2258,6 @@ impl Router {
                     self.classify_worktree(
                         &mut candidate,
                         auto_cleanup,
-                        !matches!(principal, Principal::Owner),
                         true,
                         retention_reason.is_some(),
                         Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
@@ -2413,7 +2415,6 @@ impl Router {
     async fn classify_manual_cleanup(
         &self,
         artifact: ArtifactView,
-        principal: &Principal,
         deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
@@ -2421,6 +2422,7 @@ impl Router {
             bytes: None,
             verdict: "keep".to_owned(),
             reason: "agent_not_quiescent".to_owned(),
+            detail: None,
         };
         if candidate.artifact.state != "registered" {
             candidate.reason.clone_from(&candidate.artifact.state);
@@ -2445,15 +2447,8 @@ impl Router {
             }
             match candidate.artifact.kind {
                 ArtifactKind::Worktree => {
-                    self.classify_worktree(
-                        &mut candidate,
-                        false,
-                        !matches!(principal, Principal::Owner),
-                        true,
-                        false,
-                        deadline,
-                    )
-                    .await;
+                    self.classify_worktree(&mut candidate, false, true, false, deadline)
+                        .await;
                 }
                 ArtifactKind::Branch => {
                     self.classify_cleanup_branch(&mut candidate, deadline)
@@ -2607,19 +2602,17 @@ impl Router {
         &self,
         candidate: &mut CleanupCandidate,
         automatic: bool,
-        manager: bool,
         measure: bool,
         early_reclaim: bool,
         deadline: Instant,
     ) {
-        let require_merged = automatic || manager;
         let measure_bytes = measure && !automatic;
         if candidate.artifact.state != "registered" {
             candidate.reason = candidate.artifact.state.clone();
             return;
         }
         let preflight = self
-            .worktree_cleanup_preflight(&candidate.artifact, automatic, !automatic, deadline)
+            .worktree_cleanup_preflight(&candidate.artifact, !automatic, deadline)
             .await;
         match preflight {
             Ok(None) => {
@@ -2628,12 +2621,16 @@ impl Router {
                 candidate.bytes = Some(0);
             }
             Ok(Some(tip)) => {
-                if require_merged
+                if early_reclaim
                     && let Err(error) = self
-                        .automatic_cleanup_worktree_merged(&candidate.artifact, &tip, early_reclaim)
+                        .early_reclaim_worktree_merged(&candidate.artifact, &tip)
                         .await
                 {
                     candidate.reason = error.code.as_str().to_owned();
+                    candidate.detail = Some(
+                        self.secret_policy_snapshot()
+                            .redact_bounded(&error.message, 512),
+                    );
                     if measure_bytes {
                         candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                     }
@@ -2654,18 +2651,16 @@ impl Router {
                 }
             }
             Err(error) => {
+                candidate.detail = Some(
+                    self.secret_policy_snapshot()
+                        .redact_bounded(&error.message, 512),
+                );
                 candidate.reason = if !measure
                     && error.code == ErrorCode::Unavailable
                     && Instant::now() >= deadline
                 {
                     candidate.verdict = "unmeasured".to_owned();
                     PREFLIGHT_UNMEASURED.to_owned()
-                } else if require_merged
-                    && error.code == ErrorCode::NotAllowed
-                    && error.message.as_ref()
-                        == "untracked or ignored file lies outside allowed scratch"
-                {
-                    "untracked_or_ignored".to_owned()
                 } else {
                     error.code.as_str().to_owned()
                 };
@@ -2688,21 +2683,18 @@ impl Router {
         .flatten()
     }
 
-    /// The automatic retention worker requires a fresh merged-branch proof.
-    /// Owner cleanup plans remain governed by the clean-worktree rule alone.
-    async fn automatic_cleanup_worktree_merged(
+    /// Reclaiming a worktree before its retention period still requires a
+    /// fresh proof against the remote default branch.
+    async fn early_reclaim_worktree_merged(
         &self,
         artifact: &ArtifactView,
         expected_tip: &str,
-        early_reclaim: bool,
     ) -> Result<()> {
         let preparation = {
             let store = self.inner.store.lock().await;
-            if early_reclaim
-                && !store.get_agent(&artifact.agent)?.is_some_and(|agent| {
-                    agent.generation == artifact.generation && agent.state == AgentState::Stopped
-                })
-            {
+            if !store.get_agent(&artifact.agent)?.is_some_and(|agent| {
+                agent.generation == artifact.generation && agent.state == AgentState::Stopped
+            }) {
                 return Err(Error::new(
                     ErrorCode::RetentionAge,
                     "early reclaim requires a stopped Agent generation",
@@ -2713,24 +2705,13 @@ impl Router {
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        if early_reclaim {
-            git.require_early_reclaim_merge(
-                &self.inner.data_root,
-                &preparation,
-                expected_tip,
-                deadline,
-            )
+        git.require_early_reclaim_merge(&self.inner.data_root, &preparation, expected_tip, deadline)
             .await
-        } else {
-            git.require_automatic_removal_merge(&preparation, expected_tip, deadline)
-                .await
-        }
     }
 
     async fn worktree_cleanup_preflight(
         &self,
         artifact: &ArtifactView,
-        automatic: bool,
         observe_missing: bool,
         deadline: Instant,
     ) -> Result<Option<String>> {
@@ -2741,19 +2722,16 @@ impl Router {
                 "worktree write guard is unavailable",
             ));
         }
-        let (preparation, profile) = {
+        let preparation = {
             let store = self.inner.store.lock().await;
             let preparation = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
-            let owner = store
-                .get_agent(&artifact.agent)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
             if !store.cleanup_agent_quiescent(artifact)? {
                 return Err(Error::new(
                     ErrorCode::AgentNotQuiescent,
                     "workspace owner is not quiescent",
                 ));
             }
-            (preparation, owner.profile_snapshot)
+            preparation
         };
         if observe_missing
             && crate::workspace_git::observe_worktree_absence(Path::new(&artifact.path))?.is_some()
@@ -2763,17 +2741,9 @@ impl Router {
         }
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
-        let removal_profile = if automatic {
-            serde_json::json!({"scratch": []})
-        } else {
-            profile
-        };
-        let preflight = self
-            .inner
-            .workspaces
-            .removal_candidates(&git, &preparation, &removal_profile, None, deadline)
-            .await?;
-        Ok(Some(preflight.tip))
+        git.terminal_cleanup_tip(&preparation, deadline)
+            .await
+            .map(Some)
     }
 
     pub(crate) async fn auto_cleanup_worktrees(&self, after: &mut Option<String>) {
@@ -3316,21 +3286,6 @@ impl Router {
             && !(early_reclaim && reason == ErrorCode::RetentionAge)
         {
             return Err(Error::new(reason, "automatic cleanup eligibility changed"));
-        }
-        // Early reclaim rechecks the remote under the Workspace removal gate.
-        if artifact.kind == ArtifactKind::Worktree && !early_reclaim {
-            let expected_tip = artifact
-                .git
-                .as_ref()
-                .and_then(|git| git.planned_tip.as_deref())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "automatic worktree plan has no tip",
-                    )
-                })?;
-            self.automatic_cleanup_worktree_merged(artifact, expected_tip, false)
-                .await?;
         }
         Ok(())
     }
@@ -5173,6 +5128,7 @@ impl Router {
             bytes: None,
             verdict: "keep".to_owned(),
             reason: "retirement_preflight".to_owned(),
+            detail: None,
         };
         if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
             candidate.reason = error.code.as_str().to_owned();
@@ -5181,7 +5137,6 @@ impl Router {
         if candidate.artifact.kind == ArtifactKind::Worktree {
             self.classify_worktree(
                 &mut candidate,
-                false,
                 false,
                 true,
                 false,

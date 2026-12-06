@@ -12,19 +12,17 @@ use super::support::{
 use super::waits::{WaitClient, unsettled, wait_read};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    AgentEditsRequest, AgentEditsResponse, AgentGetRequest, AgentGetResponse, AgentGitRequest,
-    AgentGitResponse, AgentHistoryRequest, AgentListRequest, AgentListResponse, AgentListRow,
-    AgentPatchDigestRequest, AgentPatchDigestResponse, AgentProcessesRequest,
-    AgentProcessesResponse, AgentResultRequest, AgentResultResponse, AgentStatsRequest,
-    AgentStatsResponse, DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest,
-    DiagnoseResponse, EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest,
-    EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource,
-    HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS,
-    ObservationPage, ObserveHeavyRequest, ObserveHeavyResponse, ProfileCommandIssue,
-    ProfileListRequest, ProfileListResponse, RouteQualificationStatus, RoutesQualificationRequest,
-    RoutesQualificationResponse, SwarmWaitRequest, TaskGetRequest, TaskGetResponse,
-    TurnCounterMissing, UsageCost, UsageSummaryRequest, UsageSummaryResponse, UsageTurn,
-    WaitTurnRef,
+    AgentEditsRequest, AgentGetRequest, AgentGitRequest, AgentHistoryRequest, AgentListRequest,
+    AgentListResponse, AgentListRow, AgentPatchDigestRequest, AgentProcessesRequest,
+    AgentResultRequest, AgentResultResponse, AgentStatsRequest, AgentStatsResponse,
+    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse,
+    EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
+    EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
+    HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObserveHeavyRequest,
+    ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest, ProfileListResponse,
+    RouteQualificationStatus, RoutesQualificationRequest, RoutesQualificationResponse,
+    SwarmWaitRequest, TaskGetRequest, TurnCounterMissing, UsageCost, UsageSummaryRequest,
+    UsageSummaryResponse, UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -64,13 +62,7 @@ pub(crate) async fn run_ls(
     validate_limit(limit)?;
     let params = list_params(after, limit, false, json_output, filter)?;
     if json_output {
-        read_and_print!(
-            &data_dir,
-            json_output,
-            "agent.list",
-            params,
-            AgentListResponse
-        )
+        read_and_print!(&data_dir, json_output, params)
     } else {
         let response = read_agent_list(&data_dir, &params).await?;
         print_agent_table(&response, false, 0, false);
@@ -90,13 +82,7 @@ pub(crate) async fn run_top(
     validate_limit(limit)?;
     let params = list_params(after, limit, true, json_output, filter)?;
     if json_output {
-        read_and_print!(
-            &data_dir,
-            json_output,
-            "agent.list",
-            params,
-            AgentListResponse
-        )
+        read_and_print!(&data_dir, json_output, params)
     } else {
         let page = read_top_agent_list(&data_dir, &params).await?;
         print_agent_table(
@@ -183,25 +169,11 @@ pub(crate) async fn run_show(
     json_output: bool,
 ) -> Result<u8, Failure> {
     if json_output {
-        read_and_print!(
-            &data_dir,
-            json_output,
-            "agent.get",
-            AgentGetRequest::new(agent),
-            AgentGetResponse
-        )
+        read_and_print!(&data_dir, json_output, AgentGetRequest::new(agent))
     } else {
         let params = AgentGetRequest::new(agent);
-        params.validate().map_err(Failure::for_read)?;
-        let response: AgentGetResponse =
-            eliot_client::client_call_typed(&data_dir, "agent.get", &params)
-                .await
-                .map_err(Failure::for_read)?;
-        params
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
-        let value = serde_json::to_value(&response)
-            .map_err(|_| Failure::new(4, "agent.get response is invalid"))?;
+        let response = super::support::read_checked(&data_dir, &params).await?;
+        let value = super::support::encode_checked_reply(&params, &response)?;
         print_value_or_human(&value, false, || {
             let agent = &response.agent;
             outln!(
@@ -423,13 +395,7 @@ pub(crate) async fn run_processes(
         after,
         limit,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.processes",
-        params,
-        AgentProcessesResponse
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_stats(
@@ -447,9 +413,7 @@ pub(crate) async fn run_stats(
     read_and_print_or_human!(
         &data_dir,
         json_output,
-        "agent.stats",
         params,
-        AgentStatsResponse,
         |response| print_stats_table(&response)
     )
 }
@@ -541,13 +505,7 @@ pub(crate) async fn run_usage(
             content_digest: None,
             offset: None,
         };
-        request.validate().map_err(Failure::for_read)?;
-        let response: TaskGetResponse = super::support::call_typed(&data_dir, "task.get", &request)
-            .await
-            .map_err(Failure::for_read)?;
-        request
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
+        let response = super::support::read_checked(&data_dir, &request).await?;
         let usage = response
             .detail
             .as_ref()
@@ -576,9 +534,7 @@ pub(crate) async fn run_usage(
     read_and_print_or_human!(
         &data_dir,
         json_output,
-        "usage.summary",
         params,
-        UsageSummaryResponse,
         |response| print_usage_table(&response)
     )
 }
@@ -1173,9 +1129,7 @@ pub(crate) async fn run_heavy(
     read_and_print_or_human!(
         &data_dir,
         json_output,
-        "observe.heavy",
         params,
-        ObserveHeavyResponse,
         |response| print_heavy_table(&response)
     )
 }
@@ -1229,13 +1183,7 @@ pub(crate) async fn run_git_status(
         id: agent,
         generation,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.git",
-        params,
-        AgentGitResponse
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_patch_digest(
@@ -1250,13 +1198,7 @@ pub(crate) async fn run_patch_digest(
         id: agent,
         generation,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.patch_digest",
-        params,
-        AgentPatchDigestResponse
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_diff(
@@ -1278,9 +1220,7 @@ pub(crate) async fn run_diff(
     read_and_print_or_human!(
         &data_dir,
         json_output,
-        "agent.diff",
         request,
-        AgentDiffResponse,
         |response: AgentDiffResponse| {
             for file in response.files {
                 let mut text = String::with_capacity(file.text.len());
@@ -1323,13 +1263,7 @@ pub(crate) async fn run_edits(
         after,
         limit,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.edits",
-        params,
-        AgentEditsResponse
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_watch(
@@ -1489,13 +1423,7 @@ pub(crate) async fn run_history(
         cursor: after,
         limit,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.history",
-        params,
-        ObservationPage
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_events(
@@ -1852,15 +1780,7 @@ pub(crate) async fn read_agent_list(
     data_dir: &Path,
     params: &AgentListRequest,
 ) -> Result<AgentListResponse, Failure> {
-    params.validate().map_err(Failure::for_read)?;
-    let response: AgentListResponse =
-        eliot_client::client_call_typed(data_dir, "agent.list", params)
-            .await
-            .map_err(Failure::for_read)?;
-    params
-        .validate_response(&response)
-        .map_err(Failure::invalid_response)?;
-    Ok(response)
+    super::support::read_checked(data_dir, params).await
 }
 
 async fn read_top_agent_list(
@@ -2438,14 +2358,9 @@ pub(crate) async fn run_why(
     json_output: bool,
 ) -> Result<u8, Failure> {
     let params = DiagnoseRequest { target };
-    read_and_print_or_human!(
-        &data_dir,
-        json_output,
-        "diagnose",
-        params,
-        DiagnoseResponse,
-        |response| print_why_diagnosis(&response)
-    )
+    read_and_print_or_human!(&data_dir, json_output, params, |response| {
+        print_why_diagnosis(&response)
+    })
 }
 
 fn why_heading(response: &DiagnoseResponse) -> String {

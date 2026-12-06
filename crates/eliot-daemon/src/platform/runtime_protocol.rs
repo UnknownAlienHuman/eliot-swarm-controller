@@ -71,7 +71,7 @@ impl Bootstrap {
         if hello.binding != self.binding || &hello.process != identity {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Runtime pipe did not prove the original start, boot and process birth",
+                "Runtime pipe did not prove the original start and process identity",
             ));
         }
         Ok(())

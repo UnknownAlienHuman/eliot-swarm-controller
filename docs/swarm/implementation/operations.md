@@ -83,6 +83,21 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
+Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
+untracked or ignored files outside verified tagged caches.
+Cleanup pins the current HEAD and both commit IDs in every retained HEAD
+reflog record under `refs/eliot/retired/` before removing the checkout.
+Those refs preserve the commits across pruning of ordinary tracking refs.
+The recorded launch branch identifies the removal receipt.
+
+Cleanup clears verified tagged caches with the guarded cache remover. It
+rechecks the checkout's content and pinned history under the repository write
+reservation, then uses Git's normal non-force removal. On restart, a removal
+that reached no native removal dispatch releases its reservation for retry.
+
+Commits reachable only from worktree-private Git refs such as
+`refs/worktree/*` remain outside retention.
+
 On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the
 [Cache Directory Tagging Specification](https://bford.info/cachedir/)

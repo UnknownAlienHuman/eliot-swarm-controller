@@ -496,20 +496,29 @@ fn current_pause_admission_on(
     // the stamped or retained admission Event sequence; pruned events are a
     // prefix, so they sort first, by Owner control sequence and then by
     // admission time, which only approximates order for those older rows.
+    // Resolve missing stamps for the whole Task in one event scan. Resumes
+    // do not carry a receipt stamp, so a correlated lookup rescans retained
+    // events for each earlier resume while holding the writer.
     type Order = (Option<i64>, Option<i64>, i64);
     let mut statement = db!(conn.prepare(
-        "SELECT a.id, a.method,
-            CASE WHEN a.method='task.stop' AND json_type(a.receipt,'$.pause')='object'
-                 AND json_extract(a.receipt,'$.resumed_by') IS NULL
-                 THEN json_extract(a.receipt,'$.pause') END,
-            COALESCE(json_extract(a.receipt,'$.admission_seq'),
-                (SELECT MIN(e.seq) FROM events e WHERE e.kind IN
-                    ('task.paused','task.owner_resumed','task.pause_withdrawn','task.resume_unchanged')
-                  AND json_extract(e.data,'$.id')=a.id)),
-            a.control_seq, a.created_at
-         FROM task_admissions a
-         WHERE a.task_id=?1 AND a.method IN ('task.stop','task.resume')
-           AND (a.principal='owner' OR a.principal GLOB 'remote_access:*')"
+        "WITH controls AS MATERIALIZED (
+            SELECT id, method, control_seq, created_at,
+                json_extract(receipt,'$.admission_seq') AS admission_seq,
+                CASE WHEN method='task.stop' AND json_type(receipt,'$.pause')='object'
+                     AND json_extract(receipt,'$.resumed_by') IS NULL
+                     THEN json_extract(receipt,'$.pause') END AS pause
+            FROM task_admissions
+            WHERE task_id=?1 AND method IN ('task.stop','task.resume')
+              AND (principal='owner' OR principal GLOB 'remote_access:*')
+         ), event_order AS (
+            SELECT json_extract(data,'$.id') AS id, MIN(seq) AS seq
+            FROM events
+            WHERE kind IN ('task.paused','task.owner_resumed','task.pause_withdrawn','task.resume_unchanged')
+              AND json_extract(data,'$.id') IN (SELECT id FROM controls WHERE admission_seq IS NULL)
+            GROUP BY json_extract(data,'$.id')
+         )
+         SELECT a.id, a.method, a.pause, COALESCE(a.admission_seq,e.seq), a.control_seq, a.created_at
+         FROM controls a LEFT JOIN event_order e ON e.id=a.id"
     ));
     let rows = db!(statement.query_map([task], |row| {
         Ok((

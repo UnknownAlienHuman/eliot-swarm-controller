@@ -548,6 +548,7 @@ impl PluginHost {
             self.state.stand_store_root.as_deref(),
             &agent,
             &Ulid::generate().to_string(),
+            false,
         )?;
         let mut params = eliot_core::AgentStartParams::new(
             &agent.id,
