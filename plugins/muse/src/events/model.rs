@@ -165,30 +165,3 @@ fn canonical_model(id: &str) -> &str {
     }
     id
 }
-
-pub(super) struct ContainedTerminal<'a> {
-    pub(super) status: &'a str,
-    pub(super) outcome: &'a str,
-    pub(super) mismatch: Option<&'a str>,
-}
-
-/// A contained turn retains its native lifecycle proof and settles failed.
-pub(super) fn model_terminal<'a>(
-    status: &'a str,
-    outcome: &'a str,
-    mismatch: Option<&'a str>,
-) -> ContainedTerminal<'a> {
-    if mismatch.is_some() {
-        ContainedTerminal {
-            status: "failed",
-            outcome: "failure",
-            mismatch,
-        }
-    } else {
-        ContainedTerminal {
-            status,
-            outcome,
-            mismatch,
-        }
-    }
-}

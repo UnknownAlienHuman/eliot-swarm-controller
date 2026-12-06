@@ -7,6 +7,7 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
+use eliot_plugin::native_lifecycle::CancellationProof;
 use eliot_plugin::native_stdio::{
     NativeJsonRpcErrorBody as SharedErrorBody, NativeStdioConfig, StdioClient, StdioProcess,
 };
@@ -132,7 +133,7 @@ pub(crate) async fn cancel_exact_turn(
     session: &str,
     turn: &str,
     deadline: Instant,
-) -> bool {
+) -> CancellationProof {
     let command_id = crate::host::new_command_id();
     let params = NativeTurnCancelParams {
         command_id: command_id.clone(),
@@ -140,12 +141,16 @@ pub(crate) async fn cancel_exact_turn(
         turn_id: Some(turn.to_owned()),
     };
     let Ok(params) = serde_json::to_value(params) else {
-        return false;
+        return CancellationProof::Unconfirmed;
     };
     let Ok(reply) = native.call("turn/cancel", params, deadline).await else {
-        return false;
+        return CancellationProof::Unconfirmed;
     };
-    serde_json::from_value::<NativeTurnCancelResult>(reply).is_ok_and(|ack| {
+    if serde_json::from_value::<NativeTurnCancelResult>(reply).is_ok_and(|ack| {
         ack.command_id == command_id && ack.turn_id == turn && ack.status == "accepted"
-    })
+    }) {
+        CancellationProof::Accepted
+    } else {
+        CancellationProof::Unconfirmed
+    }
 }
