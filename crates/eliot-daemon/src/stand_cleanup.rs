@@ -81,17 +81,97 @@ struct StandChatOwnership {
     identity: String,
     // A root record is written only when the stand exclusively creates it.
     parent_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<StandChatPublication>,
 }
 
-pub(crate) fn record_stand_chat_ownership(
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandChatPublication {
+    parent_identity: String,
+    stage: String,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn prepare_stand_chat_directory(
     stand_root: &Path,
-    directory: &Directory,
-    parent_identity: Option<String>,
-) -> Result<()> {
-    let Some(identity) = directory.stand_chat_identity()? else {
-        return Ok(());
-    };
+    parent: &Directory,
+    name: &str,
+    chat_parent_identity: Option<&str>,
+) -> Result<Option<Directory>> {
+    // The daemon owns the stand's Store lease. Serialize its concurrent root
+    // admissions and retries through the write-ahead publication record.
+    static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publication = PUBLICATION
+        .lock()
+        .map_err(|_| Error::new(ErrorCode::Internal, "stand chat publication lock poisoned"))?;
+    let path = parent.path.join(name);
+    let parent_identity = parent.identity()?;
+    let stand_identity = directory_identity(stand_root)?;
+    let public = parent.open_chat_child(name)?;
     let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
+    let record_name = format!(
+        "{}.json",
+        eliot_core::api::inference::sha256_hex(
+            path_comparison_key(&path).as_os_str().as_encoded_bytes()
+        )
+    );
+    let record_path = records.join(&record_name);
+    let retained: Option<StandChatOwnership> = match read_record(&record_path) {
+        Ok(record) => Some(record),
+        Err(RecordFailure::Missing) => None,
+        Err(RecordFailure::Unusable(detail)) => {
+            return Err(unusable_record(
+                "stand chat ownership",
+                &record_path,
+                &detail,
+            ));
+        }
+    };
+    if let Some(record) = retained
+        && record.stand_identity == stand_identity
+        && path_comparison_key(&record.path) == path_comparison_key(&path)
+        && record.parent_identity.as_deref() == chat_parent_identity
+        && let Some(publication) = record.publication
+        && publication.parent_identity == parent_identity
+    {
+        if let Some(public) = public {
+            let matches =
+                public.stand_chat_identity()?.as_deref() == Some(record.identity.as_str());
+            if matches {
+                // A process killed just after rename may leave the empty
+                // Linux stage container. Opening the slot settles that case.
+                let _ = parent.chat_stage(&publication.stage, false);
+            }
+            return Ok(matches.then_some(public));
+        }
+        if let Some(staged) = parent.chat_stage(&publication.stage, false)? {
+            if staged.identity()?.as_deref() != Some(record.identity.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "stand chat publication stage changed",
+                ));
+            }
+            return staged.publish(parent, name);
+        }
+    } else if public.is_some() {
+        return Ok(None);
+    }
+
+    let stage_name = format!(".{}.chat-stage", ulid::Ulid::generate());
+    let staged = parent.chat_stage(&stage_name, true)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "stand chat publication stage unavailable",
+        )
+    })?;
+    let Some(identity) = staged.identity()? else {
+        staged.discard(parent)?;
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "stand chat filesystem cannot identify directory incarnations",
+        ));
+    };
     if !records.exists()
         && let Err(error) = create_stand_root(&records)
         && !records.is_dir()
@@ -99,23 +179,35 @@ pub(crate) fn record_stand_chat_ownership(
         return Err(error);
     }
     let record = StandChatOwnership {
-        stand_identity: directory_identity(stand_root)?,
-        path: directory.path.clone(),
+        stand_identity,
+        path,
         identity,
-        parent_identity,
+        parent_identity: chat_parent_identity.map(str::to_owned),
+        publication: Some(StandChatPublication {
+            parent_identity,
+            stage: stage_name,
+        }),
     };
-    let name = format!(
-        "{}.json",
-        eliot_core::api::inference::sha256_hex(
-            path_comparison_key(&record.path)
-                .as_os_str()
-                .as_encoded_bytes()
-        )
-    );
     let bytes = serde_json::to_vec(&record)
         .map_err(|_| Error::new(ErrorCode::Internal, "encode stand chat ownership"))?;
-    write_stand_record(&records, &name, &bytes)?;
-    crate::platform::data_dir::sync_directory(stand_root)
+    write_stand_record(&records, &record_name, &bytes)?;
+    crate::platform::data_dir::sync_directory(stand_root)?;
+    // Once this may expose the public name, every outcome already has durable
+    // ownership and a retry can finish the Store artifact registration.
+    staged.publish(parent, name)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn prepare_stand_chat_directory(
+    _stand_root: &Path,
+    _parent: &Directory,
+    _name: &str,
+    _chat_parent_identity: Option<&str>,
+) -> Result<Option<Directory>> {
+    Err(Error::new(
+        ErrorCode::UnsupportedPlatform,
+        "stand chat publication is unsupported",
+    ))
 }
 
 /// One stand-created managed worktree, recorded in the external registration
@@ -2318,6 +2410,15 @@ fn cleanup_derived_stand_chats(
         })?;
         if record.stand_identity != stand_identity {
             continue;
+        }
+        if let Some(publication) = &record.publication
+            && let Some(path) = record.path.parent()
+            && let Some(parent) = open_chat_directory(path)?
+            && parent.identity()? == publication.parent_identity
+            && let Some(stage) = parent.chat_stage(&publication.stage, false)?
+            && stage.identity()?.as_deref() == Some(record.identity.as_str())
+        {
+            stage.discard(&parent)?;
         }
         let Some(parent_identity) = &record.parent_identity else {
             roots.push(record);

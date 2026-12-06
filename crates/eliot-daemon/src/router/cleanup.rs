@@ -348,14 +348,17 @@ pub(super) fn prepare_chat_root(
             "stand chat root overlaps the daemon data directory",
         ));
     }
-    let directory = if !path.exists()
-        && let Some(directory) = parent.create_private_chat_directory(name)?
-    {
-        crate::stand_cleanup::record_stand_chat_ownership(data_root, &directory, None)?;
-        directory
-    } else {
-        Directory::open(&private_chat_root(path)?)?
-    };
+    let directory =
+        match crate::stand_cleanup::prepare_stand_chat_directory(data_root, &parent, name, None)? {
+            Some(directory) => directory,
+            None => Directory::open(&private_chat_root(path)?)?,
+        };
+    if directory.stand_chat_identity()?.is_none() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "stand chat filesystem cannot identify directory incarnations; configure daemon.chats_root explicitly",
+        ));
+    }
     Ok((directory.path.clone(), Some(directory.identity()?)))
 }
 
@@ -786,15 +789,13 @@ impl Router {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat directory name absent"))?;
-            let directory = parent
-                .create_private_chat_directory(name)?
-                .ok_or_else(already_exists)?;
-            crate::stand_cleanup::record_stand_chat_ownership(
+            crate::stand_cleanup::prepare_stand_chat_directory(
                 &self.inner.data_root,
-                &directory,
-                Some(expected.to_owned()),
-            )?;
-            directory
+                &parent,
+                name,
+                Some(expected),
+            )?
+            .ok_or_else(already_exists)?
         } else {
             if !create_chat_directory(path)? {
                 return Err(already_exists());
