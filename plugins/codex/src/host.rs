@@ -7,7 +7,8 @@ use crate::{
         require_minimal_own_server, synthetic_apps_disable, synthetic_swarm_owner_disables,
     },
     native::{
-        NativeClient, NativeFrame, NativeLaunch, NativeProcess, WORKSPACE_ROUTING_TIMEOUT_LOCATION,
+        NativeClient, NativeFrame, NativeLaunch, NativeProcess, StreamState,
+        WORKSPACE_ROUTING_TIMEOUT_LOCATION,
         types::{
             NativeClientInfo, NativeCollaborationMode, NativeCollaborationModeKind,
             NativeCollaborationSettings, NativeInitializeCapabilities, NativeInitializeParams,
@@ -42,6 +43,7 @@ use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
     ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
+    native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
     protocol::{
         AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
         ProfileStoreParams, stream_sources,
@@ -74,6 +76,7 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const TASK_TERMINAL_READBACK_INTERVAL: Duration = Duration::from_secs(5);
 // Leave time for turn dispatch and a reply inside the daemon's call budgets.
 const AGENT_RESTART_BUDGET: Duration = Duration::from_secs(20);
 const AGENT_RESTART_SEND_BUDGET: Duration = Duration::from_secs(25);
@@ -156,6 +159,29 @@ impl TaskSession {
 
     fn restart_required(&self) -> bool {
         *self.network_permission_revoked.borrow()
+            || *self.native.stream_state().borrow() == StreamState::Overflow
+    }
+
+    async fn terminate_native(&mut self, force: bool, deadline: Instant) -> Result<()> {
+        let settled = match &*self.event_turn.borrow() {
+            TaskEventTurn::Idle => true,
+            TaskEventTurn::Pending => false,
+            TaskEventTurn::Bound { turn_id, .. } => {
+                self.completed_turn.borrow().as_ref() == Some(turn_id)
+            }
+        };
+        match self.native.terminate(force, deadline).await {
+            Ok(_) => Ok(()),
+            Err(error)
+                if settled
+                    && self.native.transport.process_exit_observed()
+                    && error.failure_where.as_deref() == Some(NATIVE_QUEUE_OVERFLOW_AT_EOF) =>
+            {
+                // The fact actor still has to drain its retained journal prefix.
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
@@ -1076,6 +1102,7 @@ async fn retire_agent_runtime(session: &mut AgentSession) -> Result<()> {
 
 async fn serve_task_facts(
     frames: mpsc::Receiver<NativeFrame>,
+    stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
     turns: watch::Receiver<TaskEventTurn>,
@@ -1084,7 +1111,8 @@ async fn serve_task_facts(
 ) -> Result<()> {
     let available = source.retained.subscribe();
     let observe = async {
-        let result = observe_task_facts(frames, native, thread_id, turns, &source, hooks).await;
+        let result =
+            observe_task_facts(frames, stream, native, thread_id, turns, &source, hooks).await;
         source.retained.send_replace(true);
         result
     };
@@ -1093,6 +1121,7 @@ async fn serve_task_facts(
 
 async fn observe_task_facts(
     mut frames: mpsc::Receiver<NativeFrame>,
+    mut stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
@@ -1111,7 +1140,10 @@ async fn observe_task_facts(
     let mut previous_terminal = None;
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
+    let mut overflowed = false;
+    let mut next_terminal_probe = Instant::now();
     loop {
+        overflowed |= *stream.borrow_and_update() == StreamState::Overflow;
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
             scope,
@@ -1219,6 +1251,14 @@ async fn observe_task_facts(
                     })
             })
             .transpose()?;
+        // Overflow keeps replies flowing but drops all further notifications.
+        // Consume the queued prefix first so live terminal facts keep priority.
+        let terminal_probe = (overflowed
+            && active
+            && matches!(turn, TaskEventTurn::Bound { .. })
+            && frames.is_empty()
+            && !frames.is_closed())
+        .then_some(next_terminal_probe);
         let frame = tokio::select! {
             biased;
             result = turns.changed() => {
@@ -1232,6 +1272,28 @@ async fn observe_task_facts(
                 continue;
             }
             () = eliot_plugin::retry::wait_until(wake) => continue,
+            Ok(()) = stream.changed(), if !overflowed => continue,
+            () = eliot_plugin::retry::wait_until(terminal_probe) => {
+                let TaskEventTurn::Bound { scope, turn_id, .. } = &turn else {
+                    unreachable!("terminal readback requires a bound turn");
+                };
+                let until = Instant::now() + TASK_TERMINAL_READBACK_INTERVAL;
+                if let Ok(Some(turn)) = find_owned_turn(&native, &thread_id, turn_id, until).await
+                    && matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted"))
+                {
+                    retain_task_notification(
+                        source,
+                        scope,
+                        (&thread_id, turn_id),
+                        fact_state.as_mut().expect("task fact state initialized"),
+                        None,
+                        ("turn/completed".to_owned(), json!({"threadId":thread_id,"turn":turn}), None),
+                    )
+                    .await?;
+                }
+                next_terminal_probe = Instant::now() + TASK_TERMINAL_READBACK_INTERVAL;
+                continue;
+            }
             frame = frames.recv() => frame,
         };
         let Some(frame) = frame else {
@@ -3118,7 +3180,7 @@ impl CodexPlugin {
                     .await?;
             previous.require_deadline_turn_authority()?;
             let until = Instant::now() + RPC_TIMEOUT;
-            previous.native.terminate(false, until).await?;
+            previous.terminate_native(false, until).await?;
             let drained = timeout_at(until, wait_task_events(previous.event_actor.as_mut()))
                 .await
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
@@ -3307,6 +3369,7 @@ impl CodexPlugin {
         });
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
+            native.stream_state(),
             client.clone(),
             native_ref.clone(),
             turns,
@@ -6891,7 +6954,7 @@ impl CodexPlugin {
                 session.settle_turn_for_shutdown(stop).await?;
             }
             let until = Instant::now() + RPC_TIMEOUT;
-            let result = session.native.terminate(best_effort, until).await;
+            let result = session.terminate_native(best_effort, until).await;
             if !best_effort {
                 result.map_err(|error| {
                     Error::new(

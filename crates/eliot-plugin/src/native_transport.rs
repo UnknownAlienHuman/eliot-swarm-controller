@@ -50,6 +50,7 @@ const OVERSIZED_PREFIX_CAP: usize = 2048;
 /// or non-token input is treated as not parseable, never stored.
 const OVERSIZED_METHOD_CAP: usize = 64;
 const NATIVE_EVENT_QUEUE: usize = 64;
+pub const NATIVE_QUEUE_OVERFLOW_AT_EOF: &str = "native_transport.queue_overflow_at_eof";
 const NATIVE_EXIT_DRAIN: Duration = Duration::from_secs(1);
 const OVERSIZED_DISCARD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -2393,7 +2394,8 @@ where
         let error = Error::new(
             ErrorCode::Unknown,
             format!("{server} event queue overflowed before stdout reached EOF"),
-        );
+        )
+        .with_where(NATIVE_QUEUE_OVERFLOW_AT_EOF);
         pending.fail_all(error.clone());
         return Err(error);
     }
