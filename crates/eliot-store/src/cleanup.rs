@@ -2546,24 +2546,35 @@ impl Store {
                         })
                     })
                     .transpose()?;
-                if !current.is_some_and(|a| {
+                let mut expected = item.artifact.clone();
+                if let Some(git) = expected.git.as_mut() {
+                    // Worktree preflight adds this tip to the preview only.
+                    git.planned_tip = None;
+                }
+                // A preview is only a proposal. Discovery can reclassify an
+                // exact registered path without changing its id or identity.
+                // Reserve only the classification and eligibility still in
+                // the ledger, in this transaction.
+                let Some(current) = current.filter(|a| {
                     (a.state == "registered"
                         || (principal == "owner"
                             && a.state == "ownership_root"
                             && item.artifact.state == "ownership_root"))
-                        && a.identity == item.artifact.identity
-                        && a.generation == item.artifact.generation
-                        && a.path == item.artifact.path
-                        && a.reconciliation.as_ref().map(|r| &r.id)
-                            == item.artifact.reconciliation.as_ref().map(|r| &r.id)
-                }) {
+                        && a == &expected
+                        && a.expires_at.is_none_or(|expiry| now >= expiry)
+                }) else {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
                     continue;
-                }
-                if (item.artifact.state == "ownership_root"
-                    || item.artifact.is_owned_cleanup_child())
-                    && cleanup_root_has_descendants(&tx, &item.artifact)?
+                };
+                if matches!(
+                    current.kind,
+                    ArtifactKind::Worktree
+                        | ArtifactKind::Build
+                        | ArtifactKind::DataDir
+                        | ArtifactKind::Temp
+                        | ArtifactKind::Other
+                ) && cleanup_root_has_descendants(&tx, &current)?
                 {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("registered_descendants".to_owned());

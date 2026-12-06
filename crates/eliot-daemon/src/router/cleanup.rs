@@ -3411,13 +3411,12 @@ impl Router {
                         "artifact directory was substituted",
                     ));
                 }
-                if artifact.is_owned_cleanup_child()
-                    && self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .cleanup_root_has_descendants(artifact)?
+                if self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .cleanup_root_has_descendants(artifact)?
                 {
                     return Err(Error::new(
                         ErrorCode::ArtifactRootHasDescendants,
@@ -3448,13 +3447,12 @@ impl Router {
                     "owned artifact contains a private daemon.lock marker",
                 ));
             }
-            if (artifact.state == "ownership_root" || artifact.is_owned_cleanup_child())
-                && self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .cleanup_root_has_descendants(artifact)?
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .cleanup_root_has_descendants(artifact)?
             {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,
@@ -3969,7 +3967,7 @@ impl Router {
                     "owned artifact root contains a private daemon.lock marker",
                 ));
             }
-            if owned_tree && store.cleanup_root_has_descendants(artifact)? {
+            if store.cleanup_root_has_descendants(artifact)? {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,
                     "owned artifact root still has retained descendants",
