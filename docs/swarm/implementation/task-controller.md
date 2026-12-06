@@ -98,7 +98,7 @@ The queue can still recover a launch intent accepted before the plain Agent
 decision was persisted. Its original admission and frozen successor launch
 remain under their existing IDs.
 
-Control reader 2 accepts the bound launch control method. Its original Task
+Control journal compatibility version 2 accepts bound launch controls. The original Task
 admission owns the checkout, Git common directory, qualified executor route,
 base commit and requested worktree branch. Claim and Start enforce those
 bindings after restart and after an edit replaces an unsent Start. The
