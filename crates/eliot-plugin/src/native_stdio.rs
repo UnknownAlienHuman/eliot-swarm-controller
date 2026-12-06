@@ -460,7 +460,7 @@ fn classify_jsonrpc_frame<C: NativeStdioConfig>(value: Value) -> PumpAction<Nati
                     C::SHORT
                 ));
             }
-            PumpAction::Emit(NativeFrame::Request {
+            PumpAction::Request(NativeFrame::Request {
                 id: request.id,
                 method: request.method,
                 params: request.params.unwrap_or_else(empty_object),

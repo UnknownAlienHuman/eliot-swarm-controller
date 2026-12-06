@@ -1141,6 +1141,10 @@ async fn observe_task_facts(
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
     let mut overflowed = false;
+    // A full pre-bind buffer drops later facts; the bound turn's terminal
+    // then comes from native readback, as after a transport overflow.
+    let mut prebind_gap = false;
+    let mut turn_readback = false;
     let mut next_terminal_probe = Instant::now();
     loop {
         overflowed |= *stream.borrow_and_update() == StreamState::Overflow;
@@ -1163,6 +1167,7 @@ async fn observe_task_facts(
                     previous_terminal = Some((scope, turn_id, state));
                 }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
+                turn_readback = false;
                 fact_state = Some(events::TaskFactState::new(*started_at));
                 parent_binding = Some(TaskParentTurnBinding {
                     scope: scope.clone(),
@@ -1203,9 +1208,11 @@ async fn observe_task_facts(
                 }
             }
             pending_bytes = 0;
+            turn_readback |= std::mem::take(&mut prebind_gap);
         } else if matches!(&turn, TaskEventTurn::Idle) {
             pending.clear();
             pending_bytes = 0;
+            prebind_gap = false;
         }
         let now = events::task_clock_now()?;
         let connected = daemon.borrow_and_update().is_some();
@@ -1253,7 +1260,7 @@ async fn observe_task_facts(
             .transpose()?;
         // Overflow keeps replies flowing but drops all further notifications.
         // Consume the queued prefix first so live terminal facts keep priority.
-        let terminal_probe = (overflowed
+        let terminal_probe = ((overflowed || turn_readback)
             && active
             && matches!(turn, TaskEventTurn::Bound { .. })
             && frames.is_empty()
@@ -1421,7 +1428,7 @@ async fn observe_task_facts(
         match turn {
             TaskEventTurn::Idle => {}
             TaskEventTurn::Pending => {
-                pending_bytes += serde_json::to_vec(&params)
+                let bytes = serde_json::to_vec(&params)
                     .map_err(|_| {
                         Error::new(
                             ErrorCode::SourceIntegrity,
@@ -1429,14 +1436,12 @@ async fn observe_task_facts(
                         )
                     })?
                     .len();
-                if pending.len() >= 64 || pending_bytes > eliot_core::limits::MAX_SOURCE_BATCH_BYTES
-                {
-                    return Err(Error::new(
-                        ErrorCode::FrameTooLarge,
-                        "Task fact source exceeded the turn binding buffer",
-                    ));
+                prebind_gap |= pending.len() >= 64
+                    || pending_bytes + bytes > eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
+                if !prebind_gap {
+                    pending_bytes += bytes;
+                    pending.push_back((method, params, observed_at));
                 }
-                pending.push_back((method, params, observed_at));
             }
             TaskEventTurn::Bound {
                 ref scope,
@@ -4008,11 +4013,6 @@ impl CodexPlugin {
         } else {
             session
         };
-        let receipt = session.last_turn.insert(TaskInitialTurn {
-            scope: params.scope.clone(),
-            input_digest,
-            turn_id: None,
-        });
         let encoded = serde_json::to_value(NativeTurnStartParams {
             thread_id: session.native_ref.clone(),
             input: task_native_input(params.text, params.correction_texts),
@@ -4037,6 +4037,7 @@ impl CodexPlugin {
             )
         })?;
         let started_at = events::task_clock_now()?;
+        let previous_turn = session.event_turn.borrow().clone();
         session
             .event_turn
             .send(TaskEventTurn::Pending)
@@ -4046,10 +4047,24 @@ impl CodexPlugin {
                     "Task fact source closed before the turn clock was bound",
                 )
             })?;
-        let turn = session
+        let previous_receipt = session.last_turn.replace(TaskInitialTurn {
+            scope: params.scope.clone(),
+            input_digest,
+            turn_id: None,
+        });
+        let turn = match session
             .client
             .call("turn/start", encoded, Instant::now() + RPC_TIMEOUT)
-            .await?;
+            .await
+        {
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                // Nothing reached Codex: a retry or the next revision starts clean.
+                session.last_turn = previous_receipt;
+                session.event_turn.send_replace(previous_turn);
+                return Err(error);
+            }
+            result => result?,
+        };
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
             Error::new(
                 ErrorCode::NativeReadback,
@@ -4063,7 +4078,11 @@ impl CodexPlugin {
             ));
         }
         let turn_id = turn.turn.id;
-        receipt.turn_id = Some(turn_id.clone());
+        session
+            .last_turn
+            .as_mut()
+            .expect("initial receipt inserted above")
+            .turn_id = Some(turn_id.clone());
         let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {

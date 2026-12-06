@@ -971,6 +971,9 @@ pub struct PendingGuard {
 pub enum PumpAction<Frame> {
     /// A protocol frame for the event task (subject to the queue bound).
     Emit(Frame),
+    /// A server request. The peer waits for exactly one reply, so the
+    /// overflow latch never drops it.
+    Request(Frame),
     /// A disposable frame. The builder receives whether an earlier
     /// disposable frame was dropped before this one.
     BestEffort(Box<dyn FnOnce(bool) -> Frame + Send>),
@@ -2146,6 +2149,15 @@ async fn next_native_line(
     reader.next().await
 }
 
+/// Deliver a server request off the read loop: a consumer awaiting a
+/// correlated reply must not stall reply routing behind a full queue.
+fn forward_request<Frame: Send + 'static>(frames: &mpsc::Sender<Frame>, frame: Frame) {
+    let frames = frames.clone();
+    tokio::spawn(async move {
+        let _ = frames.send(frame).await;
+    });
+}
+
 /// Bounded stdout line pump: length-checked NDJSON lines, protocol
 /// classification of each parsed record, one overflow gap, and a bounded
 /// post-exit drain before any loss conclusion. The classifier owns every
@@ -2320,8 +2332,10 @@ where
             .map(|method| method.chars().take(64).collect::<String>());
         let frame_envelope = crate::debug::envelope_ids(&value);
         let frame_bytes = line.len();
-        match classify(value) {
-            PumpAction::Emit(frame) => {
+        let action = classify(value);
+        let request = matches!(action, PumpAction::Request(_));
+        match action {
+            PumpAction::Emit(frame) | PumpAction::Request(frame) => {
                 {
                     let mut refs: Vec<(&str, &str)> = Vec::with_capacity(3 + frame_envelope.len());
                     refs.push(("method", frame_method.as_deref().unwrap_or("event")));
@@ -2336,13 +2350,21 @@ where
                     );
                 }
                 if overflowed {
+                    if request && mode == PumpMode::LossyOverflow {
+                        forward_request(&frames, frame);
+                    }
                     continue;
                 }
                 match mode {
                     PumpMode::LossyOverflow => {
-                        if frames.try_send(frame).is_err() {
+                        if let Err(error) = frames.try_send(frame) {
                             overflowed = true;
                             stream.send_replace(StreamState::Overflow);
+                            if request
+                                && let tokio::sync::mpsc::error::TrySendError::Full(frame) = error
+                            {
+                                forward_request(&frames, frame);
+                            }
                         }
                     }
                     PumpMode::LosslessBackpressure => {

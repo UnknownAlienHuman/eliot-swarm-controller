@@ -425,7 +425,7 @@ fn classify_agy_frame(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            return PumpAction::Emit(AgyFrame::ServerRequest {
+            return PumpAction::Request(AgyFrame::ServerRequest {
                 id,
                 method,
                 params: value.get("params").cloned().unwrap_or(Value::Null),
