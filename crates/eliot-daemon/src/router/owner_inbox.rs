@@ -481,3 +481,9 @@ impl Router {
         Ok(())
     }
 }
+
+pub(super) fn active_decision_scope() -> Option<(OwnerInboxItemRef, String)> {
+    OWNER_DECISION
+        .try_with(|binding| (binding.item.clone(), binding.action_id.clone()))
+        .ok()
+}
