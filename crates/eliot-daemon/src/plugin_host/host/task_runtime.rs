@@ -617,6 +617,15 @@ impl PluginHost {
                 "Task detector steer readback key is invalid",
             ));
         }
+        if let Some(turn) = self
+            .state
+            .store
+            .lock()
+            .await
+            .applied_task_correction_turn(scope, op_id)?
+        {
+            return Ok(Some(turn));
+        }
         let client = self.retained_task_plugin(scope)?;
         let value = client
             .call(
@@ -1183,7 +1192,7 @@ impl PluginHost {
                 now_ms(),
             )?
         };
-        let Some(send) = send else {
+        let Some((turn_op_id, send)) = send else {
             // A concurrent edit can supersede the old start after the native
             // session is opened but before its first turn fence is claimed.
             // Re-recording the exact native identity lets Store schedule the
@@ -1199,15 +1208,22 @@ impl PluginHost {
                 "Task initial turn was not admitted",
             ));
         };
-        let turn = self
-            .send_task_input(&request.initial_turn_op_id, &send)
-            .await;
+        let turn = self.send_task_input(&turn_op_id, &send).await;
         let turn = match turn {
             Ok(turn) => turn,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
                 return Err(error);
             }
             Err(error) => {
+                let not_dispatched = error.code == ErrorCode::NativeNotDispatched;
+                if not_dispatched {
+                    self.state.store.lock().await.note_task_turn_send_failure(
+                        &send,
+                        &turn_op_id,
+                        true,
+                        now_ms(),
+                    )?;
+                }
                 if let Some(native_session) = receipt.native_session.as_ref()
                     && self
                         .record_native_session(&request.scope, native_session)
@@ -1218,18 +1234,25 @@ impl PluginHost {
                     // the Store already owns the replacement revision.
                     return Ok(());
                 }
-                let _ = self.state.store.lock().await.mark_task_turn_unknown(
-                    &request.scope,
-                    &request.initial_turn_op_id,
-                    now_ms(),
-                );
-                return Err(error.with_code(ErrorCode::Unknown));
+                if !not_dispatched {
+                    let _ = self.state.store.lock().await.note_task_turn_send_failure(
+                        &send,
+                        &turn_op_id,
+                        false,
+                        now_ms(),
+                    );
+                }
+                return Err(if not_dispatched {
+                    error
+                } else {
+                    error.with_code(ErrorCode::Unknown)
+                });
             }
         };
         let turn_id = turn;
         let change = self.state.store.lock().await.record_task_turn(
             &request.scope,
-            &request.initial_turn_op_id,
+            &turn_op_id,
             &turn_id,
             &request.stop_op_id,
             now_ms(),
@@ -1712,6 +1735,8 @@ impl PluginHost {
                 pending.push((frame, digest, batch));
             }
         }
+        self.recover_task_detector_after_exit(scope, runtime, exited)
+            .await?;
         let store = self.state.store.lock().await;
         let source_proof = store.prove_task_stop_turn(
             scope,
@@ -1768,6 +1793,42 @@ impl PluginHost {
             .await
     }
 
+    async fn recover_task_detector_after_exit(
+        &self,
+        scope: &CommandScope,
+        runtime: &CommandScope,
+        exited: &ProcessIdentity,
+    ) -> Result<()> {
+        let (steer, target, committed_turn) = {
+            let store = self.state.store.lock().await;
+            let Some((steer, target)) =
+                store.task_detector_readback_after_exit(scope, runtime, exited)?
+            else {
+                return Ok(());
+            };
+            let turn = store.applied_task_correction_turn(&steer.scope, &steer.op_id)?;
+            (steer, target, turn)
+        };
+        let turn = match committed_turn {
+            Some(turn) => Some(turn),
+            None => {
+                self.task_turn_evidence(&target, Some(&steer.op_id))
+                    .await?
+                    .matched_turn_id
+            }
+        };
+        if let Some(turn) = turn {
+            let events = self
+                .state
+                .store
+                .lock()
+                .await
+                .record_task_detector_after_exit(scope, runtime, exited, &steer, &turn, now_ms())?;
+            self.state.bus.publish(&events);
+        }
+        Ok(())
+    }
+
     /// The caller has confirmed family exit and recovered any retained source.
     async fn prove_task_terminal_or_readback(
         &self,
@@ -1786,8 +1847,8 @@ impl PluginHost {
             }
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = match self.task_turn_evidence(&target).await {
-            Ok(outcome) => outcome,
+        let outcome = match self.task_turn_evidence(&target, None).await {
+            Ok(evidence) => evidence.outcome,
             Err(error)
                 if matches!(
                     error.code,

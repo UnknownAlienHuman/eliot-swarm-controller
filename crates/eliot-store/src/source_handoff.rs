@@ -377,10 +377,12 @@ impl Store {
         agent: &str,
         generation: i64,
         reason: &str,
+        preserve_pending: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result = self.record_native_exit_gaps_inner(agent, generation, reason, now);
+        let result =
+            self.record_native_exit_gaps_inner(agent, generation, reason, preserve_pending, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -390,6 +392,7 @@ impl Store {
         agent: &str,
         generation: i64,
         reason: &str,
+        preserve_pending: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
         require_nonempty(reason, "native exit gap reason")?;
@@ -411,6 +414,11 @@ impl Store {
         if current.is_terminal() {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Vec::new());
+        }
+        // A worker woken by this gap must see the hold before it sees the
+        // closed input lane. Dispatchable commands retain their original IDs.
+        if preserve_pending {
+            super::restart_queue::park_process_loss(&tx, agent_num, generation)?;
         }
         let events = native_exit_gaps_tx(&tx, &current, reason, now, "host-root-exit", false)?;
         commit_transaction(tx, &self.write_faulted)?;

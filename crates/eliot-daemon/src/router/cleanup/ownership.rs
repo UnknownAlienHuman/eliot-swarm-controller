@@ -74,6 +74,14 @@ impl Router {
     }
 
     fn retired_store_path(&self, anchor: &Agent) -> Result<CleanupPath> {
+        self.retired_store_path_with(anchor, CleanupPath::open)
+    }
+
+    fn retired_store_path_with(
+        &self,
+        anchor: &Agent,
+        open: fn(&Path) -> Result<CleanupPath>,
+    ) -> Result<CleanupPath> {
         let root = &self.inner.data_root;
         let expected = if legacy_shared_store(anchor) {
             root.join("native-login").join(&anchor.harness)
@@ -82,7 +90,7 @@ impl Router {
                 .join(format!("{}-{}", anchor.harness, anchor.id))
                 .join("data")
         };
-        let path = CleanupPath::open(&expected)?;
+        let path = open(&expected)?;
         if !path.in_root(root)? {
             return Err(Error::new(
                 ErrorCode::ArtifactRootForeign,
@@ -117,6 +125,26 @@ impl Router {
         &self,
         artifact: &ArtifactView,
     ) -> Result<Option<CleanupPath>> {
+        self.cleanup_ownership(artifact, false).await
+    }
+
+    pub(super) async fn cleanup_measurement_path(
+        &self,
+        artifact: &ArtifactView,
+    ) -> Result<Option<CleanupPath>> {
+        self.cleanup_ownership(artifact, true).await
+    }
+
+    async fn cleanup_ownership(
+        &self,
+        artifact: &ArtifactView,
+        measurement: bool,
+    ) -> Result<Option<CleanupPath>> {
+        let open = if measurement {
+            CleanupPath::open_for_measurement
+        } else {
+            CleanupPath::open
+        };
         let data_root = &self.inner.data_root;
         if is_retired_opencode_store(artifact) {
             let store = self.inner.store.lock().await;
@@ -130,7 +158,7 @@ impl Router {
                 ));
             }
             drop(store);
-            let path = self.retired_store_path(&anchor)?;
+            let path = self.retired_store_path_with(&anchor, open)?;
             if !paths_equal(path.path(), Path::new(&artifact.path)) {
                 return Err(Error::new(
                     ErrorCode::IdentityChanged,
@@ -140,6 +168,16 @@ impl Router {
             return Ok(Some(path));
         }
         match artifact.kind {
+            ArtifactKind::Worktree if measurement => {
+                let path = open(Path::new(&artifact.path))?;
+                if !path.in_root(&data_root.join("worktrees"))? {
+                    return Err(Error::new(
+                        ErrorCode::WorktreeRootForeign,
+                        "worktree is outside this daemon's managed root",
+                    ));
+                }
+                return Ok(Some(path));
+            }
             ArtifactKind::Worktree => {
                 return require_managed_cleanup_path(data_root, Path::new(&artifact.path))
                     .map(|()| None);
@@ -161,7 +199,7 @@ impl Router {
         }
         let path = Path::new(&artifact.path);
         validate_cleanup_path(path)?;
-        let path = CleanupPath::open(path)?;
+        let path = open(path)?;
         for local in ["artifacts", "plugins"] {
             if path.in_root(&data_root.join(local))? {
                 return Ok(Some(path));

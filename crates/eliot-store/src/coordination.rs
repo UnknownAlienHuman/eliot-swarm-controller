@@ -250,6 +250,10 @@ fn retained_write_binding(
     if old_principal != principal || old_method != method || old_digest != payload_digest {
         return Err(Error::new(ErrorCode::IdConflict, conflict_message));
     }
+    // A remote manager's receipt also carries `owner`; only that caller reads it back.
+    if principal == "owner" && super::remote_receipt_on(connection, id, method)? {
+        return Err(Error::new(ErrorCode::IdConflict, conflict_message));
+    }
     Ok(Some(old_result))
 }
 
@@ -836,13 +840,15 @@ impl Store {
         };
         self.ensure_committed_reads()?;
         let prepared = self.prepare_mail_send(sender, request)?;
-        if command_binding(&self.connection, &request.id)?.is_some() {
+        // Remote writes check their Grant and recipient scope in the transaction before ID bindings.
+        let local = self.remote_fence.is_none();
+        if local && command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
-        if !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
+        if local && !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mail write id is already used by a completion digest",
@@ -855,13 +861,14 @@ impl Store {
         // thread). A legacy receipt whose payload happens to match but
         // whose delivery thread differs would otherwise replay here and
         // the driver would advance the delivered mark off it.
-        if allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
+        if local && allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "completion digest registration is required",
             ));
         }
-        if !allow_digest_id
+        if local
+            && !allow_digest_id
             && let Some(retained) = retained_write_binding(
                 &self.connection,
                 principal,
@@ -1793,10 +1800,28 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
+        let remote_project = remote
+            .as_ref()
+            .map(|fence| {
+                fence.admit_recipients_tx(
+                    &tx,
+                    MAIL_SEND_METHOD,
+                    &request.to,
+                    request.reply_to_delivery.as_deref(),
+                    (&request.id, payload_digest),
+                )
+            })
+            .transpose()?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "mail write id is already used by a command",
+            ));
+        }
+        if remote.is_some() && digest_id_bound(&tx, &request.id)? {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "mail write id is already used by a completion digest",
             ));
         }
         // Digest-path exact conversion gate: a pending digest id may only be
@@ -1898,8 +1923,10 @@ impl Store {
                 "mail write id is already used by a completion digest",
             ));
         }
-        if (!allow_digest_id || !digest_id_bound(&tx, &request.id)?)
-            && let Some(old_result) = retained_write_binding(
+        let retained = if let Some(fence) = &remote {
+            fence.replay_write(&tx, &request.id, MAIL_SEND_METHOD, payload_digest)?
+        } else {
+            retained_write_binding(
                 &tx,
                 principal,
                 &request.id,
@@ -1907,6 +1934,9 @@ impl Store {
                 payload_digest,
                 "mail write id is bound to another principal, method, or payload",
             )?
+        };
+        if (!allow_digest_id || !digest_id_bound(&tx, &request.id)?)
+            && let Some(old_result) = retained
         {
             let value = serde_json::from_str::<MailSendResponse>(&old_result)
                 .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
@@ -1918,15 +1948,19 @@ impl Store {
                 outcome: MailSendOutcome::Retained,
             });
         }
+        if let Some(verified) = &remote_project {
+            verified.require_fresh_tx(&tx)?;
+        }
         // Attention loss reports reuse deterministic write ids derived from
         // the retained loss evidence (same exemption as rule-derived ids), so
         // their age is the evidence's age. Retained bindings still replay
         // before this check; the format rule still applies. Other mail keeps
         // the strict retry-window rule.
-        let attention_write = request
-            .thread
-            .as_deref()
-            .is_some_and(|thread| thread.starts_with("attention-"));
+        let attention_write = remote.is_none()
+            && request
+                .thread
+                .as_deref()
+                .is_some_and(|thread| thread.starts_with("attention-"));
         let digest_exempt = allow_digest_id
             && Self::pending_digest_recipient(&tx, &request.id)?.is_some_and(|parent| {
                 request.to == [parent]
@@ -1956,12 +1990,10 @@ impl Store {
             thread: request.thread.clone(),
             reply_to_delivery: request.reply_to_delivery.clone(),
         };
-        let remote = remote
-            .map(|fence| {
-                let project = fence.admit_recipients_tx(&tx, MAIL_SEND_METHOD, &request.to)?;
-                Ok::<_, Error>((fence, project))
-            })
-            .transpose()?;
+        let receipt_principal = remote
+            .as_ref()
+            .map_or_else(|| principal.to_owned(), |fence| fence.receipt_principal());
+        let remote = remote.zip(remote_project.map(|verified| verified.primary_project));
         let (value, mut events) = Self::mail_effect_tx_with_sender(
             &tx,
             (sender, service_sender, request.wake),
@@ -1987,7 +2019,7 @@ impl Store {
             retain_write_tx_allow_digest(
                 &tx,
                 &request.id,
-                principal,
+                &receipt_principal,
                 MAIL_SEND_METHOD,
                 payload_digest,
                 &serde_json::to_value(&value)
@@ -2004,7 +2036,7 @@ impl Store {
             retain_write_tx(
                 &tx,
                 &request.id,
-                principal,
+                &receipt_principal,
                 MAIL_SEND_METHOD,
                 payload_digest,
                 &serde_json::to_value(&value)

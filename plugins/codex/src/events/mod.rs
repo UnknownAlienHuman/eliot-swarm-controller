@@ -1,6 +1,6 @@
 mod children;
 mod task_child_usage;
-pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker};
+pub(crate) use task_child_usage::{TaskChildFrame, TaskChildUsageTracker, is_structural_frame};
 mod warnings;
 use self::children::{
     ChildReadback, ChildState, ChildThreads, UnavailableChild, spawned_item_id,
@@ -23,6 +23,7 @@ use eliot_plugin::{
     event_actor::{EventActor, StopDrain, StopRequest},
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
+    native_transport::NativeFrameReceiver,
     protocol::MAX_COMMAND_ID_BYTES,
     session::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
@@ -82,6 +83,7 @@ pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClo
 pub(crate) struct TaskFactState {
     started_at: TaskClock,
     turn_usage: Option<TurnUsageSnapshots>,
+    pub(crate) usage_incomplete: bool,
     pub(crate) terminal: bool,
     tools: BTreeSet<String>,
 }
@@ -194,6 +196,7 @@ impl TaskFactState {
         Self {
             started_at,
             turn_usage: None,
+            usage_incomplete: false,
             terminal: false,
             tools: BTreeSet::new(),
         }
@@ -350,7 +353,7 @@ enum Control {
     },
     ReplaceTransport {
         native: NativeClient,
-        frames: mpsc::Receiver<NativeFrame>,
+        frames: NativeFrameReceiver<NativeFrame>,
         stream: watch::Receiver<StreamState>,
         reply: oneshot::Sender<Result<()>>,
     },
@@ -473,7 +476,7 @@ struct RestartReadback {
 }
 
 pub(crate) fn spawn(
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
     stream: watch::Receiver<StreamState>,
     native: NativeClient,
     host: PeerClient,
@@ -636,7 +639,7 @@ impl EventHandle {
     pub(crate) async fn replace_transport(
         &self,
         native: NativeClient,
-        frames: mpsc::Receiver<NativeFrame>,
+        frames: NativeFrameReceiver<NativeFrame>,
         stream: watch::Receiver<StreamState>,
     ) -> Result<()> {
         self.send(|reply| Control::ReplaceTransport {
@@ -889,7 +892,7 @@ impl EventProcessor {
 
     async fn qualify_restart_items(
         &mut self,
-        frames: &mpsc::Receiver<NativeFrame>,
+        frames: &NativeFrameReceiver<NativeFrame>,
     ) -> Result<bool> {
         self.require_idle_restart()?;
         if !frames.is_empty() || self.status.pending_late_item_readbacks != 0 {
@@ -3227,8 +3230,12 @@ pub(crate) fn task_native_fact(
                 "usage": state
                     .turn_usage
                     .as_ref()
+                    .filter(|_| !state.usage_incomplete)
                     .and_then(TurnUsageSnapshots::expenditure),
             });
+            if state.usage_incomplete {
+                data["usage_incomplete"] = json!(true);
+            }
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
             {
@@ -3348,7 +3355,9 @@ pub(crate) fn task_native_fact(
             if !exact(&notification.thread_id, &notification.turn_id) {
                 return Ok(None);
             }
-            let changed = observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
+            // A later cumulative total cannot recover a missing first-call baseline.
+            let changed = !state.usage_incomplete
+                && observe_turn_usage(&mut state.turn_usage, &notification.token_usage);
             if state.terminal
                 && changed
                 && let Some(usage) = state
@@ -3460,7 +3469,7 @@ fn has_non_user_items(items: &[NativeThreadItem]) -> bool {
 }
 
 async fn run(
-    mut frames: mpsc::Receiver<NativeFrame>,
+    mut frames: NativeFrameReceiver<NativeFrame>,
     mut stream: watch::Receiver<StreamState>,
     mut processor: EventProcessor,
     mut controls: mpsc::Receiver<Control>,

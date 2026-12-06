@@ -58,6 +58,21 @@ and build-capable checks. Below the accepted reserve, it holds new effects and
 records one Owner Envelope per affected volume. The queued work checks the
 reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 
+`swarm status` and `swarm doctor` share the disk report. The managed total is
+the logical size of the daemon's artifact, worktree, and plugin directories.
+The latest complete cleanup sweep separately reports measured bytes of remaining
+registered candidates, bytes eligible for removal, and held bytes and counts by
+reason. Automatic cleanup measures held directories independently of the sweep.
+Pending or unavailable measurements count as unmeasured. Completed sizes are
+published in cleanup events when the artifact still matches its registration.
+Later sweep summaries can use those results. A stuck filesystem read occupies
+a measurement slot while cleanup continues. These are logical sizes of the
+scanned paths, and unregistered external directories are outside the report.
+
+On Linux, a concurrent replacement of an intermediate component with a
+symlink can make advisory measurement read metadata outside the artifact.
+The measurement performs no deletions and supplies no removal authority.
+
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
 The sweep also runs when automatic whole-worktree cleanup is disabled. A
@@ -70,19 +85,18 @@ custody evidence.
 
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
-Cleanup checks the current HEAD and both commit IDs in every retained HEAD
-reflog record. Each checked commit must be reachable from a surviving local
-branch, tag or remote-tracking ref. The plan reports an unretained commit by
-ID. The recorded launch branch identifies the removal receipt.
+Cleanup pins the current HEAD and both commit IDs in every retained HEAD
+reflog record under `refs/eliot/retired/` before removing the checkout.
+Those refs preserve the commits across pruning of ordinary tracking refs.
+The recorded launch branch identifies the removal receipt.
 
 Cleanup clears verified tagged caches with the guarded cache remover. It
-repeats the final content and ref proof under the repository write reservation,
-then uses Git's normal non-force removal. A refusal before native Git starts
-releases the reservation for a later attempt.
+rechecks the checkout's content and pinned history under the repository write
+reservation, then uses Git's normal non-force removal. On restart, a removal
+that reached no native removal dispatch releases its reservation for retry.
 
-The original retention gap for worktree-private Git refs such as
-`refs/worktree/*` remains. Cleanup proves reachability for HEAD and its
-retained reflog. Commits reachable only from private refs are outside that proof.
+Commits reachable only from worktree-private Git refs such as
+`refs/worktree/*` remain outside retention.
 
 On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the

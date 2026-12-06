@@ -170,12 +170,7 @@ pub(crate) fn record(
 
 /// The HTTP origin is a separate process. Its stderr is drained by the managed
 /// supervisor, or by the operator for a manual HTTP listener.
-pub fn log_origin_rejection(
-    status: u16,
-    reason: &'static str,
-    ray: Option<&str>,
-    call_id: Option<&str>,
-) {
+pub fn log_origin_rejection(status: u16, reason: &str, ray: Option<&str>, call_id: Option<&str>) {
     let mut detail = Map::from_iter([
         ("status".to_owned(), json!(status)),
         ("reason".to_owned(), json!(reason)),

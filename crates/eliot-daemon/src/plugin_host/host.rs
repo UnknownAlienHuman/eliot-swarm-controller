@@ -6029,7 +6029,7 @@ async fn settle_drained_source_exit(
                 .upgrade()
                 .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
             replay_agent_source(&host, &key.id, key.generation, exited).await?;
-            record_root_exit_gap(state, key, reason).await?;
+            record_root_exit_gap(state, key, reason, exited).await?;
             let mut store = timeout_at(deadline(), host.store.lock())
                 .await
                 .map_err(|_| {
@@ -6116,7 +6116,12 @@ async fn settle_drained_source_exit(
 
 // Drain terminal facts first. Retiring generations close only their own rows;
 // current nonterminal generations also gap the actual native family owners.
-async fn record_root_exit_gap(state: &Weak<HostState>, key: &AgentKey, reason: &str) -> Result<()> {
+async fn record_root_exit_gap(
+    state: &Weak<HostState>,
+    key: &AgentKey,
+    reason: &str,
+    exited: bool,
+) -> Result<()> {
     let state = state
         .upgrade()
         .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
@@ -6139,7 +6144,22 @@ async fn record_root_exit_gap(state: &Weak<HostState>, key: &AgentKey, reason: &
     }
     let now = now_ms();
     if agent.generation == key.generation && !agent.is_terminal() {
-        let events = store.record_native_exit_gaps(&key.id, key.generation, reason, now)?;
+        let preserve_pending = exited
+            && matches!(
+                reason,
+                "root_exit_without_session_terminal"
+                    | "root_exit_source_failed"
+                    | "root_exit_drain_timeout"
+                    | "stream_eof_without_session_terminal"
+                    | "plugin_owner_closed_without_session_terminal"
+            );
+        let events = store.record_native_exit_gaps(
+            &key.id,
+            key.generation,
+            reason,
+            preserve_pending,
+            now,
+        )?;
         state.bus.publish(&events);
     }
     // A zero-family predecessor still has a transport lifetime to close. A
