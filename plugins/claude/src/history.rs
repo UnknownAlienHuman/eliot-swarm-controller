@@ -13,6 +13,35 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Stable identity of a Claude config directory for evidence binding.
+/// Native scope names the CLI config identity: the hashed canonical
+/// `CLAUDE_CONFIG_DIR` when the target environment sets one, else the CLI
+/// default resolution, which the plugin must not guess at. The raw directory
+/// is also a pass_env secret value on the daemon, and committed scope
+/// metadata must never collide with it: the daemon rejects secret-bearing
+/// immutable metadata, which used to wedge the launch unknown on its very
+/// first batch. Same FNV-1a shape as the Codex home scope.
+/// Moved from the session host: both launch stamping and readback validation
+/// need the same scope, and history must not depend on the host.
+pub(crate) fn claude_scope(config_dir: Option<&str>) -> String {
+    match config_dir.filter(|dir| !dir.trim().is_empty()) {
+        Some(dir) => {
+            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir));
+            let mut canonical = canonical.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                canonical = canonical.to_lowercase();
+            }
+            let mut hash = 0xcbf29ce484222325u64;
+            for byte in canonical.bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            format!("claude-config:{hash:016x}")
+        }
+        None => "claude-config:default".to_owned(),
+    }
+}
+
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
     let request: NativeTurnEvidenceRequest = serde_json::from_value(raw.clone())
         .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Claude history binding"))?;
@@ -45,7 +74,7 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
     }
     let get_env = |key: &str| r.target_environment[key].as_str().filter(|s| !s.is_empty());
     let config = get_env("CLAUDE_CONFIG_DIR");
-    if crate::host::claude_scope(config) != r.native_scope {
+    if claude_scope(config) != r.native_scope {
         return Ok(false);
     }
     let roots = if let Some(config) = config {

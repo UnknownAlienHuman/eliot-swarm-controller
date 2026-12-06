@@ -1870,6 +1870,13 @@ pub enum Effect {
         turn_id: String,
         trigger: String,
     },
+    /// Native reclaimed a queued submit: its pre-minted turn never runs and
+    /// no turn.started or turn.completed will follow for it. Settles the
+    /// stranded send instead of leaving it dispatched forever.
+    CommandTurnUnqueued {
+        command_id: String,
+        turn_id: String,
+    },
     RequestPending {
         request_id: String,
         turn_id: String,
@@ -3199,6 +3206,16 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 command_id: required_text(event, "command_id")?,
                 turn_id: required_text(event, "turn_id")?,
                 effort: None,
+            });
+        }
+        "turn.unqueued" => {
+            // Native reclaimed a queued submit before launch. No agent state
+            // moves: the pre-minted turn never ran, and the agent may be
+            // busy with another turn by now. Store settles the stranded
+            // send from its dispatched state.
+            effects.push(Effect::CommandTurnUnqueued {
+                command_id: required_text(event, "command_id")?,
+                turn_id: required_text(event, "turn_id")?,
             });
         }
         "turn.model_observed" => {

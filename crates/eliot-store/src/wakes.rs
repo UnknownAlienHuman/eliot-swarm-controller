@@ -9,11 +9,11 @@ use super::{
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, CommandState, ProcessIdentity, ProcessRecord, ScriptDirectExit, ScriptProcessResult,
-    StderrSnapshot, TurnState, WorkspacePhase,
+    StderrSnapshot, SubmitCommand, TurnState, WorkspacePhase,
     api::{AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, ScriptRunApplied},
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use ulid::Ulid;
 
 const AGENT_WAKE_METHOD: &str = "agent.wake";
@@ -692,34 +692,55 @@ pub(super) fn cancel_unsubmitted_wakes_on_stop(
     Ok(())
 }
 
-pub(super) fn require_wake_send_scope(
+pub fn agent_wake_delivery_args(fact: &str) -> Value {
+    json!({
+        "text": format!("Swarm wake condition met (quoted data):\n{}", eliot_core::fence_untrusted_text(fact)),
+        "notice_kind": "agent_wake",
+    })
+}
+
+pub(super) fn require_wake_delivery_command(
     tx: &Transaction<'_>,
-    id: &str,
     principal: &str,
-    agent: i64,
-    generation: i64,
+    request: &SubmitCommand,
 ) -> Result<()> {
-    let wake: Option<(i64, i64, String)> = tx
+    let wake: Option<(i64, i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT agent, generation, state FROM agent_wakes WHERE delivery_command_id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT agent, generation, state, fact FROM agent_wakes WHERE delivery_command_id = ?1",
+            [&request.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    if let Some((wake_agent, wake_generation, state)) = wake {
-        if principal != "owner" || (wake_agent, wake_generation) != (agent, generation) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Agent wake delivery scope differs",
-            ));
-        }
-        if state != "satisfied" {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Agent wake is no longer ready to send",
-            ));
-        }
+    let Some((agent, generation, state, fact)) = wake else {
+        return Ok(());
+    };
+    if principal != "owner"
+        || request.verb != "send"
+        || request.target.as_deref() != Some(format_agent_id(agent).as_str())
+        || request.expected_generation != Some(generation)
+        || request.selector.is_some()
+        || request.expected_turn_id.is_some()
+        || request.request_id.is_some()
+        || request.probe
+        || request.trusted_review_labels.is_some()
+    {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Command ID is reserved for an Agent wake delivery",
+        ));
+    }
+    if state != "satisfied" {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "Agent wake is not ready to send",
+        ));
+    }
+    if !fact.is_some_and(|fact| request.args == agent_wake_delivery_args(&fact)) {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Command payload differs from the reserved Agent wake delivery",
+        ));
     }
     Ok(())
 }

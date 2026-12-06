@@ -57,8 +57,9 @@ mod definitions;
 mod folder_intake;
 mod trigger_checkpoints;
 pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
+pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
-pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement};
+pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement, TriggerSlotSource};
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
@@ -461,9 +462,9 @@ pub use task_attempts::{
     TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
     TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
     TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
-    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopCallback,
-    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
-    TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome, TaskRuntimeIntent,
+    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
+    TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
     verdict_assignment_unavailable,
 };
 pub use task_integration::{
@@ -481,7 +482,9 @@ pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
-pub use wakes::{AgentWakeRecord, AgentWakeRunReceipt, AgentWakeTurnReadiness};
+pub use wakes::{
+    AgentWakeRecord, AgentWakeRunReceipt, AgentWakeTurnReadiness, agent_wake_delivery_args,
+};
 mod background_wakes;
 pub use background_wakes::{
     BackgroundWakeArmContext, BackgroundWakeArmInput, BackgroundWakeRecord,
@@ -2358,27 +2361,40 @@ impl Store {
         Ok(result? == 1)
     }
 
-    /// Retain a first owner-rules receipt when reopening a legacy Agent.
-    pub fn record_resume_owner_rules_snapshot(
+    /// Freeze the current owner-rules snapshot for a resumed generation,
+    /// replacing any retained receipt (or clearing the slot when the
+    /// settings supply no rules). Each generation freezes at its own start;
+    /// the previous generation's delivery records stay in its command
+    /// history and are never rewritten here.
+    pub fn record_resume_owner_rules(
         &mut self,
         agent: &str,
         generation: i64,
-        view: &OwnerRulesDeliveryView,
+        view: Option<&OwnerRulesDeliveryView>,
     ) -> Result<bool> {
-        view.validate()?;
+        if let Some(view) = view {
+            view.validate()?;
+        }
         self.ensure_writer_healthy()?;
-        let stored = StoredOwnerRulesDelivery {
-            view: view.clone(),
-            input_command_id: None,
-        };
-        let result = self
-            .connection
-            .execute(
-                "UPDATE agents SET owner_rules_delivery = ?1
-             WHERE id = ?2 AND generation = ?3 AND owner_rules_delivery IS NULL",
-                params![encode_json(&stored)?, parse_agent_id(agent)?, generation],
-            )
-            .map_err(sql_error!());
+        let result = match view {
+            Some(view) => {
+                let stored = StoredOwnerRulesDelivery {
+                    view: view.clone(),
+                    input_command_id: None,
+                };
+                self.connection.execute(
+                    "UPDATE agents SET owner_rules_delivery = ?1
+             WHERE id = ?2 AND generation = ?3",
+                    params![encode_json(&stored)?, parse_agent_id(agent)?, generation],
+                )
+            }
+            None => self.connection.execute(
+                "UPDATE agents SET owner_rules_delivery = NULL
+             WHERE id = ?1 AND generation = ?2 AND owner_rules_delivery IS NOT NULL",
+                params![parse_agent_id(agent)?, generation],
+            ),
+        }
+        .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         Ok(result? == 1)
     }

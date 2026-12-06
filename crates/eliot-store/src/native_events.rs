@@ -347,6 +347,17 @@ pub(super) fn persist_effects(
             } => {
                 command_events.extend(persist_turn_associated(scope, command_id, turn_id, effort)?);
             }
+            Effect::CommandTurnUnqueued {
+                command_id,
+                turn_id,
+            } => {
+                command_events.extend(persist_turn_unqueued(
+                    scope,
+                    command_id,
+                    turn_id,
+                    &mut provider_events,
+                )?);
+            }
             Effect::NativeTurnStarted { turn_id, trigger } => {
                 persist_native_turn_started(scope, turn_id, trigger)?;
             }
@@ -687,6 +698,57 @@ fn persist_turn_associated(
         now,
     )?);
     Ok(command_events)
+}
+
+/// Settle a natively unqueued send as rejected: its pre-minted turn never
+/// runs and no turn.started or turn.completed will follow for it, so the
+/// input was provably never delivered. Stale frames (settled send, running
+/// turn, foreign binding) are silent no-ops; only an unresolved send of
+/// this agent and generation settles.
+fn persist_turn_unqueued(
+    scope: EffectScope<'_, '_>,
+    command_id: &str,
+    turn_id: &str,
+    provider_events: &mut Vec<Event>,
+) -> Result<Vec<PendingCommandEvent>> {
+    let EffectScope {
+        tx,
+        agent_num,
+        generation,
+        now,
+        ..
+    } = scope;
+    let Some(command) = load_command_record(tx, command_id)? else {
+        return Ok(Vec::new());
+    };
+    if command.target != Some(agent_num)
+        || command.command.generation != Some(generation)
+        || command.command.verb != "send"
+        || !matches!(
+            command.command.state,
+            CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+        )
+        || !core::command_transition_allowed(command.state, CommandState::Rejected)
+        || load_turn(tx, agent_num, generation, turn_id)?.is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let outcome = json!({
+        "turn_id": turn_id,
+        "reason": "native unqueued the send before launch; resend to retry",
+    });
+    db!(tx.execute(
+        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
+        params![encode_json(&outcome)?, now, command_id],
+    ));
+    context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
+    Ok(vec![PendingCommandEvent {
+        command_id: command_id.to_owned(),
+        state: CommandState::Rejected,
+        data: json!({
+            "command_id": command_id, "state": "rejected", "outcome": outcome,
+        }),
+    }])
 }
 
 pub(super) fn explicit_input_principal(principal: &str) -> bool {
@@ -1677,6 +1739,24 @@ fn effect_cause_tx(
                     .expected_turn_id
                     .as_deref()
                     .is_none_or(|expected| expected == turn_id);
+            if bound {
+                command_cause_tx(tx, command_id)
+            } else {
+                Ok(None)
+            }
+        }
+        Effect::CommandTurnUnqueued { command_id, .. } => {
+            let Some(command) = load_command_record(tx, command_id)? else {
+                return Ok(None);
+            };
+            let bound = command.target == Some(agent_num)
+                && command.command.generation == Some(generation)
+                && command.command.verb == "send"
+                && matches!(
+                    command.command.state,
+                    CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+                )
+                && command.command.turn_id.is_none();
             if bound {
                 command_cause_tx(tx, command_id)
             } else {
