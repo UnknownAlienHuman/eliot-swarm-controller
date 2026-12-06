@@ -44,7 +44,6 @@ pub struct TaskDetectorSteer {
     pub previous_turn_id: String,
     pub state: TaskDispatchState,
     pub runtime: Option<CommandScope>,
-    source_seq: i64,
 }
 
 impl Store {
@@ -196,7 +195,7 @@ impl Store {
     ) -> Result<Option<TaskDetectorSteer>> {
         self.ensure_committed_reads()?;
         self.connection.query_row(
-            "SELECT s.scope,s.op_id,o.native_turn_id,s.state,i.scope_json,s.source_seq
+            "SELECT s.scope,s.op_id,o.native_turn_id,s.state,i.scope_json
              FROM task_detector_steers s JOIN task_counter_observations o ON o.source_seq=s.source_seq
              LEFT JOIN task_runtime_intents i ON i.op_id=o.runtime_id AND i.kind='start'
                AND i.attempt_id=s.attempt_id
@@ -204,12 +203,12 @@ impl Store {
                (s.state IN ('sending','unknown') AND s.updated_at+30000<=?2))
              ORDER BY s.source_seq LIMIT 1",
             params![task,now],
-            |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,read_task_enum(row,3)?,row.get::<_,Option<String>>(4)?,row.get(5)?)),
-        ).optional().map_err(sql_error!())?.map(|(raw,op_id,previous_turn_id,state,runtime,source_seq)| {
+            |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,read_task_enum(row,3)?,row.get::<_,Option<String>>(4)?)),
+        ).optional().map_err(sql_error!())?.map(|(raw,op_id,previous_turn_id,state,runtime)| {
             let scope = serde_json::from_str(&raw)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
             let runtime = runtime.as_deref().map(super::runtime::decode_runtime_json).transpose()?;
-            Ok(TaskDetectorSteer {scope,op_id,previous_turn_id,state,runtime,source_seq})
+            Ok(TaskDetectorSteer {scope,op_id,previous_turn_id,state,runtime})
         }).transpose()
     }
 
@@ -302,21 +301,16 @@ impl Store {
             if changed != 1 {
                 return Ok(Vec::new());
             }
-            let mut events = Vec::new();
             if outcome == TaskDispatchState::Refused {
                 corrections::release_unsent_task_corrections_tx(tx, &steer.scope, &steer.op_id)?;
-                if steer.state != TaskDispatchState::Planned {
-                    let terminal: Option<String> = db!(tx.query_row(
-                        "SELECT data FROM events WHERE seq=?1",
-                        [steer.source_seq], |row| row.get(0)
-                    ).optional());
-                    if let Some(terminal) = terminal {
-                        let terminal = super::runtime::decode_runtime_json(&terminal)?;
-                        events.extend(settle_missing_submission_tx(tx, steer.source_seq, &terminal, now)?);
-                    }
-                }
             }
             settle_task_detector_turn_tx(tx,steer,turn_id,now)?;
+            let mut events = match outcome {
+                TaskDispatchState::Applied => turn_id,
+                TaskDispatchState::Refused => Some(steer.previous_turn_id.as_str()),
+                _ => None,
+            }.map(|id| settle_projected_missing_submission_tx(tx, &steer.scope, id, now))
+             .transpose()?.unwrap_or_default();
             let wait = (events.is_empty() && matches!(outcome, TaskDispatchState::Unknown | TaskDispatchState::Refused)).then(|| core::api::OwnerWait {
                 reason: "detector_steer".into(),
                 next_step: if outcome == TaskDispatchState::Unknown {
@@ -644,6 +638,35 @@ fn observation_digest(
         "scope":scope, "runtime_id":runtime.op_id, "turn_id":turn_id, "sequence":sequence,
         "outcome":event.data.get("outcome"), "snapshot":snapshot,
     }))
+}
+
+/// Custody can settle after the provider cursor has passed the exact terminal.
+/// An unprojected terminal still goes through the ordinary provider scan.
+pub(super) fn settle_projected_missing_submission_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let Some(runtime) = task_source_runtime_on(tx, scope)? else {
+        return Ok(Vec::new());
+    };
+    let terminal: Option<(i64, String)> = db!(tx
+        .query_row(
+            "SELECT o.source_seq,e.data FROM task_counter_observations o
+         JOIN task_provider_cursor p ON p.id=1 AND p.seq>=o.source_seq
+         JOIN events e ON e.seq=o.source_seq
+         WHERE o.attempt_id=?1 AND o.runtime_id=?2 AND o.native_turn_id=?3
+           AND o.rev=?4 AND o.applied=1
+           AND e.kind='turn.completed' AND e.source='runtime'",
+            params![scope.attempt_id, runtime.op_id, turn_id, scope.rev],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((seq, data)) = terminal else {
+        return Ok(Vec::new());
+    };
+    settle_missing_submission_tx(tx, seq, &super::runtime::decode_runtime_json(&data)?, now)
 }
 
 pub(super) fn settle_missing_submission_tx(

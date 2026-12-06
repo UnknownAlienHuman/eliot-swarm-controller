@@ -1446,7 +1446,8 @@ pub(super) fn replacement_proposal_on(
 }
 
 /// A prior release could close an automatic replacement verdict and publish
-/// Ready before reserving the next Attempt. Recover only that exact outcome.
+/// Ready before reserving the next Attempt. The closed subject and the
+/// current stopped analyst retain the outcome after event retention.
 pub(super) fn recover_legacy_replacement_tx(
     tx: &Transaction<'_>,
     task: &core::api::TaskSummary,
@@ -1460,15 +1461,12 @@ pub(super) fn recover_legacy_replacement_tx(
     }
     let pending: Option<(String, String)> = db!(tx.query_row(
         "SELECT s.packet_digest,s.verdict FROM task_analysis_subjects s
-         JOIN tasks t ON t.id=s.task_id AND t.current_attempt_id=s.analyst_attempt_id
+         JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
+           AND t.current_attempt_id=s.analyst_attempt_id
          JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.role='analyst' AND a.status='stopped'
          WHERE s.task_id=?1 AND s.rev=?2 AND s.gen=?3 AND s.closed_at IS NOT NULL
            AND json_extract(s.verdict,'$.gate') IS NULL
-           AND json_extract(s.verdict,'$.request.verdict') IN ('replace','restart_clean')
-           AND EXISTS(SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
-             AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
-             AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
-             AND json_extract(e.data,'$.status')='ready')",
+           AND json_extract(s.verdict,'$.request.verdict') IN ('replace','restart_clean')",
         params![task.task_id, task.rev, task.r#gen],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional());

@@ -2719,6 +2719,11 @@ pub(super) mod runtime {
                     events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
                         json!({"scope":scope,"turn_id":turn_id}))?);
                 }
+                if accepted {
+                    events.extend(detector::settle_projected_missing_submission_tx(
+                        tx, scope, turn_id, now,
+                    )?);
+                }
                 Ok(Change {
                     value: accepted,
                     events,
