@@ -70,7 +70,6 @@ use serde::{Deserialize, Serialize};
 
 const MAX_GOAL_CHECK_HISTORY_ROWS: i64 = 8_192;
 const NATIVE_FOLLOWUP_WINDOW_MS: i64 = 5 * 60 * 1_000;
-const COST_BASE_PENDING: &str = "awaiting the active turn's session usage boundary";
 const GOAL_CHECK_CUSTODY_CLOSED: &str = "goal.check_custody_closed";
 const GOAL_ROUND_BOOKKEEPING: [&str; 3] = [
     super::work_truth::GIT_CHECKPOINT,
@@ -1331,15 +1330,7 @@ fn transfer_goal_inner_tx(
     // destination was not launched by the assignment, so its Goal is not
     // assignment-owned and never claims that Agent's retirement.
     source.state.assignment_cause = None;
-    // A cost baseline belongs to the source Agent's native session: the
-    // destination's spend cannot be measured against it, so its next failed
-    // round reports `cost_unverified` until the Owner resumes with a new
-    // session baseline.
-    if source.state.cost_base.take().is_some() && audit_cycle.is_none() {
-        source.state.counters.cost_spent_micros = None;
-        source.state.counters.cost_unverified =
-            Some("the Goal moved by handoff; resume it to budget this session".to_owned());
-    }
+    source.state.cost_base = None;
     source.state.counters.last_observation = source
         .state
         .counters
@@ -1361,24 +1352,6 @@ fn transfer_goal_inner_tx(
         audit::advance_goal_audit_tx(tx, from, to, source.revision, switch_id, &mut source.state)?;
         source.state.blocked_reason = None;
         source.state.unverified_completion_rounds = 0;
-        let destination_agent = load_agent_by_num(tx, to_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "audit successor Agent missing"))?;
-        source.state.cost_base = goal_cost_base_tx(
-            tx,
-            to_num,
-            to.generation,
-            &source.definition,
-            count_turns(tx, to_num, to.generation)?,
-            &destination_agent,
-        )?;
-        source.state.counters.cost_spent_micros = source
-            .definition
-            .max_cost
-            .as_ref()
-            .filter(|_| !cost_base_pending(source.state.cost_base.as_ref()))
-            .map(|_| 0);
-        source.state.counters.cost_unverified = cost_base_pending(source.state.cost_base.as_ref())
-            .then(|| COST_BASE_PENDING.to_owned());
     }
     tx.execute("INSERT INTO goals(agent,mode,generation,revision,definition,state,last_round_key,updated_at)
         VALUES (?1,'eliot',?2,?3,?4,?5,NULL,?6) ON CONFLICT(agent,mode) DO UPDATE SET
@@ -1772,9 +1745,6 @@ impl Store {
                 ErrorCode::BadState,
                 format!("goal is {} and takes no rounds", row.state.status.as_str()),
             ));
-        }
-        if let Some(reason) = pending_cost_base_reason(&self.connection, &row)? {
-            return Err(Error::new(ErrorCode::BadState, reason));
         }
         if row.last_round_key.as_deref() == Some(&key.text()) {
             return Err(Error::new(
@@ -2406,17 +2376,17 @@ impl Store {
                 }
             }
             GoalStateChange::Resume => {
-                let rebase_cost = principal == "owner"
-                    && row.definition.max_cost.is_some()
-                    && (row.state.blocked_reason.as_deref() == Some("cost_unverified")
-                        || (row.state.status == GoalStatus::Paused
-                            && row.state.blocked_reason.is_none()
-                            && row.state.cost_base.is_none()))
-                    && matches!(row.state.status, GoalStatus::Paused | GoalStatus::Blocked);
+                let cost_only_block = principal == "owner"
+                    && matches!(
+                        row.state.blocked_reason.as_deref(),
+                        Some("cost_unverified" | "cost_limit")
+                    );
                 if row.state.status == GoalStatus::Active {
                     false
                 } else {
-                    if row.state.status != GoalStatus::Paused && !rebase_cost {
+                    if !(row.state.status == GoalStatus::Paused
+                        || row.state.status == GoalStatus::Blocked && cost_only_block)
+                    {
                         return Err(Error::new(
                             ErrorCode::BadState,
                             format!(
@@ -2449,7 +2419,7 @@ impl Store {
                             "goal binds a past Agent generation; set a new goal",
                         ));
                     }
-                    if (rebase_cost
+                    if (cost_only_block
                         || row.state.paused_reason.as_deref() == Some(RESTART_GOAL_WORK_UNRESOLVED))
                         && (super::has_unknown_gate(&tx, agent_num)?
                             || has_unresolved_goal_round(&tx, agent_num, &row.mode)?)
@@ -2460,19 +2430,7 @@ impl Store {
                         ));
                     }
                     let state = &mut row.state;
-                    if rebase_cost {
-                        state.cost_base = goal_cost_base_tx(
-                            &tx,
-                            agent_num,
-                            row.generation,
-                            &row.definition,
-                            count_turns(&tx, agent_num, row.generation)?,
-                            &agent_row,
-                        )?;
-                        let pending = cost_base_pending(state.cost_base.as_ref());
-                        state.counters.cost_spent_micros = (!pending).then_some(0);
-                        state.counters.cost_unverified =
-                            pending.then(|| COST_BASE_PENDING.to_owned());
+                    if cost_only_block {
                         state.blocked_reason = None;
                     }
                     state.status = GoalStatus::Active;
@@ -2618,9 +2576,6 @@ impl Store {
                 ErrorCode::BadState,
                 format!("goal is {} and takes no rounds", row.state.status.as_str()),
             ));
-        }
-        if let Some(reason) = pending_cost_base_reason(&tx, &row)? {
-            return Err(Error::new(ErrorCode::BadState, reason));
         }
         if row.revision != expected_revision {
             return Err(Error::new(
@@ -3012,7 +2967,6 @@ impl Store {
         );
         let mut admission: Option<Admission> = None;
         let mut escalation_admission: Option<Admission> = None;
-        let mut learned_cost_source = None;
         let outcome = if let Some(check) = &commit.check {
             let (same_failure, stage) = row.state.counters.failure_stage(
                 &row.definition,
@@ -3066,26 +3020,6 @@ impl Store {
                 counters.last_output_digest = None;
                 counters.consecutive_same_output = 0;
             }
-            let cost = goal_cost_reading_tx(
-                &tx,
-                agent_num,
-                row.generation,
-                &row.definition,
-                row.state.cost_base.as_ref(),
-                counters.turns_used,
-            )?;
-            match &cost {
-                Some(GoalCostReading::Spent { micros, source }) => {
-                    counters.cost_spent_micros = Some(*micros);
-                    counters.cost_unverified = None;
-                    learned_cost_source = source.clone();
-                }
-                Some(GoalCostReading::Unverified(reason)) => {
-                    counters.cost_spent_micros = None;
-                    counters.cost_unverified = Some((*reason).to_owned());
-                }
-                None => {}
-            }
             if let Some(reason) = blocked_reason {
                 GoalCommitOutcome::Blocked {
                     reason: reason.clone(),
@@ -3109,11 +3043,6 @@ impl Store {
             } else if check.exit_code == Some(0) {
                 GoalCommitOutcome::Completed
             } else if let Some(reason) = goal_postcheck_block(&row.definition, &counters) {
-                GoalCommitOutcome::Blocked { reason }
-            } else if let Some(reason) = cost
-                .as_ref()
-                .and_then(|reading| reading.block(&row.definition))
-            {
                 GoalCommitOutcome::Blocked { reason }
             } else if stage == GoalContinuationStage::Escalate
                 && !escalation_admissible(&commit.principal, &row.definition, &agent_row)
@@ -3246,12 +3175,6 @@ impl Store {
         let mut state = row.state;
         state.unverified_completion_rounds = unverified_completion_rounds;
         state.await_first_turn = false;
-        // A zero baseline (no session yet at set) binds the first session seen.
-        if let (Some(base), Some(source)) = (state.cost_base.as_mut(), learned_cost_source)
-            && base.source.is_none()
-        {
-            base.source = Some(source);
-        }
         match &outcome {
             GoalCommitOutcome::Completed => {
                 state.status = GoalStatus::Completed;
@@ -3472,9 +3395,7 @@ fn goal_continuation_spent_budget(
 /// Decide a failed check against the frozen limits. Success always
 /// completes; otherwise the round budget, turn budget and no-progress streak
 /// block in that order. Counters are already updated for this check.
-/// Cost baseline of a Goal with `max_cost`: a fresh native session snapshot
-/// after the latest completed turn. A zero baseline without a source binds
-/// the first session the Goal sees.
+/// Historical cost baseline retained for readback and older Store readers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct GoalCostBase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3501,385 +3422,22 @@ struct GoalCostObservation {
     observed_at: i64,
 }
 
-fn cost_base_pending(base: Option<&GoalCostBase>) -> bool {
-    base.is_some_and(|base| base.pending_turn_id.is_some())
-}
-
-fn pending_cost_base_reason(connection: &Connection, row: &GoalRow) -> Result<Option<String>> {
-    let Some(turn_id) = row
-        .state
-        .cost_base
-        .as_ref()
-        .and_then(|base| base.pending_turn_id.as_deref())
-    else {
-        return Ok(None);
-    };
-    let state: Option<String> = connection
-        .query_row(
-            "SELECT state FROM turns WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-            params![row.agent_num, row.generation, turn_id],
-            |record| record.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let reason = match state.as_deref() {
-        Some("running") => COST_BASE_PENDING.to_owned(),
-        Some("completed") => {
-            format!("turn {turn_id} completed without a verified same-session cost snapshot")
-        }
-        _ => format!("the completion boundary of turn {turn_id} could not be verified"),
-    };
-    Ok(Some(reason))
-}
-
-/// The cost since the recorded baseline, or why it cannot be trusted.
-enum GoalCostReading {
-    Spent { micros: i64, source: Option<String> },
-    Unverified(&'static str),
-}
-
-impl GoalCostReading {
-    fn block(&self, definition: &GoalDefinition) -> Option<String> {
-        match self {
-            Self::Unverified(_) => Some("cost_unverified".to_owned()),
-            Self::Spent { micros, .. } => definition
-                .max_cost
-                .as_ref()
-                .filter(|limit| *micros >= limit.amount_micros)
-                .map(|_| "cost_limit".to_owned()),
-        }
-    }
-}
-
-fn cost_micros(amount: f64) -> i64 {
-    (amount * 1_000_000.0).round().clamp(0.0, i64::MAX as f64) as i64
-}
-
-/// The latest native session snapshot of an Agent generation and when it was
-/// observed.
-fn latest_session_usage(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-) -> Result<Option<(core::SessionUsage, i64)>> {
-    let row: Option<(String, i64)> = tx
-        .query_row(
-            "SELECT snapshot, observed_at FROM session_usage WHERE agent = ?1 AND generation = ?2",
-            params![agent_num, generation],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    row.map(|(snapshot, observed_at)| {
-        serde_json::from_value(decode_json(&snapshot)?)
-            .map(|usage| (usage, observed_at))
-            .map_err(|_| Error::new(ErrorCode::Internal, "stored session usage is malformed"))
-    })
-    .transpose()
-}
-
-fn latest_completed_turn_at(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-) -> Result<Option<i64>> {
-    tx.query_row(
-        "SELECT MAX(completed_at) FROM turns WHERE agent = ?1 AND generation = ?2",
-        params![agent_num, generation],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
-
-/// The verbatim cumulative cost of a snapshot, when it has amount and unit.
-fn snapshot_cost(usage: &core::SessionUsage) -> Option<(f64, &str)> {
-    let cost = usage.cumulative_cost.as_ref()?;
-    Some((cost.amount?, cost.unit.as_deref()?))
-}
-
-/// Baseline at `set`. If a turn is active, retain its exact turn and native
-/// session binding and wait for that turn's fresh terminal usage snapshot.
-/// Otherwise require the latest snapshot to follow the last completed turn.
-fn goal_cost_base_tx(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    definition: &GoalDefinition,
-    turn_count: i64,
-    agent: &Agent,
-) -> Result<Option<GoalCostBase>> {
-    let Some(limit) = &definition.max_cost else {
-        return Ok(None);
-    };
-    if let Some(active_turn) = agent.active_turn.as_deref() {
-        let Some(native_ref) = agent
-            .native_ref
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        else {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "max_cost cannot bind its pending baseline to a native session",
-            ));
-        };
-        let active_turn_is_open: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE agent = ?1 AND generation = ?2
-                 AND turn_id = ?3 AND state = 'running'
-                 AND started_at IS NOT NULL AND completed_at IS NULL)",
-                params![agent_num, generation, active_turn],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !active_turn_is_open {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "max_cost cannot bind its pending baseline to the active turn",
-            ));
-        }
-        return Ok(Some(GoalCostBase {
-            pending_turn_id: Some(active_turn.to_owned()),
-            pending_native_ref: Some(native_ref.to_owned()),
-            ..GoalCostBase::default()
-        }));
-    }
-    let last_completed = latest_completed_turn_at(tx, agent_num, generation)?;
-    if turn_count > 0 && last_completed.is_none() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "no completed turn boundary is available for this Agent",
-        ));
-    }
-    match latest_session_usage(tx, agent_num, generation)? {
-        Some((usage, observed_at)) => {
-            if last_completed.is_some_and(|completed_at| observed_at < completed_at) {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "no session cost was observed after the last completed turn",
-                ));
-            }
-            match snapshot_cost(&usage) {
-                Some((amount, unit)) if unit == limit.unit => Ok(Some(GoalCostBase {
-                    source: usage.source.clone(),
-                    amount_micros: cost_micros(amount),
-                    observed_at: Some(observed_at),
-                    ..GoalCostBase::default()
-                })),
-                Some(_) => Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "the Agent reports its session cost in another unit than max_cost",
-                )),
-                None => Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "the Agent's harness reports no session cost",
-                )),
-            }
-        }
-        None if turn_count == 0 => Ok(Some(GoalCostBase::default())),
-        None => Err(Error::new(
-            ErrorCode::Unsupported,
-            "no session cost was observed for this Agent's turns",
-        )),
-    }
-}
-
-pub(super) fn resolve_pending_goal_cost_base_tx(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    agent: &Agent,
-    boundary_turn_id: &str,
-    usage: Option<&SessionUsage>,
-    now: i64,
-) -> Result<()> {
-    let Some(mut row) = load_goal_row(tx, agent_num, "eliot")? else {
-        return Ok(());
-    };
-    if row.generation != agent.generation
-        || !matches!(row.state.status, GoalStatus::Active | GoalStatus::Paused)
-    {
-        return Ok(());
-    }
-    let (Some(base), Some(limit)) = (
-        row.state.cost_base.as_mut(),
-        row.definition.max_cost.as_ref(),
-    ) else {
-        return Ok(());
-    };
-    if base.pending_turn_id.as_deref() != Some(boundary_turn_id)
-        || base.pending_native_ref.is_none()
-        || base.pending_native_ref != agent.native_ref
-    {
-        return Ok(());
-    }
-    let observation = if let Some(usage) = usage {
-        let (Some((amount, unit)), Some(source)) = (snapshot_cost(usage), usage.source.as_ref())
-        else {
-            return Ok(());
-        };
-        if unit != limit.unit || source.trim().is_empty() {
-            return Ok(());
-        }
-        let Some(observed_at) = usage.observed_at else {
-            return Ok(());
-        };
-        GoalCostObservation {
-            source: source.clone(),
-            amount_micros: cost_micros(amount),
-            observed_at,
-        }
-    } else if let Some(observation) = base.pending_usage.as_ref() {
-        observation.clone()
-    } else {
-        return Ok(());
-    };
-
-    let boundary: Option<(String, Option<i64>, Option<i64>)> = tx
-        .query_row(
-            "SELECT state, started_at, completed_at FROM turns
-             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-            params![agent_num, agent.generation, boundary_turn_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((state, Some(started_at), completed_at)) = boundary else {
-        return Ok(());
-    };
-    if observation.observed_at < started_at {
-        return Ok(());
-    }
-    match (state.as_str(), completed_at) {
-        ("running", None) if usage.is_some() && base.pending_usage.is_none() => {
-            // Preserve the first accepted bound observation until the same turn's
-            // terminal record commits, without advancing the visible Goal revision.
-            base.pending_usage = Some(observation);
-            tx.execute(
-                "UPDATE goals SET state = ?1 WHERE agent = ?2 AND mode = ?3 AND generation = ?4 AND revision = ?5",
-                params![encode_json(&row.state)?, agent_num, row.mode, row.generation, row.revision],
-            )
-            .map_err(sql_error!())?;
-            return Ok(());
-        }
-        ("completed", Some(completed_at)) => {
-            *base = GoalCostBase {
-                source: Some(observation.source),
-                amount_micros: observation.amount_micros,
-                observed_at: Some(observation.observed_at),
-                boundary_completed_at: Some(completed_at),
-                boundary_turn_id: Some(boundary_turn_id.to_owned()),
-                ..GoalCostBase::default()
-            };
-        }
-        _ => return Ok(()),
-    }
-    row.state.counters.cost_spent_micros = Some(0);
-    row.state.counters.cost_unverified = None;
-    update_goal_state_tx(tx, agent_num, &row.mode, row.revision, &row.state, now)
-}
-
-/// The cost since the recorded baseline, read after a check. Missing, stale, mixed,
-/// reset or decreasing data is unverified, never zero.
-fn goal_cost_reading_tx(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    definition: &GoalDefinition,
-    base: Option<&GoalCostBase>,
-    turns_used: i64,
-) -> Result<Option<GoalCostReading>> {
-    let Some(limit) = &definition.max_cost else {
-        return Ok(None);
-    };
-    let Some(base) = base else {
-        return Ok(Some(GoalCostReading::Unverified(
-            "no cost baseline is recorded for this session",
-        )));
-    };
-    if cost_base_pending(Some(base)) {
-        return Ok(Some(GoalCostReading::Unverified(COST_BASE_PENDING)));
-    }
-    let Some((usage, observed_at)) = latest_session_usage(tx, agent_num, generation)? else {
-        return Ok(Some(if turns_used == 0 {
-            GoalCostReading::Spent {
-                micros: 0,
-                source: base.source.clone(),
-            }
-        } else {
-            GoalCostReading::Unverified("no session cost was observed")
-        }));
-    };
-    let last_completed = latest_completed_turn_at(tx, agent_num, generation)?;
-    let newer_completion = last_completed.filter(|done| *done > observed_at);
-    let is_baseline_boundary = if let (Some(turn_id), Some(completed_at)) =
-        (base.boundary_turn_id.as_deref(), newer_completion)
-        && turns_used == 0
-        && base.observed_at == Some(observed_at)
-        && base.boundary_completed_at == Some(completed_at)
-    {
-        tx.query_row(
-            "SELECT turn_id = ?4 FROM turns WHERE agent = ?1 AND generation = ?2
-             AND completed_at = ?3 ORDER BY insertion_seq DESC, rowid DESC LIMIT 1",
-            params![agent_num, generation, completed_at, turn_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .unwrap_or(false)
-    } else {
-        false
-    };
-    let reading = match snapshot_cost(&usage) {
-        None => GoalCostReading::Unverified("the latest session snapshot has no cost"),
-        Some((_, unit)) if unit != limit.unit => {
-            GoalCostReading::Unverified("the session cost unit changed")
-        }
-        Some(_) if usage.source.is_none() && base.amount_micros > 0 => {
-            GoalCostReading::Unverified("the session snapshot names no source")
-        }
-        Some(_) if base.source.is_some() && usage.source != base.source => {
-            GoalCostReading::Unverified("the native session changed")
-        }
-        Some(_) if newer_completion.is_some() && !is_baseline_boundary => {
-            GoalCostReading::Unverified("no session cost after the last turn")
-        }
-        Some((amount, _)) => match cost_micros(amount).checked_sub(base.amount_micros) {
-            Some(micros) if micros >= 0 => GoalCostReading::Spent {
-                micros,
-                source: usage.source.clone(),
-            },
-            _ => GoalCostReading::Unverified("the cumulative session cost went down"),
-        },
-    };
-    Ok(Some(reading))
-}
-
-/// `untracked` without a budget; otherwise spent and budgeted amounts, or why
-/// the spent cost is unverified.
 fn goal_cost_status(definition: &GoalDefinition, counters: &GoalCounters) -> String {
     let Some(limit) = &definition.max_cost else {
         return "untracked".to_owned();
     };
-    if let Some(reason) = &counters.cost_unverified {
-        return format!("unverified: {reason}");
-    }
-    let amount = |micros: i64| format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000);
     match counters.cost_spent_micros {
         Some(spent) => format!(
-            "{} of {} {}",
-            amount(spent),
-            amount(limit.amount_micros),
+            "last recorded cost {}.{:06} {} (accounting only)",
+            spent / 1_000_000,
+            spent % 1_000_000,
             limit.unit
         ),
-        None => format!(
-            "not observed yet, budget {} {}",
-            amount(limit.amount_micros),
-            limit.unit
-        ),
+        None => "no retained cost observation (accounting only)".to_owned(),
     }
 }
 
-/// Whether the Goal's escalation `configure` can be admitted now: the Owner
-/// principal and a model or effort this Agent's harness can apply.
+/// Whether the Goal's escalation can be admitted for the current Agent.
 fn escalation_admissible(principal: &str, definition: &GoalDefinition, agent: &Agent) -> bool {
     principal == "owner"
         && definition.escalation.as_ref().is_some_and(|escalation| {
@@ -4036,9 +3594,6 @@ impl Store {
 fn goal_view_on(connection: &Connection, goal_holder: &str, row: GoalRow) -> Result<GoalView> {
     let turn_count = count_turns(connection, row.agent_num, row.generation)?;
     let mut counters = row.state.counters.clone();
-    if let Some(reason) = pending_cost_base_reason(connection, &row)? {
-        counters.cost_unverified = Some(reason);
-    }
     counters.turns_used = counters.turns_used.max(
         row.state
             .transferred_turns
@@ -4598,7 +4153,6 @@ pub(crate) fn stuck_goal_round_args(
     if row.state.status != GoalStatus::Active
         || agent_row.observe_only
         || row.generation != agent_row.generation
-        || cost_base_pending(row.state.cost_base.as_ref())
         || idle_round_refusal(connection, agent_num, &agent_row, row.generation, now)?.is_some()
     {
         return Ok(None);
@@ -4681,10 +4235,7 @@ pub(super) fn install_assignment_goal_tx(
         last_continuation_command_id: None,
         assignment_cause: Some(cause),
         scope_base: None,
-        cost_base: definition
-            .max_cost
-            .as_ref()
-            .map(|_| GoalCostBase::default()),
+        cost_base: None,
         stop_paused: false,
         audit_cycle: None,
         audit_retry_reason: None,
