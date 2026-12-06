@@ -1990,26 +1990,31 @@ pub(crate) fn check_executable_image(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Process-wide power request that keeps Windows out of idle sleep while set.
-/// A user-initiated sleep, lid close or hibernate still proceeds.
-pub(crate) struct SystemPowerRequest {
-    handle: OwnedHandle,
-    held: bool,
-}
-
 /// `ExecutionRequired` keeps the process running on Modern Standby hosts and
-/// acts as `SystemRequired` on S3 hosts, so both are set and cleared together.
+/// acts as `SystemRequired` on S3 hosts, so both are held together.
 const POWER_REQUESTS: [windows_sys::Win32::System::Power::POWER_REQUEST_TYPE; 2] = [
     windows_sys::Win32::System::Power::PowerRequestSystemRequired,
     windows_sys::Win32::System::Power::PowerRequestExecutionRequired,
 ];
 
-impl SystemPowerRequest {
-    pub(crate) fn new(reason: &str) -> Result<Self> {
+/// One power request object and the requests it actually set. Dropping it
+/// clears exactly those requests, then closes the object.
+struct PowerRequest {
+    handle: OwnedHandle,
+    set: [bool; 2],
+}
+
+impl PowerRequest {
+    /// Create a fresh object holding both requests. A partial failure drops
+    /// the object, which releases whatever it did set.
+    fn assert() -> Result<Self> {
         use windows_sys::Win32::System::Threading::{
             POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
         };
-        let mut text: Vec<u16> = OsStr::new(reason).encode_wide().chain(Some(0)).collect();
+        let mut text: Vec<u16> = OsStr::new("Eliot Swarm: an Agent turn is running")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let context = REASON_CONTEXT {
             Version: windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION,
             Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
@@ -2025,48 +2030,81 @@ impl SystemPowerRequest {
                 std::io::Error::last_os_error(),
             ));
         }
-        // SAFETY: PowerCreateRequest returned a new handle that only this wrapper owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(Self {
-            handle,
-            held: false,
-        })
-    }
-
-    /// Set or clear the request; repeating the current state is a no-op.
-    pub(crate) fn hold(&mut self, held: bool) -> Result<()> {
-        if held == self.held {
-            return Ok(());
-        }
-        let raw = self.handle.as_raw_handle();
-        for request in POWER_REQUESTS {
-            // SAFETY: `raw` is the live power request handle owned by `self`.
-            let done = unsafe {
-                if held {
-                    windows_sys::Win32::System::Power::PowerSetRequest(raw, request)
-                } else {
-                    windows_sys::Win32::System::Power::PowerClearRequest(raw, request)
-                }
-            };
-            if done == 0 {
+        let mut request = Self {
+            // SAFETY: PowerCreateRequest returned a new handle that only this object owns.
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            set: [false; 2],
+        };
+        let raw = request.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            // SAFETY: `raw` is the live power request handle owned by `request`.
+            if unsafe { windows_sys::Win32::System::Power::PowerSetRequest(raw, kind) } == 0 {
                 return Err(io_error(
-                    if held {
-                        "set the system power request"
-                    } else {
-                        "clear the system power request"
-                    },
+                    "set the system power request",
                     std::io::Error::last_os_error(),
                 ));
             }
+            request.set[index] = true;
         }
-        self.held = held;
-        Ok(())
+        Ok(request)
     }
 }
 
-impl Drop for SystemPowerRequest {
+impl Drop for PowerRequest {
     fn drop(&mut self) {
-        // Closing the handle also cancels the request; clear it first anyway.
-        let _ = self.hold(false);
+        let raw = self.handle.as_raw_handle();
+        for (index, kind) in POWER_REQUESTS.into_iter().enumerate() {
+            if self.set[index] {
+                // SAFETY: `raw` is still open; it closes when `handle` drops after this.
+                unsafe { windows_sys::Win32::System::Power::PowerClearRequest(raw, kind) };
+            }
+        }
     }
+}
+
+/// The daemon's hold against idle sleep while a turn runs. `asserts` counts
+/// turn-start assertions so a poll that read an idle Store before a turn
+/// started does not release that turn's request.
+struct TurnPower {
+    current: Option<PowerRequest>,
+    asserts: u64,
+}
+
+static TURN_POWER: Mutex<TurnPower> = Mutex::new(TurnPower {
+    current: None,
+    asserts: 0,
+});
+
+/// Replace the held object with a freshly asserted one. Windows cancels
+/// requests on a user-initiated sleep, so every assertion makes new requests
+/// instead of trusting a cached state; the previous object is released only
+/// after the new one holds.
+fn reassert_turn_power(power: &mut TurnPower) -> Result<()> {
+    power.current = Some(PowerRequest::assert()?);
+    Ok(())
+}
+
+/// Hold the host awake as a turn starts, before the next poll.
+pub(crate) fn assert_turn_power() -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    power.asserts = power.asserts.wrapping_add(1);
+    reassert_turn_power(&mut power)
+}
+
+/// The assertion count to pass back to [`refresh_turn_power`].
+pub(crate) fn turn_power_asserts() -> u64 {
+    TURN_POWER.lock_recover().asserts
+}
+
+/// Re-assert while work is in flight; release when the Store read idle and no
+/// turn started since `seen` was taken.
+pub(crate) fn refresh_turn_power(active: bool, seen: u64) -> Result<()> {
+    let mut power = TURN_POWER.lock_recover();
+    if active {
+        return reassert_turn_power(&mut power);
+    }
+    if power.asserts == seen {
+        power.current = None;
+    }
+    Ok(())
 }

@@ -857,12 +857,14 @@ impl WorkspaceGit {
 
     /// Resume-only readback. A changed checkout must agree with its Git
     /// registration and have native evidence for each switch from the prior branch.
-    /// Uncommitted work of the prior generation stays in place for the next one.
-    /// The frozen branch remains the cleanup identity.
+    /// Its uncommitted work stays for the next generation only when it matches
+    /// `observed_dirty`, the digest last observed while the prior generation
+    /// owned the worktree. The frozen branch remains the cleanup identity.
     pub(crate) async fn inspect_resume_retained<F>(
         &self,
         preparation: &WorkspacePreparation,
         prior_drift: Option<&eliot_core::WorkspaceBranchDrift>,
+        observed_dirty: Option<&str>,
         lookup: impl Fn(String, i64) -> F,
     ) -> WorkspaceCreationOutcome
     where
@@ -995,6 +997,18 @@ impl WorkspaceGit {
                 }
                 drift
             };
+            if branch_drift.is_some() {
+                self.require_observed_dirty(&subject, observed_dirty, deadline)
+                    .await
+                    .map_err(|mut error| {
+                        error.message = format!(
+                            "{}; original branch '{}' and observed branch '{}'",
+                            error.message, preparation.requested_branch, observed
+                        )
+                        .into();
+                        error
+                    })?;
+            }
             self.confirm_subject_mode(preparation, &subject, deadline, true)
                 .await?;
             Ok::<_, Error>(WorkspaceCreationOutcome::Verified {
@@ -1613,7 +1627,16 @@ impl WorkspaceGit {
         )
     }
 
-    async fn require_tracked_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+    /// Read the subject's Git status with the same identity checks either way.
+    /// `untracked` uses the monitor's observation listing, so its dirty digest
+    /// is comparable with recorded observations; otherwise cleanup's
+    /// tracked-only listing.
+    async fn subject_snapshot(
+        &self,
+        subject: &Subject,
+        deadline: Instant,
+        untracked: bool,
+    ) -> Result<eliot_core::GitSnapshot> {
         let path = path_text(&subject.target.root)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1625,7 +1648,16 @@ impl WorkspaceGit {
                     "scratch observation clock is unavailable",
                 )
             })?;
-        let snapshot = timeout_at(deadline, self.git.probe_cleanup(&path, &subject.head, now))
+        let probe = async {
+            if untracked {
+                self.git
+                    .probe(&path, None, Some(&subject.head), &[], now)
+                    .await
+            } else {
+                self.git.probe_cleanup(&path, &subject.head, now).await
+            }
+        };
+        let snapshot = timeout_at(deadline, probe)
             .await
             .map_err(|_| problem(ErrorCode::Unavailable, "scratch Git coverage timed out"))??;
         if !snapshot.complete
@@ -1637,6 +1669,41 @@ impl WorkspaceGit {
                 "scratch Git coverage is incomplete or changed identity",
             ));
         }
+        Ok(snapshot)
+    }
+
+    /// After an attributed branch switch, keep only the uncommitted work the
+    /// prior generation was last observed with: the tracked and untracked
+    /// dirty state must match that observation's digest. An edit made after
+    /// the generation exited changes the digest and is refused as before.
+    async fn require_observed_dirty(
+        &self,
+        subject: &Subject,
+        observed: Option<&str>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let snapshot = self.subject_snapshot(subject, deadline, true).await?;
+        if snapshot.dirty.is_empty() {
+            return Ok(());
+        }
+        let current = snapshot
+            .work
+            .as_ref()
+            .and_then(|work| work.dirty_digest.as_deref());
+        if current.is_some() && current == observed {
+            return Ok(());
+        }
+        Err(problem(
+            ErrorCode::Dirty,
+            &format!(
+                "worktree changes at {} differ from the prior generation's last observed work; commit or stash them before retrying",
+                subject.target.root.display()
+            ),
+        ))
+    }
+
+    async fn require_tracked_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
+        let snapshot = self.subject_snapshot(subject, deadline, false).await?;
         if !snapshot.dirty.is_empty() {
             return Err(problem(
                 ErrorCode::Dirty,

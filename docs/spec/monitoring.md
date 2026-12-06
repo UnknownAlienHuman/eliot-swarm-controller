@@ -470,9 +470,11 @@ A terminal Agent may resume its retained managed worktree after a local branch s
 only when the exact registered path still belongs to that workspace, the repository
 and reciprocal Git registration still match, and the registry branch agrees with
 symbolic `HEAD`. A changed branch requires attribution to the preceding
-generation. Its uncommitted tracked, untracked and ignored files are the prior
-generation's work in progress and stay in place for the resumed generation, as
-on an unchanged branch.
+generation. Its uncommitted tracked and untracked changes stay in place for the
+resumed generation only when their paths, statuses and content match the dirty
+digest last observed while the preceding generation owned the worktree. Any
+other uncommitted change, including an edit made after that generation exited,
+still blocks the readback. Ignored files are not part of this check.
 With Git 2.54 or newer, the managed Agent's process environment registers a
 reference-transaction hook. It captures the committed HEAD target and matching
 reflog entry in the exact worktree's Git metadata. When Resume prepares the

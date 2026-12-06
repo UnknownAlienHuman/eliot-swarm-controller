@@ -1636,6 +1636,7 @@ impl PluginHost {
         command: Command,
         source_state: Option<Value>,
     ) -> std::result::Result<Value, StartError> {
+        crate::platform::assert_turn_power();
         let mut may_have_spawned = false;
         self.start_inner(agent, command, source_state, &mut may_have_spawned).await.map_err(|error| {
             if may_have_spawned {
@@ -2212,6 +2213,9 @@ impl PluginHost {
         command: Command,
         context: Vec<ContextItem>,
     ) -> Result<PendingCommand> {
+        if matches!(command.verb.as_str(), "send" | "compact") {
+            crate::platform::assert_turn_power();
+        }
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,

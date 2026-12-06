@@ -550,9 +550,19 @@ impl WorkspaceManager {
             .and_then(|outcome| outcome.get("result"))
             .and_then(|result| result.get("branch_drift"))
             .and_then(|value| serde_json::from_value(value.clone()).ok());
+        // An unreadable observation keeps the dirty-checkout refusal.
+        let observed_dirty = self
+            .inner
+            .store
+            .lock()
+            .await
+            .workspace_dirty_digest(&preparation.worktree_path)
+            .ok()
+            .flatten();
         git.inspect_resume_retained(
             preparation,
             prior_drift.as_ref(),
+            observed_dirty.as_deref(),
             |branch, observed_at| async move {
                 self.inner
                     .store

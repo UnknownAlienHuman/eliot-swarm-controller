@@ -905,14 +905,19 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Whether any managed Agent turn or Task attempt is in flight. Reads only
-    /// the indexed Agent state and the partial Task attempt status index.
+    /// Whether any managed Agent turn or Task attempt is in flight, including
+    /// a dispatched turn-starting command whose turn is not yet observed. Reads
+    /// only the indexed Agent state, open commands and Task attempt status.
     pub fn has_active_work(&self) -> Result<bool> {
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM agents
                                WHERE state IN ('starting', 'busy', 'waiting')
                                  AND observe_only = 0 AND generation > 0)
+                     OR EXISTS(SELECT 1 FROM commands
+                               WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                                 AND state = 'dispatched'
+                                 AND verb IN ('launch', 'resume', 'send', 'compact'))
                      OR EXISTS(SELECT 1 FROM task_attempts
                                WHERE status IN ('starting', 'running', 'stopping'))",
                 [],
