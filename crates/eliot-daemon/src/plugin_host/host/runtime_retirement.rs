@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 use super::is_retained_runtime;
-use super::{AgentKey, PluginHost, replay_agent_source};
+use super::{AgentKey, AgentSourceReplay, PluginHost, replay_agent_source};
 use crate::{
     common::now_ms,
     logging,
@@ -199,7 +199,13 @@ impl PluginHost {
     }
 
     async fn finish_retirement(&self, key: &AgentKey) -> Result<()> {
-        replay_agent_source(&self.state, &key.id, key.generation, true).await?;
+        replay_agent_source(
+            &self.state,
+            &key.id,
+            key.generation,
+            AgentSourceReplay::ProducerExited,
+        )
+        .await?;
         Retirement::remove(&self.state.data_root, key)
     }
 
