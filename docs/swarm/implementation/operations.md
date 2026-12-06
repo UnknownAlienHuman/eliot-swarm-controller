@@ -99,8 +99,12 @@ remains eligible once writer custody is closed.
 The reserve-triggered pass can also reclaim a cache from an idle, controlled
 Codex Agent. It checks the exact current generation, turn and command outcomes,
 and tracked writer custody, then holds the workspace reservation across removal.
+Under that reservation it reads fresh Windows Job membership before opening the
+cache for removal and again before deleting it. An extra writer or incomplete
+Job evidence keeps the cache.
 Agent dispatch waits for that reservation before starting new native work.
 Live adapters with independent native work remain ineligible.
+The Job check has no visibility into processes launched outside that Job.
 
 Linux skips tagged worktree cache cleanup.
 

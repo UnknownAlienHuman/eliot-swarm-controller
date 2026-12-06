@@ -176,6 +176,22 @@ impl CustodyObserver {
         }
     }
 
+    /// Query the owned Windows Job without advancing periodic observation
+    /// history. Only identities verified at registration keep a native role.
+    #[cfg(windows)]
+    pub(crate) fn fresh_job_snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
+        let mut state = self.inner.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "process observer lock was poisoned",
+            )
+        })?;
+        state.bind_owner(owner)?;
+        let mut snapshot = state.platform.snapshot(owner, now)?;
+        state.restore_roles(&mut snapshot.samples);
+        Ok(snapshot)
+    }
+
     /// Most recent ephemeral process-family counters from the same bounded
     /// custody sweep used for process-state observation.
     pub fn activity_snapshot(&self) -> ProcessActivitySnapshot {
@@ -262,15 +278,7 @@ impl ObservationState {
                 snapshot.samples.push(sample);
             }
         }
-        for sample in &mut snapshot.samples {
-            if let Some(old) = self
-                .known
-                .iter()
-                .find(|old| same_identity(&old.record.identity, &sample.record.identity))
-            {
-                sample.record.role.clone_from(&old.record.role);
-            }
-        }
+        self.restore_roles(&mut snapshot.samples);
         if snapshot.samples.len() > MAX_PROCESS_SAMPLES {
             // Keep previously published identities so their exit/uncertainty
             // is not lost when a newly enumerated family exceeds the bound.
@@ -300,6 +308,18 @@ impl ObservationState {
             .cloned()
             .collect();
         snapshot
+    }
+
+    fn restore_roles(&self, samples: &mut [ProcessSample]) {
+        for sample in samples {
+            if let Some(old) = self
+                .known
+                .iter()
+                .find(|old| same_identity(&old.record.identity, &sample.record.identity))
+            {
+                sample.record.role.clone_from(&old.record.role);
+            }
+        }
     }
 
     fn bind_owner(&mut self, owner: &str) -> Result<()> {
