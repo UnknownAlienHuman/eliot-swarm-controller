@@ -162,15 +162,16 @@ pub use update_health::{
 };
 
 pub use goals::{
-    AssignmentGoal, CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GOAL_CHECK_HISTORY_LIMIT,
+    CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GOAL_CHECK_HISTORY_LIMIT,
     GOAL_CHECK_HISTORY_MIN_SAMPLES, GoalCheckDeadlineSource, GoalCheckDeadlineStatus,
     GoalClearRequest, GoalContinuationStage, GoalCostLimit, GoalCounters, GoalDefinition,
     GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode, GoalPauseRequest, GoalResumeRequest,
-    GoalRoundCloseRequest, GoalRoundCloseResponse, GoalRoundEvent, GoalRoundEventOutcome,
-    GoalRoundMarker, GoalRoundOutcome, GoalRoundRequest, GoalRoundResponse, GoalScopeBase,
-    GoalScopeCheckFile, GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart,
-    GoalSetRequest, GoalStatus, GoalView, MAX_GOAL_CADENCE_MS, MAX_GOAL_CHECK_ARG_BYTES,
-    MAX_GOAL_CHECK_ARGS, MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_LIMIT,
+    GoalRetirementStatus, GoalRetirementStatusRequest, GoalRoundCloseRequest,
+    GoalRoundCloseResponse, GoalRoundEvent, GoalRoundEventOutcome, GoalRoundMarker,
+    GoalRoundOutcome, GoalRoundRequest, GoalRoundResponse, GoalScopeBase, GoalScopeCheckFile,
+    GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalSetRequest, GoalStatus,
+    GoalView, MAX_GOAL_CADENCE_MS, MAX_GOAL_CHECK_ARG_BYTES, MAX_GOAL_CHECK_ARGS,
+    MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_LIMIT,
     MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_BASE_PATHS, MAX_GOAL_SCOPE_GLOBS,
     MAX_GOAL_TEXT_BYTES, MIN_GOAL_CADENCE_MS, MIN_GOAL_CHECK_TIMEOUT_MS, UNSUCCESSFUL_TURN_NO_WORK,
     UNSUCCESSFUL_TURN_WORK_UNVERIFIED, derive_goal_check_deadline_ms, goal_check_digest,
@@ -290,7 +291,6 @@ pub use wakes::{
     AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, DEFAULT_AGENT_WAKE_TIMEOUT_SECS,
     MAX_AGENT_WAKE_ID_BYTES, MAX_AGENT_WAKE_PATH_BYTES, MAX_AGENT_WAKE_PATH_COMPONENTS,
     MAX_AGENT_WAKE_RUN_ID_BYTES, MAX_AGENT_WAKE_TIMEOUT_SECS, MAX_AGENT_WAKE_TURN_ID_BYTES,
-    ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
 };
 pub use workspaces::{ManagedWorkspaceView, WorkspaceListRequest, WorkspaceListResponse};
 

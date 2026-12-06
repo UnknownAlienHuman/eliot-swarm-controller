@@ -1,7 +1,7 @@
 use super::{Bus, StoreHandle};
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
+    Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
     SourceHealthUpdate,
 };
 use serde_json::Value;
@@ -11,36 +11,9 @@ use tokio::time::{Instant, timeout_at};
 pub(super) struct SourceBinding<'a> {
     pub agent_id: &'a str,
     pub generation: i64,
-    pub observation: Option<&'a Agent>,
 }
 
-impl<'a> SourceBinding<'a> {
-    pub(super) fn expected_subject(self) -> CoreResult<Option<(&'a str, &'a str)>> {
-        let Some(agent) = self.observation else {
-            return Ok(None);
-        };
-        if agent.id != self.agent_id
-            || agent.generation != self.generation
-            || !agent.observe_only
-            || agent.own_identity
-            || agent.origin != eliot_core::AgentOrigin::External
-        {
-            return Err(CoreError::new(
-                ErrorCode::NotAllowed,
-                "observer source context is not bound",
-            ));
-        }
-        match (agent.native_scope.as_deref(), agent.native_ref.as_deref()) {
-            (Some(scope), Some(reference)) if !scope.is_empty() && !reference.is_empty() => {
-                Ok(Some((scope, reference)))
-            }
-            _ => Err(CoreError::new(
-                ErrorCode::NotAllowed,
-                "observer source context has no native subject",
-            )),
-        }
-    }
-
+impl SourceBinding<'_> {
     fn validate(self, agent: &str, generation: i64) -> CoreResult<()> {
         if agent != self.agent_id {
             return Err(CoreError::new(
@@ -69,8 +42,6 @@ pub(super) async fn record_source_handoff(
     let mut handoff = decode_handoff(params)?;
     binding.validate(&handoff.agent_id, handoff.generation)?;
     sanitize_handoff(&mut handoff, secrets)?;
-    let subject = binding.expected_subject()?;
-
     // Store rechecks source, family, generation, predecessor ownership, and the
     // successor fence transactionally. Never hold its lock across an await.
     let (result, write_faulted) = {
@@ -80,12 +51,7 @@ pub(super) async fn record_source_handoff(
                 "Store lock deadline elapsed for source.handoff",
             )
         })?;
-        let result = match subject {
-            Some(subject) => {
-                store.record_observed_source_handoff(handoff, subject, super::now_ms())
-            }
-            None => store.record_source_handoff(handoff, super::now_ms()),
-        };
+        let result = store.record_source_handoff(handoff, super::now_ms());
         (result, store.is_write_faulted())
     };
 
@@ -117,7 +83,6 @@ pub(super) async fn record_source_health(
     secrets: &[String],
     until: Instant,
 ) -> CoreResult<Value> {
-    let subject = binding.expected_subject()?;
     let update: SourceHealthUpdate = serde_json::from_value(params)
         .map_err(|_| CoreError::new(ErrorCode::Invalid, "source.health params are malformed"))?;
     binding.validate(&update.agent_id, update.generation)?;
@@ -141,10 +106,7 @@ pub(super) async fn record_source_health(
                 "Store lock deadline elapsed for source.health",
             )
         })?;
-        let result = match subject {
-            Some(subject) => store.set_native_source_health(update, subject, super::now_ms()),
-            None => store.set_source_health(update, super::now_ms()),
-        };
+        let result = store.set_source_health(update, super::now_ms());
         (result, store.is_write_faulted())
     };
     match result {

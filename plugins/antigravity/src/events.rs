@@ -12,6 +12,7 @@ use eliot_core::{
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
+    native_lifecycle::{OrderedStop, StopCandidate, StopProvenance, bind_stop},
     native_transport::{
         NativeFrameReceiver, NativeStreamFault, ProcessBirthIdentity, StreamState,
         process_birth_identity,
@@ -22,7 +23,6 @@ use eliot_plugin::{
         next_input_outcomes, rejected_control, request_event_id, unknown_control,
     },
     settle::{PermissionRefusal, permission_fallback},
-    stop_readback::{OrderedStop, StopCandidate, StopProvenance, bind_stop},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -45,7 +45,6 @@ use crate::{
     task::TaskSource,
 };
 
-mod checkpoints;
 use ulid::Ulid;
 
 pub(crate) const FAMILIES: &[&str] = &["session", "turn", "message", "tool", "request"];
@@ -208,6 +207,7 @@ struct Pending {
     context: Vec<ContextItem>,
     manual_compaction_requested: bool,
     associated: bool,
+    unknown_reported: bool,
     tool_gap_reported: bool,
     reply: Option<oneshot::Sender<Result<()>>>,
 }
@@ -406,9 +406,6 @@ pub(crate) struct State {
     session_usage: Option<SessionUsage>,
     /// Exact pending turn that supplied the latest sample, if any.
     session_usage_turn: Option<String>,
-    checkpoints: Option<checkpoints::Checkpoints>,
-    checkpoint_root: Option<std::path::PathBuf>,
-    checkpoint_resume: bool,
 }
 
 impl State {
@@ -526,9 +523,6 @@ impl State {
             settlement,
             session_usage: None,
             session_usage_turn: None,
-            checkpoints: None,
-            checkpoint_root: None,
-            checkpoint_resume: false,
         }
     }
 
@@ -600,18 +594,6 @@ impl State {
             self.apply_update(queued.session_id, queued.update).await?;
         }
         Ok(())
-    }
-
-    pub fn bind_checkpoint_transcript(
-        &mut self,
-        root: Option<&std::path::Path>,
-        checkpoint_root: Option<&std::path::Path>,
-        resumed: bool,
-    ) {
-        self.checkpoint_resume = resumed;
-        self.checkpoint_root = checkpoint_root.map(std::path::Path::to_path_buf);
-        self.checkpoints =
-            root.and_then(|root| checkpoints::Checkpoints::bind(root, &self.conversation, resumed));
     }
 
     /// Bind the retained session and arm both the exact load filter and
@@ -865,6 +847,7 @@ impl State {
             context: Vec::new(),
             manual_compaction_requested: false,
             associated: true,
+            unknown_reported: false,
             tool_gap_reported: false,
             reply: None,
         });
@@ -1277,6 +1260,7 @@ impl State {
             context: Vec::new(),
             manual_compaction_requested,
             associated: false,
+            unknown_reported: false,
             tool_gap_reported: false,
             reply: Some(reply),
         });
@@ -2045,18 +2029,18 @@ impl State {
         }
         match frame {
             AgyFrame::OversizedUpdate(detail) => {
+                let reason = format!(
+                    "Antigravity omitted a native update ({})",
+                    detail.describe()
+                );
                 if self.pending.is_some() {
                     self.text_unavailable = Some("native_update_gap");
                     self.text_redaction_pending.clear();
+                    self.lose(&reason).await;
+                    return Ok(());
                 }
-                self.record_coverage_gap(
-                    &format!(
-                        "Antigravity omitted a native update ({})",
-                        detail.describe()
-                    ),
-                    &["session", "message", "tool"],
-                )
-                .await
+                self.record_coverage_gap(&reason, &["session", "message", "tool"])
+                    .await
             }
             AgyFrame::StreamFault(fault) => {
                 self.lose(&format!(
@@ -2855,21 +2839,10 @@ impl State {
         let turn = pending.turn.clone();
         let command = pending.command.clone();
         let manual_compaction_requested = pending.manual_compaction_requested;
-        let checkpoint_identity_gap = self.checkpoints.as_mut().is_some_and(|reader| {
-            reader.read_new();
-            reader.take_identity_gap()
-        });
-        if checkpoint_identity_gap {
-            self.record_coverage_gap(
-                "Antigravity transcript exceeded the checkpoint identity bound",
-                &["session"],
-            )
-            .await?;
-        }
         if status == "completed" && native_status == "end_turn" && manual_compaction_requested {
             // The slash command and its fenced terminal identify this exact
-            // prompt/turn. Session-scoped ACP summaries and transcript
-            // checkpoints cannot establish turn-bound compaction.
+            // prompt/turn. Session-scoped ACP summaries cannot establish
+            // turn-bound compaction.
             let mut data = json!({"turn_id": turn, "trigger": "manual"});
             if let Some(command_id) = command.as_deref() {
                 data["command_id"] = json!(command_id);
@@ -3004,11 +2977,21 @@ impl State {
                 self.lose("Antigravity stopped with an unresolved input")
                     .await;
             }
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.associated && !pending.unknown_reported)
+            {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity lost turn has no retained unknown outcome",
+                ));
+            }
             self.commit("session.ended", "session", "ended", json!({}))
                 .await?;
             self.stopped = true;
         }
-        // An unfinished input stays unresolved; process exit does not complete it.
+        // Process exit never proves the missing native reply.
         Ok(())
     }
 
@@ -3132,6 +3115,33 @@ impl State {
                     .host
                     .call("source.health", request, Instant::now() + EVENT_DEADLINE)
                     .await;
+            }
+        }
+        if report_gap
+            && !self.writes_blocked
+            && let Some((turn, command)) = self.pending.as_ref().and_then(|pending| {
+                (pending.associated && !pending.unknown_reported)
+                    .then(|| (pending.turn.clone(), pending.command.clone()))
+            })
+        {
+            // The source gap fences new input first; the exact terminal fact
+            // then settles the affected turn without inventing a native reply.
+            let mut data = json!({
+                "turn_id": turn,
+                "reason": eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
+                "detail": reason,
+            });
+            if let Some(command) = command {
+                data["command_id"] = json!(command);
+            }
+            if self
+                .commit("turn.unknown", &turn, "unknown", data)
+                .await
+                .is_ok()
+                && let Some(pending) = self.pending.as_mut()
+                && pending.turn == turn
+            {
+                pending.unknown_reported = true;
             }
         }
         self.failure.get_or_insert_with(|| reason.to_owned());
@@ -3399,17 +3409,6 @@ async fn handle_hook_callback(
         let mut state = state.lock().await;
         if origin_is_live && state.hook_binding_is_live(&binding) {
             state.associate().await?;
-            if state.checkpoints.is_none()
-                && let Some(path) = callback.input().transcript_path.as_deref()
-                && let Some(root) = state.checkpoint_root.as_deref()
-            {
-                state.checkpoints = checkpoints::Checkpoints::from_hook(
-                    std::path::Path::new(path),
-                    root,
-                    &state.conversation,
-                    state.checkpoint_resume,
-                );
-            }
             Some((
                 state.take_pending_steer(&binding.turn),
                 state.host.clone(),

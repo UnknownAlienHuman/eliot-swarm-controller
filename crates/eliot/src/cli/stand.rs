@@ -12,12 +12,13 @@ use eliot_core::api::{
 use eliot_daemon::operator::{
     PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
     StandRegistryScan, UnusableStandRegistration, add_former_registrations, check_directory_chain,
-    check_nested_roots, cleanup_stand_external_git, create_stand_root, data_dirs_match,
-    ensure_registry_is_external, inherited_agent_parent_data_dir, list_stand_registrations,
-    locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
-    read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
-    settle_former_registration, stand_base, stand_now_ms, stand_registry, verify_stand_marker,
-    verify_stand_target, verify_unpublished_stand, write_stand_registration,
+    check_nested_roots, cleanup_stand_chats, cleanup_stand_external_git, create_stand_root,
+    data_dirs_match, ensure_registry_is_external, inherited_agent_parent_data_dir,
+    list_stand_registrations, locate_stand_registration, lock_stand_removal, lock_transition,
+    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
+    remove_stand_registration, settle_former_registration, stand_base, stand_now_ms,
+    stand_registry, verify_stand_marker, verify_stand_target, verify_unpublished_stand,
+    write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -199,6 +200,7 @@ pub(crate) async fn up(
         owner_token_sha256: None,
         root_identity: Some(root_identity),
         pending_write_guard: None,
+        pending_chat_cleanup: None,
         settled_external_worktrees: Vec::new(),
         settled_external_branches: Vec::new(),
     };
@@ -443,6 +445,9 @@ async fn down_inner(
     let mut record = located.record.clone();
     require_stand_registrant(agent, &record)?;
     let finish_removed = |record: &StandRegistration| -> Result<DownOutcome, Failure> {
+        record
+            .require_chat_cleanup_settled()
+            .map_err(Failure::for_read)?;
         remove_stand_registration(&located.registry, &reg_name).map_err(Failure::for_read)?;
         Ok(DownOutcome {
             state: "removed",
@@ -542,6 +547,10 @@ async fn down_inner(
     } else {
         record.removing_pid = Some(daemon_pid.unwrap_or_default());
         write_stand_registration(&registry, &reg_name, &record).map_err(Failure::for_read)?;
+        if !read_only_copy && !unpublished {
+            cleanup_stand_chats(&root, &registry, &reg_name, &mut record)
+                .map_err(Failure::for_mutation)?;
+        }
         remove_offline_stand_root(&root, offline).map_err(Failure::for_read)?;
         remove_stand_registration(&registry, &reg_name).map_err(Failure::for_read)?;
         "removed"
@@ -895,6 +904,10 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
             match (|| {
                 let _removal = lock_stand_removal(&root).map_err(Failure::for_read)?;
                 let located = locate_stand_registration(&root).map_err(Failure::for_read)?;
+                located
+                    .record
+                    .require_chat_cleanup_settled()
+                    .map_err(Failure::for_read)?;
                 if !fs::symlink_metadata(&root)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {

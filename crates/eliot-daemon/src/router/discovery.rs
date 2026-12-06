@@ -7,6 +7,7 @@ use eliot_core::{
     api::{ProfileCommandIssue, discovery::*},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 fn method_suggestions(requested: &str, principal: &Principal) -> Vec<&'static str> {
     if requested.len() > 128 {
@@ -79,7 +80,61 @@ fn visible(method: &Method, principal: &Principal) -> bool {
     ) && super::auth::authorize_rpc_method(principal, method.name, Some(method)).is_ok()
 }
 
+fn grant_documentation<'a>(text: &'a str, principal: &Principal) -> Cow<'a, str> {
+    if !matches!(principal, Principal::RemoteAccess(..)) {
+        return Cow::Borrowed(text);
+    }
+    // Registry prose, examples and schema descriptions share the same method
+    // vocabulary. Drop references the caller cannot resolve through discovery.
+    let permitted = |sentence: &str| {
+        sentence
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'))
+            .filter_map(|word| {
+                let name = word.trim_matches('.');
+                method(name).or_else(|| method(name.strip_prefix("swarm.")?))
+            })
+            .all(|operation| visible(operation, principal))
+    };
+    if permitted(text) {
+        Cow::Borrowed(text)
+    } else {
+        let retained = text.split_inclusive(". ").filter(|part| permitted(part));
+        Cow::Owned(retained.collect::<String>().trim_end().to_owned())
+    }
+}
+
+fn grant_help_values(value: &mut Value, principal: &Principal) {
+    match value {
+        Value::String(text) => {
+            if let Cow::Owned(filtered) = grant_documentation(text, principal) {
+                *text = filtered;
+            }
+        }
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| grant_help_values(value, principal)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|value| grant_help_values(value, principal)),
+        _ => {}
+    }
+}
+
 impl Router {
+    fn discovery_principal<'a>(
+        &self,
+        principal: &'a Principal,
+        method: &str,
+    ) -> Result<Cow<'a, Principal>> {
+        match principal {
+            Principal::RemoteAccess(_, context) => Ok(Cow::Owned(Principal::RemoteAccess(
+                self.current_remote_grant(context, method)?,
+                context.clone(),
+            ))),
+            _ => Ok(Cow::Borrowed(principal)),
+        }
+    }
+
     pub(super) fn profile_command_issues(
         &self,
         missing: Vec<(String, String, String)>,
@@ -123,34 +178,63 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::discovery::MethodsResponse>> {
         let request: MethodsRequest = params.decode()?;
         request.validate()?;
+        let current = self.discovery_principal(principal, "api.methods")?;
+        let principal = current.as_ref();
+        if request.include_schemas {
+            super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
+        }
         let query = request.query.as_deref().unwrap_or("");
         let mut selected: Vec<_> = METHODS
             .iter()
             .filter(|m| visible(m, principal))
-            .filter(|m| m.name.contains(query) || m.summary.contains(query))
             .filter(|m| request.after.as_deref().is_none_or(|after| m.name > after))
+            .map(|m| (m, grant_documentation(m.summary, principal)))
+            .filter(|(m, summary)| m.name.contains(query) || summary.contains(query))
             .collect();
-        selected.sort_by_key(|m| m.name);
+        selected.sort_by_key(|(m, _)| m.name);
         let limit = request.limit.unwrap_or(20);
-        let more = selected.len() > limit;
-        selected.truncate(limit);
-        let next = more.then(|| {
-            selected
-                .last()
-                .expect("positive page limit")
-                .name
-                .to_owned()
-        });
-        encode(MethodsResponse {
-            methods: selected
-                .into_iter()
-                .map(|m| MethodSummary {
-                    method: m.name.to_owned(),
-                    summary: request.full.then(|| m.summary.to_owned()),
-                })
-                .collect(),
-            next,
-        })
+        let count = selected.len();
+        let mut methods = Vec::with_capacity(count.min(limit));
+        let mut page_bytes = r#"{"methods":[],"next":null}"#.len();
+        for (index, (entry, summary)) in selected.into_iter().take(limit).enumerate() {
+            let mut row = MethodSummary {
+                method: entry.name.to_owned(),
+                summary: request.full.then(|| summary.into_owned()),
+                request_schema: request.include_schemas.then(entry.input),
+                response_schema: request.include_schemas.then(entry.output),
+            };
+            if request.include_schemas {
+                if matches!(principal, Principal::RemoteAccess(..)) {
+                    for schema in row
+                        .request_schema
+                        .iter_mut()
+                        .chain(&mut row.response_schema)
+                    {
+                        grant_help_values(schema, principal);
+                    }
+                }
+                page_bytes += json_size(&row)? + usize::from(index != 0);
+                // Each non-final row must fit with its name as the cursor, since
+                // the following row may exceed the remaining byte budget.
+                let cursor_bytes = if index + 1 < count {
+                    json_size(entry.name)?
+                } else {
+                    "null".len()
+                };
+                if page_bytes - "null".len() + cursor_bytes > MAX_METHOD_SCHEMA_BYTES {
+                    if methods.is_empty() {
+                        return Err(discovery_too_large());
+                    }
+                    break;
+                }
+            }
+            methods.push(row);
+        }
+        let next = methods
+            .last()
+            .filter(|_| methods.len() < count)
+            .map(|last| last.method.clone());
+        encode(MethodsResponse { methods, next })
     }
 
     async fn identity(&self, principal: &Principal) -> Result<IdentityResponse> {
@@ -196,6 +280,8 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::discovery::MethodHelpResponse>> {
         let request: MethodHelpRequest = params.decode()?;
         request.validate()?;
+        let current = self.discovery_principal(principal, "api.help")?;
+        let principal = current.as_ref();
         let Some(method) = METHODS
             .iter()
             .find(|m| m.name == request.method && visible(m, principal))
@@ -270,6 +356,9 @@ impl Router {
             unsupported.push("native Goal mode is unsupported.".to_owned());
         }
         let mut example = (method.example)();
+        if matches!(principal, Principal::RemoteAccess(..)) && method.name == "api.help" {
+            example["method"] = json!(method.name);
+        }
         // Examples use the caller's actual Agent where a concrete self target
         // is useful. IDs for retained resources must be replaced by a real id.
         if let Some(id) = identity
@@ -307,7 +396,7 @@ impl Router {
         } else {
             (None, None)
         };
-        encode(MethodHelpResponse {
+        let help = MethodHelpResponse {
             method: method.name.to_owned(),
             summary: method.summary.to_owned(),
             cli_aliases: if full {
@@ -333,7 +422,8 @@ impl Router {
             scopes,
             limits: method_limits(method.name).to_owned(),
             unsupported: if full { unsupported } else { Vec::new() },
-        })
+        };
+        encode_for_caller(help, Some(principal))
     }
 }
 
@@ -713,17 +803,39 @@ fn method_limits(name: &str) -> &'static str {
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    let value = RpcReply::encode(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "discovery response could not be encoded",
-        )
-    })?;
-    if serde_json::to_vec(value.as_value()).map_or(true, |b| b.len() > MAX_METHOD_SCHEMA_BYTES) {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "method help exceeds its 256 KiB response bound",
-        ));
+    encode_for_caller(value, None)
+}
+
+fn encode_for_caller<T: serde::Serialize>(
+    value: T,
+    principal: Option<&Principal>,
+) -> Result<RpcReply<T>> {
+    let mut value = RpcReply::encode(value).map_err(|_| discovery_encoding_error())?;
+    if let Some(principal @ Principal::RemoteAccess(..)) = principal {
+        grant_help_values(value.as_value_mut(), principal);
+    }
+    if json_size(value.as_value())? > MAX_METHOD_SCHEMA_BYTES {
+        return Err(discovery_too_large());
     }
     Ok(value)
+}
+
+fn json_size(value: &(impl serde::Serialize + ?Sized)) -> Result<usize> {
+    serde_json::to_vec(value)
+        .map(|encoded| encoded.len())
+        .map_err(|_| discovery_encoding_error())
+}
+
+fn discovery_encoding_error() -> Error {
+    Error::new(
+        ErrorCode::Internal,
+        "discovery response could not be encoded",
+    )
+}
+
+fn discovery_too_large() -> Error {
+    Error::new(
+        ErrorCode::FrameTooLarge,
+        "discovery response exceeds its 256 KiB bound",
+    )
 }

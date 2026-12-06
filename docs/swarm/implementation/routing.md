@@ -16,7 +16,7 @@
 
 **Статус.** Нативные возможности сверяются по версии плагина. Текстовые шаблоны хрупки; пределы и частота проб — стартовая политика.
 
-Донор: `crates/eliot-core/src/routing.rs` и `api/harness.rs` (ConfigureSupport); `crates/eliot-store/src/capacity.rs`, `provider_holds.rs`, `admission.rs`, `config_overlay.rs`, `dispatch.rs`, `resolution.rs`; `crates/eliot-daemon/src/router/command_verbs.rs` и `resolution.rs`; configure/proof в `plugins/codex/src/host.rs`, `plugins/muse/src/host.rs`, `plugins/opencode/src/host.rs`, `plugins/antigravity/src/session.rs`. Cyber-policy continuation: `apply_task_turn_outcome_tx` (`crates/eliot-store/src/provider_holds.rs`), `ReplacementReason::CyberPolicy` (`crates/eliot-store/src/task_attempts/admission_gate.rs`), `cyber_policy_handoff_candidates` (`crates/eliot-store/src/switch/automatic.rs`), `cyber_policy_fallbacks` (`crates/eliot-daemon/src/router/routing.rs`). Точные символы и вызывающие — [code-map.toml](../code-map.toml).
+Донор: `crates/eliot-core/src/routing.rs` и `api/harness.rs` (ConfigureSupport); `crates/eliot-store/src/capacity.rs`, `provider_holds.rs`, `admission.rs`, `config_overlay.rs`, `dispatch.rs`, `resolution.rs`; `crates/eliot-daemon/src/router/command_verbs.rs` и `resolution.rs`; configure/proof в `plugins/codex/src/host.rs`, `plugins/muse/src/host.rs`, `plugins/opencode/src/host.rs`, `plugins/antigravity/src/session.rs`. Cyber-policy continuation: `apply_task_turn_outcome_tx` (`crates/eliot-store/src/provider_holds.rs`), `ReplacementReason::CyberPolicy` (`crates/eliot-store/src/task_attempts/admission_gate.rs`), `cyber_policy_handoff_candidates` (`crates/eliot-store/src/switch/automatic.rs`), `cyber_policy_fallbacks` (`crates/eliot-daemon/src/router/routing.rs`). Owner visibility: `project_cyber_policy_refusals` (`crates/eliot-store/src/owner_inbox.rs`) and `switch_transfer_commands` (`crates/eliot-store/src/handoff.rs`). Точные символы и вызывающие — [code-map.toml](../code-map.toml).
 
 ## Ошибка и исход эффекта
 
@@ -30,6 +30,8 @@
 | Низкое качество результата | Детектор и разбор задачи, не автоматический provider fallback |
 | Только текстовый намёк на лимит | Stop provider_hint/Event с источником; сам текст не создаёт Hold и не меняет route |
 | Ходы route подряд завершаются ошибкой без структурного класса | Предохранитель маршрута: Hold breaker этого route и пробный ход (ниже) |
+
+For an ordinary Agent, the Owner Inbox projects each retained refusal by its event sequence. Starting a later turn leaves that item visible. The item links the later command when its receipt identifies one, or an independent Owner SEND that is still queued. It reports an exact linked handoff wait or failure and can also show current source blockers. Older waits that identify only the Agent keep their Agent-level notice. A successful automatic handoff clears only the refusal it names. Transferable SENDs use the existing handoff transfer receipts, which link each original command to its successor command.
 
 Классы причины и effect (none, applied, unknown) независимы. Неизвестный исход сверяется даже при наличии retry_after. Адаптер подтверждает отказ кодом или полем протокола либо точным нативным свидетельством withheld на завершённом ходе. Повтор и счётчик ошибок маршрута принадлежат routing. Backoff использует исходный Retry-After и jitter.
 

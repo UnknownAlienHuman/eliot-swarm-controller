@@ -11,6 +11,7 @@ use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
 use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
+use eliot_client::data_dir::path_comparison_key;
 use eliot_client::{daemon_alive, daemon_info};
 use eliot_core::ErrorCode;
 use eliot_core::api::{CleanupGitBinding, MAX_ARTIFACT_TTL_MS};
@@ -58,6 +59,155 @@ pub struct StandMarker {
 pub struct StandWriteGuardJournal {
     pub worktree_path: String,
     pub journal: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandChatCleanupJournal {
+    path: PathBuf,
+    parent_identity: String,
+    stage_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_root_identity: Option<String>,
+}
+
+const STAND_CHAT_OWNERSHIP_DIR: &str = "stand-chat-ownership";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandChatOwnership {
+    stand_identity: String,
+    path: PathBuf,
+    identity: String,
+    // A root record is written only when the stand exclusively creates it.
+    parent_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<StandChatPublication>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandChatPublication {
+    parent_identity: String,
+    stage: String,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn prepare_stand_chat_directory(
+    stand_root: &Path,
+    parent: &Directory,
+    name: &str,
+    chat_parent_identity: Option<&str>,
+) -> Result<Option<Directory>> {
+    // The daemon owns the stand's Store lease. Serialize its concurrent root
+    // admissions and retries through the write-ahead publication record.
+    static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _publication = PUBLICATION
+        .lock()
+        .map_err(|_| Error::new(ErrorCode::Internal, "stand chat publication lock poisoned"))?;
+    let path = parent.path.join(name);
+    let parent_identity = parent.identity()?;
+    let stand_identity = directory_identity(stand_root)?;
+    let public = parent.open_chat_child(name)?;
+    let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
+    let record_name = format!(
+        "{}.json",
+        eliot_core::api::inference::sha256_hex(
+            path_comparison_key(&path).as_os_str().as_encoded_bytes()
+        )
+    );
+    let record_path = records.join(&record_name);
+    let retained: Option<StandChatOwnership> = match read_record(&record_path) {
+        Ok(record) => Some(record),
+        Err(RecordFailure::Missing) => None,
+        Err(RecordFailure::Unusable(detail)) => {
+            return Err(unusable_record(
+                "stand chat ownership",
+                &record_path,
+                &detail,
+            ));
+        }
+    };
+    if let Some(record) = retained
+        && record.stand_identity == stand_identity
+        && path_comparison_key(&record.path) == path_comparison_key(&path)
+        && record.parent_identity.as_deref() == chat_parent_identity
+        && let Some(publication) = record.publication
+        && publication.parent_identity == parent_identity
+    {
+        if let Some(public) = public {
+            let matches =
+                public.stand_chat_identity()?.as_deref() == Some(record.identity.as_str());
+            if matches {
+                // A process killed just after rename may leave the empty
+                // Linux stage container. Opening the slot settles that case.
+                let _ = parent.chat_stage(&publication.stage, false);
+            }
+            return Ok(matches.then_some(public));
+        }
+        if let Some(staged) = parent.chat_stage(&publication.stage, false)? {
+            if staged.identity()?.as_deref() != Some(record.identity.as_str()) {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "stand chat publication stage changed",
+                ));
+            }
+            return staged.publish(parent, name);
+        }
+    } else if public.is_some() {
+        return Ok(None);
+    }
+
+    let stage_name = format!(".{}.chat-stage", ulid::Ulid::generate());
+    let staged = parent.chat_stage(&stage_name, true)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "stand chat publication stage unavailable",
+        )
+    })?;
+    let Some(identity) = staged.identity()? else {
+        staged.discard(parent)?;
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "stand chat filesystem cannot identify directory incarnations",
+        ));
+    };
+    if !records.exists()
+        && let Err(error) = create_stand_root(&records)
+        && !records.is_dir()
+    {
+        return Err(error);
+    }
+    let record = StandChatOwnership {
+        stand_identity,
+        path,
+        identity,
+        parent_identity: chat_parent_identity.map(str::to_owned),
+        publication: Some(StandChatPublication {
+            parent_identity,
+            stage: stage_name,
+        }),
+    };
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode stand chat ownership"))?;
+    write_stand_record(&records, &record_name, &bytes)?;
+    crate::platform::data_dir::sync_directory(stand_root)?;
+    // Once this may expose the public name, every outcome already has durable
+    // ownership and a retry can finish the Store artifact registration.
+    staged.publish(parent, name)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn prepare_stand_chat_directory(
+    _stand_root: &Path,
+    _parent: &Directory,
+    _name: &str,
+    _chat_parent_identity: Option<&str>,
+) -> Result<Option<Directory>> {
+    Err(Error::new(
+        ErrorCode::UnsupportedPlatform,
+        "stand chat publication is unsupported",
+    ))
 }
 
 /// One stand-created managed worktree, recorded in the external registration
@@ -108,10 +258,25 @@ pub struct StandRegistration {
     pub root_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_write_guard: Option<StandWriteGuardJournal>,
+    /// Older teardown binaries refuse this registration while a chat may be staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_chat_cleanup: Option<StandChatCleanupJournal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_worktrees: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_branches: Vec<String>,
+}
+
+impl StandRegistration {
+    pub fn require_chat_cleanup_settled(&self) -> Result<()> {
+        if self.pending_chat_cleanup.is_some() {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "stand has interrupted chat cleanup; finish recovery before removing its records",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -467,6 +632,12 @@ pub fn write_stand_registration(
 ) -> Result<()> {
     let bytes = serde_json::to_vec(registration)
         .map_err(|_| Error::new(ErrorCode::Internal, "encode stand registration"))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "stand registration exceeds its read limit",
+        ));
+    }
     write_stand_record(registry, name, &bytes)
 }
 
@@ -1501,6 +1672,7 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
 
 pub fn remove_offline_stand_root(root: &Path, offline: DaemonLock) -> Result<()> {
     let registration = locate_stand_registration(root)?.record;
+    registration.require_chat_cleanup_settled()?;
     remove_pinned_offline_stand_root(pinned_stand_root(root, &registration)?, offline, None)
 }
 
@@ -2130,6 +2302,402 @@ pub(crate) async fn plan_external_git(
             .await?;
     }
     Ok(())
+}
+
+/// Remove recorded chat workspaces only after external worktree cleanup permits
+/// stand removal. An explicit chats root belongs to the operator.
+pub fn cleanup_stand_chats(
+    stand_root: &Path,
+    registry: &Path,
+    reg_name: &str,
+    registration: &mut StandRegistration,
+) -> Result<()> {
+    if let Some(pending) = registration.pending_chat_cleanup.clone() {
+        restore_pending_chat_cleanup(&pending, || {
+            registration.pending_chat_cleanup = None;
+            write_stand_registration(registry, reg_name, registration)
+        })?;
+    }
+    cleanup_derived_stand_chats(
+        stand_root,
+        &mut |parent, name, stage, empty_root_identity| {
+            registration.pending_chat_cleanup = match stage {
+                Some(stage) => Some(StandChatCleanupJournal {
+                    path: parent.path.join(name),
+                    parent_identity: parent.identity()?,
+                    stage_identity: stage.identity()?,
+                    empty_root_identity: empty_root_identity.map(str::to_owned),
+                }),
+                None => None,
+            };
+            write_stand_registration(registry, reg_name, registration)
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn restore_pending_chat_cleanup(
+    pending: &StandChatCleanupJournal,
+    settle: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let (parent, name) = pending
+        .path
+        .parent()
+        .zip(pending.path.file_name())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "stand chat cleanup path is invalid",
+            )
+        })?;
+    let parent = Directory::open(parent)?;
+    if parent.identity()? != pending.parent_identity {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "stand chat cleanup parent changed",
+        ));
+    }
+    // The public name may have been replaced just before it was captured.
+    // Recovery restores whatever was moved, even when its identity means
+    // cleanup would have refused to delete it.
+    parent.restore_staged_cleanup(
+        name,
+        &pending.stage_identity,
+        pending.empty_root_identity.as_deref(),
+        settle,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restore_pending_chat_cleanup(
+    _pending: &StandChatCleanupJournal,
+    _settle: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        "stand chat recovery requires Linux",
+    ))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cleanup_derived_stand_chats(
+    stand_root: &Path,
+    journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
+    match fs::symlink_metadata(&records) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(chat_cleanup_io(error)),
+        Ok(_) => {}
+    }
+    let records = Directory::open(&records)?;
+    let stand_identity = directory_identity(stand_root)?;
+    let mut owned = Vec::new();
+    for entry in records.entries().map_err(chat_cleanup_io)? {
+        let entry = entry.map_err(chat_cleanup_io)?;
+        let name = entry.file_name();
+        let path = records.path.join(&name);
+        if path.extension().and_then(|suffix| suffix.to_str()) != Some("json") {
+            continue;
+        }
+        let record: StandChatOwnership = read_record(&path).map_err(|error| match error {
+            RecordFailure::Missing => {
+                Error::new(ErrorCode::NotFound, "stand chat ownership disappeared")
+            }
+            RecordFailure::Unusable(detail) => {
+                unusable_record("stand chat ownership", &path, &detail)
+            }
+        })?;
+        if record.stand_identity == stand_identity {
+            owned.push(record);
+        }
+    }
+    let managed = recorded_managed_paths(stand_root, &owned)?;
+    let mut roots = Vec::new();
+    for record in owned {
+        if let Some(publication) = &record.publication
+            && let Some(path) = record.path.parent()
+            && let Some(parent) = open_chat_directory(path)?
+            && parent.identity()? == publication.parent_identity
+            && let Some(stage) = parent.chat_stage(&publication.stage, false)?
+            && stage.identity()?.as_deref() == Some(record.identity.as_str())
+        {
+            stage.discard(&parent)?;
+        }
+        let Some(parent_identity) = &record.parent_identity else {
+            roots.push(record);
+            continue;
+        };
+        let Some((parent, name)) = record.path.parent().zip(record.path.file_name()) else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid recorded stand chat path",
+            ));
+        };
+        if let Some(parent) = open_chat_directory(parent)?
+            && parent.identity()? == *parent_identity
+        {
+            refuse_nested_managed_path(&record.path, &managed)?;
+            remove_recorded_stand_chat(parent, name, &record.identity, journal)?;
+        }
+    }
+    for root in roots {
+        if let Some(directory) = open_chat_directory(&root.path)?
+            && directory.stand_chat_identity()?.as_deref() == Some(root.identity.as_str())
+        {
+            discard_unrecorded_chat_stages(&directory)?;
+            remove_empty_chats_root(directory, &root.identity, journal)?;
+        }
+    }
+    Ok(())
+}
+
+/// A path the stand recorded as a managed root, configured root, registered
+/// project checkout or chat. `chat` marks a chat record, which at the target's
+/// own path describes the target itself.
+#[cfg(any(windows, target_os = "linux"))]
+struct ManagedPath {
+    key: PathBuf,
+    path: PathBuf,
+    chat: bool,
+}
+
+/// Everything recursive chat removal must not delete: the stand's chat
+/// ownership records and Store chat directories (chats), its configured chats
+/// and artifact roots, the Store's artifact roots and managed worktrees, and
+/// every registered project checkout (Store and configuration) with the
+/// worktree gitdir and Git common directory it points to. Other
+/// artifacts (build, temp, scratch) are content a chat may contain.
+#[cfg(any(windows, target_os = "linux"))]
+fn recorded_managed_paths(
+    stand_root: &Path,
+    owned: &[StandChatOwnership],
+) -> Result<Vec<ManagedPath>> {
+    const CHAT_PURPOSE: &str = "Swarm chat directory";
+    const ROOT_PURPOSES: [&str; 3] = [
+        "Swarm artifact root",
+        "Swarm managed worktree",
+        "Project registration",
+    ];
+    let db = stand_root.join("eliot.db");
+    let config = crate::config::load_daemon_config(stand_root)?;
+    let mut paths: Vec<(PathBuf, bool)> = owned
+        .iter()
+        .map(|record| (record.path.clone(), true))
+        .collect();
+    paths.extend(
+        config
+            .chats_root
+            .iter()
+            .chain(&config.artifact_roots)
+            .map(|path| (PathBuf::from(path), false)),
+    );
+    for artifact in Store::list_artifacts_readonly(&db)? {
+        let chat = artifact.purpose == CHAT_PURPOSE;
+        if chat || ROOT_PURPOSES.contains(&artifact.purpose.as_str()) {
+            paths.push((PathBuf::from(artifact.path), chat));
+        }
+    }
+    // A registered checkout's Git data is protected like the checkout: a
+    // linked worktree outside the chat may keep its common directory inside.
+    let mut checkouts = Vec::new();
+    for (checkout, common) in Store::list_project_checkouts_readonly(&db)? {
+        checkouts.push(PathBuf::from(checkout));
+        paths.push((PathBuf::from(common), false));
+    }
+    checkouts.extend(
+        crate::config::load_project_registration_config(stand_root)?
+            .into_iter()
+            .map(|project| PathBuf::from(project.path)),
+    );
+    for checkout in checkouts {
+        paths.extend(
+            crate::workspace_git::checkout_git_dirs(&checkout)
+                .into_iter()
+                .map(|git_dir| (git_dir, false)),
+        );
+        paths.push((checkout, false));
+    }
+    paths
+        .into_iter()
+        .map(|(path, chat)| {
+            Ok(ManagedPath {
+                key: managed_path_key(&path)?,
+                path,
+                chat,
+            })
+        })
+        .collect()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn managed_path_key(path: &Path) -> Result<PathBuf> {
+    eliot_client::data_dir::resolve_existing_prefix(path)
+        .map(|resolved| path_comparison_key(&resolved))
+        .map_err(chat_cleanup_io)
+}
+
+/// Never recursively remove a directory that is or contains another recorded
+/// managed root, configured root or project checkout, or that contains another
+/// chat; keep it with an error that names the protected path.
+#[cfg(any(windows, target_os = "linux"))]
+fn refuse_nested_managed_path(target: &Path, managed: &[ManagedPath]) -> Result<()> {
+    let key = managed_path_key(target)?;
+    // A recorded path already gone (removed earlier in this teardown, or a
+    // stale row) cannot be deleted by the recursive removal.
+    if let Some(protected) = managed.iter().find(|managed| {
+        managed.key.starts_with(&key)
+            && (managed.key != key || !managed.chat)
+            && fs::symlink_metadata(&managed.path).is_ok()
+    }) {
+        return Err(Error::new(
+            ErrorCode::ProtectedContent,
+            format!(
+                "stand chat {} is or contains the recorded managed path {}; teardown kept it",
+                target.display(),
+                protected.path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Every stand chat is staged inside its recorded chats root. A crash after a
+/// stage was created but before its ownership record leaves it unrecorded;
+/// the root is the stand's proven creation, so discard its empty stages too.
+/// A stage with contents fails the discard and keeps the root, visibly.
+#[cfg(any(windows, target_os = "linux"))]
+fn discard_unrecorded_chat_stages(root: &Directory) -> Result<()> {
+    let mut stages = Vec::new();
+    for entry in root.entries().map_err(chat_cleanup_io)? {
+        let Ok(name) = entry.map_err(chat_cleanup_io)?.file_name().into_string() else {
+            continue;
+        };
+        if name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".chat-stage"))
+            .is_some_and(|id| id.parse::<ulid::Ulid>().is_ok())
+        {
+            stages.push(name);
+        }
+    }
+    for name in stages {
+        if let Some(stage) = root.chat_stage(&name, false)? {
+            stage.discard(root)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn open_chat_directory(path: &Path) -> Result<Option<Directory>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if !metadata.is_dir()
+                || is_reparse_point(&metadata)
+                || metadata.file_type().is_symlink() =>
+        {
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(chat_cleanup_io(error)),
+    }
+    Directory::open(path).map(Some)
+}
+
+type ChatCleanupJournal<'a> =
+    dyn FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>, Option<&str>) -> Result<()> + 'a;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn cleanup_derived_stand_chats(
+    _stand_root: &Path,
+    _journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remove_recorded_stand_chat(
+    root: Directory,
+    name: &std::ffi::OsStr,
+    identity: &str,
+    _journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let path = root.path.join(name);
+    match CleanupTree::open_recorded_chat(std::sync::Arc::new(root), &path, deadline, identity) {
+        Ok(tree) => {
+            tree.remove(|| false)?;
+        }
+        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::IdentityChanged) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn remove_recorded_stand_chat(
+    root: Directory,
+    name: &std::ffi::OsStr,
+    identity: &str,
+    journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    root.cleanup_staged_directory(
+        name,
+        identity,
+        |parent, name, stage| journal(parent, name, stage, None),
+        |stage, path| {
+            crate::router::remove_dir_all(stage, path)?;
+            Ok(true)
+        },
+    )
+}
+
+#[cfg(windows)]
+fn remove_empty_chats_root(
+    root: Directory,
+    _identity: &str,
+    _journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    match root.try_remove_empty() {
+        Ok(_) => Ok(()),
+        Err(error) if error.code == ErrorCode::IdentityChanged => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_empty_chats_root(
+    root: Directory,
+    identity: &str,
+    journal: &mut ChatCleanupJournal<'_>,
+) -> Result<()> {
+    if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
+        return Ok(());
+    }
+    let Some((parent, name)) = root.path.parent().zip(root.path.file_name()) else {
+        return Ok(());
+    };
+    let parent = Directory::open(parent)?;
+    parent.cleanup_staged_directory(
+        name,
+        identity,
+        |parent, name, stage| journal(parent, name, stage, Some(identity)),
+        |stage, path| match fs::remove_dir(stage.direct_child_path(path)?) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(error),
+        },
+    )
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn chat_cleanup_io(error: std::io::Error) -> Error {
+    Error::new(
+        ErrorCode::PlatformIo,
+        format!("inspect stand chat cleanup records: {error}"),
+    )
 }
 
 pub async fn cleanup_stand_external_git(
@@ -3179,6 +3747,7 @@ pub(crate) async fn apply_stand_artifact(
     tokio::task::spawn_blocking(move || {
         let _transition = transition;
         let _removal = removal;
+        cleanup_stand_chats(&pinned.root, &registry, &reg_name, &mut registration)?;
         remove_pinned_offline_stand_root(pinned, offline, scratch_identity.as_deref())?;
         remove_stand_registration(&registry, &reg_name)
     })

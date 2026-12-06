@@ -193,7 +193,8 @@ impl Failure {
         }
         if matches!(
             code,
-            "id_conflict"
+            "busy"
+                | "id_conflict"
                 | "id_expired"
                 | "stale_item"
                 | "stale_revision"
@@ -460,9 +461,10 @@ pub(super) async fn call_mutation(
     .await
     {
         Ok(Ok(value)) => return Ok(value),
+        // A lost reply or an unsettled admission can still have a receipt.
         Ok(Err(error))
-            if error.failure_where.as_deref() == Some("client.rpc.before_send")
-                || Failure::mutation_exit_code(error.code.as_str()) != 4 =>
+            if !matches!(error.code, ErrorCode::Unknown | ErrorCode::AdmissionUnknown)
+                || error.failure_where.as_deref() == Some("client.rpc.before_send") =>
         {
             return Err(error);
         }

@@ -19,7 +19,7 @@ use eliot_core::{
     classify_dispatched_error,
 };
 use eliot_core::{is_coordination_verb, is_start_verb, is_user_event_verb};
-use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
+use eliot_plugin::sync::LockExt;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,11 +27,6 @@ use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::broadcast;
 
 mod task_execution;
-
-pub(super) enum ObserverAction {
-    Attach,
-    Detach,
-}
 
 /// Bounded pre-dispatch re-reads of one admitted command: a transient Store
 /// blip must not strand accepted work, but an unreadable command must never
@@ -54,26 +49,6 @@ fn is_transient_dispatch_snapshot_error(error: &Error) -> bool {
             error.code,
             ErrorCode::Busy | ErrorCode::Unavailable | ErrorCode::Internal
         )
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObserverCommandResult {
-    agent_id: String,
-    generation: i64,
-    command_id: String,
-    native_scope: String,
-    native_ref: String,
-    state: String,
-    observation_state: String,
-    #[serde(default)]
-    metadata: Option<Value>,
-    #[serde(default)]
-    coverage: Option<Value>,
-    #[serde(default)]
-    reader_closed: Option<bool>,
-    #[serde(default)]
-    reason: Option<String>,
 }
 
 struct PreparedCommand {
@@ -286,7 +261,9 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.note_unknown_id(id, "store_command_read_unknown");
+        self.inner
+            .bus
+            .note_unknown_id(id, "store_command_read_unknown");
         self.signal_progress();
     }
 
@@ -302,7 +279,9 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.note_unknown_id(id, "store_dispatch_busy_unknown");
+        self.inner
+            .bus
+            .note_unknown_id(id, "store_dispatch_busy_unknown");
         self.signal_progress();
     }
 
@@ -1229,8 +1208,6 @@ impl Router {
             force_mode: MODE_FORCE,
             secrets: Arc::clone(&self.inner.secrets),
             bus: self.inner.bus.clone(),
-            unknown_commands: Arc::clone(&self.inner.unknown_commands),
-            unknown_causes: Arc::clone(&self.inner.unknown_causes),
         };
         let receipt = self
             .inner
@@ -1607,10 +1584,6 @@ impl Router {
         };
         let verb = dispatched.verb.clone();
         let trailing_signal = match verb.as_str() {
-            "attach" => {
-                self.execute_attach_command(&id, &agent, dispatched).await;
-                true
-            }
             "worktree.remove" => {
                 self.execute_worktree_remove_command(&id, dispatched).await;
                 true
@@ -1626,7 +1599,7 @@ impl Router {
                 true
             }
             "detach" => {
-                self.execute_detach_command(&id, &agent, dispatched).await;
+                self.execute_detach_command(&id, &agent).await;
                 true
             }
             _ => {
@@ -1911,24 +1884,20 @@ impl Router {
             .await;
     }
 
-    pub(super) async fn settle_observer(&self, id: &str, outcome: Value, action: ObserverAction) {
+    pub(super) async fn settle_observer_detach(&self, id: &str, outcome: Value) {
         let (result, write_faulted) = {
             let mut store = self.inner.store.lock().await;
-            let result = match action {
-                ObserverAction::Attach => store.settle_observe_attach(id, outcome, now_ms()),
-                ObserverAction::Detach => store.settle_observe_detach(id, outcome, now_ms()),
-            };
+            let result = store.settle_observe_detach(id, outcome, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
             (result, store.is_write_faulted())
         };
         if result.is_err() {
-            let cause = match (action, write_faulted) {
-                (ObserverAction::Attach, true) => "observe_attach_store_faulted",
-                (ObserverAction::Attach, false) => "observe_attach_settlement_failed",
-                (ObserverAction::Detach, true) => "observe_detach_store_faulted",
-                (ObserverAction::Detach, false) => "observe_detach_settlement_failed",
+            let cause = if write_faulted {
+                "observe_detach_store_faulted"
+            } else {
+                "observe_detach_settlement_failed"
             };
             self.note_unknown_if_uncertain(id, cause).await;
         }
@@ -2139,97 +2108,6 @@ impl Router {
             Some(error),
         );
     }
-}
-
-pub(super) fn validate_observer_command_result(
-    mut value: Value,
-    agent: &Agent,
-    command: &Command,
-    expected_state: &str,
-) -> Result<Value> {
-    let result: ObserverCommandResult = serde_json::from_value(value.clone()).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "plugin returned an invalid observer command result",
-        )
-    })?;
-    let native_scope = agent.native_scope.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer Agent has no native scope",
-        )
-    })?;
-    let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer Agent has no native reference",
-        )
-    })?;
-    if result.agent_id != agent.id
-        || result.generation != agent.generation
-        || result.command_id != command.id
-        || command.target.as_deref() != Some(agent.id.as_str())
-        || command.generation != Some(agent.generation)
-        || result.native_scope != native_scope
-        || result.native_ref != native_ref
-        || result.state != expected_state
-        || result.observation_state != "unknown"
-        || result.reader_closed == Some(false)
-        || (expected_state == "failed" && result.reader_closed != Some(true))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer result does not match its committed subject, command, or state",
-        ));
-    }
-    if expected_state == "attached"
-        && (!result.metadata.as_ref().is_some_and(Value::is_object)
-            || !result.coverage.as_ref().is_some_and(Value::is_object))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer attach omitted bounded metadata or coverage",
-        ));
-    }
-    if expected_state == "failed"
-        && !matches!(
-            result.reason.as_deref(),
-            Some("observer_preparation_failed" | "native_start_failed")
-        )
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer failure omitted its safe startup reason",
-        ));
-    }
-    if result
-        .metadata
-        .as_ref()
-        .is_some_and(|metadata| !metadata.is_object())
-        || result
-            .coverage
-            .as_ref()
-            .is_some_and(|coverage| !coverage.is_object())
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer metadata and coverage must be objects",
-        ));
-    }
-    let encoded = serde_json::to_vec(&value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "observer result could not be encoded"))?;
-    if encoded.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "observer command result exceeds its byte bound",
-        ));
-    }
-    if let Some(object) = value.as_object_mut() {
-        // Reader custody is an implementation detail; the Store result wire is
-        // the exact subject/command binding plus observation metadata.
-        object.remove("reader_closed");
-    }
-    Ok(value)
 }
 
 /// Settlement for a validated plugin `agent.start` result.

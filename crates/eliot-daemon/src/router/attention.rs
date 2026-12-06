@@ -4,7 +4,6 @@
 mod delivery;
 mod incidents;
 mod observe;
-mod recovery;
 mod steps;
 mod sweep;
 
@@ -463,6 +462,7 @@ impl Router {
 
 pub(crate) async fn run_attention(
     router: Router,
+    workspaces: crate::workspaces::WorkspaceManager,
     attention_config: crate::config::AttentionConfig,
     mut shutdown: watch::Receiver<bool>,
     reporter: crate::daemon::workers::WorkerReporter,
@@ -566,7 +566,7 @@ pub(crate) async fn run_attention(
                 &mut tasks,
             ),
             _ = liveness_ticks.tick(), if liveness_result.is_none() => {
-                match router.recheck_legacy_reset_custody(&restore_cursor).await {
+                match workspaces.settle_legacy_reset_fences(Some(&restore_cursor)).await {
                     Ok(cursor) => restore_cursor = cursor,
                     Err(error) => crate::logging::record(
                         &router.secret_policy_snapshot(),
@@ -667,6 +667,7 @@ async fn inspect_agent(
     if captured.agent.observe_only {
         return Ok(());
     }
+    let runtime = &router.inner.plugin_host;
     if matches!(
         trigger,
         Trigger::Sweep
@@ -674,9 +675,27 @@ async fn inspect_agent(
                 recovery_due: true,
                 ..
             }
-    ) && recovery::recover_active_turn(router, &captured, suspicion_window).await?
+    ) && let Some((binding, outcome)) = runtime
+        .read_active_turn_recovery(
+            &captured.agent,
+            &captured.source_states,
+            captured.progress_basis_at,
+            suspicion_window,
+        )
+        .await?
     {
-        return Ok(());
+        let mut store = router.inner.store.lock().await;
+        // The adapter's terminal write may have reached the host while the
+        // readback was in flight. Let that write settle the original turn.
+        if !runtime.terminal_write_in_flight(&captured.agent, &binding.turn_id) {
+            let events =
+                store.settle_recovered_turn(&captured.agent, &binding, outcome, now_ms())?;
+            if !events.is_empty() {
+                router.publish_locked(&events);
+                router.signal_progress();
+                return Ok(());
+            }
+        }
     }
     // A lost Agent always reports under its deterministic loss identity, no
     // matter which trigger found it: a sweep that minted a random incident

@@ -1,5 +1,5 @@
 //! Change scope of a Goal. A Goal with `scope` or `check_inputs` gets a
-//! starting point at `set`, or during launch preflight after workspace setup:
+//! starting point during launch preflight after workspace setup:
 //! HEAD and the content of every path that already differed from it. Each
 //! round compares the workspace with that starting point, so pre-existing
 //! work is never attributed to the Goal. A change
@@ -42,30 +42,6 @@ pub(super) enum ScopeFinding {
 }
 
 impl Router {
-    /// Record the starting point of a Goal with `scope` or `check_inputs`.
-    pub(super) async fn goal_scope_base(
-        &self,
-        agent: &str,
-        definition: &GoalDefinition,
-    ) -> Result<Option<GoalScopeBase>> {
-        if !definition.tracks_changes() {
-            return Ok(None);
-        }
-        let workspace = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_agent(agent)?
-            .and_then(|agent| agent.workspace)
-            .ok_or_else(|| {
-                Error::new(ErrorCode::Invalid, "a scoped Goal needs an Agent workspace")
-            })?;
-        self.goal_scope_base_for_workspace(&workspace, definition)
-            .await
-            .map(Some)
-    }
-
     /// Capture the baseline for the exact workspace path read with the
     /// launch Goal's generation and revision.
     pub(super) async fn goal_scope_base_for_workspace(

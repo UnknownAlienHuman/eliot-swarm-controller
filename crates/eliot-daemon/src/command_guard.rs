@@ -37,10 +37,6 @@ pub(crate) struct CommandGuardPolicy {
 }
 
 impl CommandGuardPolicy {
-    pub(crate) fn empty() -> Self {
-        Self { rules: Vec::new() }
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
