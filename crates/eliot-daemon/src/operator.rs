@@ -77,17 +77,16 @@ pub fn inherited_agent_parent_data_dir() -> Option<PathBuf> {
     Some(resolved)
 }
 
-pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
+pub fn stand_removal_parent() -> Result<Option<PathBuf>> {
+    if eliot_client::inherited_local_owner_context() {
+        return Ok(None);
+    }
     if let Some(parent) = inherited_agent_parent_data_dir() {
         return Ok(Some(parent));
     }
-    let target = eliot_client::data_dir::resolve_data_dir(None)?;
-    if eliot_client::client_is_owner(&target)? {
-        return Ok(None);
-    }
     Err(Error::new(
         ErrorCode::NotAllowed,
-        "stand prune requires the local Owner or a bound Agent principal",
+        "stand removal requires the local Owner or a bound Agent principal",
     ))
 }
 

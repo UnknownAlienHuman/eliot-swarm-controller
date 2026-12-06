@@ -288,3 +288,11 @@ pub fn inherited_non_owner_context() -> bool {
         || std::env::var_os(TASK_DATA_SCOPE_ENV).is_some()
         || std::env::var_os(SHELL_IDENTITY_DISABLED_ENV).is_some()
 }
+
+/// Identify a local Owner for offline operations without a daemon target.
+pub fn inherited_local_owner_context() -> bool {
+    !inherited_non_owner_context()
+        && OWNER_IDENTITY_ENV
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+}
