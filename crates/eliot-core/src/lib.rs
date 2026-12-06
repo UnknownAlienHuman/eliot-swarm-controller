@@ -285,13 +285,13 @@ pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
-    NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
-    TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
-    TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
-    TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest, TaskStopCallbackResponse,
-    TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution, task_execution_transition_table,
-    task_source_pending_name,
+    NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TASK_REMOTE_INPUT_WAIT, TaskAttempt,
+    TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters,
+    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
+    TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
+    TaskResultTransition, TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest,
+    TaskStopCallbackResponse, TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution,
+    task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
