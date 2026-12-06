@@ -8158,7 +8158,8 @@ impl Store {
         }
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
-        if let Some(receipt) = admission.replay_on(&self.connection)? {
+        if let Some(mut receipt) = admission.replay_on(&self.connection)? {
+            Self::resolve_adoption_cancellation(&self.connection, &mut receipt)?;
             return Ok(Some(receipt));
         }
         Self::require_external_session_unmanaged(
@@ -8249,7 +8250,7 @@ impl Store {
         let request_digest = canonical::digest_serializable(request)?;
         let claim_digest = canonical::digest_serializable(claim)?;
         self.task_write(|tx| {
-            let change = if let Some(receipt) =
+            let mut change = if let Some(receipt) =
                 Self::external_adoption_receipt_on(tx, &request.id, &request_digest)?
             {
                 Change {
@@ -8434,8 +8435,29 @@ impl Store {
                     ));
                 }
             }
+            if !restoring {
+                Self::resolve_adoption_cancellation(tx, &mut change.value)?;
+            }
             Ok(change)
         })
+    }
+
+    /// Resolve the live outcome of a cancelled pre-claim adoption after its
+    /// reservation was released. The historical admission stays as recorded.
+    fn resolve_adoption_cancellation(
+        connection: &Connection,
+        receipt: &mut TaskAdoptResponse,
+    ) -> Result<()> {
+        if receipt.state == TaskAdoptionState::Pending
+            && db!(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+                [&receipt.task_id],
+                |row| row.get::<_, bool>(0),
+            ))
+        {
+            receipt.state = TaskAdoptionState::Cancelled;
+        }
+        Ok(())
     }
 
     /// Reapply a Task adoption control frame without starting another process.
