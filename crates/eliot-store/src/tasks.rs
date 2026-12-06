@@ -570,11 +570,14 @@ impl<'a> TaskAdmission<'a> {
             }
         }
         let event = insert_daemon_event(tx, now, event_kind, "task", None, None, event_data)?;
-        // Correction order needs the admission position after event retention.
-        if matches!(method, "task.steer" | "task.interrupt") {
+        // Correction order and the pause lookup need the admission position
+        // after event retention. A pausing Stop receipt is a wrapper object;
+        // other Stop receipts are replayed whole and stay unchanged.
+        if matches!(method, "task.steer" | "task.interrupt" | "task.stop") {
             db!(tx.execute(
-                "UPDATE task_admissions SET receipt=json_set(receipt,'$.admission_seq',?2) WHERE id=?1",
-                params![id, event.seq],
+                "UPDATE task_admissions SET receipt=json_set(receipt,'$.admission_seq',?2)
+                 WHERE id=?1 AND (?3 OR json_type(receipt,'$.pause')='object')",
+                params![id, event.seq, method != "task.stop"],
             ));
         }
         if requeue {
@@ -3467,6 +3470,22 @@ pub(super) fn finish_dependency_edit_tx(
     db!(tx.execute(
         "UPDATE tasks SET pending_edit_id=NULL WHERE id=?1 AND pending_edit_id=?2",
         params![task, receipt.id],
+    ));
+    Ok(())
+}
+
+/// A resume admission supersedes every earlier pause. Record that on those
+/// Stop receipts so the pause lookup needs neither Event retention nor clocks.
+pub(super) fn supersede_owner_pauses_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    resume: &str,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_admissions SET receipt=json_set(receipt,'$.resumed_by',?2)
+         WHERE task_id=?1 AND method='task.stop' AND json_type(receipt,'$.pause')='object'
+           AND json_extract(receipt,'$.resumed_by') IS NULL",
+        params![task, resume],
     ));
     Ok(())
 }
