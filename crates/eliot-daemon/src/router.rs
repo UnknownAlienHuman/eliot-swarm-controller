@@ -1229,12 +1229,6 @@ impl Router {
                 None => canonical.as_str(),
             };
             if retained_id != id {
-                if method == "command.submit"
-                    && params["verb"] == "configure"
-                    && params["args"]["scope"]["op_id"] == id
-                {
-                    params["args"]["scope"]["op_id"] = json!(retained_id);
-                }
                 params["id"] = json!(retained_id);
             }
         }
@@ -2276,9 +2270,15 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        if let Some(scope) = request.task_configure_scope()? {
+        if let Some(mut scope) = request.task_configure_scope()? {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
+            // The scope mirrors the resolved op ID. Keep the rest of the
+            // Attempt fence exact and hash the original durable spelling.
+            if scope.op_id != request.id {
+                scope.op_id.clone_from(&request.id);
+                request.args["scope"]["op_id"] = json!(&scope.op_id);
+            }
             let effort = {
                 let store = self.inner.store.lock().await;
                 if let Some(value) = store.task_configure_replay(&request)? {

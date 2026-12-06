@@ -1174,7 +1174,7 @@ pub(crate) async fn run_handoff(
     if let Some(deadline) = deadline
         && coordination_pending(response.brief_state)
     {
-        let query = CommandGetRequest::new(&request.id);
+        let query = CommandGetRequest::new(&response.id);
         // The parent is already applied and retains the live delivery state.
         response = WaitClient::Caller(&data_dir)
             .command_readback(&query, deadline, |command| {

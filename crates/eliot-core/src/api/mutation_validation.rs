@@ -28,7 +28,8 @@ impl CommandSubmitRequest {
             }
             return Ok(());
         }
-        if self.task_configure_scope()?.is_some() {
+        if let Some(mut scope) = self.task_configure_scope()? {
+            scope.op_id.clone_from(&response.command_id);
             if !same_mutation_id(&response.command_id, &self.id)
                 || response.agent.is_some()
                 || response.generation.is_some()
@@ -37,7 +38,7 @@ impl CommandSubmitRequest {
                     .outcome
                     .as_ref()
                     .and_then(|value| value.get("scope"))
-                    != self.args.get("scope")
+                    != Some(&serde_json::json!(scope))
             {
                 return Err(binding_mismatch());
             }

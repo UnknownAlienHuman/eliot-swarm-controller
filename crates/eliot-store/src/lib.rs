@@ -965,10 +965,13 @@ impl Store {
                 SELECT id FROM commands WHERE length(id)=26 AND id <> upper(id)
                 UNION
                 SELECT id FROM writes WHERE length(id)=26 AND id <> upper(id)
+                UNION
+                SELECT id FROM task_admissions WHERE length(id)=26 AND id <> upper(id)
              )
              SELECT id,
                     EXISTS(SELECT 1 FROM commands WHERE id=upper(legacy.id))
                     OR EXISTS(SELECT 1 FROM writes WHERE id=upper(legacy.id))
+                    OR EXISTS(SELECT 1 FROM task_admissions WHERE id=upper(legacy.id))
              FROM legacy",
             )
             .map_err(sql_error!())?;
