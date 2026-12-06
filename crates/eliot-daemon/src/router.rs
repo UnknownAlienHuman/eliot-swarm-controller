@@ -3444,20 +3444,10 @@ impl Router {
                 };
             }
         } else if request.verb == "attach" {
-            normalize_attach(&request)?;
-            if !self.hydrate_retained_attach(&mut request).await?
-                && let Err(error) = freeze_attach_profile(
-                    &self.inner.profile_cache,
-                    &self.inner.data_root,
-                    self.inner.stand_store_root.as_deref(),
-                    &self.inner.store,
-                    &mut request,
-                )
-                .await
-                && !self.hydrate_retained_attach(&mut request).await?
-            {
-                return Err(error);
-            }
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Live Agent attachment has retired. Use swarm discover for inventory or swarm task adopt for controlled work",
+            ));
         } else if request.verb == "resume" {
             normalize_resume(&mut request)?;
         } else if matches!(
@@ -3604,12 +3594,6 @@ impl Router {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    async fn hydrate_retained_attach(&self, request: &mut SubmitCommand) -> Result<bool> {
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        install_retained_attach_profile(&store, request)
     }
 
     async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
@@ -5171,42 +5155,25 @@ impl Router {
             return Err(Error::new(ErrorCode::Unsupported, message));
         }
 
-        // This is a private native read. It is deliberately not reduced, stored,
-        // published, or used to settle a command or input acknowledgement.
-        //
-        // The native subject projection was already read at attach and is
-        // retained with the applied attach outcome. When the live observer
-        // reader has lapsed, `source=native, view=subject` is still served from
-        // that retained metadata; turns/items keep requiring the live reader,
-        // and a later detach still fences every read.
-        let raw = match self
-            .inner
-            .plugin_host
-            .snapshot_observer(
-                &agent,
-                serde_json::to_value(&query).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "observation query could not be encoded",
-                    )
-                })?,
-            )
-            .await
+        if query.source != "native"
+            || query.view != "subject"
+            || query.cursor.is_some()
+            || query.turn_id.is_some()
         {
-            Ok(raw) => raw,
-            Err(error)
-                if query.source == "native"
-                    && query.view == "subject"
-                    && query.cursor.is_none()
-                    && query.turn_id.is_none() =>
-            {
-                match self.retained_observe_subject_page(&agent).await? {
-                    Some(raw) => raw,
-                    None => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Live external history has retired. Use agent.result for retained records",
+            ));
+        }
+        let raw = self
+            .retained_observe_subject_page(&agent)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "No retained observer subject for this generation",
+                )
+            })?;
         let object = raw.as_object().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -5278,8 +5245,7 @@ impl Router {
     /// Native subject page from the retained applied attach outcome.
     ///
     /// Returns `None` when the current generation has no applied attach with
-    /// subject metadata (including after a later detach), so the caller keeps
-    /// the original live-reader error and the detach fence stands.
+    /// subject metadata (including after a later detach).
     async fn retained_observe_subject_page(&self, agent: &Agent) -> Result<Option<Value>> {
         let subject = {
             let store = self.inner.store.lock().await;
@@ -5321,7 +5287,6 @@ impl Router {
         let (
             agent,
             source_states,
-            observer_active,
             provider_hold,
             native_notice,
             instruction_delivery,
@@ -5382,14 +5347,11 @@ impl Router {
             {
                 source_states.extend(store.list_source_states(id, workspace.target_generation)?);
             }
-            let observer_active =
-                agent.observe_only && store.observer_active(&agent.id, agent.generation)?;
             let mut agent = agent;
             agent.state = store.agent_input_state(&agent)?;
             (
                 agent,
                 source_states,
-                observer_active,
                 provider_hold,
                 native_notice,
                 instruction_delivery,
@@ -5400,21 +5362,16 @@ impl Router {
                 default_goal_objective,
             )
         };
-        let live_presence = if agent.observe_only {
-            self.inner
-                .plugin_host
-                .observes_generation(&agent.id, agent.generation)
-        } else {
-            self.inner
-                .plugin_host
-                .controls_generation(&agent.id, agent.generation)
-        };
-        let state_requires_presence =
-            matches!(
+        if !agent.observe_only
+            && matches!(
                 agent.state,
                 AgentState::Idle | AgentState::Busy | AgentState::Waiting
-            ) || (agent.observe_only && agent.state == AgentState::Unknown && observer_active);
-        if state_requires_presence && !live_presence {
+            )
+            && !self
+                .inner
+                .plugin_host
+                .controls_generation(&agent.id, agent.generation)
+        {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "persisted Agent state has no live source owner",
@@ -8062,40 +8019,6 @@ impl Router {
             name,
         )
     }
-}
-
-async fn freeze_attach_profile(
-    cache: &Mutex<crate::config::ProfileCache>,
-    data_root: &std::path::Path,
-    stand_store_root: Option<&std::path::Path>,
-    store: &crate::rpc_latency::StoreLock,
-    request: &mut SubmitCommand,
-) -> Result<()> {
-    let profile_name = required_text(&request.args, "profile")?;
-    let harness = required_text(&request.args, "harness")?.to_owned();
-    let mut snapshot = crate::config::resolve_profile_cached(cache, data_root, profile_name)?;
-    if snapshot.get("harness").and_then(Value::as_str) != Some(harness.as_str()) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "attach harness does not match the selected profile",
-        ));
-    }
-    let command = snapshot.get("cmd").and_then(Value::as_str);
-    let candidate = if crate::adhoc::uses_qualified_executable(&harness) {
-        crate::adhoc::resolve_qualified_executable(
-            store,
-            Some(profile_name),
-            &harness,
-            command,
-            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-        )
-        .await?
-    } else {
-        crate::adhoc::resolve_profile_command(profile_name, &harness, command).await?
-    };
-    crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
-    crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root)?;
-    install_frozen_profile(request, &harness, snapshot, true)
 }
 
 fn command_needs_worker(command: &Command) -> bool {
