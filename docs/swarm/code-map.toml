@@ -3699,9 +3699,9 @@ path = "crates/eliot-plugin/src/stop_readback.rs"
 fate = "donor"
 stage = 12
 target = "runtime.md"
-take = "подтверждение остановки и хода (ход закончен, поток дочитан) — в общий runtime как stop_confirmed"
-why = "runtime.md: подтверждения не удаляются, повторный код сводится в общий runtime (перепроверено 01.12.2026 слепой проверкой); потребители plugins/muse и plugins/antigravity живут до этапа 12"
-src = "migration"
+take = "OrderedStop and bind_stop to native_lifecycle for the exact turn evidence used by stop_confirmed"
+why = "Antigravity supplies the ordered ACP turn evidence. Runtime also requires owned process exit and stream drain."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-plugin/src/text_inference.rs"
@@ -3718,8 +3718,8 @@ path = "crates/eliot-plugin/src/turn_containment.rs"
 fate = "donor"
 stage = 12
 target = "runtime.md"
-take = "wait_for_containment_stop, stop_after_cancel, model_disposition"
-why = "Спецификация требует подтверждённой остановки (daemon.md:66, этап 6 «остановка поколения: отзыв, запрос, подтверждение, карантин»); функции вызываются в plugins/muse/src/events/mod.rs:674 и :1714, muse (rewrite, этап 12) живёт до этапа 12."
+take = "wait_for_containment_stop and stop_after_cancel to native_lifecycle; model_disposition to settle"
+why = "Muse supplies exact cancel and model evidence. Its terminal projection keeps the native reason when containment fails a turn."
 src = "checked"
 
 [[entry]]
@@ -5172,7 +5172,7 @@ stage = 12
 target = "plugins/antigravity.md"
 why = "Translate Antigravity-specific updates, hooks, permission offers and provider evidence into scoped Runtime facts."
 src = "checked"
-edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }, { stage = 12, what = "Keep exact ordered Stop readback and the native transcript cursor until the retained Runtime source is the checkpoint read path.", symbols = ["eliot_plugin::stop_readback::OrderedStop", "eliot_plugin::stop_readback::OrderedStop::default", "StopCandidate", "eliot_plugin::stop_readback::StopProvenance", "eliot_plugin::stop_readback::StopProvenance::Active", "eliot_plugin::stop_readback::bind_stop", "checkpoints", "checkpoints::Checkpoints", "read_new", "take_identity_gap"] }]
+edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }, { stage = 12, what = "Use shared ordered Stop evidence and keep compaction tied to the exact ACP prompt response.", refs = ["plugins/antigravity/src/events.rs:979", "plugins/antigravity/src/events.rs:2838"], symbols = ["OrderedStop", "bind_stop"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/host.rs"
@@ -5272,7 +5272,7 @@ src = "checked"
 path = "plugins/antigravity/src/events/checkpoints.rs"
 fate = "delete"
 stage = 12
-why = "reuse-map: checkpoints.rs читает чужой транскрипт по смещению, удаляется; этап 12 — плагин Antigravity второй волны (migration.md)"
+why = "The scanner only tracked identities of SYSTEM/CHECKPOINT/DONE rows. Manual compaction uses the exact ACP prompt response; historical readback uses retained Runtime records."
 src = "checked"
 
 [[entry]]
@@ -5618,7 +5618,7 @@ take = "проверка модели: что отвечает заказанн�
 why = "в владении нового адаптера Muse по muse-code.md; проверка модели из старого адаптера"
 src = "reuse-map"
 edits = [
-  { stage = 12, what = "Move stop and containment to shared Runtime custody, preserving verified model and terminal turn evidence at the adapter boundary.", refs = ["plugins/muse/src/events/provider.rs:5", "plugins/muse/src/events/provider.rs:185", "plugins/muse/src/events/provider.rs:188", "plugins/muse/src/events/provider.rs:193", "plugins/muse/src/events/provider.rs:195"], symbols = ["eliot_plugin::turn_containment::CancellationProof", "eliot_plugin::turn_containment::ObservedModel", "eliot_plugin::turn_containment::CancellationProof::Unconfirmed", "eliot_plugin::turn_containment::CancellationProof::Accepted"] },
+  { stage = 12, what = "Pass exact Muse cancel and model evidence to the shared Runtime helpers.", refs = ["plugins/muse/src/events/provider.rs:5"], symbols = ["eliot_plugin::native_lifecycle::CancellationProof", "eliot_plugin::settle::ObservedModel"] },
 ]
 
 [[entry]]
@@ -5794,8 +5794,8 @@ take = "общая реализация: Peer, PendingCalls, буфер собы
 why = "reuse-map: общий SDK сохраняется, адаптеры держат только различия харнессов; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
 edits = [
-  { stage = 12, what = "Move stop evidence to the shared runtime contract. Require process custody and a drained stream before declaring local stop.", refs = ["crates/eliot-plugin/src/lib.rs:26"], symbols = ["stop_readback"] },
-  { stage = 12, what = "Move stop and containment to shared Runtime custody, preserving verified model and terminal turn evidence at the adapter boundary.", refs = ["crates/eliot-plugin/src/lib.rs:29"], symbols = ["turn_containment"] },
+  { stage = 12, what = "Keep ordered native Stop evidence, bounded containment and stream drain in the shared native lifecycle. The daemon still requires owned process exit before settlement.", refs = ["crates/eliot-plugin/src/native_lifecycle.rs:68", "crates/eliot-plugin/src/native_lifecycle.rs:185", "crates/eliot-plugin/src/native_lifecycle.rs:260"], symbols = ["OrderedStop", "wait_for_containment_stop", "drain_native_exit"] },
+  { stage = 12, what = "Classify exact native model evidence in shared settlement.", refs = ["crates/eliot-plugin/src/settle.rs:52"], symbols = ["model_disposition"] },
 ]
 
 [[entry]]
@@ -6200,7 +6200,7 @@ take = "event actor/projection: dedupe full fact identity (method,cursor,item/re
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
 src = "checked"
 edits = [
-  { stage = 12, what = "Move stop and containment to shared Runtime custody, preserving verified model and terminal turn evidence at the adapter boundary.", refs = ["plugins/muse/src/events/mod.rs:10", "plugins/muse/src/events/mod.rs:3421", "plugins/muse/src/events/mod.rs:3433", "plugins/muse/src/events/mod.rs:3443"], symbols = ["eliot_plugin::turn_containment::ModelDisposition", "eliot_plugin::turn_containment::cancellation_deadline", "eliot_plugin::turn_containment::model_disposition", "eliot_plugin::turn_containment::model_terminal", "eliot_plugin::turn_containment::stop_after_cancel", "eliot_plugin::turn_containment::wait_for_containment_stop", "eliot_plugin::turn_containment::ModelDisposition::Unverified", "eliot_plugin::turn_containment::ModelDisposition::Verified", "eliot_plugin::turn_containment::ModelDisposition::Contain"] },
+  { stage = 12, what = "Use shared containment timing and model classification. Keep the adapter terminal projection and its native evidence.", refs = ["plugins/muse/src/events/mod.rs:801", "plugins/muse/src/events/mod.rs:3695"], symbols = ["wait_for_containment_stop", "stop_after_cancel", "model_disposition"] },
   { stage = 12, what = "Keep exact model verification and structured provider error mapping in the MSP adapter feeding the shared scoped runtime path.", refs = ["plugins/muse/src/events/mod.rs:1"], symbols = ["events::provider"] },
   { stage = 12, what = "Move MSP native child facts to parent Attempt, session and turn source receipts under parent runtime custody, then retire the legacy child watcher.", refs = ["plugins/muse/src/events/mod.rs:5", "plugins/muse/src/events/mod.rs:37", "plugins/muse/src/events/mod.rs:4490", "plugins/muse/src/events/mod.rs:4493", "plugins/muse/src/events/mod.rs:4587", "plugins/muse/src/events/mod.rs:4619", "plugins/muse/src/events/mod.rs:4627", "plugins/muse/src/events/mod.rs:4655", "plugins/muse/src/events/mod.rs:4739"], symbols = ["workflow_child", "self::workflow_child::MAX_WORKFLOW_CHILDREN", "self::workflow_child::WORKFLOW_CHILD_FAMILIES", "self::workflow_child::WorkflowChildKey", "self::workflow_child::WorkflowChildState", "self::workflow_child::child_event_id", "self::workflow_child::complete_event_data", "self::workflow_child::is_workflow_item_frame", "self::workflow_child::muse_child_key", "self::workflow_child::should_bypass_parent_buffer", "self::workflow_child::start_event_data", "self::workflow_child::WorkflowChildState::new", "observe_rev", "WorkflowChildKey::build_registration", "WorkflowChildState::record_gap", "WorkflowChildKey::turn_id"] },
 ]

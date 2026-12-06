@@ -14,6 +14,7 @@ use eliot_plugin::{
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
     native_child::{ChildAction, binding_from_ack, is_admission_rejection, register_child},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
+    native_lifecycle::{cancellation_deadline, stop_after_cancel, wait_for_containment_stop},
     native_transport::NativeFrameReceiver,
     protocol::{MAX_COMMAND_ID_BYTES, MAX_TEXT_BYTES},
     session::{
@@ -22,10 +23,7 @@ use eliot_plugin::{
         next_input_outcomes, rejected_control, request_event_id, request_reply_applied,
         unknown_control,
     },
-    turn_containment::{
-        ModelDisposition, cancellation_deadline, model_disposition, model_terminal,
-        stop_after_cancel, wait_for_containment_stop,
-    },
+    settle::{ModelDisposition, model_disposition},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -4231,28 +4229,26 @@ impl EventProcessor {
             .model_mismatch
             .as_ref()
             .map(|(_, reason)| reason.clone());
-        let terminal = model_terminal(
-            turn_status(&notification.terminal).unwrap_or("other"),
-            turn_outcome(&notification.terminal).unwrap_or("unknown"),
-            mismatch.as_deref(),
-        );
-        if terminal.mismatch.is_none() {
+        let contained = mismatch.is_some();
+        let (status_text, outcome) = if contained {
+            ("failed", "failure")
+        } else {
             self.flush_observed_messages(&notification.turn_id).await?;
-        }
-        let status_text = terminal.status;
+            (
+                turn_status(&notification.terminal).unwrap_or("other"),
+                turn_outcome(&notification.terminal).unwrap_or("unknown"),
+            )
+        };
         let command_id = self.status.active_command_id.clone();
         let provider_restriction = terminal_provider_restriction(&self.status, &notification);
         let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         let mut data = json!({
             "turn_id": notification.turn_id,
             "status": status_text,
-            "outcome": terminal.outcome,
+            "outcome": outcome,
             "native_status": native_terminal(&notification.terminal).unwrap_or("other"),
         });
-        if terminal.mismatch.is_none()
-            && !model_verified
-            && notification.terminal == NativeTurnTerminal::Completed
-        {
+        if !contained && !model_verified && notification.terminal == NativeTurnTerminal::Completed {
             data["model_unverified_reason"] = json!(eliot_core::PROVIDER_MODEL_UNNAMED);
         }
         if let Some(command_id) = command_id.as_deref() {
@@ -4299,12 +4295,10 @@ impl EventProcessor {
         }
         // The durable terminal record keeps the structured error message,
         // falling back to the terminal reason the readback used to drop.
-        let native_error = terminal
-            .mismatch
-            .map(str::to_owned)
-            .or_else(|| turn_native_error(&notification, &notification.terminal, &secrets));
+        let native_error =
+            mismatch.or_else(|| turn_native_error(&notification, &notification.terminal, &secrets));
         attach_native_error(&mut data, native_error.as_deref(), &secrets);
-        if terminal.mismatch.is_some() {
+        if contained {
             data["native_error"]["code"] = json!("model_mismatch");
             eliot_plugin::session::attach_failure_origin(
                 &mut data,
