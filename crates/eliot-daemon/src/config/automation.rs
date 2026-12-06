@@ -1,6 +1,6 @@
 //! Retained operational settings and legacy automation migration markers.
 
-use super::{MAX_PROFILE_NAME_LEN, read_config, validate_routing_role};
+use super::read_config;
 use eliot_core as core;
 use eliot_core::ErrorCode;
 use serde::Deserialize;
@@ -18,8 +18,6 @@ pub(crate) struct RunGrantConfig {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AutomationConfig {
-    #[serde(default = "default_max_event_backlog")]
-    pub(crate) max_event_backlog: i64,
     /// Omission enables guarded child completion cleanup and previews age-based cleanup.
     /// Explicit `true` also permits age-based removal. Explicit `false` pauses both.
     #[serde(default)]
@@ -52,35 +50,18 @@ impl Default for GitBaseNoticeConfig {
     }
 }
 
-/// Settings-owned identity and bounds for a routing-aware backlog assignment.
+/// Flags for legacy folder cutover and cleanup of already-admitted Agents.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct AssignmentConfig {
-    pub(crate) folder: String,
-    pub(crate) workspace: String,
-    #[serde(default = "default_assignment_role")]
-    pub(crate) role: String,
-    pub(crate) max_busy: u32,
-    pub(crate) interval: String,
-    /// Clean up build/temp directories and managed worktrees after an
-    /// applied stop retires an assignment Agent, through the existing
-    /// completion-rule stop path. Off by default; not a second executor.
     #[serde(default)]
     pub(crate) cleanup_on_retire: bool,
-    /// Off pauses the assignment: its launch timer starts no brief, while
-    /// the completion rule still retires the Agents already running.
     #[serde(default = "default_assignment_enabled")]
-    pub(crate) enabled: bool,
-    /// Goal-owned work: each brief's Agent keeps working under this check
-    /// and retires when its Goal completes or blocks, not on its first
-    /// completed turn. Absent keeps one-turn work.
-    #[serde(default)]
-    pub(crate) goal: Option<core::api::AssignmentGoal>,
+    enabled: bool,
 }
 
 impl Default for AutomationConfig {
     fn default() -> Self {
         Self {
-            max_event_backlog: default_max_event_backlog(),
             auto_cleanup: None,
             auto_cleanup_after: default_auto_cleanup_after(),
             git_base_notices: GitBaseNoticeConfig::default(),
@@ -91,13 +72,7 @@ impl Default for AutomationConfig {
 }
 
 impl AutomationConfig {
-    pub(super) fn validate(self, _source: &str) -> core::Result<Self> {
-        if self.max_event_backlog <= 0 {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: automation.max_event_backlog must be a positive integer",
-            ));
-        }
+    pub(super) fn validate(self) -> core::Result<Self> {
         if self.auto_cleanup_after.trim() != self.auto_cleanup_after
             || self.auto_cleanup_after.is_empty()
             || self.auto_cleanup_after.len() > 64
@@ -123,44 +98,9 @@ impl AutomationConfig {
                     ),
                 ));
             }
-            if key.is_empty()
-                || key.len() > MAX_PROFILE_NAME_LEN
-                || !key.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-                })
-                || assignment.folder.trim().is_empty()
-                || !Path::new(&assignment.folder).is_absolute()
-                || !Path::new(&assignment.workspace).is_absolute()
-                || assignment.workspace.trim().is_empty()
-                || assignment.folder.chars().any(char::is_control)
-                || assignment.workspace.chars().any(char::is_control)
-                || assignment.max_busy == 0
-                || assignment.max_busy > 1000
-                || assignment.interval.trim() != assignment.interval
-                || assignment.interval.is_empty()
-                || crate::automation::parse_positive_duration_ms(&assignment.interval).is_err()
-            {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: automation assignment has invalid identity, paths, capacity or interval",
-                ));
-            }
-            validate_routing_role(&assignment.role)?;
-            if let Some(goal) = &assignment.goal {
-                goal.validate().map_err(|error| {
-                    core::Error::new(
-                        ErrorCode::ProfileError,
-                        format!("config.toml: automation assignment goal: {}", error.message),
-                    )
-                })?;
-            }
         }
         Ok(self)
     }
-}
-
-fn default_max_event_backlog() -> i64 {
-    100_000
 }
 
 fn default_auto_cleanup_after() -> String {
@@ -169,10 +109,6 @@ fn default_auto_cleanup_after() -> String {
 
 fn default_assignment_enabled() -> bool {
     true
-}
-
-fn default_assignment_role() -> String {
-    "worker".to_owned()
 }
 
 pub(crate) fn load_automation_config(data_root: &Path) -> core::Result<AutomationConfig> {
@@ -191,6 +127,6 @@ fn read_automation_config(data_root: &Path) -> core::Result<(AutomationConfig, O
     let Some((config, source)) = read_config(data_root)? else {
         return Ok((AutomationConfig::default(), None));
     };
-    let config = config.automation.validate(&source)?;
+    let config = config.automation.validate()?;
     Ok((config, Some(source)))
 }

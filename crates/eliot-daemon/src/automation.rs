@@ -64,25 +64,7 @@ pub(crate) async fn check_legacy_automation_cutover(
         ));
     }
 
-    let automation_config = crate::config::load_automation_config(data_root)?;
-    if let Some((assignment, _)) = automation_config
-        .assignments
-        .iter()
-        .find(|(_, assignment)| assignment.enabled)
-    {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "legacy automation cutover is blocked by enabled assignment `{assignment}`. Move it to a supported accepted trigger before restarting"
-            ),
-        ));
-    }
-    if !automation_config.run.interpreters.is_empty() || !automation_config.run.run_env.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "legacy automation cutover is blocked by automation Run grants in config.toml",
-        ));
-    }
+    crate::config::load_automation_config(data_root)?;
 
     if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {
         return Err(Error::new(
