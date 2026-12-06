@@ -396,7 +396,11 @@ pub(crate) async fn terminate_retained(
     until: Instant,
 ) -> Result<()> {
     if !super::named_job_exists(job_name)? {
-        return Ok(());
+        return if retained_runtime_exited(identity, job_name)? {
+            Ok(())
+        } else {
+            Err(retained_exit_unproven())
+        };
     }
     match attached.map_or_else(|| DetachedProcess::open(identity.clone()), Ok) {
         Ok(mut root) => {
@@ -429,7 +433,7 @@ pub(crate) async fn terminate_retained(
         Err(_) => {}
     }
     loop {
-        if !super::named_job_exists(job_name)? {
+        if retained_runtime_exited(identity, job_name)? {
             return Ok(());
         }
         if Instant::now() >= until {
@@ -437,6 +441,13 @@ pub(crate) async fn terminate_retained(
         }
         tokio::time::sleep_until((Instant::now() + POLL).min(until)).await;
     }
+}
+
+fn retained_runtime_exited(identity: &ProcessIdentity, job_name: &str) -> Result<bool> {
+    Ok(
+        !super::process_snapshot_contains_identity(identity.pid, identity.start_time)?
+            && !super::named_job_exists(job_name)?,
+    )
 }
 
 fn retained_exit_unproven() -> Error {

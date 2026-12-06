@@ -64,9 +64,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
@@ -1088,31 +1087,6 @@ fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {
     Ok(member != 0)
 }
 
-/// A fixed-size query for late members after the outside-lock PID readback.
-pub(crate) fn named_job_has_active_processes(name: &str) -> Result<bool> {
-    let Some(handle) = open_named_job_for_query(name)? else {
-        return Ok(false);
-    };
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    // SAFETY: the handle is queryable and the buffer matches this information class.
-    let result = unsafe {
-        QueryInformationJobObject(
-            handle,
-            JobObjectBasicAccountingInformation,
-            (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    let error = (result == 0).then(std::io::Error::last_os_error);
-    // SAFETY: handle was opened above and is not shared.
-    unsafe { CloseHandle(handle) };
-    match error {
-        Some(error) => Err(io_error("query recorded custody Job accounting", error)),
-        None => Ok(accounting.ActiveProcesses != 0),
-    }
-}
-
 /// Whether a numeric process id names a process that has not exited yet.
 /// Query-only rights are used and the handle is always closed. A reused PID
 /// reads as alive, which only keeps a directory: never a deletion proof.
@@ -1154,7 +1128,23 @@ pub(crate) fn recorded_process_alive_with_snapshot(pid: u32, start_time: u64) ->
     }
 }
 
-fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+pub(super) fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+    process_snapshot_contains_any(&[(pid, start_time)])
+}
+
+/// Checks recorded births in one observation without opening their processes.
+pub(super) fn process_snapshot_contains_any(identities: &[(u32, u64)]) -> Result<bool> {
+    if identities.is_empty() {
+        return Ok(false);
+    }
+    if identities
+        .iter()
+        .any(|&(pid, birth)| pid == 0 || birth == 0)
+    {
+        return Err(process_snapshot_error(
+            "recorded process identity is incomplete",
+        ));
+    }
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     let mut capacity: usize = 64 * 1024;
     while capacity <= MAX_BYTES {
@@ -1176,7 +1166,7 @@ fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool>
                 let bytes = unsafe {
                     slice::from_raw_parts(storage.as_ptr().cast::<u8>(), returned as usize)
                 };
-                return parse_process_snapshot(bytes, pid, start_time);
+                return parse_process_snapshot(bytes, identities);
             }
             STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL => {
                 capacity = (returned as usize).max(buffer_len * 2);
@@ -1193,7 +1183,7 @@ fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool>
     ))
 }
 
-fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Result<bool> {
+fn parse_process_snapshot(mut entries: &[u8], identities: &[(u32, u64)]) -> Result<bool> {
     // SYSTEM_PROCESS_INFORMATION through UniqueProcessId. Winternl.h leaves
     // the three times in Reserved1; the process creation FILETIME is at 0x20.
     #[repr(C)]
@@ -1229,7 +1219,10 @@ fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Resu
         if entry.process_id == self_pid as usize {
             self_matches = entry.create_time as u64 == self_birth;
         }
-        if entry.process_id == pid as usize {
+        for &(pid, start_time) in identities {
+            if entry.process_id != pid as usize {
+                continue;
+            }
             if entry.create_time <= 0 {
                 return Err(process_snapshot_error(
                     "process snapshot contains an invalid CreateTime",

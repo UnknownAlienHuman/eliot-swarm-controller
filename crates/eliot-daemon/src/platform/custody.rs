@@ -1225,16 +1225,10 @@ pub(crate) fn check_failed_exit_assertion(
         ));
     }
     #[cfg(windows)]
-    let live = {
-        let namespace = generation.custody_namespace.as_deref().ok_or_else(|| {
-            Error::new(ErrorCode::ProcessCustodyUnproven, "No recorded Windows Job")
-        })?;
-        super::windows::named_job_exists(&agent_custody_name(
-            namespace,
-            &generation.agent,
-            generation.generation,
-        ))?
-    };
+    let live = matches!(
+        restart_custody(generation)?,
+        RestartCustody::Retained { .. }
+    );
     #[cfg(target_os = "linux")]
     let live = linux_failed_exit_live(snapshot)?;
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1264,16 +1258,23 @@ fn failed_custody_live(generation: &eliot_store::RetainedGeneration) -> Error {
 
 #[cfg(windows)]
 pub(crate) fn recheck_failed_job(generation: &eliot_store::RetainedGeneration) -> Result<()> {
-    if let Some(namespace) = generation.custody_namespace.as_deref()
-        && super::windows::named_job_has_active_processes(&agent_custody_name(
-            namespace,
-            &generation.agent,
-            generation.generation,
-        ))?
-    {
+    if matches!(
+        restart_custody(generation)?,
+        RestartCustody::Retained { .. }
+    ) {
         return Err(failed_custody_live(generation));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
+    let identities: Vec<_> = generation
+        .processes
+        .iter()
+        .map(|process| (process.identity.pid, process.identity.start_time))
+        .collect();
+    super::windows::process_snapshot_contains_any(&identities)
 }
 
 #[cfg(target_os = "linux")]
@@ -1314,6 +1315,11 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
             });
         };
         let name = agent_custody_name(namespace, &generation.agent, generation.generation);
+        if windows_recorded_process_live(generation)? {
+            return Ok(RestartCustody::Retained {
+                missing: "windows_process_live",
+            });
+        }
         if super::windows::named_job_exists(&name)? {
             return Ok(RestartCustody::Retained {
                 missing: "windows_job_live",

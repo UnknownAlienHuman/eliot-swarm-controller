@@ -789,9 +789,32 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
+        let mut retained = Vec::with_capacity(agents.len());
+        for (agent_num, generation, custody_namespace) in agents {
+            let agent = format_agent_id(agent_num);
+            let (processes, processes_truncated) =
+                self.recorded_custody_processes(&agent, generation)?;
+            retained.push(RetainedGeneration {
+                agent,
+                generation,
+                custody_namespace,
+                processes,
+                processes_truncated,
+            });
+        }
+        Ok(retained)
+    }
+
+    /// Bounded custody readback and whether any needed records were omitted.
+    pub fn recorded_custody_processes(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<(Vec<RecordedProcess>, bool)> {
+        let owner = format!("agent:{agent}#{generation}");
         let mut processes = self
             .connection
-            .prepare(
+            .prepare_cached(
                 // Every record still needing a liveness check, every plugin
                 // leader, and one exited child per boot: Linux custody decides
                 // boot presence and emptiness from any record, so one witness
@@ -811,40 +834,24 @@ impl Store {
                  ORDER BY host_boot_id, pid, start_time LIMIT ?2",
             )
             .map_err(sql_error!())?;
-        let mut retained = Vec::with_capacity(agents.len());
-        for (agent_num, generation, custody_namespace) in agents {
-            let agent = format_agent_id(agent_num);
-            let owner = format!("agent:{agent}#{generation}");
-            let mut rows = processes
-                .query_map(params![owner, MAX_PAGE_ENTRIES as i64 + 1], |row| {
-                    Ok(RecordedProcess {
-                        identity: ProcessIdentity {
-                            host_boot_id: row.get(0)?,
-                            pid: row.get(1)?,
-                            start_time: row.get::<_, i64>(2)? as u64,
-                        },
-                        role: row.get(3)?,
-                        exited: row.get(4)?,
-                    })
+        let mut rows = processes
+            .query_map(params![owner, MAX_PAGE_ENTRIES as i64 + 1], |row| {
+                Ok(RecordedProcess {
+                    identity: ProcessIdentity {
+                        host_boot_id: row.get(0)?,
+                        pid: row.get(1)?,
+                        start_time: row.get::<_, i64>(2)? as u64,
+                    },
+                    role: row.get(3)?,
+                    exited: row.get(4)?,
                 })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            // Exited children (every compiler a worker ran) are already proven
-            // gone; only one witness per boot is read. An overflow of the
-            // remaining records keeps this one generation retained instead of
-            // failing daemon startup.
-            let processes_truncated = rows.len() > MAX_PAGE_ENTRIES;
-            rows.truncate(MAX_PAGE_ENTRIES);
-            retained.push(RetainedGeneration {
-                agent,
-                generation,
-                custody_namespace,
-                processes: rows,
-                processes_truncated,
-            });
-        }
-        Ok(retained)
+            })
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let processes_truncated = rows.len() > MAX_PAGE_ENTRIES;
+        rows.truncate(MAX_PAGE_ENTRIES);
+        Ok((rows, processes_truncated))
     }
 
     /// Page eligible generations in hierarchy order. Retained restart events

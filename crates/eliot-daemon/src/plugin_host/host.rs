@@ -1238,7 +1238,31 @@ impl PluginHost {
                 legacy_bootstrap,
                 Instant::now() + STOP_GRACE + STOP_GRACE,
             )
-            .await
+            .await?;
+            if let ExecutionScope::AgentGeneration { agent_id, .. } = scope {
+                let (processes, processes_truncated) = self
+                    .state
+                    .store
+                    .lock()
+                    .await
+                    .recorded_custody_processes(agent_id, generation)?;
+                let retained = eliot_store::RetainedGeneration {
+                    agent: agent_id.clone(),
+                    generation,
+                    custody_namespace: Some(namespace.to_owned()),
+                    processes,
+                    processes_truncated,
+                };
+                if let crate::platform::RestartCustody::Retained { missing } =
+                    crate::platform::restart_custody(&retained)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        format!("Windows Runtime family exit is unproven ({missing})"),
+                    ));
+                }
+            }
+            Ok(())
         }
         #[cfg(target_os = "linux")]
         {
