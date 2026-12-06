@@ -181,6 +181,9 @@ impl WorkspaceManager {
             let Some(wip) = wip::prepare_task_wip(
                 &workspace.scope,
                 input,
+                &self
+                    .task_workspace_branch(&workspace.scope, workspace.attempt.role)
+                    .await?,
                 workspace
                     .comparison_base()
                     .ok_or_else(wip_identity_changed)?,
@@ -227,7 +230,7 @@ impl WorkspaceManager {
 
         let branch = scope.workspace_branch(role);
         let expected = self.inner.data_root.join("worktrees").join(&branch);
-        if input.requested_branch != branch
+        if input.requested_branch != self.task_workspace_branch(scope, role).await?
             || expected.to_str().is_none_or(|path| {
                 eliot_core::workspace_path_key(path)
                     != eliot_core::workspace_path_key(&input.worktree_path)
@@ -364,6 +367,24 @@ impl WorkspaceManager {
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
         scope.validate()?;
         let git = WorkspaceGit::new()?;
+        let launch = if role == eliot_core::AttemptRole::Executor {
+            self.inner
+                .store
+                .lock()
+                .await
+                .task_launch_binding(&scope.task)?
+        } else {
+            None
+        };
+        if launch
+            .as_ref()
+            .is_some_and(|binding| !binding.matches_project(registration))
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task Project checkout differs from its launch binding",
+            ));
+        }
         let (input, git_scope, ready, prior_process, handoff) = if let Some(saved) = saved {
             let input = saved.preparation.ok_or_else(|| {
                 problem(
@@ -416,10 +437,21 @@ impl WorkspaceManager {
                         .as_ref()
                         .map(|rework| rework.rejected_commit.as_str())
                 });
+            let explicit_base = launch
+                .as_ref()
+                .and_then(|launch| launch.base_oid.as_deref());
+            let explicit_branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
             let frozen = self
-                .freeze_task_workspace(&git, scope, role, registration, seed)
+                .freeze_task_workspace(
+                    &git,
+                    scope,
+                    role,
+                    registration,
+                    seed.or(explicit_base),
+                    explicit_branch,
+                )
                 .await?;
-            let base_oid = if seed.is_some() {
+            let base_oid = if seed.is_some() || explicit_base.is_some() {
                 frozen.base_oid
             } else {
                 let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
@@ -455,6 +487,12 @@ impl WorkspaceManager {
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
                 != eliot_core::workspace_path_key(&registration.repo_common_dir)
+            || launch.as_ref().is_some_and(|binding| {
+                let base = handoff
+                    .as_ref()
+                    .map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
+                !binding.matches_workspace(&input, base)
+            })
         {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -509,17 +547,30 @@ impl WorkspaceManager {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let git = WorkspaceGit::new()?;
+        let launch = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_launch_binding(&scope.task)?;
+        let base = launch
+            .as_ref()
+            .and_then(|launch| launch.base_oid.as_deref());
+        let branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
         let frozen = self
             .freeze_task_workspace(
                 &git,
                 scope,
                 eliot_core::AttemptRole::Executor,
                 registration,
-                None,
+                base,
+                branch,
             )
             .await?;
-        self.fetch_task_base(registration, frozen.base_oid, kind, shutdown)
-            .await?;
+        if base.is_none() {
+            self.fetch_task_base(registration, frozen.base_oid, kind, shutdown)
+                .await?;
+        }
         crate::automation::verify_project_registration(&self.inner.data_root, registration).await
     }
 
@@ -530,6 +581,7 @@ impl WorkspaceManager {
         role: eliot_core::AttemptRole,
         registration: &ProjectRegistrationView,
         base_ref: Option<&str>,
+        requested_branch: Option<&str>,
     ) -> Result<crate::workspace_git::FrozenWorkspaceGit> {
         let branch = scope.workspace_branch(role);
         let path = self.inner.data_root.join("worktrees").join(&branch);
@@ -540,7 +592,14 @@ impl WorkspaceManager {
             )
         })?;
         let frozen = git
-            .freeze(&registration.checkout, &branch, base_ref, None, path, false)
+            .freeze(
+                &registration.checkout,
+                requested_branch.unwrap_or(&branch),
+                base_ref,
+                None,
+                path,
+                false,
+            )
             .await?;
         if eliot_core::workspace_path_key(&frozen.repo_common_dir)
             != eliot_core::workspace_path_key(&registration.repo_common_dir)
@@ -551,6 +610,25 @@ impl WorkspaceManager {
             ));
         }
         Ok(frozen)
+    }
+
+    async fn task_workspace_branch(
+        &self,
+        scope: &CommandScope,
+        role: eliot_core::AttemptRole,
+    ) -> Result<String> {
+        if role == eliot_core::AttemptRole::Executor
+            && let Some(branch) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_launch_binding(&scope.task)?
+                .and_then(|binding| binding.branch)
+        {
+            return Ok(branch);
+        }
+        Ok(scope.workspace_branch(role))
     }
 
     async fn fetch_task_base(
@@ -605,7 +683,10 @@ impl WorkspaceManager {
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
                 != eliot_core::workspace_path_key(&registration.repo_common_dir)
-            || input.requested_branch != branch
+            || input.requested_branch
+                != self
+                    .task_workspace_branch(&source.scope, source.attempt.role)
+                    .await?
             || path.to_str().is_none_or(|path| {
                 eliot_core::workspace_path_key(path)
                     != eliot_core::workspace_path_key(&input.worktree_path)

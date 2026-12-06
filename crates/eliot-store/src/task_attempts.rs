@@ -2317,6 +2317,7 @@ pub(super) mod runtime {
             if intent.adopted_attempt {
                 Self::require_task_adoption_project_on(&self.connection, scope)?;
             }
+            require_bound_executor_start_on(&self.connection, &intent)?;
             route_qualification_is_exact(
                 &self.connection,
                 &intent.attempt.route_binding,
@@ -4673,6 +4674,7 @@ pub(super) mod runtime {
         if intent.adopted_attempt {
             Store::require_task_adoption_project_on(tx, scope)?;
         }
+        require_bound_executor_start_on(tx, intent)?;
         if intent.attempt.role == AttemptRole::Executor
             && !super::admission_gate::claim_sender_admitted_on(
                 tx,
@@ -4701,6 +4703,35 @@ pub(super) mod runtime {
         Ok(true)
     }
 }
+
+fn require_bound_executor_start_on(conn: &Connection, intent: &TaskRuntimeIntent) -> Result<()> {
+    if intent.attempt.role != AttemptRole::Executor {
+        return Ok(());
+    }
+    let Some(binding) = super::tasks::task_launch_binding_on(conn, &intent.scope.task)? else {
+        return Ok(());
+    };
+    let project = super::projects::project_registration_tx(conn, &intent.project_id)?;
+    if !binding.matches_route(&intent.attempt.route_binding)?
+        || project
+            .as_ref()
+            .is_none_or(|project| !binding.matches_project(project))
+        || intent.workspace.as_ref().is_none_or(|workspace| {
+            workspace
+                .preparation
+                .as_ref()
+                .zip(workspace.comparison_base())
+                .is_none_or(|(input, base)| !binding.matches_workspace(input, base))
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Task Start does not match its original launch binding",
+        ));
+    }
+    Ok(())
+}
+
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
@@ -4869,8 +4900,17 @@ mod workspaces {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
             crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
+            let launch = if intent.attempt.role == AttemptRole::Executor {
+                super::super::tasks::task_launch_binding_on(tx, &scope.task)?
+            } else {
+                None
+            };
+            let default_branch = scope.workspace_branch(intent.attempt.role);
+            let branch = launch.as_ref().and_then(|binding| binding.branch.as_deref()).unwrap_or(&default_branch);
+            let comparison_base = handoff.map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
             if input.project != intent.project_id
-                || input.requested_branch != scope.workspace_branch(intent.attempt.role)
+                || input.requested_branch != branch
+                || launch.as_ref().is_some_and(|binding| !binding.matches_workspace(input, comparison_base))
                 || !core::api::is_git_oid(&input.base_oid)
                 || !Path::new(&input.repo_path).is_absolute()
                 || !Path::new(&input.repo_common_dir).is_absolute()
@@ -9430,6 +9470,22 @@ impl Store {
             None
         };
         let mut blockers = Vec::new();
+        let launch = super::tasks::task_launch_binding_on(tx, &input.task_id)?;
+        if let Some(launch) = &launch {
+            let project = super::projects::project_registration_tx(tx, &definition.project_id)?;
+            if project
+                .as_ref()
+                .is_none_or(|project| !launch.matches_project(project))
+            {
+                push_blocker(
+                    &mut blockers,
+                    ClaimBlockerReason::Definition,
+                    vec![definition.project_id.clone()],
+                    "The Project checkout differs from the Task launch binding.",
+                    None,
+                );
+            }
+        }
         if let Some(route) = mismatched_adoption_route {
             push_blocker(
                 &mut blockers,
@@ -9606,7 +9662,10 @@ impl Store {
                         && current.harness == route.harness
                         && current.model == route.model
                         && current.account == route.account_id
-                }) && admission_gate::qualified_binding_matches(tx, route, qualification)?
+                }) && launch
+                    .as_ref()
+                    .map_or(Ok(true), |launch| launch.matches_route(route))?
+                    && admission_gate::qualified_binding_matches(tx, route, qualification)?
             }
             _ => false,
         };
