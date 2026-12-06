@@ -773,7 +773,7 @@ fn source_sends(
                 "handoff transfers only SENDs issued by the caller",
             ));
         }
-        if policy.contains_value(&c.args) {
+        if input_before_owner_rules(c).is_some_and(|text| policy.contains_text(text)) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "successor input contains a known secret",
@@ -820,9 +820,11 @@ pub(super) fn transferable_send(record: &CommandRecord, stopped_source: bool) ->
         && c.request_id.is_none()
         && !c.probe
         && c.selector.is_none()
-        && c.args
-            .as_object()
-            .is_some_and(|args| args.len() == 1 && args.contains_key("text"))
+        && c.args.as_object().is_some_and(|args| {
+            args.keys()
+                .all(|key| key == "text" || key == SEND_SOURCE_BASE_BYTES_ARG)
+        })
+        && input_before_owner_rules(c).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -1196,7 +1198,13 @@ pub(super) fn handoff_tx(
             (principal, json!({"text":built.text}))
         } else {
             let original = &originals[ordinal - 1];
-            (original.principal.as_str(), original.args.clone())
+            let text = input_before_owner_rules(original).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "transferable SEND lost its original input",
+                )
+            })?;
+            (original.principal.as_str(), json!({"text": text}))
         };
         child.args = args;
         let child_digest = admission::command_payload_digest(&child)?;

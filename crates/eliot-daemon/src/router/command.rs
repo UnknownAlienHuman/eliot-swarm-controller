@@ -188,9 +188,6 @@ impl Router {
             self.reject_undispatched_error(id, &error).await;
             return None;
         }
-        if command.verb == "send" && !self.capture_send_owner_rules_delivery(id, &command).await {
-            return None;
-        }
         if !self.wait_for_disk_reserve(id, &command).await {
             return None;
         }
@@ -816,83 +813,6 @@ impl Router {
         true
     }
 
-    async fn capture_send_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
-        use eliot_core::api::{OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus};
-        let result = async {
-            let agent_id = command.target.as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "send has no Agent target")
-            })?;
-            let offer = self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_agent_owner_rules_offer(agent_id)?;
-            let Some((view, bound)) = offer else {
-                return Ok(());
-            };
-            if matches!(
-                view.status,
-                OwnerRulesDeliveryStatus::Delivered | OwnerRulesDeliveryStatus::Unknown
-            ) {
-                return Ok(());
-            }
-            let input = command
-                .args
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "send requires text for owner rules delivery",
-                    )
-                })?;
-            let already_prepared =
-                view.status == OwnerRulesDeliveryStatus::Offered && bound.as_deref() == Some(id);
-            let delivered_text =
-                if view.method == OwnerRulesDeliveryMethod::FirstInput && !already_prepared {
-                    let text = crate::config::settings::owner_rules_for_delivery(
-                        &self.inner.data_root,
-                        &view.digest,
-                        &self.secret_policy_snapshot(),
-                    )?;
-                    Some(super::instructions::append_owner_rules(
-                        input,
-                        &view.revision,
-                        &view.digest,
-                        &text,
-                    )?)
-                } else {
-                    None
-                };
-            if self
-                .inner
-                .store
-                .lock()
-                .await
-                .record_send_owner_rules_offer(
-                    id,
-                    &view.digest,
-                    input,
-                    delivered_text.as_deref(),
-                    now_ms(),
-                )?
-            {
-                return Ok(());
-            }
-            Err(Error::new(
-                ErrorCode::OwnerRulesUnavailable,
-                "send could not bind the retained owner rules to this input",
-            ))
-        }
-        .await;
-        if let Err(error) = result {
-            self.reject_undispatched_error(id, &error).await;
-            return false;
-        }
-        true
-    }
-
     /// Record A3's starting point in the final workspace before native start.
     async fn capture_launch_goal_baseline(&self, id: &str, command: &Command) -> bool {
         let result = async {
@@ -1144,7 +1064,19 @@ impl Router {
                         ))
                     }
                     None if command.verb == "send" => store
-                        .dispatch_with_context(id, now_ms())
+                        .dispatch_with_context(id, now_ms(), |view, input| {
+                            let text = crate::config::settings::owner_rules_for_delivery(
+                                &self.inner.data_root,
+                                &view.digest,
+                                &self.secret_policy_snapshot(),
+                            )?;
+                            super::instructions::append_owner_rules(
+                                input,
+                                &view.revision,
+                                &view.digest,
+                                &text,
+                            )
+                        })
                         .map(|change| (change.value.command, change.value.input, change.events)),
                     None => store.dispatch(id, now_ms()).map(|change| {
                         (
