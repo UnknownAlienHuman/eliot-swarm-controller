@@ -24,12 +24,12 @@ use eliot_core::{
     Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    ADOPT_CONTROL_SCHEMA_VERSION, RESTART_CONTINUATION_BRIEF_SCHEMA, STORE_REPLACEMENT_PROTOCOL,
-    StoreReplacementReplay, binary_sha256, check_control_reader, complete_legacy_update_backup,
-    continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
-    discard_update_backup, lock_offline, lock_transition, record_update_health_decision,
-    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
-    verify_update_backup, verify_update_unpublished,
+    ADOPT_CONTROL_SCHEMA_VERSION, ControlReaderCheck, RESTART_CONTINUATION_BRIEF_SCHEMA,
+    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, binary_sha256, check_control_reader,
+    complete_legacy_update_backup, continue_after_restart, copy_rollback_store_for_update_check,
+    copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
+    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
+    update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -908,7 +908,7 @@ async fn finish_committed_restart(path: &Path, old: &DaemonInfo) -> Result<(), F
 async fn retire_failed_candidate(
     path: &Path,
     candidate: &DaemonInfo,
-    reader_gate: Option<u8>,
+    reader_gate: &ControlReaderCheck,
 ) -> Result<(), Failure> {
     check_same_daemon(path, candidate)?;
     if !daemon_alive(candidate).map_err(Failure::for_read)? {
@@ -931,7 +931,7 @@ async fn retire_failed_candidate(
         wait,
         DrainPolicy {
             interrupt_on_deadline: false,
-            reader_gate,
+            reader_gate: Some(reader_gate),
         },
         &mut stopped,
     ))
@@ -941,7 +941,11 @@ async fn retire_failed_candidate(
             Preparation::Exited | Preparation::Restarting => {}
             // A reader-gate refusal already names its cause and location.
             Preparation::Open | Preparation::Unconfirmed
-                if error.code.as_deref() == Some("rollback_held") =>
+                if error
+                    .wire
+                    .as_ref()
+                    .and_then(|wire| wire.failure_where.as_deref())
+                    == Some("update.rollback.journal_unreadable") =>
             {
                 return Err(error);
             }
@@ -1004,10 +1008,10 @@ async fn reconcile_preparation(
 }
 
 #[derive(Clone, Copy)]
-struct DrainPolicy {
+struct DrainPolicy<'a> {
     interrupt_on_deadline: bool,
     /// Commit only if this control reader reads the drained journal.
-    reader_gate: Option<u8>,
+    reader_gate: Option<&'a ControlReaderCheck>,
 }
 
 async fn quiesce(
@@ -1016,7 +1020,7 @@ async fn quiesce(
     prepare: &DaemonShutdownRequest,
     commit: &DaemonShutdownRequest,
     wait: Duration,
-    policy: DrainPolicy,
+    policy: DrainPolicy<'_>,
     stopped: &mut Vec<StoppedAgent>,
 ) -> Result<(), Failure> {
     let mut signal = Box::pin(wait_for_update_cancel());
@@ -1066,7 +1070,7 @@ async fn drain_prepared(
     old: &DaemonInfo,
     commit: &DaemonShutdownRequest,
     wait: Duration,
-    policy: DrainPolicy,
+    policy: DrainPolicy<'_>,
     stopped: &mut Vec<StoppedAgent>,
 ) -> Result<(), Failure> {
     let mut interrupt_on_deadline = policy.interrupt_on_deadline;
@@ -1106,15 +1110,10 @@ async fn drain_prepared(
             None => {
                 // Admission is closed and admitted work drained: no frame
                 // can land between this read and the commit.
-                if let Some(reader) = policy.reader_gate {
-                    check_control_reader(path, Some(&path.join("eliot.db")), reader).map_err(
-                        |error| {
-                            Failure::from_core(
-                                error.with_where("update.rollback.journal_unreadable"),
-                                false,
-                            )
-                        },
-                    )?;
+                if let Some(check) = policy.reader_gate {
+                    check
+                        .recheck(path, &path.join("eliot.db"))
+                        .map_err(rollback_journal_failure)?;
                 }
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),
@@ -1710,7 +1709,8 @@ async fn rollback(
                 "the previous release binary changed on disk",
             ));
         }
-        if let RollbackStore::Published(current) = store {
+        let live_store = path.join("eliot.db");
+        let published_check = if let RollbackStore::Published(current) = store {
             // Keep the published candidate running if the previous release
             // cannot use the current Store. The backup predates admitted writes.
             preflight_store(path, previous.binary, None).await?;
@@ -1720,19 +1720,21 @@ async fn rollback(
                     "the previous release binary changed during rollback preflight",
                 ));
             }
-            // Nor if it cannot read the live control journal, checked inside
-            // the drained restart fence so no frame lands after the check.
-            retire_failed_candidate(path, current, Some(previous.control_reader)).await?;
-        }
+            // Scan acknowledged history before starting the bounded restart lease.
+            diag!("Checking the control journal before preparing rollback");
+            let check = ControlReaderCheck::scan(path, &live_store, previous.control_reader)
+                .map_err(rollback_journal_failure)?;
+            retire_failed_candidate(path, current, &check).await?;
+            Some(check)
+        } else {
+            None
+        };
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
-        if matches!(store, RollbackStore::Published(_)) {
+        if let Some(check) = published_check {
             // Backstop if the restart fence did not hold (an expired lease):
             // never start the previous binary on an unreadable tail.
-            check_control_reader(path, Some(&path.join("eliot.db")), previous.control_reader)
-                .map_err(|error| {
-                    Failure::from_core(error.with_where("update.rollback.journal_unreadable"), false)
-                })?;
+            check.recheck(path, &live_store).map_err(rollback_journal_failure)?;
         }
         if matches!(store, RollbackStore::Unpublished) {
             verify_update_unpublished(path, previous.daemon, &offline)
@@ -1771,9 +1773,8 @@ async fn rollback(
                     ErrorCode::Conflict, "The previous release binary changed during rollback preflight.",
                 ));
             }
-            let live_store = path.join("eliot.db");
             let rollback_store = if restore_needed { backup.path.as_path() } else { &live_store };
-            check_control_reader(path, Some(rollback_store), previous.control_reader)
+            check_control_reader(path, rollback_store, previous.control_reader)
                 .map_err(|error| rollback_preflight_failure(error.code, *error.message))?;
             if restore_needed {
                 restore_update_backup(
@@ -2098,6 +2099,13 @@ fn require_replacement_replay(
 
 fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Failure {
     Failure::for_read(eliot_core::Error::new(code, message).with_where("update.rollback.preflight"))
+}
+
+fn rollback_journal_failure(error: eliot_core::Error) -> Failure {
+    Failure::from_core(
+        error.with_where("update.rollback.journal_unreadable"),
+        false,
+    )
 }
 
 async fn preflight_store(

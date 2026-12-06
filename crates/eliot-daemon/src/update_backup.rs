@@ -6,8 +6,9 @@ use crate::platform::data_dir::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
+use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
-use eliot_store::{RuntimeSourceWatermark, Store, find_pending_control_record};
+use eliot_store::{RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -180,6 +181,171 @@ fn check_control_suffix(file: &mut File, start: u64, expected: &[u8]) -> Result<
     Ok(written)
 }
 
+#[derive(Clone, Default)]
+struct ControlCursor {
+    seq: i64,
+    hash: String,
+    end: u64,
+    last_event: i64,
+}
+
+impl ControlCursor {
+    fn read(
+        &mut self,
+        reader: &mut BufReader<&mut File>,
+        raw: &mut Vec<u8>,
+        end: u64,
+        control_reader: Option<u8>,
+    ) -> Result<(i64, i64)> {
+        read_control_frame(reader, raw, end)?;
+        let text = control_text(raw)?;
+        let (seq, previous, first_boundary, before, after) =
+            control_coordinates(text, control_reader)?;
+        let expected = self.seq + 1;
+        if seq != expected || previous != self.hash || first_boundary < self.last_event {
+            return Err(control_gap(format!(
+                "record {expected} breaks journal or Store event order"
+            )));
+        }
+        self.seq = seq;
+        self.hash = eliot_core::task_revision_digest(raw);
+        self.end = reader.stream_position().map_err(journal_io)?;
+        self.last_event = after;
+        Ok((first_boundary, before))
+    }
+
+    fn check_head(&self, head: &ControlHead) -> Result<()> {
+        if self.seq != head.seq || self.hash != head.hash || self.end != head.end {
+            return Err(control_gap(format!(
+                "control.log does not match the independent endpoint at record {}",
+                head.seq
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_watermark(&self, watermark: &(i64, String)) -> Result<()> {
+        if self.seq == watermark.0 && self.hash != watermark.1 {
+            return Err(control_gap(format!(
+                "Store watermark differs at record {}",
+                self.seq
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn control_coordinates(raw: &str, reader: Option<u8>) -> Result<(i64, String, i64, i64, i64)> {
+    if let Some(reader) = reader
+        && !control_reader_reads(reader, raw)
+    {
+        return Err(unreadable_control(reader, raw));
+    }
+    Store::task_control_coordinates(raw)
+}
+
+/// Shared boot and offline/fenced rollback validation. A rollback checkpoint
+/// only covers acknowledged frames, so recovery evidence after it is checked
+/// against the same Store boundaries as boot.
+fn validate_control_journal(
+    file: Option<&mut File>,
+    head: &ControlHead,
+    mut cursor: ControlCursor,
+    store: TaskControlReader<'_>,
+    control_reader: Option<u8>,
+) -> Result<Option<u64>> {
+    let watermark = store.watermark()?;
+    if head.seq < watermark.0 || watermark.0 < cursor.seq || head.end < cursor.end {
+        return Err(control_gap(format!(
+            "witnessed record {}, Store watermark {}, and checked prefix {} disagree",
+            head.seq, watermark.0, cursor.seq
+        )));
+    }
+    cursor.check_watermark(&watermark)?;
+    let mut pending = store.next_pending(0)?;
+    let mut replay_event = store.high_water()?;
+    let mut replay_from = None;
+    if let Some(file) = file {
+        let length = file.metadata().map_err(journal_io)?.len();
+        if length < head.end {
+            return Err(control_gap(format!(
+                "control.log is truncated before witnessed record {}",
+                head.seq
+            )));
+        }
+        file.seek(SeekFrom::Start(cursor.end)).map_err(journal_io)?;
+        let mut reader = BufReader::new(file);
+        let mut raw = Vec::new();
+        while cursor.seq < head.seq {
+            let offset = cursor.end;
+            let (first_boundary, before) =
+                cursor.read(&mut reader, &mut raw, head.end, control_reader)?;
+            cursor.check_watermark(&watermark)?;
+            let seq = cursor.seq;
+            if seq <= watermark.0 {
+                continue;
+            }
+            if let Some((pending_seq, pending_hash, _)) = &pending {
+                if *pending_seq != seq || pending_hash != &cursor.hash {
+                    return Err(control_gap(format!(
+                        "witnessed record {seq} differs from the Store obligation"
+                    )));
+                }
+                pending = store.next_pending(seq)?;
+            } else {
+                if replay_event != first_boundary && replay_event != before {
+                    return Err(control_gap(format!(
+                        "record {seq} needs Store events through {before}; ordered evidence ends at {replay_event}"
+                    )));
+                }
+                replay_event = cursor.last_event;
+                replay_from.get_or_insert(offset);
+            }
+        }
+        cursor.check_head(head)?;
+        if length > head.end {
+            let Some((seq, _, raw)) = &pending else {
+                return Err(control_gap(format!(
+                    "bytes after witnessed record {} have no committed Store obligation",
+                    head.seq
+                )));
+            };
+            if Some(*seq) != head.seq.checked_add(1) {
+                return Err(control_gap(format!(
+                    "missing pending record after witnessed record {}",
+                    head.seq
+                )));
+            }
+            let mut expected = raw.as_bytes().to_vec();
+            expected.push(b'\n');
+            check_control_suffix(reader.get_mut(), head.end, &expected)?;
+        }
+    } else {
+        cursor.check_head(head)?;
+    }
+    if let Some(reader) = control_reader {
+        while let Some((seq, hash, raw)) = pending {
+            let (frame_seq, previous, first_boundary, _, after) =
+                control_coordinates(&raw, Some(reader))?;
+            if Some(seq) != cursor.seq.checked_add(1)
+                || frame_seq != seq
+                || previous != cursor.hash
+                || first_boundary < cursor.last_event
+                || eliot_core::task_revision_digest(raw.as_bytes()) != hash
+            {
+                return Err(control_gap(format!(
+                    "pending record {seq} is out of Store order"
+                )));
+            }
+            cursor.seq = seq;
+            cursor.hash = hash;
+            cursor.last_event = after;
+            pending = store.next_pending(seq)?;
+        }
+    }
+    Ok(replay_from)
+}
+
 /// Called while holding the one Store writer guard. Repeating an interrupted
 /// append either completes the exact Store frame or settles an already synced head.
 pub(crate) fn drain_task_controls(root: &Path, store: &mut Store) -> Result<()> {
@@ -265,82 +431,14 @@ pub(crate) fn recover_task_controls(
         )));
     }
     let mut file = open_private_log_file(&path)?;
-    let length = file.metadata().map_err(journal_io)?.len();
-    if length < head.end {
-        return Err(control_gap(format!(
-            "control.log is truncated before witnessed record {}",
-            head.seq
-        )));
-    }
-    file.rewind().map_err(journal_io)?;
-    let mut reader = BufReader::new(&mut file);
-    let mut raw = Vec::new();
-    let mut hash = String::new();
-    let mut last_event = 0;
-    let mut replay_event = store.high_water()?;
-    let mut replay_from = None;
-    let mut pending = store.next_task_control(0)?;
-    for seq in 1..=head.seq {
-        let offset = reader.stream_position().map_err(journal_io)?;
-        read_control_frame(&mut reader, &mut raw, head.end)?;
-        let (record, previous, first_boundary, before, after) =
-            Store::task_control_coordinates(control_text(&raw)?)?;
-        if record != seq || previous != hash || first_boundary < last_event {
-            return Err(control_gap(format!(
-                "record {seq} breaks journal or Store event order"
-            )));
-        }
-        last_event = after;
-        hash = eliot_core::task_revision_digest(&raw);
-        if seq == watermark.0 && hash != watermark.1 {
-            return Err(control_gap(format!(
-                "Store watermark differs at record {seq}"
-            )));
-        }
-        if seq <= watermark.0 {
-            continue;
-        }
-        if let Some((pending_seq, pending_hash, _)) = &pending {
-            if *pending_seq != seq || pending_hash != &hash {
-                return Err(control_gap(format!(
-                    "witnessed record {seq} differs from the Store obligation"
-                )));
-            }
-            pending = store.next_task_control(seq)?;
-        } else {
-            if replay_event != first_boundary && replay_event != before {
-                return Err(control_gap(format!(
-                    "record {seq} needs Store events through {before}; ordered evidence ends at {replay_event}"
-                )));
-            }
-            replay_event = after;
-            replay_from.get_or_insert(offset);
-        }
-    }
-    if hash != head.hash || reader.stream_position().map_err(journal_io)? != head.end {
-        return Err(control_gap(format!(
-            "control.log does not match the independent endpoint at record {}",
-            head.seq
-        )));
-    }
-    if length > head.end {
-        let Some((seq, _, raw)) = pending else {
-            return Err(control_gap(format!(
-                "bytes after witnessed record {} have no committed Store obligation",
-                head.seq
-            )));
-        };
-        if Some(seq) != head.seq.checked_add(1) {
-            return Err(control_gap(format!(
-                "missing pending record after witnessed record {}",
-                head.seq
-            )));
-        }
-        let mut expected = raw.into_bytes();
-        expected.push(b'\n');
-        check_control_suffix(reader.get_mut(), head.end, &expected)?;
-    }
-    reader.get_ref().sync_all().map_err(journal_io)?;
+    let replay_from = validate_control_journal(
+        Some(&mut file),
+        &head,
+        ControlCursor::default(),
+        store.task_control_reader()?,
+        None,
+    )?;
+    file.sync_all().map_err(journal_io)?;
     sync_directory(root)?;
 
     // Settle frames already covered by the independent head without appending
@@ -352,6 +450,8 @@ pub(crate) fn recover_task_controls(
         store.acknowledge_task_control(seq, &hash)?;
     }
     if let Some(offset) = replay_from {
+        let mut reader = BufReader::new(&mut file);
+        let mut raw = Vec::new();
         reader.seek(SeekFrom::Start(offset)).map_err(journal_io)?;
         while reader.stream_position().map_err(journal_io)? < head.end {
             read_control_frame(&mut reader, &mut raw, head.end)?;
@@ -1415,22 +1515,6 @@ const READER_ZERO_METHODS: &[&str] = &[
     "task.stop",
 ];
 
-/// Control methods a reader-version-1 release replays: the reader-0 set
-/// without `task.budget.approve`, plus `task.adopt`.
-const READER_ONE_METHODS: &[&str] = &[
-    "task.adopt",
-    "task.cancel",
-    "task.create",
-    "task.create_from_launch",
-    "task.edit",
-    "task.gate.decide",
-    "task.infra_fixed",
-    "task.interrupt",
-    "task.resume",
-    "task.steer",
-    "task.stop",
-];
-
 /// Control frame shape a reader-version-0 release decodes, frozen at
 /// 06efd273a (`deny_unknown_fields`, no `adoption_claim`).
 #[allow(
@@ -1510,7 +1594,9 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
             record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
         1 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1 && READER_ONE_METHODS.contains(&record.method.as_str())
+            record.version == 1
+                && (record.method == "task.adopt"
+                    || READER_ZERO_METHODS.contains(&record.method.as_str()))
         }),
         _ => false,
     }
@@ -1528,50 +1614,101 @@ fn unreadable_control(reader: u8, raw: &str) -> Error {
     )
 }
 
-/// Read-only compatibility check for control reader `reader`. The scan reads
-/// witnessed frames one at a time like boot, then checks each pending Store
-/// frame. Every frame must decode under the reader's frozen shape with a
-/// method it replays. The scan always
-/// runs: equal version numbers say nothing about what a candidate wrote.
-/// Rollback never rewrites the journal; a frame the previous release cannot
-/// read holds the rollback instead.
-pub fn check_control_reader(root: &Path, store: Option<&Path>, reader: u8) -> Result<()> {
+fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<File>)> {
     let path = root.join(CONTROL_LOG);
-    match read_control_head(root)? {
-        Some(head) if head.seq > 0 => {
-            validate_private_file(&path)?;
-            let mut file = File::open(&path).map_err(journal_io)?;
-            let mut journal = BufReader::new(&mut file);
+    let head = read_control_head(root)?;
+    let file = if existing_store_file(&path)? {
+        validate_private_file(&path)?;
+        Some(File::open(&path).map_err(journal_io)?)
+    } else {
+        None
+    };
+    let length = file
+        .as_ref()
+        .map_or(Ok(0), |file| file.metadata().map(|m| m.len()))
+        .map_err(journal_io)?;
+    match head {
+        Some(head) if head.end <= length => Ok((head, file)),
+        Some(head) => Err(control_gap(format!(
+            "control.log is truncated before witnessed record {}",
+            head.seq
+        ))),
+        None if length == 0 => Ok((ControlHead::empty(), file)),
+        None => Err(control_gap(
+            "control.head is missing, so the tail endpoint is unknown",
+        )),
+    }
+}
+
+/// A verified prefix of the append-only control log, bound to its open file.
+/// Only acknowledged frames qualify for reuse. The remaining frames still need
+/// to be compared with one settled Store snapshot under the restart fence.
+pub struct ControlReaderCheck {
+    reader: u8,
+    cursor: ControlCursor,
+    file: Option<File>,
+}
+
+impl ControlReaderCheck {
+    pub fn scan(root: &Path, store: &Path, reader: u8) -> Result<Self> {
+        let (head, mut file) = open_rollback_control_journal(root)?;
+        // While the daemon is live, acknowledgment can advance past the head
+        // we opened. Only the settled checks compare a simultaneous boundary.
+        let watermark = read_task_control_store(store, |store| store.watermark())?;
+        let mut cursor = ControlCursor::default();
+        if let Some(file) = &mut file {
+            let mut journal = BufReader::new(file);
             let mut raw = Vec::new();
-            for _ in 0..head.seq {
-                read_control_frame(&mut journal, &mut raw, head.end)?;
-                let text = control_text(&raw)?;
-                if !control_reader_reads(reader, text) {
-                    return Err(unreadable_control(reader, text));
-                }
-            }
-            if journal.stream_position().map_err(journal_io)? != head.end {
-                return Err(control_gap(format!(
-                    "control.log does not match the independent endpoint at record {}",
-                    head.seq
-                )));
+            while cursor.seq < head.seq.min(watermark.0) {
+                cursor.read(&mut journal, &mut raw, head.end, Some(reader))?;
             }
         }
-        Some(_) => {}
-        None if existing_store_file(&path)? => {
-            return Err(control_gap(
-                "control.head is missing, so the tail endpoint is unknown",
-            ));
+        cursor.check_watermark(&watermark)?;
+        if cursor.seq == head.seq {
+            cursor.check_head(&head)?;
         }
-        None => {}
+        Ok(Self {
+            reader,
+            cursor,
+            file,
+        })
     }
-    if let Some(store) = store
-        && let Some(raw) =
-            find_pending_control_record(store, |raw| !control_reader_reads(reader, raw))?
-    {
-        return Err(unreadable_control(reader, &raw));
+
+    pub fn recheck(&self, root: &Path, store: &Path) -> Result<()> {
+        let (head, mut file) = open_rollback_control_journal(root)?;
+        if let Some(original) = &self.file {
+            let identity = file
+                .as_ref()
+                .map(file_identity)
+                .transpose()
+                .map_err(journal_io)?;
+            if identity != Some(file_identity(original).map_err(journal_io)?) {
+                return Err(control_gap(
+                    "control.log was replaced after the rollback scan",
+                ));
+            }
+        }
+        read_task_control_store(store, |store| {
+            validate_control_journal(
+                file.as_mut(),
+                &head,
+                self.cursor.clone(),
+                store,
+                Some(self.reader),
+            )
+            .map(|_| ())
+        })
     }
-    Ok(())
+}
+
+/// Validate a settled journal against the Store the previous release will open.
+pub fn check_control_reader(root: &Path, store: &Path, reader: u8) -> Result<()> {
+    ControlReaderCheck {
+        reader,
+        cursor: ControlCursor::default(),
+        file: None,
+    }
+    .recheck(root, store)
 }
 
 /// The replacement holds this lock only while publishing its admission
