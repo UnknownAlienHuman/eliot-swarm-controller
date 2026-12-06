@@ -868,13 +868,15 @@ pub fn decision_lines(decision: &RoutingDecision) -> (String, Vec<String>) {
 /// A refused launch in words: a routing miss lists its skipped candidates
 /// and says what the Owner can do.
 pub fn launch_error(error: &eliot_core::Error) -> String {
-    let decision = error
-        .routing
-        .as_deref()
-        .cloned()
-        .or_else(|| serde_json::from_str::<RoutingDecision>(&error.message).ok());
+    if error.code != ErrorCode::RoutingUnavailable {
+        return error.to_string();
+    }
+    let decision = error.routing.as_deref().cloned().or_else(|| {
+        let mut payload = serde_json::from_str(&error.message).ok()?;
+        eliot_core::api::discovery::decode_reply_payload(&mut payload).ok()
+    });
     match decision {
-        Some(decision) if error.code == ErrorCode::RoutingUnavailable => {
+        Some(decision) => {
             let (headline, skipped) = decision_lines(&decision);
             let mut text = headline;
             if !skipped.is_empty() {

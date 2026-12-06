@@ -218,9 +218,9 @@ pub fn decode_reply<T: DeserializeOwned>(name: &str, value: &mut Value) -> serde
     decode_reply_with_schema(value, || method(name).map(|method| (method.output)()))
 }
 
-/// Decode a typed payload after reading its event envelope. The transport
-/// leaves opaque event data intact until a consumer identifies its type.
-pub fn decode_event_payload<T: DeserializeOwned + JsonSchema>(
+/// Decode a known payload inside a daemon reply or event envelope. The
+/// transport leaves opaque data intact until a consumer identifies its type.
+pub fn decode_reply_payload<T: DeserializeOwned + JsonSchema>(
     value: &mut Value,
 ) -> serde_json::Result<T> {
     decode_reply_with_schema(value, || Some(response_schema::<T>()))
