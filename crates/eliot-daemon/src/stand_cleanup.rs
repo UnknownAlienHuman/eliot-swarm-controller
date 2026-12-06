@@ -2452,39 +2452,70 @@ fn cleanup_derived_stand_chats(
     Ok(())
 }
 
-/// Paths the stand recorded as managed roots or chats: its own ownership
-/// records, the configured chats and artifact roots, and the Store's chat
-/// directories, artifact roots, managed worktrees and project registrations.
-/// Other artifacts (build, temp, scratch) are content a chat may contain.
+/// A path the stand recorded as a managed root, configured root, registered
+/// project checkout or chat. `chat` marks a chat record, which at the target's
+/// own path describes the target itself.
+#[cfg(any(windows, target_os = "linux"))]
+struct ManagedPath {
+    key: PathBuf,
+    path: PathBuf,
+    chat: bool,
+}
+
+/// Everything recursive chat removal must not delete: the stand's chat
+/// ownership records and Store chat directories (chats), its configured chats
+/// and artifact roots, the Store's artifact roots and managed worktrees, and
+/// every registered project checkout (Store and configuration). Other
+/// artifacts (build, temp, scratch) are content a chat may contain.
 #[cfg(any(windows, target_os = "linux"))]
 fn recorded_managed_paths(
     stand_root: &Path,
     owned: &[StandChatOwnership],
-) -> Result<Vec<(PathBuf, PathBuf)>> {
-    const MANAGED_PURPOSES: [&str; 4] = [
-        "Swarm chat directory",
+) -> Result<Vec<ManagedPath>> {
+    const CHAT_PURPOSE: &str = "Swarm chat directory";
+    const ROOT_PURPOSES: [&str; 3] = [
         "Swarm artifact root",
         "Swarm managed worktree",
         "Project registration",
     ];
+    let db = stand_root.join("eliot.db");
     let config = crate::config::load_daemon_config(stand_root)?;
-    let mut paths: Vec<PathBuf> = owned.iter().map(|record| record.path.clone()).collect();
+    let mut paths: Vec<(PathBuf, bool)> = owned
+        .iter()
+        .map(|record| (record.path.clone(), true))
+        .collect();
     paths.extend(
         config
             .chats_root
             .iter()
             .chain(&config.artifact_roots)
-            .map(PathBuf::from),
+            .map(|path| (PathBuf::from(path), false)),
     );
+    for artifact in Store::list_artifacts_readonly(&db)? {
+        let chat = artifact.purpose == CHAT_PURPOSE;
+        if chat || ROOT_PURPOSES.contains(&artifact.purpose.as_str()) {
+            paths.push((PathBuf::from(artifact.path), chat));
+        }
+    }
     paths.extend(
-        Store::list_artifacts_readonly(&stand_root.join("eliot.db"))?
+        Store::list_project_checkouts_readonly(&db)?
             .into_iter()
-            .filter(|artifact| MANAGED_PURPOSES.contains(&artifact.purpose.as_str()))
-            .map(|artifact| PathBuf::from(artifact.path)),
+            .chain(
+                crate::config::load_project_registration_config(stand_root)?
+                    .into_iter()
+                    .map(|project| project.path),
+            )
+            .map(|path| (PathBuf::from(path), false)),
     );
     paths
         .into_iter()
-        .map(|path| Ok((managed_path_key(&path)?, path)))
+        .map(|(path, chat)| {
+            Ok(ManagedPath {
+                key: managed_path_key(&path)?,
+                path,
+                chat,
+            })
+        })
         .collect()
 }
 
@@ -2495,22 +2526,25 @@ fn managed_path_key(path: &Path) -> Result<PathBuf> {
         .map_err(chat_cleanup_io)
 }
 
-/// Never recursively remove a directory that contains another recorded
-/// managed root or chat; keep it with an error that names the nested path.
+/// Never recursively remove a directory that is or contains another recorded
+/// managed root, configured root or project checkout, or that contains another
+/// chat; keep it with an error that names the protected path.
 #[cfg(any(windows, target_os = "linux"))]
-fn refuse_nested_managed_path(target: &Path, managed: &[(PathBuf, PathBuf)]) -> Result<()> {
+fn refuse_nested_managed_path(target: &Path, managed: &[ManagedPath]) -> Result<()> {
     let key = managed_path_key(target)?;
     // A recorded path already gone (removed earlier in this teardown, or a
     // stale row) cannot be deleted by the recursive removal.
-    if let Some((_, nested)) = managed.iter().find(|(nested_key, nested)| {
-        *nested_key != key && nested_key.starts_with(&key) && fs::symlink_metadata(nested).is_ok()
+    if let Some(protected) = managed.iter().find(|managed| {
+        managed.key.starts_with(&key)
+            && (managed.key != key || !managed.chat)
+            && fs::symlink_metadata(&managed.path).is_ok()
     }) {
         return Err(Error::new(
             ErrorCode::ProtectedContent,
             format!(
-                "stand chat {} contains the recorded managed path {}; teardown kept it",
+                "stand chat {} is or contains the recorded managed path {}; teardown kept it",
                 target.display(),
-                nested.display()
+                protected.path.display()
             ),
         ));
     }

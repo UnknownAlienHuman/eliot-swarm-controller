@@ -500,6 +500,30 @@ mod workspace;
 /// current generation. An unchanged digest keeps the stored receipt, delivery
 /// state and input binding; a changed digest stores the pending view, and
 /// `None` clears the slot.
+/// A read-only connection to a stopped daemon's Store, or `None` when the
+/// file or the named table does not exist yet.
+pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Option<Connection>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sql_error!())?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(sql_error!())?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    Ok(exists.then_some(connection))
+}
+
 pub(crate) fn freeze_generation_owner_rules_tx(
     tx: &rusqlite::Transaction<'_>,
     agent_num: i64,

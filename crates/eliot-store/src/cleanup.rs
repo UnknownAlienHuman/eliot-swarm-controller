@@ -459,27 +459,9 @@ impl Store {
 
     /// Artifact rows of a stopped daemon's Store, read without a writer.
     pub fn list_artifacts_readonly(db_path: &Path) -> Result<Vec<ArtifactView>> {
-        if !db_path.exists() {
+        let Some(connection) = open_stopped_store_table(db_path, "artifacts")? else {
             return Ok(Vec::new());
-        }
-        let connection = Connection::open_with_flags(
-            db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(sql_error!())?;
-        connection
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(sql_error!())?;
-        let table_exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !table_exists {
-            return Ok(Vec::new());
-        }
+        };
         let mut statement = connection
             .prepare("SELECT body FROM artifacts")
             .map_err(sql_error!())?;
