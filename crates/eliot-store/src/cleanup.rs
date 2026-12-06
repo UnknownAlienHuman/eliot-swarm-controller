@@ -630,6 +630,28 @@ impl Store {
         Ok(Some(event))
     }
 
+    /// Artifact rows of a stopped daemon's Store, read without a writer.
+    pub fn list_artifacts_readonly(db_path: &Path) -> Result<Vec<ArtifactView>> {
+        let Some(connection) = open_stopped_store_table(db_path, "artifacts")? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection
+            .prepare("SELECT body FROM artifacts")
+            .map_err(sql_error!())?;
+        let bodies = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        bodies
+            .iter()
+            .map(|body| {
+                serde_json::from_str(body)
+                    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
+            })
+            .collect()
+    }
+
     pub fn known_artifact_path(&self, path: &str) -> Result<Option<ArtifactView>> {
         let body: Option<String> = self
             .connection

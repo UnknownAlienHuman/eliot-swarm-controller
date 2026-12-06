@@ -138,6 +138,7 @@ pub struct LegacyAutomationBlocker {
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
 pub const SEND_SOURCE_BASE_BYTES_ARG: &str = "_owner_rules_base_bytes";
+pub const STAND_CHAT_PARENT_IDENTITY_ARG: &str = "_stand_chat_parent_identity";
 
 pub fn input_before_owner_rules(command: &Command) -> Option<&str> {
     let input = command.args.get("text")?.as_str()?;
@@ -516,6 +517,30 @@ mod workspace;
 /// current generation. An unchanged digest keeps the stored receipt, delivery
 /// state and input binding; a changed digest stores the pending view, and
 /// `None` clears the slot.
+/// A read-only connection to a stopped daemon's Store, or `None` when the
+/// file or the named table does not exist yet.
+pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Option<Connection>> {
+    if !db_path.exists() {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sql_error!())?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(sql_error!())?;
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    Ok(exists.then_some(connection))
+}
+
 pub(crate) fn freeze_generation_owner_rules_tx(
     tx: &rusqlite::Transaction<'_>,
     agent_num: i64,

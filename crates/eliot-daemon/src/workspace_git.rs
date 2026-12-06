@@ -29,9 +29,9 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 pub(crate) mod containment;
 mod readback;
 pub(crate) use readback::ProjectReadCache;
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) use readback::linked_watch_admin;
 pub(crate) use readback::{CheckoutReadStamp, DiffCheckout};
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use readback::{checkout_git_dirs, linked_watch_admin};
 
 const READ_TIME: Duration = Duration::from_secs(15);
 const UNTRACKED_ARGS: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
