@@ -605,7 +605,7 @@ fn project_task_scoped_waits(
            AND r.id=substr(m.thread,length('task-check:')+1)
          LEFT JOIN task_detector_steers s ON m.thread GLOB 'task-steer:*'
            AND s.op_id=substr(m.thread,length('task-steer:')+1)
-           AND s.state IN ('refused','unknown')
+           AND s.state IN ('planned','refused','unknown')
          LEFT JOIN task_analysis_subjects a ON m.thread GLOB 'task-analysis-route:*'
            AND a.packet_digest=substr(m.thread,length('task-analysis-route:')+1)
            AND a.closed_at IS NULL

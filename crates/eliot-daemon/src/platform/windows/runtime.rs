@@ -2,23 +2,20 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eliot_client::platform::windows::ProcessHandle;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
+use eliot_plugin::sync::LockExt;
 use tokio::process::{Child, Command};
 use windows_sys::Wdk::System::SystemInformation::{
-    SYSTEM_INFORMATION_CLASS, SystemTimeOfDayInformation,
+    NtQuerySystemInformation, SystemTimeOfDayInformation,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, NTSTATUS, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
-use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetProcAddress,
-};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetExitCodeProcess, PROCESS_TERMINATE,
@@ -37,13 +34,15 @@ fn custody_error(code: ErrorCode, message: impl Into<String>) -> Error {
 
 /// A detached process pinned by an exact PID/start-time identity and a live
 /// query/synchronize handle. The caller owns the child pipes separately.
+#[derive(Clone)]
 pub(crate) struct DetachedProcess {
     identity: ProcessIdentity,
-    handle: ProcessHandle,
+    handle: Arc<Mutex<ProcessHandle>>,
+    authenticated_legacy_job: Option<String>,
 }
 
 impl DetachedProcess {
-    pub(crate) fn open(identity: ProcessIdentity) -> Result<Self> {
+    fn open(identity: ProcessIdentity) -> Result<Self> {
         let handle = match eliot_client::platform::windows::verified_process(
             identity.pid,
             identity.start_time,
@@ -51,13 +50,17 @@ impl DetachedProcess {
         ) {
             Ok(handle) => handle,
             Err(error) => {
-                if !retained_root_alive(&identity)? {
+                if !super::process_snapshot_contains_identity(identity.pid, identity.start_time)? {
                     return Err(runtime_exited());
                 }
                 return Err(error);
             }
         };
-        Ok(Self { identity, handle })
+        Ok(Self {
+            identity,
+            handle: Arc::new(Mutex::new(handle)),
+            authenticated_legacy_job: None,
+        })
     }
 
     pub(crate) fn identity(&self) -> &ProcessIdentity {
@@ -65,8 +68,9 @@ impl DetachedProcess {
     }
 
     pub(crate) fn try_wait(&self) -> Result<Option<ExitStatus>> {
+        let handle = self.handle.lock_recover();
         // SAFETY: the owned handle is live for the duration of this query.
-        let state = unsafe { WaitForSingleObject(self.handle.raw(), 0) };
+        let state = unsafe { WaitForSingleObject(handle.raw(), 0) };
         if state == WAIT_TIMEOUT {
             return Ok(None);
         }
@@ -78,7 +82,7 @@ impl DetachedProcess {
         }
         let mut code = 0u32;
         // SAFETY: the process handle and output pointer are valid.
-        if unsafe { GetExitCodeProcess(self.handle.raw(), &mut code) } == 0 {
+        if unsafe { GetExitCodeProcess(handle.raw(), &mut code) } == 0 {
             return Err(io_error(
                 "read detached process exit code",
                 io::Error::last_os_error(),
@@ -100,10 +104,28 @@ impl DetachedProcess {
         }
     }
 
-    pub(crate) fn terminate(&self) -> Result<()> {
-        // SAFETY: the exact identity was verified when this handle was opened;
-        // TerminateProcess acts only on this owned kernel handle.
-        if unsafe { TerminateProcess(self.handle.raw(), 1) } == 0 {
+    fn named_job_membership(&self, job_name: &str) -> Result<Option<bool>> {
+        super::process_in_named_job(job_name, &self.handle.lock_recover())
+    }
+
+    fn can_terminate(&self, job_name: &str) -> Result<bool> {
+        if self.authenticated_legacy_job.as_deref() == Some(job_name) {
+            return Ok(true);
+        }
+        Ok(self.named_job_membership(job_name)? == Some(true))
+    }
+
+    pub(crate) fn terminate(&self, job_name: &str) -> Result<()> {
+        if !self.can_terminate(job_name)? {
+            return Err(custody_error(
+                ErrorCode::ProcessCustodyUnproven,
+                "The Windows Runtime has no Job membership or authenticated attachment",
+            ));
+        }
+        let handle = self.handle.lock_recover();
+        // SAFETY: Job membership or the legacy handshake authorized this
+        // exact pinned handle. Clones share that handle without reopening a PID.
+        if unsafe { TerminateProcess(handle.raw(), 1) } == 0 {
             return Err(io_error(
                 "terminate detached process",
                 io::Error::last_os_error(),
@@ -200,19 +222,37 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-pub(crate) fn new_bootstrap(
-    binding: Binding,
-    job_name: String,
-    data_scope: String,
-    owner_token: &str,
-) -> Result<Bootstrap> {
-    Bootstrap::new(
-        binding,
-        job_name,
-        data_scope,
-        owner_token,
-        boot_id()?.clone(),
-    )
+/// Supplies the legacy marker for new Runtime records and hellos, which
+/// older daemons use to recognize detached Runtimes after a rollback.
+pub(crate) fn legacy_boot_id() -> Result<String> {
+    // The SDK describes this 48-byte result as opaque. The first two aligned
+    // LARGE_INTEGERs hold the boot and current times in FILETIME units.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct TimeOfDay {
+        boot_time: i64,
+        current_time: i64,
+        reserved: [u8; 32],
+    }
+    let mut times = TimeOfDay::default();
+    let size = std::mem::size_of::<TimeOfDay>() as u32;
+    let mut written = 0;
+    // SAFETY: the output and length point to initialized, writable storage.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemTimeOfDayInformation,
+            (&raw mut times).cast(),
+            size,
+            &mut written,
+        )
+    };
+    if status != 0 || written != size || !(1..=times.current_time).contains(&times.boot_time) {
+        return Err(Error::new(
+            ErrorCode::ProcessIdentity,
+            format!("Windows did not report a valid kernel boot time (NTSTATUS {status:#010x})"),
+        ));
+    }
+    Ok(format!("windows-kernel-boot-filetime:{}", times.boot_time))
 }
 
 impl Bootstrap {
@@ -227,24 +267,24 @@ impl Bootstrap {
         &self,
         identity: &ProcessIdentity,
         launched: bool,
-    ) -> Result<NamedPipeClient> {
-        // A launch must use the boot value sent in its bootstrap. A retained
-        // Runtime proves its original value in the authenticated hello; a
-        // wall-clock adjustment can change the value computed by this daemon.
-        if launched && identity.host_boot_id != self.boot_id {
-            return Err(Error::new(
-                ErrorCode::ProcessIdentity,
-                "Retained Runtime belongs to a different Windows boot",
-            ));
-        }
-        let started = Instant::now();
-        let endpoint = self.pipe_name()?;
+    ) -> Result<(NamedPipeClient, DetachedProcess)> {
         let process = DetachedProcess::open(identity.clone())?;
+        self.attach_pinned(process, launched, Instant::now() + ATTACH_TIMEOUT)
+            .await
+    }
+
+    async fn attach_pinned(
+        &self,
+        mut process: DetachedProcess,
+        launched: bool,
+        until: Instant,
+    ) -> Result<(NamedPipeClient, DetachedProcess)> {
+        let endpoint = self.pipe_name()?;
         let mut stream = loop {
             match ClientOptions::new().open(&endpoint) {
                 Ok(stream) => break stream,
                 Err(error)
-                    if started.elapsed() < ATTACH_TIMEOUT
+                    if Instant::now() < until
                         && (error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
                             || (launched
                                 && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))) =>
@@ -264,23 +304,32 @@ impl Bootstrap {
         if process.try_wait()?.is_some() {
             return Err(runtime_exited());
         }
+        let identity = process.identity();
         if pipe_server_pid(&stream)? != identity.pid {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
                 "Runtime pipe server does not match its exact retained process",
             ));
         }
-        let pipe = &mut stream;
-        timeout_at(started + ATTACH_TIMEOUT, async move {
-            self.authenticate(pipe, identity).await?;
-            if process.try_wait()?.is_some() {
-                return Err(runtime_exited());
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Timeout, "Runtime authentication timed out"))??;
-        Ok(stream)
+        timeout_at(until, self.authenticate(&mut stream, identity))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Timeout, "Runtime authentication timed out"))??;
+        if process.try_wait()?.is_some() {
+            return Err(runtime_exited());
+        }
+        let membership = process.named_job_membership(&self.job_name)?;
+        if membership.is_none() || (launched && membership != Some(true)) {
+            return Err(custody_error(
+                ErrorCode::ProcessCustodyUnproven,
+                "The Windows Runtime did not prove its named Job",
+            ));
+        }
+        // Current Runtimes join before serving the pipe and remain members
+        // while alive. A retained nonmember uses the original legacy proof.
+        if membership == Some(false) {
+            process.authenticated_legacy_job = Some(self.job_name.clone());
+        }
+        Ok((stream, process))
     }
 }
 
@@ -311,8 +360,12 @@ where
         start_time: super::process_start_time(pid)?,
     };
     let endpoint = bootstrap.pipe_name()?;
-    let server = super::create_pipe_server(&endpoint, true)?;
     let job = super::Job::new_named_kill_on_close(&bootstrap.job_name)?;
+    job.assign_current_process()?;
+    // This executable is itself a Job member. Keep its ownership handle
+    // until Windows closes it on process exit, after normal Runtime shutdown.
+    let job = std::mem::ManuallyDrop::new(job);
+    let server = super::create_pipe_server(&endpoint, true)?;
     let hello = Hello {
         binding: bootstrap.binding.clone(),
         process,
@@ -333,54 +386,54 @@ where
     }
 }
 
-const BOOT_ID_PREFIX: &str = "windows-kernel-boot-filetime:";
-
-pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {
-    identity.host_boot_id.starts_with(BOOT_ID_PREFIX)
-        || identity.host_boot_id.starts_with("windows-wmi-last-boot:")
-}
-
-/// A missing PID, a reused PID, or a signalled handle to the same birth proves
-/// root exit. Callers must also verify the Runtime-owned Job for family exit.
-fn retained_root_alive(identity: &ProcessIdentity) -> Result<bool> {
-    super::recorded_process_alive(identity.pid, identity.start_time)
-}
-
-/// Stop an exact recorded Runtime without relying on its control pipe. The
-/// Runtime owns the Job handle. Holding a Job handle while terminating the
-/// root would delay the kill-on-close that stops the harness.
+/// Stop an exact recorded Runtime. Job members can be signalled directly.
+/// Legacy roots need their original scoped attachment on the pinned handle.
 pub(crate) async fn terminate_retained(
     identity: &ProcessIdentity,
     job_name: &str,
+    attached: Option<DetachedProcess>,
+    legacy_bootstrap: impl Future<Output = Result<Bootstrap>>,
     until: Instant,
 ) -> Result<()> {
-    if retained_root_alive(identity)? {
-        match DetachedProcess::open(identity.clone()) {
-            Ok(mut root) => {
-                // The caller verified the generation's local custody binding.
-                // If the legacy boot estimate changed, also require its named
-                // Job to exist before signaling this exact process handle.
-                if !matches!(matches_boot(&identity.host_boot_id), Ok(true)) {
-                    let Some(job) = super::open_named_job_for_query(job_name)? else {
-                        return Err(retained_exit_unproven());
-                    };
-                    // SAFETY: this is our query handle. Release it before
-                    // termination so the Runtime remains the Job's owner.
-                    unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+    if !super::named_job_exists(job_name)? {
+        return if retained_runtime_exited(identity, job_name)? {
+            Ok(())
+        } else {
+            Err(retained_exit_unproven())
+        };
+    }
+    match attached.map_or_else(|| DetachedProcess::open(identity.clone()), Ok) {
+        Ok(mut root) => {
+            if root.try_wait()?.is_none() {
+                let mut attachment = None;
+                if !root.can_terminate(job_name)? {
+                    let bootstrap = legacy_bootstrap.await?;
+                    if bootstrap.job_name != job_name {
+                        return Err(custody_error(
+                            ErrorCode::ScopeMismatch,
+                            "Runtime stop named a different Job than the original start",
+                        ));
+                    }
+                    let (stream, authenticated) = bootstrap
+                        .attach_pinned(root, false, until.min(Instant::now() + ATTACH_TIMEOUT))
+                        .await?;
+                    attachment = Some(stream);
+                    root = authenticated;
                 }
                 // TerminateProcess can fail while another caller is ending the
                 // process. Observe the pinned handle before deciding custody.
-                let termination = root.terminate();
+                let termination = root.terminate(job_name);
+                drop(attachment);
                 timeout_at(until, root.wait())
                     .await
                     .map_err(|_| termination.err().unwrap_or_else(retained_exit_unproven))??;
             }
-            Err(error) if error.code != ErrorCode::ProcessGone => return Err(error),
-            Err(_) => {}
         }
+        Err(error) if error.code != ErrorCode::ProcessGone => return Err(error),
+        Err(_) => {}
     }
     loop {
-        if super::named_job_closed(job_name)? {
+        if retained_runtime_exited(identity, job_name)? {
             return Ok(());
         }
         if Instant::now() >= until {
@@ -390,109 +443,18 @@ pub(crate) async fn terminate_retained(
     }
 }
 
+fn retained_runtime_exited(identity: &ProcessIdentity, job_name: &str) -> Result<bool> {
+    Ok(
+        !super::process_snapshot_contains_identity(identity.pid, identity.start_time)?
+            && !super::named_job_exists(job_name)?,
+    )
+}
+
 fn retained_exit_unproven() -> Error {
     custody_error(
         ErrorCode::ProcessCustodyUnproven,
         "Retained Runtime root exit or harness Job closure could not be confirmed",
     )
-}
-
-pub(crate) fn matches_boot(identity: &str) -> Result<bool> {
-    if identity.starts_with(BOOT_ID_PREFIX) {
-        if boot_id()? == identity {
-            return Ok(true);
-        }
-        // The kernel boot timestamp can move with a wall-clock correction.
-        // A mismatch cannot establish the host's current boot or prove exit.
-        return Err(Error::new(
-            ErrorCode::ProcessIdentity,
-            "Retained Windows Runtime boot time differs from the current kernel boot time",
-        ));
-    }
-    if identity.starts_with("windows-wmi-last-boot:") {
-        return Err(Error::new(
-            ErrorCode::ProcessIdentity,
-            "Retained Windows Runtime used a different boot time source",
-        ));
-    }
-    Ok(super::host_boot_id()? == identity)
-}
-
-fn boot_id() -> Result<&'static String> {
-    static BOOT_ID: OnceLock<Result<String>> = OnceLock::new();
-    BOOT_ID
-        .get_or_init(query_boot_id)
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
-fn query_boot_id() -> Result<String> {
-    // The SDK declares this 48-byte result opaque. On Windows its first two
-    // aligned LARGE_INTEGERs are the boot and current times in FILETIME units.
-    #[repr(C, align(8))]
-    #[derive(Default)]
-    struct TimeOfDay {
-        boot_time: i64,
-        current_time: i64,
-        reserved: [u8; 32],
-    }
-    type QuerySystemInformation = unsafe extern "system" fn(
-        SYSTEM_INFORMATION_CLASS,
-        *mut std::ffi::c_void,
-        u32,
-        *mut u32,
-    ) -> NTSTATUS;
-
-    let mut module = std::ptr::null_mut();
-    // SAFETY: the module name is NUL-terminated and the out pointer is writable.
-    if unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_PIN,
-            windows_sys::w!("ntdll.dll"),
-            &mut module,
-        )
-    } == 0
-    {
-        return Err(io_error(
-            "resolve Windows kernel time API",
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: the module handle is pinned and the export name is NUL-terminated.
-    let export = unsafe { GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast()) };
-    let export = export.ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProcessIdentity,
-            "Windows kernel time API is unavailable",
-        )
-    })?;
-    // SAFETY: this is the windows-sys ABI for the named ntdll export.
-    let query = unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, QuerySystemInformation>(export)
-    };
-    let mut times = TimeOfDay::default();
-    let size = std::mem::size_of::<TimeOfDay>() as u32;
-    let mut written = 0;
-    // SAFETY: the output and length point to initialized, writable storage.
-    let status = unsafe {
-        query(
-            SystemTimeOfDayInformation,
-            (&raw mut times).cast(),
-            size,
-            &mut written,
-        )
-    };
-    if status != 0
-        || written != size
-        || times.boot_time <= 0
-        || times.boot_time > times.current_time
-    {
-        return Err(Error::new(
-            ErrorCode::ProcessIdentity,
-            format!("Windows did not report a valid kernel boot time (NTSTATUS {status:#010x})"),
-        ));
-    }
-    Ok(format!("{BOOT_ID_PREFIX}{}", times.boot_time))
 }
 
 async fn serve_attachments(

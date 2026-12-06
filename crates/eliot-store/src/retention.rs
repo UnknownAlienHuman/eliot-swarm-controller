@@ -24,7 +24,8 @@ const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW
 /// Event retention amortizes commit overhead over one bounded sequence range.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 512;
 // Task readers use these immutable decision facts even after the general
-// Event replay floor advances past them.
+// Event replay floor advances past them. `remote.mutation` binds a remote
+// manager's receipt to its identity for readback.
 const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.stop','task.stop_confirmed','task.stop_unknown',
     'task.integration_stop_after_merge','task.integration_stop_applied',
@@ -33,7 +34,8 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.gate_opened','task.gate_auto_approved','task.gate_approved','task.gate_rejected',
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',
-    'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected'
+    'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
+    'remote.mutation'
 )";
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
@@ -1070,8 +1072,10 @@ fn event_prune_end(
         |row| row.get(0),
     ));
     if has_task_checks {
+        // A pause can park the Attempt while its accepted result still awaits verification.
         let sql = format!(
-            "SELECT MIN(e.seq) {} AND t.status IN ('claimed','running','held')
+            "SELECT MIN(e.seq) {}
+             AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent'))
              AND e.seq>?1 AND e.seq<=?2",
             super::tasks::PENDING_TASK_DONE
         );

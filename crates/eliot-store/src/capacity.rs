@@ -13,6 +13,44 @@ const PROCESS_LOSS_REASONS: [&str; 3] = [
     "plugin_owner_closed_without_session_terminal",
 ];
 
+pub(super) fn is_process_loss(reason: &str) -> bool {
+    PROCESS_LOSS_REASONS.contains(&reason)
+}
+
+/// A source recovery may have settled the active turn before the Host could
+/// commit the loss. Only the latest turn bound to this exact exit gap counts.
+pub(super) fn process_exit_gap_turn(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT t.turn_id FROM source_state source
+             JOIN events gap ON gap.seq = source.gap_seq
+             JOIN events unknown INDEXED BY events_agent
+               ON unknown.agent = source.agent AND unknown.seq > gap.seq
+             JOIN turns t ON t.agent = unknown.agent AND t.generation = unknown.generation
+               AND t.turn_id = json_extract(unknown.data, '$.turn_id')
+             WHERE source.agent = ?1 AND source.generation = ?2
+               AND source.state = 'closed'
+               AND gap.agent = ?1 AND gap.generation = ?2
+               AND gap.kind = 'source.gap' AND gap.source = 'daemon'
+               AND source.gap_id = 'host-root-exit:a' || ?1 || ':' || ?2 || ':' || source.source
+               AND json_extract(gap.data, '$.gap_id') = source.gap_id
+               AND unknown.generation = ?2 AND unknown.kind = 'turn.unknown'
+               AND unknown.source = 'daemon'
+               AND json_extract(unknown.data, '$.source_event_seq') = gap.seq
+               AND t.insertion_seq = (SELECT MAX(latest.insertion_seq) FROM turns latest
+                                      WHERE latest.agent = ?1 AND latest.generation = ?2)
+             LIMIT 1",
+            params![agent, generation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())
+}
+
 pub(super) type PolicyLoader = dyn Fn() -> Result<ScopeLimits> + Send + Sync;
 
 /// Capacity ownership is disjoint between Agent generations and Task Attempts.
@@ -510,7 +548,43 @@ impl Store {
         Ok(())
     }
 
-    /// Reopen only a fully drained, previously idle native session. This
+    /// Look up the exact turn from a physically closed native session.
+    pub fn process_loss_turn(
+        &self,
+        agent: &str,
+        generation: i64,
+        event_seq: i64,
+    ) -> Result<Option<String>> {
+        let agent = parse_agent_id(agent)?;
+        let turn = self
+            .connection
+            .query_row(
+                "SELECT json_extract(e.data, '$.turn_id') FROM events e
+                 JOIN agents a ON a.id=e.agent AND a.generation=e.generation
+                 WHERE e.seq=?1 AND e.agent=?2 AND e.generation=?3 AND a.state='lost'
+                   AND e.kind='agent.lost' AND json_type(e.data, '$.turn_id')='text'
+                   AND json_extract(e.data, '$.reason') IN (?4, ?5, ?6)",
+                params![
+                    event_seq,
+                    agent,
+                    generation,
+                    PROCESS_LOSS_REASONS[0],
+                    PROCESS_LOSS_REASONS[1],
+                    PROCESS_LOSS_REASONS[2],
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if turn.is_some()
+            && !has_owned_exit_and_reader_drain_tx(&self.connection, agent, generation)?
+        {
+            return Ok(None);
+        }
+        Ok(turn)
+    }
+
+    /// Reopen only a fully drained, previously live native session. This
     /// read and resume admission use the same serialized Store writer. Every
     /// label of one plugin exit without a session terminal qualifies; the
     /// owned exit and reader drain are proven separately below.
@@ -520,6 +594,12 @@ impl Store {
         generation: i64,
         event_seq: i64,
     ) -> Result<bool> {
+        if self
+            .startup_recovery
+            .is_some_and(|startup| !startup.resume && event_seq <= startup.through)
+        {
+            return Ok(false);
+        }
         let agent = parse_agent_id(agent)?;
         let eligible = self
             .connection
@@ -527,7 +607,8 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM events e JOIN agents a ON a.id = e.agent
              WHERE e.seq = ?1 AND e.agent = ?2 AND e.generation = ?3
                AND e.kind = 'agent.lost' AND json_extract(e.data, '$.reason') IN (?4, ?5, ?6)
-               AND json_extract(e.data, '$.previous_state') = 'idle'
+               AND (json_extract(e.data, '$.previous_state') = 'idle'
+                    OR json_type(e.data, '$.turn_id') = 'text')
                AND a.generation = e.generation AND a.state = 'lost'
                AND a.observe_only = 0 AND a.archived = 0 AND a.capacity_generation IS NULL
                AND NOT EXISTS (SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id)
@@ -537,7 +618,12 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM commands c WHERE c.target = a.id
                    AND c.generation = e.generation
-                   AND (c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                   AND (c.state IN ('dispatched', 'unknown')
+                        OR (c.state IN ('accepted', 'queued') AND NOT EXISTS (
+                           SELECT 1 FROM restart_deferred_sends d WHERE d.command_id = c.id
+                             AND d.sealed = 1 AND d.native_ref = a.native_ref
+                             AND d.native_scope = a.native_scope))
+                        OR (c.verb = 'stop' AND c.principal = 'owner' AND c.state = 'applied')
                         OR (c.verb = 'stop'
                             AND c.state = 'cancelled'
                             AND json_extract(c.outcome, '$.reason') = 'generation_lost'))
@@ -545,7 +631,9 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM turns t WHERE t.agent = a.id
                    AND t.generation = e.generation
-                   AND t.state IN ('running', 'unknown')
+                   AND (t.state = 'running'
+                        OR (t.state = 'unknown'
+                            AND t.turn_id IS NOT json_extract(e.data, '$.turn_id')))
                )
                AND NOT EXISTS (
                    SELECT 1 FROM pending_requests r WHERE r.agent = a.id
@@ -789,9 +877,32 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
+        let mut retained = Vec::with_capacity(agents.len());
+        for (agent_num, generation, custody_namespace) in agents {
+            let agent = format_agent_id(agent_num);
+            let (processes, processes_truncated) =
+                self.recorded_custody_processes(&agent, generation)?;
+            retained.push(RetainedGeneration {
+                agent,
+                generation,
+                custody_namespace,
+                processes,
+                processes_truncated,
+            });
+        }
+        Ok(retained)
+    }
+
+    /// Bounded custody readback and whether any needed records were omitted.
+    pub fn recorded_custody_processes(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<(Vec<RecordedProcess>, bool)> {
+        let owner = format!("agent:{agent}#{generation}");
         let mut processes = self
             .connection
-            .prepare(
+            .prepare_cached(
                 // Every record still needing a liveness check, every plugin
                 // leader, and one exited child per boot: Linux custody decides
                 // boot presence and emptiness from any record, so one witness
@@ -811,40 +922,24 @@ impl Store {
                  ORDER BY host_boot_id, pid, start_time LIMIT ?2",
             )
             .map_err(sql_error!())?;
-        let mut retained = Vec::with_capacity(agents.len());
-        for (agent_num, generation, custody_namespace) in agents {
-            let agent = format_agent_id(agent_num);
-            let owner = format!("agent:{agent}#{generation}");
-            let mut rows = processes
-                .query_map(params![owner, MAX_PAGE_ENTRIES as i64 + 1], |row| {
-                    Ok(RecordedProcess {
-                        identity: ProcessIdentity {
-                            host_boot_id: row.get(0)?,
-                            pid: row.get(1)?,
-                            start_time: row.get::<_, i64>(2)? as u64,
-                        },
-                        role: row.get(3)?,
-                        exited: row.get(4)?,
-                    })
+        let mut rows = processes
+            .query_map(params![owner, MAX_PAGE_ENTRIES as i64 + 1], |row| {
+                Ok(RecordedProcess {
+                    identity: ProcessIdentity {
+                        host_boot_id: row.get(0)?,
+                        pid: row.get(1)?,
+                        start_time: row.get::<_, i64>(2)? as u64,
+                    },
+                    role: row.get(3)?,
+                    exited: row.get(4)?,
                 })
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            // Exited children (every compiler a worker ran) are already proven
-            // gone; only one witness per boot is read. An overflow of the
-            // remaining records keeps this one generation retained instead of
-            // failing daemon startup.
-            let processes_truncated = rows.len() > MAX_PAGE_ENTRIES;
-            rows.truncate(MAX_PAGE_ENTRIES);
-            retained.push(RetainedGeneration {
-                agent,
-                generation,
-                custody_namespace,
-                processes: rows,
-                processes_truncated,
-            });
-        }
-        Ok(retained)
+            })
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let processes_truncated = rows.len() > MAX_PAGE_ENTRIES;
+        rows.truncate(MAX_PAGE_ENTRIES);
+        Ok((rows, processes_truncated))
     }
 
     /// Page eligible generations in hierarchy order. Retained restart events
@@ -853,6 +948,7 @@ impl Store {
     pub fn restart_resume_candidates(
         &self,
         after: Option<&RestartResumeCandidate>,
+        notify_process_loss: bool,
     ) -> Result<Vec<RestartResumeCandidate>> {
         let Some(startup) = self.startup_recovery.filter(|startup| startup.resume) else {
             return Ok(Vec::new());
@@ -864,6 +960,8 @@ impl Store {
         let interrupted_work = RESTART_INTERRUPTED_WORK;
         let eligibility = restart_resume_eligibility();
         let linked_launch_input_valid = RESTART_LINKED_LAUNCH_INPUT_VALID;
+        // When loss delivery is enabled it owns the interrupted process-loss
+        // cohort on startup as well, so Resume cannot precede the notice.
         let query = format!(
             "SELECT a.id, a.generation, a.depth,
                     ({interrupted_work}),
@@ -874,6 +972,9 @@ impl Store {
              FROM agents a {RESTART_RESUME_EVENT}
              WHERE (a.depth, a.id) > (?1, ?2) AND {eligibility}
                AND restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED}
+               AND NOT (?6 AND restart.kind = 'agent.lost'
+                   AND json_type(restart.data, '$.turn_id') IS 'text'
+                   AND COALESCE(json_extract(restart.data, '$.reason') IN (?7, ?8, ?9), 0))
                AND (json_type(restart.data, '$.undelivered_send_id') IS NULL
                     OR ({linked_launch_input_valid}))
              ORDER BY a.depth, a.id LIMIT ?4"
@@ -887,6 +988,10 @@ impl Store {
                     encode_json(&core::api::SUPPORTED_HARNESSES)?,
                     RETAINED_PAGE_SIZE,
                     startup.through,
+                    notify_process_loss,
+                    PROCESS_LOSS_REASONS[0],
+                    PROCESS_LOSS_REASONS[1],
+                    PROCESS_LOSS_REASONS[2],
                 ],
                 |row| {
                     Ok(RestartResumeCandidate {

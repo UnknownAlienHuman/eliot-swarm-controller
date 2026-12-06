@@ -5,6 +5,7 @@ use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use rusqlite::named_params;
 use std::sync::{Mutex, Weak};
+use std::time::Instant;
 
 /// Retained cleanup plans. A full ledger self-heals on retain (see
 /// `prune_reclaimable_cleanup_plans_tx`) before it refuses admission.
@@ -141,12 +142,55 @@ pub(super) fn cleanup_metadata_cutoff(now: i64) -> i64 {
 }
 
 pub struct CleanupInventoryPage {
-    pub artifacts: Vec<ArtifactView>,
+    pub artifacts: Vec<CleanupInventoryItem>,
     pub inventory_issues: Vec<CleanupInventoryIssue>,
     pub truncated: bool,
     pub snapshot_seq: i64,
-    pub next_rank: u8,
-    pub next_seq: Option<i64>,
+    pub next: CleanupInventoryKey,
+}
+
+pub struct CleanupInventoryItem {
+    pub artifact: ArtifactView,
+    pub key: CleanupInventoryKey,
+}
+
+/// Store-local startup barrier. A reopened Store runs discovery again.
+#[derive(Default)]
+pub(super) struct InitialCleanupDiscovery {
+    complete: bool,
+    unresolved: usize,
+    timed_out: usize,
+    issues: Vec<CleanupInventoryIssue>,
+}
+
+fn manual_inventory_sql(project: bool, cutoff: bool) -> String {
+    let index = match (project, cutoff) {
+        (false, false) => "artifacts_cleanup_listing",
+        (true, false) => "artifacts_cleanup_project",
+        (false, true) => "artifacts_cleanup_older",
+        (true, true) => "artifacts_cleanup_project_older",
+    };
+    let project_filter = if project {
+        "AND cleanup_project = :project"
+    } else {
+        ""
+    };
+    let (range, order) = if cutoff {
+        (
+            "AND cleanup_created < :cutoff AND (cleanup_created, seq) > (:created, :after)",
+            "cleanup_created, seq",
+        )
+    } else {
+        ("AND seq > :after", "seq")
+    };
+    format!(
+        "SELECT body, seq, agent, generation, cleanup_created FROM artifacts INDEXED BY {index}
+         WHERE cleanup_rank = :rank AND seq <= :snapshot
+           AND cleanup_state IN ('registered','unknown')
+           AND (:owner OR cleanup_state = 'registered')
+           {project_filter} {range}
+         ORDER BY {order} LIMIT :limit"
+    )
 }
 
 /// Registered branch rows that decoded, plus the count fenced out. One
@@ -173,6 +217,98 @@ pub fn cleanup_worktree_command_id(apply_id: &str, artifact_id: &str) -> Result<
 }
 
 impl Store {
+    pub fn record_cleanup_discovery_slice(
+        &mut self,
+        issues: Vec<CleanupInventoryIssue>,
+        complete: bool,
+    ) {
+        let discovery = &mut self.initial_cleanup_discovery;
+        if discovery.complete {
+            return;
+        }
+        for issue in issues.into_iter().filter(|issue| {
+            !matches!(
+                issue.reason.as_str(),
+                "owned_root_scan_restarted" | "owned_root_scan_incomplete"
+            )
+        }) {
+            discovery.unresolved += 1;
+            discovery.timed_out +=
+                usize::from(issue.reason == ErrorCode::InventoryTimeout.as_str());
+            if discovery.issues.len() < MAX_CLEANUP_ITEMS - 1 {
+                discovery.issues.push(issue);
+            }
+        }
+        discovery.complete = complete;
+    }
+
+    /// Read the admission barrier and pin the listing under one Store lock.
+    pub fn start_cleanup_listing(
+        &self,
+        include_owner_issues: bool,
+    ) -> Result<(i64, Vec<CleanupInventoryIssue>)> {
+        self.ensure_committed_reads()?;
+        let snapshot = self.cleanup_inventory_watermark()?;
+        // Malformed rows can prevent discovery from completing.
+        self.ensure_cleanup_inventory_integrity(snapshot)?;
+        let discovery = &self.initial_cleanup_discovery;
+        if !discovery.complete {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Cleanup inventory discovery is pending. Retry the same plan request.",
+            )
+            .with_where(CLEANUP_DISCOVERY_PENDING));
+        }
+        if !include_owner_issues {
+            return Ok((snapshot, Vec::new()));
+        }
+        let mut issues = discovery.issues.clone();
+        if discovery.unresolved > 0 {
+            issues.push(CleanupInventoryIssue {
+                agent: "owner".to_owned(),
+                generation: 0,
+                path: None,
+                reason: "inventory_discovery_unresolved".to_owned(),
+                detail: format!(
+                    "{} discovery issues, including {} timed-out probes. {} individual issues shown.",
+                    discovery.unresolved, discovery.timed_out, discovery.issues.len()
+                ),
+            });
+        }
+        Ok((snapshot, issues))
+    }
+
+    fn cleanup_inventory_watermark(&self) -> Result<i64> {
+        self.connection
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM artifacts", [], |r| {
+                r.get(0)
+            })
+            .map_err(sql_error!())
+    }
+
+    /// The listing indexes omit malformed bodies. Probe their sparse index
+    /// inside the same watermark before reporting a successful page.
+    fn ensure_cleanup_inventory_integrity(&self, snapshot: i64) -> Result<()> {
+        let corrupt = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM artifacts INDEXED BY artifacts_cleanup_corrupt
+                    WHERE NOT json_valid(body) AND seq <= ?1
+                )",
+            )
+            .map_err(sql_error!())?
+            .query_row([snapshot], |row| row.get::<_, bool>(0))
+            .map_err(sql_error!())?;
+        if corrupt {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid artifact ledger row",
+            ));
+        }
+        Ok(())
+    }
+
     /// Called under the Store lock after rechecking the exact workspace custody.
     pub fn reserve_worktree_cache(
         &self,
@@ -901,6 +1037,29 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    /// Fence a late read-only observation against the exact retained artifact.
+    pub fn cleanup_artifact_matches_registration(&self, artifact: &ArtifactView) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM artifacts
+                     WHERE id=?1 AND agent=?2 AND generation=?3 AND path=?4
+                       AND json_extract(body, '$.identity')=?5
+                       AND json_extract(body, '$.state')='registered'
+                 )",
+                params![
+                    artifact.id,
+                    parse_agent_id(&artifact.agent)?,
+                    artifact.generation,
+                    artifact.path,
+                    artifact.identity,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
+
     fn record_artifact_custody(
         &mut self,
         mut artifact: ArtifactView,
@@ -1069,6 +1228,43 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)
     }
 
+    /// Refresh the tip of the exact registered branch without rebinding
+    /// its frozen custody or invalidating its inventory position.
+    pub fn refresh_cleanup_branch_tip(&mut self, expected: &ArtifactView, tip: &str) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let current = self.known_artifact_path(&expected.path)?.filter(|current| {
+            current.kind == ArtifactKind::Branch
+                && current.state == "registered"
+                && current.id == expected.id
+                && current.agent == expected.agent
+                && current.generation == expected.generation
+                && current.git == expected.git
+                && current.reconciliation.as_ref().map(|r| &r.id)
+                    == expected.reconciliation.as_ref().map(|r| &r.id)
+                && (current.identity == expected.identity || current.identity == tip)
+        });
+        let mut current = current.ok_or_else(|| {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "branch registration changed during planning",
+            )
+        })?;
+        if current.identity != tip {
+            current.identity = tip.to_owned();
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            tx.execute(
+                "UPDATE artifacts SET body=?1 WHERE id=?2",
+                params![encode_json(&current)?, current.id],
+            )
+            .map_err(sql_error!())?;
+            commit_transaction(tx, &self.write_faulted)?;
+        }
+        Ok(())
+    }
+
     /// Registered branch rows for one agent generation, including the
     /// retained git binding used to re-resolve the live tip after the
     /// worktree is gone. Rows that cannot be read or decoded are fenced out
@@ -1187,9 +1383,42 @@ impl Store {
         }
     }
 
+    /// Limit SQLite work as well as the number of returned rows. One deadline
+    /// covers every slice the router needs for the same manual page.
+    pub fn cleanup_manual_inventory(
+        &mut self,
+        principal: &str,
+        request: &CleanupPlanRequest,
+        page: &PlanContinuation,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<CleanupInventoryPage> {
+        let expired = || {
+            Error::new(
+                ErrorCode::InventoryTimeout,
+                "cleanup inventory exceeded its lookup budget",
+            )
+        };
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        self.connection
+            .progress_handler(1_024, Some(move || Instant::now() >= deadline))
+            .map_err(sql_error!())?;
+        let result = self.cleanup_inventory(principal, request, page, limit, false, false);
+        self.connection
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(sql_error!())?;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        result
+    }
+
     /// Eligible cleanup candidates in final candidate order: ordinary rows
-    /// first, then worktrees, then branches and native sessions, each oldest
-    /// insertion first. A bounded raw-row scan advances by rank and sequence,
+    /// first, then worktrees, then branches and native sessions. Within each
+    /// rank age-filtered manual pages seek by creation time, then sequence.
+    /// Other pages seek by sequence. A bounded raw-row scan advances by rank,
     /// including through settled/filtered rows, so an empty page still makes
     /// progress. The page is pinned to a ledger snapshot: later registrations
     /// appear only in a fresh listing. Returns the candidates, whether more
@@ -1225,15 +1454,17 @@ impl Store {
                 "Owner must select project or all",
             ));
         }
-        let snapshot: i64 = match page.snapshot_seq {
+        let manual = !include_ownership_roots && !bulk;
+        let owner_review = manual && matches!(caller, Sender::Owner);
+        let project = request.project.as_deref().filter(|_| manual);
+        let cutoff = request.older_than.filter(|_| manual);
+        let snapshot = match page.snapshot_seq {
             Some(snapshot) => snapshot,
-            None => self
-                .connection
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM artifacts", [], |r| {
-                    r.get(0)
-                })
-                .map_err(sql_error!())?,
+            None => self.cleanup_inventory_watermark()?,
         };
+        if manual {
+            self.ensure_cleanup_inventory_integrity(snapshot)?;
+        }
         let rank_of = |kind: ArtifactKind, purpose: &str| {
             match (bulk, kind, purpose) {
                 (true, ArtifactKind::NativeSession, _) => 0,
@@ -1243,12 +1474,15 @@ impl Store {
                 _ => kind.cleanup_rank(),
             }
         };
-        let (mut rank, mut after_seq) = match page.inventory_rank {
-            Some(rank) => (rank, page.inventory_seq_after),
-            None => match page.artifact_after.as_deref() {
-                None => (0, None),
-                Some(id) => {
-                    let (kind, purpose, seq): (String, String, i64) = self
+        let (legacy_rank, legacy_seq) = if page.inventory_key.is_some() {
+            (0, None)
+        } else {
+            match page.inventory_rank {
+                Some(rank) => (rank, page.inventory_seq_after),
+                None => match page.artifact_after.as_deref() {
+                    None => (0, None),
+                    Some(id) => {
+                        let (kind, purpose, seq): (String, String, i64) = self
                         .connection
                         .query_row(
                             "SELECT json_extract(body, '$.kind'), json_extract(body, '$.purpose'), seq
@@ -1262,47 +1496,66 @@ impl Store {
                             }
                             other => sql_error!(other),
                         })?;
-                    let kind: ArtifactKind =
-                        serde_json::from_value(Value::String(kind)).map_err(|_| {
-                            Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
-                        })?;
-                    if seq > snapshot {
-                        return Err(Error::new(
-                            ErrorCode::Invalid,
-                            "cleanup continuation is stale",
-                        ));
+                        let kind: ArtifactKind = serde_json::from_value(Value::String(kind))
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "invalid artifact ledger row",
+                                )
+                            })?;
+                        if seq > snapshot {
+                            return Err(Error::new(
+                                ErrorCode::Invalid,
+                                "cleanup continuation is stale",
+                            ));
+                        }
+                        (rank_of(kind, &purpose), Some(seq))
                     }
-                    (rank_of(kind, &purpose), Some(seq))
-                }
+                },
+            }
+        };
+        let mut key = match page.inventory_key {
+            Some(key) => key,
+            None => CleanupInventoryKey {
+                rank: legacy_rank,
+                seq: legacy_seq,
+                created_at: match legacy_seq.filter(|_| cutoff.is_some()) {
+                    Some(seq) => Some(
+                        self.connection
+                            .query_row(
+                                "SELECT cleanup_created FROM artifacts WHERE seq=?1",
+                                [seq],
+                                |row| row.get::<_, Option<i64>>(0),
+                            )
+                            .optional()
+                            .map_err(sql_error!())?
+                            .flatten()
+                            .ok_or_else(|| {
+                                Error::new(ErrorCode::Invalid, "cleanup continuation is stale")
+                            })?,
+                    ),
+                    None => None,
+                },
             },
         };
-        if after_seq.is_some_and(|seq| seq > snapshot) {
+        if key.seq.is_some_and(|seq| seq > snapshot)
+            || (key.seq.is_some() && (cutoff.is_some() != key.created_at.is_some()))
+        {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "cleanup continuation is stale",
             ));
         }
-        if rank == 3 {
-            return Ok(CleanupInventoryPage {
-                artifacts: Vec::new(),
-                inventory_issues: Vec::new(),
-                truncated: false,
-                snapshot_seq: snapshot,
-                next_rank: rank,
-                next_seq: None,
-            });
-        }
-
         let mut scanned = 0_usize;
         let mut eligible = Vec::with_capacity(limit);
         let mut inventory_issues = Vec::new();
         let mut truncated = false;
-        'scan: while rank < 3 && scanned < CLEANUP_INVENTORY_SCAN {
+        let manual_sql = manual.then(|| manual_inventory_sql(project.is_some(), cutoff.is_some()));
+        'scan: while key.rank < 3 && scanned < CLEANUP_INVENTORY_SCAN {
+            let rank = key.rank;
             let remaining = CLEANUP_INVENTORY_SCAN - scanned;
-            let mut statement = self
-                .connection
-                .prepare(
-                    "SELECT body, seq, agent, generation FROM artifacts
+            let sql = manual_sql.as_deref().unwrap_or(
+                "SELECT body, seq, agent, generation, NULL FROM artifacts
                      WHERE seq > ?1 AND seq <= ?2
                        AND CASE
                          WHEN NOT json_valid(body) THEN 0
@@ -1314,33 +1567,56 @@ impl Store {
                          ELSE 0
                        END=?5
                      ORDER BY seq ASC LIMIT ?3",
-                )
-                .map_err(sql_error!())?;
-            let rows = statement
-                .query_map(
-                    params![
-                        after_seq.unwrap_or(0),
-                        snapshot,
-                        (remaining + 1) as i64,
-                        bulk,
-                        rank
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    },
-                )
-                .map_err(sql_error!())?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(sql_error!())?;
+            );
+            let mut statement = self.connection.prepare_cached(sql).map_err(sql_error!())?;
+            let read_row = |row: &rusqlite::Row<'_>| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            };
+            let after = key.seq.unwrap_or(0);
+            // Every matching Owner row is eligible. Fetch only enough to fill
+            // the rest of this page plus one lookahead. Other callers still
+            // need to check live and frozen subtree membership.
+            let fetch_limit = if owner_review {
+                remaining.min(limit - eligible.len()) + 1
+            } else {
+                remaining + 1
+            } as i64;
+            let rows = if manual {
+                let created = key.created_at.unwrap_or(i64::MIN);
+                let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                    (":after", &after),
+                    (":snapshot", &snapshot),
+                    (":limit", &fetch_limit),
+                    (":owner", &owner_review),
+                    (":rank", &rank),
+                ];
+                if project.is_some() {
+                    bindings.push((":project", &project));
+                }
+                if cutoff.is_some() {
+                    bindings.extend([
+                        (":cutoff", &cutoff as &dyn rusqlite::ToSql),
+                        (":created", &created),
+                    ]);
+                }
+                statement.query_map(bindings.as_slice(), read_row)
+            } else {
+                statement.query_map(params![after, snapshot, fetch_limit, bulk, rank], read_row)
+            }
+            .map_err(sql_error!())?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql_error!())?;
             let fetched = rows.len();
-            for (body, seq, agent, generation) in rows.into_iter().take(remaining) {
-                let previous_seq = after_seq;
-                after_seq = Some(seq);
+            for (body, seq, agent, generation, created) in rows.into_iter().take(remaining) {
+                let previous_key = key;
+                key.seq = Some(seq);
+                key.created_at = created.filter(|_| cutoff.is_some());
                 scanned += 1;
                 let artifact: ArtifactView = match serde_json::from_str(&body) {
                     Ok(artifact) => artifact,
@@ -1366,12 +1642,10 @@ impl Store {
                 let owned_root = include_ownership_roots
                     && matches!(caller, Sender::Owner)
                     && artifact.state == "ownership_root";
-                let owner_review = !include_ownership_roots
-                    && !bulk
-                    && matches!(caller, Sender::Owner)
-                    && artifact.state == "unknown";
                 if rank_of(artifact.kind, &artifact.purpose) != rank
-                    || (artifact.state != "registered" && !owned_root && !owner_review)
+                    || (artifact.state != "registered"
+                        && !owned_root
+                        && !(owner_review && artifact.state == "unknown"))
                 {
                     continue;
                 }
@@ -1396,11 +1670,11 @@ impl Store {
                 }
                 if eligible.len() == limit {
                     // Do not consume the first candidate that does not fit.
-                    after_seq = previous_seq;
+                    key = previous_key;
                     truncated = true;
                     break 'scan;
                 }
-                eligible.push(artifact);
+                eligible.push(CleanupInventoryItem { artifact, key });
             }
             if fetched > remaining {
                 truncated = true;
@@ -1408,22 +1682,17 @@ impl Store {
             }
             // Fewer than remaining + 1 rows means this rank's raw tail is
             // exhausted. Continue at the next final-order rank.
-            rank += 1;
-            after_seq = None;
-        }
-        if rank < 3 {
-            truncated = true;
-        } else {
-            rank = 3;
-            after_seq = None;
+            key = CleanupInventoryKey {
+                rank: rank + 1,
+                ..CleanupInventoryKey::default()
+            };
         }
         Ok(CleanupInventoryPage {
             artifacts: eligible,
             inventory_issues,
-            truncated,
+            truncated: truncated || key.rank < 3,
             snapshot_seq: snapshot,
-            next_rank: rank,
-            next_seq: after_seq,
+            next: key,
         })
     }
 

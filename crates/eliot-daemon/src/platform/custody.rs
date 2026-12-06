@@ -81,6 +81,8 @@ type Membership = ();
 struct LiveAgentCustody {
     agent: String,
     membership: Membership,
+    #[cfg(windows)]
+    runtime: Option<(String, super::windows::runtime::DetachedProcess)>,
     #[cfg(target_os = "linux")]
     detached_runtime: bool,
 }
@@ -112,6 +114,23 @@ impl Drop for CustodyStart<'_> {
 }
 
 impl AgentCustodies {
+    #[cfg(windows)]
+    pub(crate) fn detached_runtime(
+        &self,
+        job_name: &str,
+        identity: &eliot_core::ProcessIdentity,
+    ) -> Option<super::windows::runtime::DetachedProcess> {
+        self.state
+            .lock_recover()
+            .agents
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|custody| {
+                let (name, process) = custody.runtime.as_ref()?;
+                (name == job_name && process.identity() == identity).then(|| process.clone())
+            })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn restart_groups(&self) -> Vec<super::unix::ProcessGroupIdentity> {
         self.state
@@ -170,6 +189,13 @@ impl AgentCustodies {
         let custody = Arc::new(LiveAgentCustody {
             agent: agent.to_owned(),
             membership,
+            #[cfg(windows)]
+            runtime: match &child.windows {
+                WindowsChild::Runtime { job_name, process } => {
+                    Some((job_name.clone(), process.clone()))
+                }
+                WindowsChild::Owned { .. } => None,
+            },
             #[cfg(target_os = "linux")]
             detached_runtime: child.detached_runtime,
         });
@@ -327,17 +353,14 @@ impl OwnedChild {
 
     #[cfg(windows)]
     pub(crate) fn detached_runtime(
-        identity: eliot_core::ProcessIdentity,
+        process: super::windows::runtime::DetachedProcess,
         job_name: String,
-    ) -> Result<Self> {
-        Ok(Self {
-            windows: WindowsChild::Runtime {
-                job_name,
-                process: super::windows::runtime::DetachedProcess::open(identity)?,
-            },
+    ) -> Self {
+        Self {
+            windows: WindowsChild::Runtime { job_name, process },
             observation: std::sync::Mutex::new(None),
             local_custody: None,
-        })
+        }
     }
 
     pub(crate) fn is_detached_runtime(&self) -> bool {
@@ -400,7 +423,7 @@ impl OwnedChild {
             }
             Ok(eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: super::windows::host_boot_id()?,
+                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         }
@@ -765,7 +788,7 @@ impl OwnedChild {
             })?;
             record(&eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: super::windows::host_boot_id()?,
+                host_boot_id: super::windows::legacy_host_boot_id().to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         })
@@ -868,7 +891,7 @@ impl OwnedChild {
         {
             match &self.windows {
                 WindowsChild::Owned { job, .. } => job.terminate(),
-                WindowsChild::Runtime { process, .. } => process.terminate(),
+                WindowsChild::Runtime { process, job_name } => process.terminate(job_name),
             }
         }
         #[cfg(unix)]
@@ -1078,6 +1101,20 @@ pub(crate) enum TaskCustodyTermination {
     TerminatedAndClosed,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn require_local_namespace(
+    store: &eliot_store::Store,
+    recorded: Option<&str>,
+) -> Result<()> {
+    if recorded != Some(store.custody_namespace()?.as_str()) {
+        return Err(Error::new(
+            ErrorCode::ProcessCustodyForeign,
+            "Process custody belongs to another data-directory binding",
+        ));
+    }
+    Ok(())
+}
+
 /// Prove or terminate a recorded TaskAttempt process family. Linux signals
 /// only the birth-checked group whose recorded plugin leader is still present;
 /// Windows validates the exact root identity in the named Job before killing
@@ -1094,7 +1131,7 @@ pub(crate) fn terminate_recorded_task_custody(
         || scope_key.chars().any(char::is_control)
         || generation <= 0
         || identity.pid == 0
-        || identity.host_boot_id.trim().is_empty()
+        || (cfg!(not(windows)) && identity.host_boot_id.trim().is_empty())
         || identity.start_time == 0
     {
         return Err(Error::new(
@@ -1188,15 +1225,10 @@ pub(crate) fn check_failed_exit_assertion(
         ));
     }
     #[cfg(windows)]
-    let live = windows_recorded_process_live(generation)?
-        || match generation.custody_namespace.as_deref() {
-            Some(namespace) => !super::windows::named_job_closed(&agent_custody_name(
-                namespace,
-                &generation.agent,
-                generation.generation,
-            ))?,
-            None => false,
-        };
+    let live = matches!(
+        restart_custody(generation)?,
+        RestartCustody::Retained { .. }
+    );
     #[cfg(target_os = "linux")]
     let live = linux_failed_exit_live(snapshot)?;
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1226,16 +1258,23 @@ fn failed_custody_live(generation: &eliot_store::RetainedGeneration) -> Error {
 
 #[cfg(windows)]
 pub(crate) fn recheck_failed_job(generation: &eliot_store::RetainedGeneration) -> Result<()> {
-    if let Some(namespace) = generation.custody_namespace.as_deref()
-        && super::windows::named_job_has_active_processes(&agent_custody_name(
-            namespace,
-            &generation.agent,
-            generation.generation,
-        ))?
-    {
+    if matches!(
+        restart_custody(generation)?,
+        RestartCustody::Retained { .. }
+    ) {
         return Err(failed_custody_live(generation));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
+    let identities: Vec<_> = generation
+        .processes
+        .iter()
+        .map(|process| (process.identity.pid, process.identity.start_time))
+        .collect();
+    super::windows::process_snapshot_contains_any(&identities)
 }
 
 #[cfg(target_os = "linux")]
@@ -1261,25 +1300,6 @@ fn linux_failed_exit_live(snapshot: &eliot_store::FailedGenerationExitSnapshot) 
     Ok(false)
 }
 
-#[cfg(windows)]
-fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
-    // Compare exact process births independently of the wall-clock boot
-    // estimate. The caller still checks the named Job for family exit.
-    for process in generation
-        .processes
-        .iter()
-        .filter(|process| !process.exited)
-    {
-        if super::windows::recorded_process_alive_with_snapshot(
-            process.identity.pid,
-            process.identity.start_time,
-        )? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Check the custody of a generation that an earlier daemon started.
 pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<RestartCustody> {
     if generation.processes_truncated {
@@ -1295,15 +1315,14 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
             });
         };
         let name = agent_custody_name(namespace, &generation.agent, generation.generation);
-        if !super::windows::named_job_closed(&name)? {
-            return Ok(RestartCustody::Retained {
-                missing: "windows_job_live",
-            });
-        }
-        // Closing the Job only started member termination.
         if windows_recorded_process_live(generation)? {
             return Ok(RestartCustody::Retained {
                 missing: "windows_process_live",
+            });
+        }
+        if super::windows::named_job_exists(&name)? {
+            return Ok(RestartCustody::Retained {
+                missing: "windows_job_live",
             });
         }
         Ok(RestartCustody::Closed {

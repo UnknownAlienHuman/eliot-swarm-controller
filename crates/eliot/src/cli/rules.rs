@@ -12,8 +12,7 @@ use eliot_core::api::{
     GoalClearRequest, GoalCostLimit, GoalDefinition, GoalEscalation, GoalGetRequest, GoalMode,
     GoalPauseRequest, GoalResumeRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest,
     GoalView, ProjectOverviewRequest, ProjectOverviewResponse, ProjectRegistrationView,
-    ProviderClearHoldRequest, ProviderClearHoldResponse, ProviderCorrectiveEvidence,
-    ProviderHoldsRequest, ProviderHoldsResponse,
+    ProviderClearHoldRequest, ProviderCorrectiveEvidence, ProviderHoldsRequest,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -90,13 +89,7 @@ pub(crate) async fn run_provider(
     match command {
         ProviderCommand::Holds(ProviderHoldsArgs { after, limit }) => {
             let request = ProviderHoldsRequest { after, limit };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "provider.holds",
-                request,
-                ProviderHoldsResponse
-            )
+            read_and_print!(&data_dir, json_output, request)
         }
         ProviderCommand::ClearHold(ProviderClearHoldArgs {
             scope,
@@ -112,13 +105,7 @@ pub(crate) async fn run_provider(
                 corrective_evidence,
                 expected_probe_command,
             };
-            mutate_and_print!(
-                &data_dir,
-                json_output,
-                "provider.clear_hold",
-                request,
-                ProviderClearHoldResponse
-            )
+            mutate_and_print!(&data_dir, json_output, request)
         }
     }
 }

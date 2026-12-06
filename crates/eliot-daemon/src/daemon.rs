@@ -1668,34 +1668,25 @@ async fn reply_overloaded(stream: IpcStream) {
     let response = match incoming {
         Ok(Some(Ok(line))) if line.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES => {
             match decode_request(&line) {
-                Ok(request) => RpcResponse {
-                    jsonrpc: "2.0".to_owned(),
-                    id: request.id,
-                    result: None,
-                    error: Some(RpcError {
+                Ok(request) => RpcResponse::failure(
+                    request.id,
+                    RpcError {
                         code: -32000,
                         message: "daemon is at its connection limit; retry the call".to_owned(),
                         data: Some(json!({"code": "busy"})),
-                    }),
-                },
-                Err((id, error)) => RpcResponse {
-                    jsonrpc: "2.0".to_owned(),
-                    id,
-                    result: None,
-                    error: Some(error),
-                },
+                    },
+                ),
+                Err((id, error)) => RpcResponse::failure(id, error),
             }
         }
-        Ok(Some(Ok(_))) => RpcResponse {
-            jsonrpc: "2.0".to_owned(),
-            id: Value::Null,
-            result: None,
-            error: Some(RpcError {
+        Ok(Some(Ok(_))) => RpcResponse::failure(
+            Value::Null,
+            RpcError {
                 code: -32600,
                 message: "request frame exceeds the 4 MiB limit".to_owned(),
                 data: Some(json!({"code": "frame_too_large"})),
-            }),
-        },
+            },
+        ),
         _ => return,
     };
     let frame = match serde_json::to_string(&response) {
@@ -1793,12 +1784,7 @@ async fn serve_connection_with_write_timeout(
                                 arm_panic =
                                     request.method == crate::crash::DAEMON_PANIC_TEST_METHOD;
                             }
-                            RpcResponse {
-                                jsonrpc: "2.0".to_owned(),
-                                id: request.id,
-                                result: Some(result),
-                                error: None,
-                            }
+                            RpcResponse::success(request.id, result)
                         }
                         Err(error) => {
                             // Desktop guard refusals already log once per peer,
@@ -1815,35 +1801,30 @@ async fn serve_connection_with_write_timeout(
                                     Some(&error),
                                 );
                             }
-                            RpcResponse {
-                                jsonrpc: "2.0".to_owned(),
-                                id: request.id,
-                                result: None,
-                                error: Some(rpc_error(error, &policy)),
-                            }
+                            RpcResponse::failure(
+                                request.id,
+                                rpc_error(
+                                    error,
+                                    &policy,
+                                    request.params["_auth"]["kind"].as_str() == Some("remote_mcp"),
+                                ),
+                            )
                         }
                     };
                     rpc_context = Some(context);
                     response
                 }
-                Err((id, error)) => RpcResponse {
-                    jsonrpc: "2.0".to_owned(),
-                    id,
-                    result: None,
-                    error: Some(error),
-                },
+                Err((id, error)) => RpcResponse::failure(id, error),
             }
         }
-        Ok(Some(Ok(_))) | Ok(Some(Err(_))) => RpcResponse {
-            jsonrpc: "2.0".to_owned(),
-            id: Value::Null,
-            result: None,
-            error: Some(RpcError {
+        Ok(Some(Ok(_))) | Ok(Some(Err(_))) => RpcResponse::failure(
+            Value::Null,
+            RpcError {
                 code: -32600,
                 message: "request frame exceeds the 4 MiB limit".to_owned(),
                 data: Some(json!({"code": "frame_too_large"})),
-            }),
-        },
+            },
+        ),
         Ok(None) | Err(_) => return,
     };
 
@@ -1887,12 +1868,7 @@ async fn serve_connection_with_write_timeout(
             send_response_frame(&mut framed, frame, write_timeout).await
         }
         _ => {
-            let fallback = RpcResponse {
-                jsonrpc: "2.0".to_owned(),
-                id: response.id.clone(),
-                result: None,
-                error: Some(undeliverable_response_error()),
-            };
+            let fallback = RpcResponse::failure(response.id, undeliverable_response_error());
             match serde_json::to_string(&fallback) {
                 Ok(frame) => send_response_frame(&mut framed, frame, write_timeout).await,
                 Err(_) => return,
@@ -2016,7 +1992,12 @@ fn redact_schema_strings(policy: &SecretPolicy, value: &mut Value) {
     }
 }
 
-fn rpc_error(mut error: Error, policy: &SecretPolicy) -> RpcError {
+fn rpc_error(mut error: Error, policy: &SecretPolicy, remote: bool) -> RpcError {
+    // Log the original error before crossing the wire. Unknown resources are
+    // authorization refusals for a remote caller, regardless of lookup order.
+    if remote && matches!(error.code, ErrorCode::NotAllowed | ErrorCode::NotFound) {
+        error = eliot_core::remote_scope_refusal();
+    }
     error.message = policy
         .redact_text(&error.message)
         .chars()

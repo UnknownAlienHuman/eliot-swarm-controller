@@ -42,6 +42,16 @@ struct ReserveSample {
     location: &'static str,
 }
 
+fn accepted_disk_reserve(store: &eliot_store::Store) -> EliotResult<u64> {
+    Ok(store
+        .workflow_definition()?
+        .definition
+        .map(|workflow| workflow.limits)
+        .unwrap_or_default()
+        .disk_reserve_mb
+        .saturating_mul(1024 * 1024))
+}
+
 fn sample_reserve(location: &'static str, path: &Path) -> EliotResult<ReserveSample> {
     // A managed worktree may be planned before its leaf exists. Check the
     // filesystem that will receive it using its closest existing directory.
@@ -160,14 +170,13 @@ impl Snapshot {
 }
 
 impl Router {
-    /// Gate a new effect before it can spend workspace or Store capacity.
-    pub(super) async fn disk_reserve_blocker(
+    async fn disk_reserve_samples(
         &self,
         workspace: Option<&Path>,
-    ) -> EliotResult<Option<String>> {
+    ) -> EliotResult<Vec<ReserveSample>> {
         let data_root = self.inner.data_root.clone();
         let workspace = workspace.map(Path::to_path_buf);
-        let samples = tokio::task::spawn_blocking(move || {
+        let (mut store_sample, mut workspace_sample) = tokio::task::spawn_blocking(move || {
             let store = sample_reserve("Store", &data_root)?;
             let workspace = workspace
                 .as_deref()
@@ -178,24 +187,52 @@ impl Router {
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Disk reserve probe did not finish"))??;
 
-        let mut store = self.inner.store.lock().await;
-        let reserve = store
-            .workflow_definition()?
-            .definition
-            .map(|workflow| workflow.limits)
-            .unwrap_or_default()
-            .disk_reserve_mb
-            .saturating_mul(1024 * 1024);
-        let policy = self.secret_policy_snapshot();
-        let (mut store_sample, mut workspace_sample) = samples;
         if let Some(sample) = &workspace_sample
             && sample.volume == store_sample.volume
         {
             store_sample.available = store_sample.available.min(sample.available);
             workspace_sample = None;
         }
+        Ok(std::iter::once(store_sample)
+            .chain(workspace_sample)
+            .collect())
+    }
+
+    /// Gate a new effect before it can spend workspace or Store capacity.
+    pub(super) async fn disk_reserve_blocker(
+        &self,
+        workspace: Option<&Path>,
+    ) -> EliotResult<Option<String>> {
+        let samples = self.disk_reserve_samples(workspace).await?;
+        let policy = self.secret_policy_snapshot();
+        #[cfg(windows)]
+        let samples = {
+            let reserve = accepted_disk_reserve(&*self.inner.store.lock().await)?;
+            let mut attempted = false;
+            for sample in samples.iter().filter(|sample| sample.available < reserve) {
+                attempted = true;
+                if let Err(error) = self
+                    .reclaim_caches_for_disk_reserve(sample.volume, reserve)
+                    .await
+                {
+                    crate::logging::record(
+                        &policy,
+                        "daemon.disk_reserve_reclaim_failed",
+                        &[],
+                        Some(&error),
+                    );
+                }
+            }
+            if attempted {
+                self.disk_reserve_samples(workspace).await?
+            } else {
+                samples
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let reserve = accepted_disk_reserve(&store)?;
         let mut blocker = None;
-        for sample in std::iter::once(store_sample).chain(workspace_sample) {
+        for sample in samples {
             warn_low_disk_space(&policy, &sample);
             let wait = (sample.available < reserve).then(|| OwnerWait {
                 reason: format!(
@@ -335,7 +372,7 @@ async fn scan_bucket(path: PathBuf) -> (DiskUsageDirectory, Duration) {
     loop {
         let step = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let result = walk.advance(None, started + SLICE_TIME, SLICE_ENTRIES);
+            let result = walk.advance(None, Some(started + SLICE_TIME), SLICE_ENTRIES);
             (walk, result, started.elapsed())
         })
         .await;
@@ -370,7 +407,17 @@ pub(super) fn disk_directory_bytes(
     deadline: Instant,
 ) -> Result<u64, &'static str> {
     DirectoryWalk::new(path.to_path_buf())
-        .advance(Some(expected_identity), deadline, CLEANUP_PREVIEW_ENTRIES)?
+        .advance(
+            Some(expected_identity),
+            Some(deadline),
+            CLEANUP_PREVIEW_ENTRIES,
+        )?
+        .ok_or("busy")
+}
+
+pub(super) fn advisory_directory_bytes(path: &Path, identity: &str) -> Result<u64, &'static str> {
+    DirectoryWalk::new(path.to_path_buf())
+        .advance(Some(identity), None, CLEANUP_PREVIEW_ENTRIES)?
         .ok_or("busy")
 }
 
@@ -402,7 +449,7 @@ impl DirectoryWalk {
     fn advance(
         &mut self,
         expected_identity: Option<&str>,
-        deadline: Instant,
+        deadline: Option<Instant>,
         mut remaining: usize,
     ) -> Result<Option<u64>, &'static str> {
         if self.cursors.is_empty() {
@@ -428,7 +475,12 @@ impl DirectoryWalk {
                 Err(_) => return Err("unavailable"),
             }
         }
-        let mut directory = Directory::open(&self.path).map_err(|_| "unavailable")?;
+        let mut directory = if deadline.is_none() {
+            Directory::open_for_measurement(&self.path)
+        } else {
+            Directory::open(&self.path)
+        }
+        .map_err(|_| "unavailable")?;
         if self.cursors.is_empty() {
             if let Some(expected) = expected_identity
                 && directory.identity().map_err(|_| "unavailable")? != expected
@@ -446,7 +498,7 @@ impl DirectoryWalk {
         }
 
         while let Some(entries) = self.cursors.last_mut() {
-            if remaining == 0 || Instant::now() >= deadline {
+            if remaining == 0 || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 if expected_identity.is_none() {
                     // Hold iterator cursors between slices and release the ancestor pins.
                     // Resume only if the opened directory chain still has the same identities.
@@ -482,9 +534,15 @@ impl DirectoryWalk {
                 if expected_identity.is_none() && self.cursors.len() >= MAX_SCAN_DEPTH {
                     return Err("depth_limit");
                 }
-                directory
-                    .push_entry_directory(&entry)
-                    .map_err(|_| "unavailable")?;
+                #[cfg(windows)]
+                let opened = if deadline.is_none() {
+                    directory.push_entry_directory_shared(&entry)
+                } else {
+                    directory.push_entry_directory(&entry)
+                };
+                #[cfg(not(windows))]
+                let opened = directory.push_entry_directory(&entry);
+                opened.map_err(|_| "unavailable")?;
                 self.cursors
                     .push(directory.entries().map_err(|_| "unavailable")?);
             } else {
@@ -509,7 +567,9 @@ impl DirectoryWalk {
                 }
             }
         }
-        if expected_identity.is_some() && Instant::now() >= deadline {
+        if expected_identity.is_some()
+            && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Ok(None);
         }
         #[cfg(unix)]

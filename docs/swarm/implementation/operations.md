@@ -54,9 +54,28 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
 The daemon checks the Store and destination volumes before new launches, turns,
-and build-capable checks. Below the accepted reserve, it holds new effects and
-records one Owner Envelope per affected volume. The queued work checks the
-reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+and build-capable checks. On Windows, a volume below the accepted reserve first
+gets a bounded reclamation pass over measured tagged caches in eligible Agent
+worktrees on that volume, largest first. The daemon rechecks free space before
+each removal and before it decides whether to hold. If the volume remains below
+reserve, it holds new effects and records one Owner Envelope per affected volume.
+Queued work checks the reserve again on retry. Stop, cancel, and readback can
+still reconcile custody.
+
+`swarm status` and `swarm doctor` share the disk report. The managed total is
+the logical size of the daemon's artifact, worktree, and plugin directories.
+The latest complete cleanup sweep separately reports measured bytes of remaining
+registered candidates, bytes eligible for removal, and held bytes and counts by
+reason. Automatic cleanup measures held directories independently of the sweep.
+Pending or unavailable measurements count as unmeasured. Completed sizes are
+published in cleanup events when the artifact still matches its registration.
+Later sweep summaries can use those results. A stuck filesystem read occupies
+a measurement slot while cleanup continues. These are logical sizes of the
+scanned paths, and unregistered external directories are outside the report.
+
+On Linux, a concurrent replacement of an intermediate component with a
+symlink can make advisory measurement read metadata outside the artifact.
+The measurement performs no deletions and supplies no removal authority.
 
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
@@ -67,6 +86,23 @@ refusal or when the diagnosis changes. The
 worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
+
+Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
+untracked or ignored files outside verified tagged caches.
+Cleanup pins the current HEAD and both commit IDs in every retained HEAD
+reflog record before removing the checkout. Worktrees in the same common Git
+directory share one immutable `refs/eliot/retired/commits/<oid>` pin per
+commit. The pins survive pruning of ordinary tracking refs. Older per-Agent
+retirement refs remain in place. The recorded launch branch identifies the
+removal receipt.
+
+Cleanup clears verified tagged caches with the guarded cache remover. It
+rechecks the checkout's content and pinned history under the repository write
+reservation, then uses Git's normal non-force removal. On restart, a removal
+that reached no native removal dispatch releases its reservation for retry.
+
+Commits reachable only from worktree-private Git refs such as
+`refs/worktree/*` remain outside retention.
 
 On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
 A child directory with a regular `CACHEDIR.TAG` bearing the
@@ -92,14 +128,25 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
+The reserve-triggered pass uses the same terminal Agent and writer custody
+checks as maintenance. Live Agents keep their caches, including when idle.
+In Windows stand qualification with Codex 0.174.0, Windows activated Microsoft
+Store PowerShell outside the Agent Job even though the Job denied breakaway.
+The shell's build worker was outside Swarm's process custody, so Job membership
+alone could not establish that a live Agent's cache was free of writers.
+The worker also survived Stop. Terminal eligibility relies on the custody Swarm
+records and cannot establish the exit of a worker outside that custody.
+
 Linux skips tagged worktree cache cleanup.
 
 On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
 `worktree_caches`. The CLI checks the daemon's `api.help` schema and the
-process identity in `daemon.json` before opting in. Legacy requests retain
-their existing page format. A daemon restart starts an enhanced preview again
-from its first page. An unmeasured
-present item has unknown bytes. Hard-linked
+process identity in `daemon.json` before opting in. Cache previews accompany
+artifact pages. The plan continues only while more cleanup candidates remain.
+If the preview reaches its time or size budget, the response reports an
+inventory issue. Legacy requests retain their existing
+page format. A daemon restart starts an enhanced preview again from its first
+page. An unmeasured present item has unknown bytes. Hard-linked
 files contribute once when the last link is reclaimed. The automatic cleanup
 event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's

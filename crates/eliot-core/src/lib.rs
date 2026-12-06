@@ -120,7 +120,7 @@ pub use presentation::{
 };
 pub use remote_call::{
     REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
-    RemoteManagerGrant,
+    RemoteManagerGrant, remote_scope_refusal,
 };
 pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
@@ -285,13 +285,13 @@ pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AnalysisSubject, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
-    NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
-    TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
-    TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
-    TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest, TaskStopCallbackResponse,
-    TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution, task_execution_transition_table,
-    task_source_pending_name,
+    NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TASK_REMOTE_INPUT_WAIT, TaskAttempt,
+    TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters,
+    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
+    TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
+    TaskResultTransition, TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest,
+    TaskStopCallbackResponse, TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution,
+    task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
@@ -645,13 +645,49 @@ pub struct GitHintPage {
     pub through: u64,
 }
 
-#[derive(
-    schemars::JsonSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub host_boot_id: String,
     pub pid: u32,
     pub start_time: u64,
+}
+
+impl PartialEq for ProcessIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for ProcessIdentity {}
+
+impl PartialOrd for ProcessIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ProcessIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl std::hash::Hash for ProcessIdentity {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.key(), state);
+    }
+}
+
+impl ProcessIdentity {
+    /// Canonical identity key for this target. Windows FILETIME is an absolute
+    /// creation timestamp, so its persisted boot estimate is metadata only.
+    pub fn key(&self) -> (&str, u32, u64) {
+        #[cfg(windows)]
+        let boot = "";
+        #[cfg(not(windows))]
+        let boot = self.host_boot_id.as_str();
+        (boot, self.pid, self.start_time)
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

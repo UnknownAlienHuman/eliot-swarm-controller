@@ -13,7 +13,8 @@ use eliot_core::{
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
     native_transport::{
-        NativeStreamFault, ProcessBirthIdentity, StreamState, process_birth_identity,
+        NativeFrameReceiver, NativeStreamFault, ProcessBirthIdentity, StreamState,
+        process_birth_identity,
     },
     protocol::{HookEvent, HookResponse},
     session::{
@@ -2039,7 +2040,7 @@ impl State {
     }
 
     async fn observe(&mut self, frame: AgyFrame, client: &AgyClient) -> Result<()> {
-        if self.failure.is_some() {
+        if self.failure.is_some() && !matches!(&frame, AgyFrame::ServerRequest { .. }) {
             return Ok(());
         }
         match frame {
@@ -2133,7 +2134,17 @@ impl State {
                 // auto-approval. A failed reply means the stream itself is
                 // broken and the turn outcome is unknown.
                 if method == "session/request_permission" {
-                    self.open_permission_request(client, id, &params).await
+                    if self.failure.is_some() {
+                        client
+                            .respond_permission(
+                                id,
+                                cancelled_permission_outcome(),
+                                Instant::now() + EVENT_DEADLINE,
+                            )
+                            .await
+                    } else {
+                        self.open_permission_request(client, id, &params).await
+                    }
                 } else {
                     client
                         .reject_unsupported_request(
@@ -3166,7 +3177,7 @@ impl State {
 }
 
 pub(crate) fn spawn(
-    mut frames: mpsc::Receiver<AgyFrame>,
+    mut frames: NativeFrameReceiver<AgyFrame>,
     mut stream: watch::Receiver<StreamState>,
     state: Shared,
     client: AgyClient,

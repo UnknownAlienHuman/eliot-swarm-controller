@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use eliot_client::platform::linux_process::LinuxProcessStat;
 use eliot_core::ErrorCode;
-use eliot_core::{Error, ProcessIdentity, ProcessSample, ProcessSnapshot, ProcessState, Result};
+use eliot_core::{Error, ProcessSample, ProcessSnapshot, ProcessState, Result};
 use eliot_plugin::process_activity::ProcessActivitySnapshot;
 #[cfg(any(unix, windows))]
 use eliot_plugin::sync::LockExt;
@@ -216,7 +216,7 @@ impl CustodyObserver {
             if let Some(old) = state
                 .known
                 .iter_mut()
-                .find(|old| same_identity(&old.record.identity, &sample.record.identity))
+                .find(|old| old.record.identity == sample.record.identity)
             {
                 *old = sample.clone();
             } else {
@@ -256,7 +256,7 @@ impl ObservationState {
             if !snapshot
                 .samples
                 .iter()
-                .any(|sample| same_identity(&sample.record.identity, &old.record.identity))
+                .any(|sample| sample.record.identity == old.record.identity)
             {
                 let sample = self.platform.refresh(old, now);
                 snapshot.samples.push(sample);
@@ -266,7 +266,7 @@ impl ObservationState {
             if let Some(old) = self
                 .known
                 .iter()
-                .find(|old| same_identity(&old.record.identity, &sample.record.identity))
+                .find(|old| old.record.identity == sample.record.identity)
             {
                 sample.record.role.clone_from(&old.record.role);
             }
@@ -278,7 +278,7 @@ impl ObservationState {
                 !self
                     .known
                     .iter()
-                    .any(|old| same_identity(&old.record.identity, &sample.record.identity))
+                    .any(|old| old.record.identity == sample.record.identity)
             });
             snapshot.samples.truncate(MAX_PROCESS_SAMPLES);
             snapshot.complete = false;
@@ -330,12 +330,6 @@ impl ObservationState {
 pub(crate) struct CommandClass {
     pub category: String,
     pub source: &'static str,
-}
-
-pub(crate) fn same_identity(left: &ProcessIdentity, right: &ProcessIdentity) -> bool {
-    left.host_boot_id == right.host_boot_id
-        && left.pid == right.pid
-        && left.start_time == right.start_time
 }
 
 pub(crate) fn unknown_sample(old: &ProcessSample, now: i64) -> ProcessSample {

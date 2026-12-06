@@ -79,10 +79,23 @@ pub(crate) async fn reconcile(
 ) -> Vec<RetainedGeneration> {
     let mut remaining = Vec::new();
     for generation in pending {
-        let custody = restart_custody(&generation).unwrap_or_else(|error| {
+        let custody = async {
+            #[cfg(windows)]
+            if let Some(namespace) = generation.custody_namespace.as_deref() {
+                let store = context.store.lock().await;
+                crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
+            }
+            restart_custody(&generation)
+        }
+        .await
+        .unwrap_or_else(|error| {
             context.log("daemon.restart_custody_probe_failed", &generation, &error);
             RestartCustody::Retained {
-                missing: "custody_probe_failed",
+                missing: if error.code == eliot_core::ErrorCode::ProcessCustodyForeign {
+                    "custody_namespace_foreign"
+                } else {
+                    "custody_probe_failed"
+                },
             }
         });
         #[cfg(any(windows, target_os = "linux"))]

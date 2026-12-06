@@ -224,7 +224,7 @@ pub(super) struct InboxState {
     reading: bool,
     /// One mutation id per item revision and choice, kept after an
     /// uncertain outcome so choosing it again retries the same decision.
-    ids: HashMap<String, String>,
+    ledger: MutationLedger,
     /// Reason entered for each exact revision, frozen while its decision ID is retained.
     abandon_reasons: HashMap<String, String>,
     /// Items (cursors) whose decision is running.
@@ -531,12 +531,7 @@ impl DesktopApp {
                 } else {
                     None
                 };
-                let id = self
-                    .inbox
-                    .ids
-                    .entry(key.clone())
-                    .or_insert_with(client::new_mutation_id)
-                    .clone();
+                let id = self.inbox.ledger.id_for(&key);
                 self.inbox.deciding.insert(at.clone());
                 self.inbox.outcomes.remove(&at);
                 self.inbox.refusal = None;
@@ -554,7 +549,7 @@ impl DesktopApp {
             InboxMsg::AbandonReason(item, reason) => {
                 let at = cursor(&item);
                 let key = format!("{at}@{}:abandon_reservation", item.revision);
-                if !self.inbox.ids.contains_key(&key) {
+                if !self.inbox.ledger.contains(&key) {
                     self.inbox.abandon_reasons.insert(key, reason);
                 }
             }
@@ -613,9 +608,9 @@ impl DesktopApp {
                 };
                 let inbox = &mut self.inbox;
                 inbox.deciding.remove(&at);
+                inbox.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        inbox.ids.remove(&key);
                         inbox.abandon_reasons.remove(&key);
                         let text = if reply.snoozed {
                             "Snoozed until something new happens on it.".to_owned()
@@ -646,13 +641,10 @@ impl DesktopApp {
                         ),
                         error: true,
                     },
-                    Err(error) => {
-                        inbox.ids.remove(&key);
-                        Outcome {
-                            text: error.user_message(),
-                            error: true,
-                        }
-                    }
+                    Err(error) => Outcome {
+                        text: error.user_message(),
+                        error: true,
+                    },
                 };
                 if outcome.error {
                     inbox.refusal = Some((
@@ -1643,7 +1635,7 @@ impl DesktopApp {
                 "abandon",
                 controls::field()
                     .text(abandon_reason)
-                    .is_enabled(!inbox.ids.contains_key(&abandon_key))
+                    .is_enabled(!inbox.ledger.contains(&abandon_key))
                     .placeholder_text("Reason for releasing the reservation")
                     .automation_name(format!("Reason to abandon reservation: {subject}"))
                     .on_text_changed(crate::views::text_edits(context.callback({

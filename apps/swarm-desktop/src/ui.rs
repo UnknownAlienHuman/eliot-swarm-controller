@@ -664,7 +664,13 @@ fn load_agents_blocking(
     archived: Option<&str>,
 ) -> Fallible<AgentPage> {
     client::block_on(async {
-        let (reply, flags) = client::list_agents_flagged(data_dir, request, archived)
+        let mut request = request.clone();
+        request.archived = match archived {
+            Some("only") => eliot_core::api::ArchivedFilter::Only,
+            Some("include") => eliot_core::api::ArchivedFilter::Include,
+            _ => eliot_core::api::ArchivedFilter::Exclude,
+        };
+        let reply = client::list_agents(data_dir, &request)
             .await
             .map_err(|error| {
                 if archived.is_some() {
@@ -694,14 +700,7 @@ fn load_agents_blocking(
             rows: reply
                 .agents
                 .iter()
-                .map(|row| {
-                    let mut agent = UiAgent::from_summary(&row.summary);
-                    if let Some((chat, archived)) = flags.get(&agent.id) {
-                        agent.chat = *chat;
-                        agent.archived = *archived;
-                    }
-                    agent
-                })
+                .map(|row| UiAgent::from_summary(&row.summary))
                 .collect(),
             next: reply.next,
             total: reply.total,
@@ -715,10 +714,11 @@ fn load_agents_blocking(
 /// `agent.list {archived: only}` page and its total.
 async fn read_archived(data_dir: &Path, limit: usize) -> Fallible<nav::Archived> {
     let only = AgentListRequest {
+        archived: eliot_core::api::ArchivedFilter::Only,
         limit,
         ..AgentListRequest::default()
     };
-    let (page, _) = client::list_agents_flagged(data_dir, &only, Some("only"))
+    let page = client::list_agents(data_dir, &only)
         .await
         .map_err(|error| error.to_string())?;
     let rows: Vec<UiAgent> = page

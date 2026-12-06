@@ -7,7 +7,8 @@ use crate::{
         require_minimal_own_server, synthetic_apps_disable, synthetic_swarm_owner_disables,
     },
     native::{
-        NativeClient, NativeFrame, NativeLaunch, NativeProcess, WORKSPACE_ROUTING_TIMEOUT_LOCATION,
+        NativeClient, NativeFrame, NativeLaunch, NativeProcess, StreamState,
+        WORKSPACE_ROUTING_TIMEOUT_LOCATION,
         types::{
             NativeClientInfo, NativeCollaborationMode, NativeCollaborationModeKind,
             NativeCollaborationSettings, NativeInitializeCapabilities, NativeInitializeParams,
@@ -40,6 +41,8 @@ use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
     ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
+    native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
+    native_transport::NativeFrameReceiver,
     protocol::{
         AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
         ProfileStoreParams, stream_sources,
@@ -72,6 +75,7 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const TASK_TERMINAL_READBACK_INTERVAL: Duration = Duration::from_secs(5);
 // Leave time for turn dispatch and a reply inside the daemon's call budgets.
 const AGENT_RESTART_BUDGET: Duration = Duration::from_secs(20);
 const AGENT_RESTART_SEND_BUDGET: Duration = Duration::from_secs(25);
@@ -154,6 +158,29 @@ impl TaskSession {
 
     fn restart_required(&self) -> bool {
         *self.network_permission_revoked.borrow()
+            || *self.native.stream_state().borrow() == StreamState::Overflow
+    }
+
+    async fn terminate_native(&mut self, force: bool, deadline: Instant) -> Result<()> {
+        let settled = match &*self.event_turn.borrow() {
+            TaskEventTurn::Idle => true,
+            TaskEventTurn::Pending => false,
+            TaskEventTurn::Bound { turn_id, .. } => {
+                self.completed_turn.borrow().as_ref() == Some(turn_id)
+            }
+        };
+        match self.native.terminate(force, deadline).await {
+            Ok(_) => Ok(()),
+            Err(error)
+                if settled
+                    && self.native.transport.process_exit_observed()
+                    && error.failure_where.as_deref() == Some(NATIVE_QUEUE_OVERFLOW_AT_EOF) =>
+            {
+                // The fact actor still has to drain its retained journal prefix.
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
@@ -292,6 +319,8 @@ struct TaskDetectorSteer {
     op_id: String,
     previous_turn_id: String,
     input_digest: String,
+    corrections: Option<eliot_core::TaskInputCorrections>,
+    started_at: events::TaskClock,
     turn_id: Option<String>,
 }
 
@@ -1071,7 +1100,8 @@ async fn retire_agent_runtime(session: &mut AgentSession) -> Result<()> {
 }
 
 async fn serve_task_facts(
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
+    stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
     turns: watch::Receiver<TaskEventTurn>,
@@ -1080,7 +1110,8 @@ async fn serve_task_facts(
 ) -> Result<()> {
     let available = source.retained.subscribe();
     let observe = async {
-        let result = observe_task_facts(frames, native, thread_id, turns, &source, hooks).await;
+        let result =
+            observe_task_facts(frames, stream, native, thread_id, turns, &source, hooks).await;
         source.retained.send_replace(true);
         result
     };
@@ -1088,7 +1119,8 @@ async fn serve_task_facts(
 }
 
 async fn observe_task_facts(
-    mut frames: mpsc::Receiver<NativeFrame>,
+    mut frames: NativeFrameReceiver<NativeFrame>,
+    mut stream: watch::Receiver<StreamState>,
     native: NativeClient,
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
@@ -1100,14 +1132,22 @@ async fn observe_task_facts(
     let mut daemon_expired = false;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
-    let mut pending: VecDeque<(String, Value, Option<events::TaskClock>)> = VecDeque::new();
-    let mut pending_bytes = 0;
+    let mut pending: VecDeque<(TaskNotification, usize)> = VecDeque::new();
+    let mut pending_bytes = 0_usize;
     let mut fact_state: Option<events::TaskFactState> = None;
     let mut bound_turn: Option<(CommandScope, String)> = None;
     let mut previous_terminal = None;
     let mut child_usage = events::TaskChildUsageTracker::new(thread_id.clone());
     let mut parent_binding: Option<TaskParentTurnBinding> = None;
+    let mut overflowed = false;
+    // A full pre-bind buffer drops later facts; the bound turn's terminal
+    // then comes from native readback, as after a transport overflow.
+    let mut prebind_gap = false;
+    let mut prebind_usage_incomplete = false;
+    let mut turn_readback = false;
+    let mut next_terminal_probe = Instant::now();
     loop {
+        overflowed |= *stream.borrow_and_update() == StreamState::Overflow;
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
             scope,
@@ -1127,6 +1167,7 @@ async fn observe_task_facts(
                     previous_terminal = Some((scope, turn_id, state));
                 }
                 bound_turn = Some((scope.clone(), turn_id.clone()));
+                turn_readback = false;
                 fact_state = Some(events::TaskFactState::new(*started_at));
                 parent_binding = Some(TaskParentTurnBinding {
                     scope: scope.clone(),
@@ -1135,7 +1176,12 @@ async fn observe_task_facts(
                     started_retained: false,
                 });
             }
-            while let Some(frame) = pending.pop_front() {
+            let facts = fact_state.as_mut().expect("task fact state initialized");
+            if !facts.terminal {
+                facts.usage_incomplete |= overflowed || prebind_usage_incomplete;
+            }
+            prebind_usage_incomplete = false;
+            while let Some((frame, _)) = pending.pop_front() {
                 let (pending_method, pending_params, _) = &frame;
                 pulse_task_progress(
                     source,
@@ -1149,7 +1195,7 @@ async fn observe_task_facts(
                     source,
                     scope,
                     (&thread_id, turn_id),
-                    fact_state.as_mut().expect("task fact state initialized"),
+                    facts,
                     hooks.as_mut(),
                     frame.clone(),
                 )
@@ -1167,6 +1213,12 @@ async fn observe_task_facts(
                 }
             }
             pending_bytes = 0;
+            turn_readback |= std::mem::take(&mut prebind_gap);
+        } else if matches!(&turn, TaskEventTurn::Idle) {
+            pending.clear();
+            pending_bytes = 0;
+            prebind_gap = false;
+            prebind_usage_incomplete = false;
         }
         let now = events::task_clock_now()?;
         let connected = daemon.borrow_and_update().is_some();
@@ -1212,6 +1264,14 @@ async fn observe_task_facts(
                     })
             })
             .transpose()?;
+        // Overflow keeps replies flowing but drops all further notifications.
+        // Consume the queued prefix first so live terminal facts keep priority.
+        let terminal_probe = ((overflowed || turn_readback)
+            && active
+            && matches!(turn, TaskEventTurn::Bound { .. })
+            && frames.is_empty()
+            && !frames.is_closed())
+        .then_some(next_terminal_probe);
         let frame = tokio::select! {
             biased;
             result = turns.changed() => {
@@ -1225,6 +1285,28 @@ async fn observe_task_facts(
                 continue;
             }
             () = eliot_plugin::retry::wait_until(wake) => continue,
+            Ok(()) = stream.changed(), if !overflowed => continue,
+            () = eliot_plugin::retry::wait_until(terminal_probe) => {
+                let TaskEventTurn::Bound { scope, turn_id, .. } = &turn else {
+                    unreachable!("terminal readback requires a bound turn");
+                };
+                let until = Instant::now() + TASK_TERMINAL_READBACK_INTERVAL;
+                if let Ok(Some(turn)) = find_owned_turn(&native, &thread_id, turn_id, until).await
+                    && matches!(turn["status"].as_str(), Some("completed" | "failed" | "interrupted"))
+                {
+                    retain_task_notification(
+                        source,
+                        scope,
+                        (&thread_id, turn_id),
+                        fact_state.as_mut().expect("task fact state initialized"),
+                        None,
+                        ("turn/completed".to_owned(), json!({"threadId":thread_id,"turn":turn}), None),
+                    )
+                    .await?;
+                }
+                next_terminal_probe = Instant::now() + TASK_TERMINAL_READBACK_INTERVAL;
+                continue;
+            }
             frame = frames.recv() => frame,
         };
         let Some(frame) = frame else {
@@ -1352,7 +1434,7 @@ async fn observe_task_facts(
         match turn {
             TaskEventTurn::Idle => {}
             TaskEventTurn::Pending => {
-                pending_bytes += serde_json::to_vec(&params)
+                let bytes = serde_json::to_vec(&params)
                     .map_err(|_| {
                         Error::new(
                             ErrorCode::SourceIntegrity,
@@ -1360,14 +1442,31 @@ async fn observe_task_facts(
                         )
                     })?
                     .len();
-                if pending.len() >= 64 || pending_bytes > eliot_core::limits::MAX_SOURCE_BATCH_BYTES
-                {
-                    return Err(Error::new(
-                        ErrorCode::FrameTooLarge,
-                        "Task fact source exceeded the turn binding buffer",
-                    ));
+                let structural = events::is_structural_frame(&method);
+                if structural {
+                    while !task_prebind_has_room(pending.len(), pending_bytes, bytes) {
+                        let Some(index) = pending
+                            .iter()
+                            .position(|((method, _, _), _)| !events::is_structural_frame(method))
+                        else {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task native structural facts exceeded the pre-bind buffer",
+                            ));
+                        };
+                        let ((dropped, _, _), size) = pending.remove(index).expect("pending index");
+                        pending_bytes -= size;
+                        prebind_gap = true;
+                        prebind_usage_incomplete |= dropped == "thread/tokenUsage/updated";
+                    }
                 }
-                pending.push_back((method, params, observed_at));
+                if task_prebind_has_room(pending.len(), pending_bytes, bytes) {
+                    pending_bytes += bytes;
+                    pending.push_back(((method, params, observed_at), bytes));
+                } else {
+                    prebind_gap = true;
+                    prebind_usage_incomplete |= method == "thread/tokenUsage/updated";
+                }
             }
             TaskEventTurn::Bound {
                 ref scope,
@@ -1399,6 +1498,12 @@ async fn observe_task_facts(
             }
         }
     }
+}
+
+type TaskNotification = (String, Value, Option<events::TaskClock>);
+
+fn task_prebind_has_room(frames: usize, bytes: usize, incoming: usize) -> bool {
+    frames < 128 && bytes.saturating_add(incoming) <= eliot_core::limits::MAX_SOURCE_BATCH_BYTES
 }
 
 fn pulse_task_progress(
@@ -1529,7 +1634,7 @@ async fn retain_task_notification(
     binding: (&str, &str),
     fact_state: &mut events::TaskFactState,
     mut hooks: Option<&mut TaskHooks>,
-    frame: (String, Value, Option<events::TaskClock>),
+    frame: TaskNotification,
 ) -> Result<()> {
     let (thread_id, turn_id) = binding;
     let (method, params, observed_at) = frame;
@@ -2240,14 +2345,14 @@ impl CodexPlugin {
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
-            "task.start" => self.task_start(&request.params, client).await,
+            "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.start_readback" => self.task_start_readback(&request.params),
             "task.revision_ready" => self.task_revision_ready(&request.params).await,
             "task.revision_changed" => self.task_revision_changed(&request.params, client).await,
             "task.revision_readback" => self.task_revision_readback(&request.params),
             "task.initial_send" => self.task_initial_send(&request.params, client).await,
             "task.check_effort" => self.task_check_effort(&request.params).await,
-            "task.initial_readback" => self.task_detector_readback(&request.params),
+            "task.initial_readback" => self.task_detector_readback(&request.params).await,
             "task.turn_control" => self.task_turn_control(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params, client).await,
@@ -3135,7 +3240,7 @@ impl CodexPlugin {
                     .await?;
             previous.require_deadline_turn_authority()?;
             let until = Instant::now() + RPC_TIMEOUT;
-            previous.native.terminate(false, until).await?;
+            previous.terminate_native(false, until).await?;
             let drained = timeout_at(until, wait_task_events(previous.event_actor.as_mut()))
                 .await
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
@@ -3296,7 +3401,9 @@ impl CodexPlugin {
             error.with_message(message)
         })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
-        let (commit_boundary, completed_turn) = watch::channel(None);
+        // A replacement starts idle but keeps the previous transport's
+        // acknowledged terminal boundary, which was rechecked before resume.
+        let (commit_boundary, completed_turn) = watch::channel(retained_turn.map(str::to_owned));
         let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
         let (revoked, network_permission_revoked) = watch::channel(false);
         let (retained, _available) = watch::channel(false);
@@ -3328,6 +3435,7 @@ impl CodexPlugin {
         });
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
+            native.stream_state(),
             client.clone(),
             native_ref.clone(),
             turns,
@@ -3682,7 +3790,7 @@ impl CodexPlugin {
         })
     }
 
-    fn task_detector_readback(&self, raw: &Value) -> Result<Value> {
+    async fn task_detector_readback(&mut self, raw: &Value) -> Result<Value> {
         let params: TaskDetectorReadbackParams =
             decode(raw, "Codex Task detector readback params are invalid")?;
         params.scope.validate()?;
@@ -3692,11 +3800,11 @@ impl CodexPlugin {
                 "Task detector readback key is invalid",
             ));
         };
-        let Some(session) = self.task_session.as_ref() else {
+        let Some(session) = self.task_session.as_mut() else {
             return Ok(Value::Null);
         };
         validate_task_owner_scope(&session.start_scope, &params.scope)?;
-        let Some(receipt) = session.last_detector_steer.as_ref() else {
+        let Some(receipt) = session.last_detector_steer.as_mut() else {
             return Ok(Value::Null);
         };
         if receipt.scope != params.scope
@@ -3706,13 +3814,40 @@ impl CodexPlugin {
             return Ok(Value::Null);
         }
         if let Some(turn_id) = &receipt.turn_id {
-            Ok(json!({"turn_id": turn_id}))
-        } else {
-            Err(Error::new(
+            return Ok(json!({"turn_id": turn_id}));
+        }
+        let unknown = || {
+            Error::new(
                 ErrorCode::Unknown,
                 "Task detector steer was dispatched without a native turn receipt",
-            ))
+            )
+        };
+        let turn_id = find_task_detector_turn(
+            &session.client,
+            &session.native_ref,
+            &receipt.op_id,
+            &receipt.previous_turn_id,
+        )
+        .await?
+        .ok_or_else(unknown)?;
+        if session.authorized_scope == receipt.scope
+            && matches!(&*session.event_turn.borrow(), TaskEventTurn::Pending)
+        {
+            session
+                .event_turn
+                .send(TaskEventTurn::Bound {
+                    scope: receipt.scope.clone(),
+                    turn_id: turn_id.clone(),
+                    started_at: receipt.started_at,
+                })
+                .map_err(|_| unknown())?;
         }
+        session
+            .fact_sink
+            .retain_correction_receipt(&receipt.scope, receipt.corrections.as_ref(), &turn_id)
+            .await?;
+        receipt.turn_id = Some(turn_id.clone());
+        Ok(json!({"turn_id": turn_id}))
     }
 
     async fn task_turn_control(&self, raw: &Value) -> Result<Value> {
@@ -3939,11 +4074,6 @@ impl CodexPlugin {
         } else {
             session
         };
-        let receipt = session.last_turn.insert(TaskInitialTurn {
-            scope: params.scope.clone(),
-            input_digest,
-            turn_id: None,
-        });
         let encoded = serde_json::to_value(NativeTurnStartParams {
             thread_id: session.native_ref.clone(),
             input: task_native_input(params.text, params.correction_texts),
@@ -3968,6 +4098,7 @@ impl CodexPlugin {
             )
         })?;
         let started_at = events::task_clock_now()?;
+        let previous_turn = session.event_turn.borrow().clone();
         session
             .event_turn
             .send(TaskEventTurn::Pending)
@@ -3977,10 +4108,24 @@ impl CodexPlugin {
                     "Task fact source closed before the turn clock was bound",
                 )
             })?;
-        let turn = session
+        let previous_receipt = session.last_turn.replace(TaskInitialTurn {
+            scope: params.scope.clone(),
+            input_digest,
+            turn_id: None,
+        });
+        let turn = match session
             .client
             .call("turn/start", encoded, Instant::now() + RPC_TIMEOUT)
-            .await?;
+            .await
+        {
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                // Nothing reached Codex: a retry or the next revision starts clean.
+                session.last_turn = previous_receipt;
+                session.event_turn.send_replace(previous_turn);
+                return Err(error);
+            }
+            result => result?,
+        };
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
             Error::new(
                 ErrorCode::NativeReadback,
@@ -3994,7 +4139,11 @@ impl CodexPlugin {
             ));
         }
         let turn_id = turn.turn.id;
-        receipt.turn_id = Some(turn_id.clone());
+        session
+            .last_turn
+            .as_mut()
+            .expect("initial receipt inserted above")
+            .turn_id = Some(turn_id.clone());
         let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {
@@ -4113,9 +4262,14 @@ impl CodexPlugin {
                 "Task detector prior turn is not terminal",
             ));
         }
-        let previous = session.event_turn.borrow().clone();
-        if !matches!(&previous,TaskEventTurn::Bound { turn_id, .. } if turn_id == &previous_turn_id)
-        {
+        let prior_is_current = match &*session.event_turn.borrow() {
+            TaskEventTurn::Bound { turn_id, .. } => turn_id == &previous_turn_id,
+            TaskEventTurn::Idle => {
+                session.completed_turn.borrow().as_ref() == Some(&previous_turn_id)
+            }
+            TaskEventTurn::Pending => false,
+        };
+        if !prior_is_current {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Task detector steer no longer names the current turn",
@@ -4146,7 +4300,28 @@ impl CodexPlugin {
         } else {
             session
         };
+        let encoded = serde_json::to_value(NativeTurnStartParams {
+            thread_id: session.native_ref.clone(),
+            input: task_native_input(params.text, params.correction_texts),
+            cwd: None,
+            model: Some(session.selected_model.clone()),
+            cyber_access_program: session.cyber_access_program,
+            effort: params
+                .config
+                .effort_override
+                .or_else(|| session.selected_effort.clone()),
+            collaboration_mode: None,
+            sandbox_policy: None,
+            client_user_message_id: Some(op_id.clone()),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task detector steer params could not be encoded",
+            )
+        })?;
         let started_at = events::task_clock_now()?;
+        let previous = session.event_turn.borrow().clone();
         session
             .event_turn
             .send(TaskEventTurn::Pending)
@@ -4156,43 +4331,27 @@ impl CodexPlugin {
                     "Task fact source closed before detector steer",
                 )
             })?;
-        session.last_detector_steer = Some(TaskDetectorSteer {
+        let previous_steer = session.last_detector_steer.replace(TaskDetectorSteer {
             scope: params.scope.clone(),
             op_id,
             previous_turn_id,
             input_digest,
+            corrections: params.corrections.clone(),
+            started_at,
             turn_id: None,
         });
-        let turn = session
+        let turn = match session
             .client
-            .call(
-                "turn/start",
-                serde_json::to_value(NativeTurnStartParams {
-                    thread_id: session.native_ref.clone(),
-                    input: task_native_input(params.text, params.correction_texts),
-                    cwd: None,
-                    model: Some(session.selected_model.clone()),
-                    cyber_access_program: session.cyber_access_program,
-                    effort: params
-                        .config
-                        .effort_override
-                        .or_else(|| session.selected_effort.clone()),
-                    collaboration_mode: None,
-                    sandbox_policy: None,
-                    client_user_message_id: params
-                        .corrections
-                        .as_ref()
-                        .map(|input| input.operation_id.clone()),
-                })
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task detector steer params could not be encoded",
-                    )
-                })?,
-                Instant::now() + RPC_TIMEOUT,
-            )
-            .await?;
+            .call("turn/start", encoded, Instant::now() + RPC_TIMEOUT)
+            .await
+        {
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                session.last_detector_steer = previous_steer;
+                session.event_turn.send_replace(previous);
+                return Err(error);
+            }
+            result => result?,
+        };
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
             Error::new(
                 ErrorCode::NativeReadback,
@@ -4206,11 +4365,6 @@ impl CodexPlugin {
             ));
         }
         let turn_id = turn.turn.id;
-        session
-            .last_detector_steer
-            .as_mut()
-            .expect("detector receipt inserted above")
-            .turn_id = Some(turn_id.clone());
         let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {
@@ -4228,6 +4382,11 @@ impl CodexPlugin {
             .fact_sink
             .retain_correction_receipt(&params.scope, params.corrections.as_ref(), &turn_id)
             .await?;
+        session
+            .last_detector_steer
+            .as_mut()
+            .expect("detector receipt inserted above")
+            .turn_id = Some(turn_id.clone());
         bound?;
         Ok(json!({"turn_id": turn_id}))
     }
@@ -6887,7 +7046,7 @@ impl CodexPlugin {
                 session.settle_turn_for_shutdown(stop).await?;
             }
             let until = Instant::now() + RPC_TIMEOUT;
-            let result = session.native.terminate(best_effort, until).await;
+            let result = session.terminate_native(best_effort, until).await;
             if !best_effort {
                 result.map_err(|error| {
                     Error::new(
@@ -7147,6 +7306,45 @@ pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) ->
         ));
     }
     Ok(response.thread)
+}
+
+pub(super) async fn find_task_detector_turn(
+    client: &NativeClient,
+    thread_id: &str,
+    operation_id: &str,
+    previous_turn_id: &str,
+) -> Result<Option<String>> {
+    let response = client
+        .call(
+            "thread/turns/list",
+            json!({"threadId": thread_id, "limit": 8, "sortDirection": "desc", "itemsView": "full"}),
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await?;
+    let turns = response["data"]
+        .as_array()
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex turn page omitted data"))?;
+    let mut proven = None;
+    for turn in turns {
+        if turn["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "userMessage" && item["clientId"].as_str() == Some(operation_id)
+            })
+        }) {
+            let turn_id = turn["id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && *id != previous_turn_id)
+                .filter(|_| proven.is_none())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex detector marker did not identify one new native turn",
+                    )
+                })?;
+            proven = Some(turn_id.to_owned());
+        }
+    }
+    Ok(proven)
 }
 
 pub(super) async fn find_owned_turn(

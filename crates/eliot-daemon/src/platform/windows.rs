@@ -8,7 +8,7 @@ pub(crate) mod runtime;
 
 use super::io_error;
 use super::process_observation::{
-    CommandClass, MAX_PROCESS_SAMPLES, exited_sample, same_identity, unknown_sample,
+    CommandClass, MAX_PROCESS_SAMPLES, exited_sample, unknown_sample,
 };
 pub(crate) use data_acl::repair_managed_dir_acl;
 use eliot_client::data_dir::DATA_DIR_ACL_UNREPAIRABLE_LOCATION;
@@ -64,9 +64,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
@@ -358,25 +357,20 @@ pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result
     }
 }
 
-pub(crate) fn host_boot_id() -> Result<String> {
+/// Writes the preexisting marker for ordinary Windows process and daemon records.
+pub(crate) fn legacy_host_boot_id() -> &'static str {
     static BOOT_MARKER: OnceLock<String> = OnceLock::new();
-    Ok(BOOT_MARKER
-        .get_or_init(|| {
-            // Windows does not expose a public boot UUID. This is the boot FILETIME
-            // estimated from wall-clock FILETIME minus monotonic uptime.
-            let mut now = std::mem::MaybeUninit::uninit();
-            // SAFETY: GetSystemTimeAsFileTime initializes one FILETIME value.
-            unsafe { GetSystemTimeAsFileTime(now.as_mut_ptr()) };
-            // SAFETY: the call above initialized now.
-            let now = unsafe { now.assume_init() };
-            let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
-            let uptime = unsafe { GetTickCount64() }.saturating_mul(10_000);
-            format!(
-                "windows-boot-filetime-estimate:{}",
-                now.saturating_sub(uptime)
-            )
-        })
-        .clone())
+    BOOT_MARKER.get_or_init(|| {
+        // SAFETY: GetSystemTimeAsFileTime initializes the writable FILETIME.
+        let mut now = std::mem::MaybeUninit::uninit();
+        unsafe { GetSystemTimeAsFileTime(now.as_mut_ptr()) };
+        let now = filetime_ticks(unsafe { now.assume_init() });
+        let uptime = unsafe { GetTickCount64() }.saturating_mul(10_000);
+        format!(
+            "windows-boot-filetime-estimate:{}",
+            now.saturating_sub(uptime)
+        )
+    })
 }
 
 pub(crate) fn current_process_birth() -> Result<String> {
@@ -715,8 +709,8 @@ impl Job {
                 )
             })?
             .0;
-        let boot_id = host_boot_id()?;
-        let (sample, contained) = read_job_process(Some(handle), pid, &boot_id, "", "plugin", 0)?;
+        let (sample, contained) =
+            read_job_process(Some(handle), pid, legacy_host_boot_id(), "", "plugin", 0)?;
         if !contained || sample.record.state != ProcessState::Running {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnknown,
@@ -750,6 +744,17 @@ impl Job {
     /// An existing object with that name is never adopted as custody.
     pub(crate) fn new_named_kill_on_close(name: &str) -> Result<Self> {
         Self::new_with_leaf_limit(false, Some(name))
+    }
+
+    pub(crate) fn assign_current_process(&self) -> Result<()> {
+        // SAFETY: the Job is owned and the pseudo-handle denotes this Runtime.
+        if unsafe { AssignProcessToJobObject(self.handle, GetCurrentProcess()) } == 0 {
+            return Err(io_error(
+                "assign Runtime root to its named Job",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn new_leaf() -> Result<Self> {
@@ -901,9 +906,6 @@ pub(crate) fn terminate_named_task_job(
     name: &str,
     expected: &eliot_core::ProcessIdentity,
 ) -> Result<bool> {
-    if !runtime::matches_boot(&expected.host_boot_id)? {
-        return Ok(false);
-    }
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     const TERMINATE_AND_QUERY: u32 = 0x0008 | 0x0004;
     // SAFETY: `wide` is a NUL-terminated name that outlives the call.
@@ -926,9 +928,13 @@ pub(crate) fn terminate_named_task_job(
         if members.is_empty() {
             return Ok(false);
         }
-        if !members.contains(&expected.pid)
-            || !recorded_process_alive(expected.pid, expected.start_time)?
-        {
+        let member = if members.contains(&expected.pid) {
+            let process = verified_process(expected.pid, expected.start_time, 0)?;
+            process_in_job(&process, handle)?
+        } else {
+            false
+        };
+        if !member {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Task Job does not contain the exact recorded plugin root; no process was terminated",
@@ -969,26 +975,6 @@ pub(crate) fn terminate_named_task_job(
         return Err(Error::new(
             ErrorCode::Unknown,
             "terminated Task Job did not confirm empty before its deadline",
-        ));
-    }
-    // Job membership may become empty just before the recorded root's
-    // process object finishes exiting. Require exact PID birth readback to
-    // close too; an empty Job alone does not prove the root is gone.
-    let mut root_closed = false;
-    for _ in 0..20 {
-        match recorded_process_alive(expected.pid, expected.start_time) {
-            Ok(false) => {
-                root_closed = true;
-                break;
-            }
-            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(error) => return Err(error),
-        }
-    }
-    if !root_closed {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Task Job closed but its exact plugin root exit is not yet confirmed",
         ));
     }
     Ok(true)
@@ -1045,9 +1031,8 @@ fn terminate_named_job(name: &str) -> Result<bool> {
 }
 
 /// Whether a named kill-on-close custody Job has been closed. The name leaves
-/// the namespace when the last handle closes; for this Job that close has
-/// already told the kernel to terminate every member (no breakaway), but a
-/// member can still be exiting, so callers also check recorded identities.
+/// the namespace when the last handle closes, which tells the kernel to
+/// terminate every member. These Jobs do not allow breakaway.
 /// An open Job counts only when it has no member.
 pub(crate) fn named_job_closed(name: &str) -> Result<bool> {
     let Some(handle) = open_named_job_for_query(name)? else {
@@ -1076,29 +1061,30 @@ fn open_named_job_for_query(name: &str) -> Result<Option<HANDLE>> {
     Ok(Some(handle))
 }
 
-/// A fixed-size query for late members after the outside-lock PID readback.
-pub(crate) fn named_job_has_active_processes(name: &str) -> Result<bool> {
+fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<Option<bool>> {
     let Some(handle) = open_named_job_for_query(name)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-    // SAFETY: the handle is queryable and the buffer matches this information class.
-    let result = unsafe {
-        QueryInformationJobObject(
-            handle,
-            JobObjectBasicAccountingInformation,
-            (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    let error = (result == 0).then(std::io::Error::last_os_error);
-    // SAFETY: handle was opened above and is not shared.
+    let member = process_in_job(process, handle);
+    // SAFETY: this query owns the handle and does not share it.
     unsafe { CloseHandle(handle) };
-    match error {
-        Some(error) => Err(io_error("query recorded custody Job accounting", error)),
-        None => Ok(accounting.ActiveProcesses != 0),
+    member.map(Some)
+}
+
+pub(crate) fn named_job_exists(name: &str) -> Result<bool> {
+    Ok(open_named_job_for_query(name)?.map(QueryHandle).is_some())
+}
+
+fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {
+    let mut member = 0;
+    // SAFETY: both handles are live and member is a writable BOOL.
+    if unsafe { IsProcessInJob(process.raw(), job, &mut member) } == 0 {
+        return Err(io_error(
+            "verify exact process membership in the named Job",
+            std::io::Error::last_os_error(),
+        ));
     }
+    Ok(member != 0)
 }
 
 /// Whether a numeric process id names a process that has not exited yet.
@@ -1142,7 +1128,23 @@ pub(crate) fn recorded_process_alive_with_snapshot(pid: u32, start_time: u64) ->
     }
 }
 
-fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+pub(super) fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+    process_snapshot_contains_any(&[(pid, start_time)])
+}
+
+/// Checks recorded births in one observation without opening their processes.
+pub(super) fn process_snapshot_contains_any(identities: &[(u32, u64)]) -> Result<bool> {
+    if identities.is_empty() {
+        return Ok(false);
+    }
+    if identities
+        .iter()
+        .any(|&(pid, birth)| pid == 0 || birth == 0)
+    {
+        return Err(process_snapshot_error(
+            "recorded process identity is incomplete",
+        ));
+    }
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     let mut capacity: usize = 64 * 1024;
     while capacity <= MAX_BYTES {
@@ -1164,7 +1166,7 @@ fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool>
                 let bytes = unsafe {
                     slice::from_raw_parts(storage.as_ptr().cast::<u8>(), returned as usize)
                 };
-                return parse_process_snapshot(bytes, pid, start_time);
+                return parse_process_snapshot(bytes, identities);
             }
             STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL => {
                 capacity = (returned as usize).max(buffer_len * 2);
@@ -1181,7 +1183,7 @@ fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool>
     ))
 }
 
-fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Result<bool> {
+fn parse_process_snapshot(mut entries: &[u8], identities: &[(u32, u64)]) -> Result<bool> {
     // SYSTEM_PROCESS_INFORMATION through UniqueProcessId. Winternl.h leaves
     // the three times in Reserved1; the process creation FILETIME is at 0x20.
     #[repr(C)]
@@ -1217,7 +1219,10 @@ fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Resu
         if entry.process_id == self_pid as usize {
             self_matches = entry.create_time as u64 == self_birth;
         }
-        if entry.process_id == pid as usize {
+        for &(pid, start_time) in identities {
+            if entry.process_id != pid as usize {
+                continue;
+            }
             if entry.create_time <= 0 {
                 return Err(process_snapshot_error(
                     "process snapshot contains an invalid CreateTime",
@@ -1717,15 +1722,15 @@ impl ProcessObserver {
                 .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?;
             let (sample, contained) =
                 read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
-            let runtime_root = matches!(self.query, JobQuery::Runtime(_))
-                && same_identity(&sample.record.identity, &self.root);
+            let runtime_root =
+                matches!(self.query, JobQuery::Runtime(_)) && sample.record.identity == self.root;
             if !(contained || runtime_root) || sample.record.state != ProcessState::Running {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "registered process is not running in the owned Job",
                 ));
             }
-            if (role == "plugin") != same_identity(&sample.record.identity, &self.root) {
+            if (role == "plugin") != (sample.record.identity == self.root) {
                 return Err(Error::new(
                     ErrorCode::Invalid,
                     "only the owned root has the plugin role",
@@ -1747,7 +1752,7 @@ impl ProcessObserver {
         old: &ProcessSample,
         now: i64,
     ) -> ProcessSample {
-        if same_identity(&old.record.identity, &self.root)
+        if old.record.identity == self.root
             && let Some(code) = self.root_exit
         {
             let mut sample = exited_sample(old, now);
@@ -1757,18 +1762,18 @@ impl ProcessObserver {
         match read_job_process(
             job,
             old.record.identity.pid,
-            &self.root.host_boot_id,
+            &old.record.identity.host_boot_id,
             &old.record.owner,
             &old.record.role,
             now,
         ) {
-            Ok((sample, _)) if !same_identity(&sample.record.identity, &old.record.identity) => {
+            Ok((sample, _)) if sample.record.identity != old.record.identity => {
                 exited_sample(old, now)
             }
             Ok((sample, true)) => sample,
             Ok((sample, false))
                 if matches!(self.query, JobQuery::Runtime(_))
-                    && same_identity(&sample.record.identity, &self.root) =>
+                    && sample.record.identity == self.root =>
             {
                 sample
             }

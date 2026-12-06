@@ -564,7 +564,7 @@ async fn validate_task(
     let mut state = if task_state == session_state {
         task_state
     } else {
-        "active"
+        "unknown"
     };
     let unmapped = task_unmapped || session_unmapped;
     let head_ref = session["head_ref"].as_str().filter(|value| safe_ref(value));

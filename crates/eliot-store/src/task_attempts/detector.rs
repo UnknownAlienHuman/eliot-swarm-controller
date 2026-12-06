@@ -1,11 +1,24 @@
 //! Freezes detector evidence with the native completion and owns its outbox.
 
 use super::{runtime::require_native_key, *};
+use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE};
 use eliot_core::{TaskDetectorAction, TaskDetectorCounters, TaskTurnSnapshot};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
+
+pub(super) fn task_detector_steer_dispatch_sql() -> String {
+    format!(
+        "SELECT s.*, CASE WHEN s.state='planned' AND NOT EXISTS (
+           SELECT 1 FROM messages m WHERE m.recipient=0 AND m.thread='task-steer:' || s.op_id
+             AND m.owner_wait_closed_at IS NULL
+         ) THEN s.updated_at ELSE s.updated_at+30000 END AS deadline
+         FROM task_detector_steers s WHERE s.state IN ('planned','sending','unknown')
+           AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
+                          AND t.id=s.task_id AND a.attempt_id=s.attempt_id)"
+    )
+}
 
 /// F is supplied by the daemon's Git port for an exact admitted turn.
 pub struct TaskTurnCapture {
@@ -47,6 +60,66 @@ pub struct TaskDetectorSteer {
 }
 
 impl Store {
+    /// Return the original native turn target for an in-flight detector steer
+    /// only when its previous turn is still the committed custody turn and the
+    /// exact Runtime family has exited.
+    pub fn task_detector_readback_after_exit(
+        &self,
+        scope: &CommandScope,
+        original: &CommandScope,
+        exited: &ProcessIdentity,
+    ) -> Result<Option<(TaskDetectorSteer, super::TaskTerminalReadback)>> {
+        self.ensure_committed_reads()?;
+        task_detector_readback_after_exit_on(&self.connection, scope, original, exited)
+    }
+
+    /// Commit a positive cold readback of a detector steer. The exact steer,
+    /// Runtime process, and previous custody turn are revalidated in the same
+    /// transaction that advances custody and clears its Owner wait.
+    pub fn record_task_detector_after_exit(
+        &mut self,
+        scope: &CommandScope,
+        original: &CommandScope,
+        exited: &ProcessIdentity,
+        steer: &TaskDetectorSteer,
+        turn_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        require_native_key(turn_id, "turn_id")?;
+        if turn_id == steer.previous_turn_id {
+            return Err(invalid_detector_readback());
+        }
+        self.task_write(|tx| {
+            let Some((current, target)) =
+                task_detector_readback_after_exit_on(tx, scope, original, exited)?
+            else {
+                return Ok(Vec::new());
+            };
+            if current.op_id != steer.op_id
+                || current.scope != steer.scope
+                || current.runtime != steer.runtime
+                || current.previous_turn_id != steer.previous_turn_id
+                || target.turn_id != steer.previous_turn_id
+            {
+                return Err(invalid_detector_readback());
+            }
+            corrections::settle_task_input_correction_readback_tx(
+                tx,
+                original,
+                &steer.scope,
+                &steer.op_id,
+                turn_id,
+            )?;
+            settle_task_detector_steer_tx(
+                tx,
+                &current,
+                TaskDispatchState::Applied,
+                Some(turn_id),
+                now,
+            )
+        })
+    }
+
     /// Only a qualified, live callback can request a decision. The adapter
     /// must still apply any returned block within the original native deadline.
     pub fn decide_task_stop_callback(
@@ -206,28 +279,48 @@ impl Store {
         now: i64,
     ) -> Result<Option<TaskDetectorSteer>> {
         self.ensure_committed_reads()?;
-        self.connection.query_row(
+        let sql = format!(
             "SELECT s.scope,s.op_id,o.native_turn_id,s.state,i.scope_json
-             FROM task_detector_steers s JOIN task_counter_observations o ON o.source_seq=s.source_seq
+             FROM ({}) s JOIN task_counter_observations o ON o.source_seq=s.source_seq
              LEFT JOIN task_runtime_intents i ON i.op_id=o.runtime_id AND i.kind='start'
                AND i.attempt_id=s.attempt_id
-             WHERE s.task_id=?1 AND (s.state='planned' OR
-               (s.state IN ('sending','unknown') AND s.updated_at+30000<=?2))
+             WHERE s.task_id=?1 AND s.deadline<=?2
              ORDER BY s.source_seq LIMIT 1",
-            params![task,now],
-            |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,read_task_enum(row,3)?,row.get::<_,Option<String>>(4)?)),
-        ).optional().map_err(sql_error!())?.map(|(raw,op_id,previous_turn_id,state,runtime)| {
-            let scope = serde_json::from_str(&raw)
-                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
-            let runtime = runtime.as_deref().map(super::runtime::decode_runtime_json).transpose()?;
-            Ok(TaskDetectorSteer {scope,op_id,previous_turn_id,state,runtime})
-        }).transpose()
+            task_detector_steer_dispatch_sql()
+        );
+        let mut query = db!(self.connection.prepare_cached(&sql));
+        let steer = db!(query
+            .query_row(params![task, now], |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                read_task_enum(row, 3)?,
+                row.get::<_, Option<String>>(4)?,
+            )))
+            .optional());
+        let Some((raw, op_id, previous_turn_id, state, runtime)) = steer else {
+            return Ok(None);
+        };
+        let scope = serde_json::from_str(&raw)
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored steer scope is invalid"))?;
+        let runtime = runtime
+            .as_deref()
+            .map(super::runtime::decode_runtime_json)
+            .transpose()?;
+        Ok(Some(TaskDetectorSteer {
+            scope,
+            op_id,
+            previous_turn_id,
+            state,
+            runtime,
+        }))
     }
 
     pub fn begin_task_detector_steer(
         &mut self,
         steer: &TaskDetectorSteer,
         text: Result<String>,
+        disk_blocker: Option<String>,
         now: i64,
     ) -> Result<Change<Option<core::TaskAttemptInitialSendParams>>> {
         self.ensure_task_control_durable()?;
@@ -266,6 +359,26 @@ impl Store {
                     )?,
                 });
             }
+            let pending_done = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
+            if db!(tx.query_row(&pending_done, [&steer.scope.task], |row| row.get::<_, bool>(0))) {
+                return Ok(Change { value: None, events: Vec::new() });
+            }
+            let wait_thread = format!("task-steer:{}", steer.op_id);
+            if let Some(detail) = disk_blocker {
+                let changed = db!(tx.execute(
+                    "UPDATE task_detector_steers SET updated_at=?2 WHERE op_id=?1 AND scope=?3 AND state='planned'",
+                    params![steer.op_id, now, scope_json],
+                ));
+                if changed == 1 {
+                    super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
+                        reason: "detector_steer_disk_reserve".into(),
+                        next_step: "Swarm will recheck disk space before retrying this steer.".into(),
+                        next_at_ms: None,
+                        owner_action: Some(format!("{detail} Free space or revise the accepted workflow disk reserve.")),
+                    }), now)?;
+                }
+                return Ok(Change { value: None, events: Vec::new() });
+            }
             let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
             let changed = db!(tx.execute(
                 "UPDATE task_detector_steers SET state='sending',updated_at=?2,config_revision=?4
@@ -278,6 +391,7 @@ impl Store {
                     events: Vec::new(),
                 });
             }
+            super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, None, now)?;
             let input = corrections::pick_task_corrections_tx(
                 tx,
                 &steer.scope,
@@ -318,11 +432,16 @@ fn settle_task_detector_steer_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let changed = db!(tx.execute(
-                "UPDATE task_detector_steers SET state=?2,updated_at=?3
-                 WHERE op_id=?1 AND scope=?4 AND
-                   CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
-                params![steer.op_id,enum_text(outcome)?,now,encode_json(&steer.scope)?],
-            ));
+        "UPDATE task_detector_steers SET state=?2,updated_at=?3
+         WHERE op_id=?1 AND scope=?4 AND
+           CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
+        params![
+            steer.op_id,
+            enum_text(outcome)?,
+            now,
+            encode_json(&steer.scope)?
+        ],
+    ));
     if changed != 1 {
         return Ok(Vec::new());
     }
@@ -374,6 +493,95 @@ fn settle_task_detector_steer_tx(
         json!({"scope":steer.scope,"steer_id":steer.op_id,"state":outcome,"turn_id":turn_id}),
     )?);
     Ok(events)
+}
+
+fn task_detector_readback_after_exit_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    original: &CommandScope,
+    exited: &ProcessIdentity,
+) -> Result<Option<(TaskDetectorSteer, super::TaskTerminalReadback)>> {
+    scope.validate()?;
+    original.validate()?;
+    if scope.execution_scope() != original.execution_scope() {
+        return Ok(None);
+    }
+    let mut statement = db!(conn.prepare(
+        "SELECT s.scope,s.op_id,o.native_turn_id,s.state,o.rev
+         FROM task_detector_steers s
+         JOIN task_counter_observations o ON o.source_seq=s.source_seq
+              AND o.task_id=s.task_id AND o.attempt_id=s.attempt_id
+         JOIN task_attempt_custody c ON c.task_id=s.task_id AND c.gen=?2
+              AND c.attempt_id=s.attempt_id
+         JOIN tasks t ON t.id=s.task_id
+         JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+              AND a.attempt_id=t.current_attempt_id
+         WHERE s.task_id=?1 AND s.attempt_id=?3
+           AND o.gen=?2 AND o.runtime_id=?4 AND o.rev=t.rev
+           AND s.state IN ('sending','unknown')
+           AND c.turn_id=o.native_turn_id AND c.turn_start_state='applied'
+           AND t.gen=?2 AND t.current_attempt_id=?3
+           AND a.authorized_rev=t.rev
+         ORDER BY s.source_seq LIMIT 2"
+    ));
+    let rows = db!(statement.query_map(
+        params![scope.task, scope.r#gen, scope.attempt_id, original.op_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                read_task_enum::<TaskDispatchState>(row, 3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        },
+    ));
+    let candidates = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    if candidates.len() > 1 {
+        return Err(invalid_detector_readback());
+    }
+    let Some((frozen_scope, op_id, previous_turn_id, state, revision)) =
+        candidates.into_iter().next()
+    else {
+        return Ok(None);
+    };
+    let frozen_scope: CommandScope = super::runtime::decode_runtime_json(&frozen_scope)?;
+    frozen_scope.validate()?;
+    // A Runtime's custody readback retains its launch revision. The steer
+    // belongs to the revision authorized when its previous turn completed.
+    if frozen_scope.execution_scope() != scope.execution_scope() || frozen_scope.rev != revision {
+        return Err(invalid_detector_readback());
+    }
+    let Some(target) = super::task_terminal_readback_for_turn_on(
+        conn,
+        scope,
+        Some(original),
+        exited,
+        &original.op_id,
+        &previous_turn_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        TaskDetectorSteer {
+            scope: frozen_scope,
+            op_id,
+            previous_turn_id,
+            state,
+            runtime: Some(original.clone()),
+        },
+        target,
+    )))
+}
+
+fn invalid_detector_readback() -> Error {
+    Error::new(
+        ErrorCode::ProcessCustodyUnproven,
+        "Task detector readback does not match its frozen Runtime and previous turn",
+    )
 }
 
 fn capture_boundary_on(
@@ -758,10 +966,7 @@ pub(super) fn settle_missing_submission_tx(
         params![scope.attempt_id, turn_id],
         |row| row.get(0),
     ));
-    let pending_done_sql = format!(
-        "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
-        super::super::tasks::PENDING_TASK_DONE
-    );
+    let pending_done_sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
     if !exact_boundary || db!(tx.query_row(&pending_done_sql, [&scope.task], |row| row.get(0))) {
         return Ok(Vec::new());
     }

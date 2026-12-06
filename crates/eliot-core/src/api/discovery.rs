@@ -535,6 +535,31 @@ pub struct Method {
     carries_id: std::sync::OnceLock<bool>,
 }
 
+/// A shared RPC request with pure request and request-relative reply checks.
+pub trait Checked: Serialize {
+    type Reply: DeserializeOwned;
+    const METHOD: &'static str;
+    fn check(&self) -> Result<()>;
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
+}
+
+macro_rules! impl_checked_method {
+    (checked, $request:ty => $response:ty, $method:ident) => {
+        impl Checked for $request {
+            type Reply = $response;
+            const METHOD: &'static str = MethodHandler::$method.name();
+
+            fn check(&self) -> Result<()> {
+                self.validate()
+            }
+
+            fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+                self.validate_response(reply)
+            }
+        }
+    };
+}
+
 #[doc(hidden)]
 const EXAMPLE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 #[doc(hidden)]
@@ -567,58 +592,58 @@ macro_rules! swarm_methods {
                 "Page Owner decisions waiting more than 24 hours.", {"limit":20};
             BindingList: "binding.list", $crate::api::BindingListRequest => $crate::api::BindingListResponse,
                 false, [Owner, Agent], false, 30, direct binding_list(request, principal),
-                "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
+                checked, "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
             BindingGet: "binding.get", $crate::api::BindingGetRequest => $crate::api::BindingGetResponse,
                 false, [Owner, Agent], false, 30, direct binding_get(request, principal),
-                "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
+                checked, "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_create(request, principal),
-                "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+                checked, "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
                 true, [Owner], false, 60, direct task_adopt(request, principal),
-                "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
+                checked, "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_edit(request, principal),
-                "Replace a ready, claimed, running, or held Task definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+                checked, "Replace a ready, claimed, running, or held Task definition at its expected revision. The definition is complete and keeps its Project.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_cancel(request, principal),
-                "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
+                checked, "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
             TaskStop: "task.stop", $crate::api::TaskStopRequest => $crate::api::TaskControlResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_stop(request, principal),
-                "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
+                checked, "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_resume(request, principal),
-                "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+                checked, "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
                 true, [Owner, RemoteManager], true, 40, direct task_steer(request, principal),
-                "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
+                checked, "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
             TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
                 true, [Owner, RemoteManager], true, 40, direct task_interrupt(request, principal),
-                "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
+                checked, "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
             TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
                 false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request),
-                "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
+                checked, "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
-                "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+                checked, "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
                 false, [Owner, RemoteManager], true, 30, direct task_gate_get(request),
-                "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
+                checked, "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),
-                "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
+                checked, "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner, RemoteManager], true, 30, direct task_list(request, principal),
-                "Page current durable Tasks and their Git export progress.", {"limit":10};
+                checked, "Page current durable Tasks and their Git export progress.", {"limit":10};
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
                 false, [Owner, RemoteManager], true, 30, direct task_get(request, principal),
-                "Read a current Store Task section with revision and digest-bound paging. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
+                checked, "Read a current Store Task section with revision and digest-bound paging. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
                 true, [Owner, Agent, RemoteManager], true, 30, direct task_manager_start(request, principal),
-                "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+                checked, "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskPlan: "task.plan", $crate::api::TaskPlanRequest => $crate::api::TaskPlanResponse,
                 true, [Attempt], false, 30, direct task_plan(request, principal),
-                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"]}]};
+                checked, "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"]}]};
             TaskDone: "task.done", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a completion submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID};
@@ -669,16 +694,16 @@ macro_rules! swarm_methods {
                 "Owner only: re-read an unknown directory or explicitly release uncertain artifact custody.", {"id":$crate::api::discovery::EXAMPLE_ID,"artifact":$crate::api::discovery::EXAMPLE_ID};
             ChatOrganization: "chat.organization", $crate::api::ChatOrganizationRequest => $crate::api::ChatOrganizationResponse,
                 false, [Owner], false, 30, direct chat_organization(request, principal),
-                "Grouped work projection by assignment, manager, repo and ancestry with event-watermark readback.", {};
+                checked, "Grouped work projection by assignment, manager, repo and ancestry with event-watermark readback.", {};
             ChatAttach: "chat.attach", $crate::api::ChatAttachRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_attach(request, principal),
-                "Place chats under a retained project; execution scope is untouched.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"project":"app"};
+                checked, "Place chats under a retained project; execution scope is untouched.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"project":"app"};
             ChatDetach: "chat.detach", $crate::api::ChatDetachRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_detach(request, principal),
-                "Return chats to the no-project bucket; execution scope is untouched.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"]};
+                checked, "Return chats to the no-project bucket; execution scope is untouched.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"]};
             ChatTag: "chat.tag", $crate::api::ChatTagRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_tag(request, principal),
-                "Replace tag groups of Agents or chats with revision readback.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]};
+                checked, "Replace tag groups of Agents or chats with revision readback.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]};
             ChatGroup: "chat.group", $crate::api::ChatGroupRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_group(request, principal),
                 "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
@@ -747,7 +772,7 @@ macro_rules! swarm_methods {
                 "Read your authenticated identity and allowed scopes, without credentials.", {};
             DaemonStatus: "daemon.status", $crate::api::DaemonStatusRequest => $crate::api::DaemonStatusResponse,
                 false, [Owner], false, 30, direct rpc_status(request),
-                "Read daemon liveness, custody and worker health.", {};
+                checked, "Read daemon liveness, custody and worker health.", {};
             DaemonShutdown: "daemon.shutdown", $crate::api::DaemonShutdownRequest => $crate::api::DaemonShutdownResponse,
                 true, [Owner], false, 150, direct shutdown(request, principal),
                 "Request drain or force shutdown; acknowledgement is not process-exit proof.", {"id":$crate::api::discovery::EXAMPLE_ID,"mode":"drain"};
@@ -769,28 +794,28 @@ macro_rules! swarm_methods {
                 "Debug builds only (Owner): acknowledge, capture a daemon panic, then abort.", {};
             MaintenanceRun: "maintenance.run", $crate::api::MaintenanceRunRequest => $crate::api::MaintenanceRunResponse,
                 true, [Owner], false, 30, direct maintenance_run(request, principal),
-                "Run the bounded retention pass now and report pruned counts.", {};
+                checked, "Run the bounded retention pass now and report pruned counts.", {};
             MaintenancePurgeLegacyAttentionAdvisories: "maintenance.purge_legacy_attention_advisories", $crate::api::MaintenancePurgeLegacyAttentionRequest => $crate::api::MaintenancePurgeLegacyAttentionResponse,
                 true, [Owner], false, 30, direct maintenance_purge_legacy_attention_advisories(request, principal),
-                "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.", {};
+                checked, "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.", {};
             CommandSubmit: "command.submit", $crate::api::CommandSubmitRequest => $crate::api::CommandSubmitResponse,
                 true, [Owner, Agent], false, 30, direct rpc_command_submit(request, principal, context),
-                "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
+                checked, "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
             TaskAdmissionGet: "task.admission.get", $crate::api::CommandSubmitRequest => Option<$crate::api::CommandSubmitResponse>,
                 false, [Owner], false, 30, direct task_admission_get(request, principal),
                 "Read a retained Task-backed launch or configure receipt using the exact original command.submit request. Returns null for a retained ordinary launch; use command.get for it.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"launch","args":{"task_intake":true,"workspace":"C:/work/project"}};
             CommandGet: "command.get", $crate::api::CommandGetRequest => $crate::Command,
                 false, [Owner, Agent], false, 30, direct command_get(request, principal),
-                "Read a retained command in your authorized scope.", {"id":$crate::api::discovery::EXAMPLE_ID};
+                checked, "Read a retained command in your authorized scope.", {"id":$crate::api::discovery::EXAMPLE_ID};
             InjectWait: "inject.wait", $crate::ContextWaitRequest => $crate::Command,
                 false, [Owner, Agent], false, 30, direct inject_wait(request, principal),
                 "Wait up to 30 seconds for an exact insertion to be delivered, moved or cancelled.", {"id":$crate::api::discovery::EXAMPLE_ID,"wait_ms":30000};
             CommandChildren: "command.children", $crate::api::CommandChildrenRequest => $crate::api::CommandChildrenResponse,
                 false, [Owner, Agent], false, 30, direct command_children(request, principal),
-                "Page the retained children of one command.", {"id":$crate::api::discovery::EXAMPLE_ID,"limit":20};
+                checked, "Page the retained children of one command.", {"id":$crate::api::discovery::EXAMPLE_ID,"limit":20};
             CommandResolve: "command.resolve", $crate::api::CommandResolveRequest => $crate::api::CommandResolveResponse,
                 true, [Owner], false, 30, direct command_resolve(request, principal),
-                "Record an owner resolution of an uncertain command; never replay its effect.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"previous-command","as":"failed","reason":"Owner verified failure."};
+                checked, "Record an owner resolution of an uncertain command; never replay its effect.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"previous-command","as":"failed","reason":"Owner verified failure."};
             CommandSettleStopped: "command.settle_stopped", $crate::api::SettleStoppedRequest => $crate::api::SettleStoppedResponse,
                 true, [Owner], false, 30, direct command_settle_stopped(request, principal),
                 "Preview or settle proven historical stops, their exact linked Owner interrupt fallbacks and exact native request-reply receipts.", {"id":$crate::api::discovery::EXAMPLE_ID};
@@ -799,88 +824,88 @@ macro_rules! swarm_methods {
                 "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."};
             AgentGet: "agent.get", $crate::api::AgentGetRequest => $crate::api::AgentGetResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct agent_get(request, principal),
-                "Read Agent state, native capabilities and source health.", {"id":"a1"};
+                checked, "Read Agent state, native capabilities and source health.", {"id":"a1"};
             AgentDiscover: "agent.discover", $crate::api::AgentDiscoverRequest => $crate::api::DiscoverPage,
                 false, [Owner], false, 45, direct agent_discover(request, principal),
-                "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
+                checked, "Discover native metadata or preflight a selected session for Task adoption without creating Agents or Tasks.", {"profile":$crate::api::discovery::EXAMPLE_HARNESS,"limit":20};
             HarnessList: "harness.list", $crate::api::HarnessListRequest => $crate::api::HarnessListResponse,
                 false, [Owner], false, 95, direct harness_list(request, principal),
-                "List installed harness executables with versions.", {};
+                checked, "List installed harness executables with versions.", {};
             HarnessModels: "harness.models", $crate::api::HarnessModelsRequest => $crate::api::HarnessModelsResponse,
                 false, [Owner], false, 30, direct harness_models(request, principal),
-                "Read a harness native model catalogue (read-only).", {"harness":$crate::api::discovery::EXAMPLE_HARNESS};
+                checked, "Read a harness native model catalogue (read-only).", {"harness":$crate::api::discovery::EXAMPLE_HARNESS};
             HarnessQuota: "harness.quota", $crate::api::HarnessQuotaRequest => $crate::api::HarnessQuotaResponse,
                 false, [Owner], false, 30, direct harness_quota(request, principal),
-                "Read provider-supported account quota when supported.", {"harness":$crate::api::discovery::EXAMPLE_HARNESS};
+                checked, "Read provider-supported account quota when supported.", {"harness":$crate::api::discovery::EXAMPLE_HARNESS};
             ModelsCatalog: "models.catalog", $crate::api::ModelsCatalogRequest => $crate::api::ModelsCatalogResponse,
                 false, [Owner], false, 95, direct models_catalog(request, principal),
-                "Search one unified model catalogue across every installed harness (read-only).", {"query":"luna"};
+                checked, "Search one unified model catalogue across every installed harness (read-only).", {"query":"luna"};
             ModelsCatalogWatch: "models.catalog.watch", $crate::api::harness::ModelsCatalogWatchRequest => $crate::api::harness::ModelsCatalogWatchResponse,
                 false, [Owner], false, 30, direct models_catalog_watch(request, principal),
-                "Wait for a changed catalogue revision without starting discovery.", {};
+                checked, "Wait for a changed catalogue revision without starting discovery.", {};
             AgentHistory: "agent.history", $crate::api::AgentHistoryRequest => $crate::api::ObservationPage,
                 false, [Owner], false, 30, direct agent_history(request, principal),
-                "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20};
+                checked, "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20};
             AgentList: "agent.list", $crate::api::AgentListRequest => $crate::api::AgentListResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct agent_list(request, principal),
-                "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"};
+                checked, "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"};
             AgentResult: "agent.result", $crate::api::AgentResultRequest => $crate::api::AgentResultResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct agent_result(request, principal),
-                "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20};
+                checked, "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20};
             AgentProcesses: "agent.processes", $crate::api::AgentProcessesRequest => $crate::api::AgentProcessesResponse,
                 false, [Owner, Agent], false, 30, direct agent_processes(request, principal),
-                "Read bounded process observations for one Agent.", {"id":"a1"};
+                checked, "Read bounded process observations for one Agent.", {"id":"a1"};
             AgentStats: "agent.stats", $crate::api::AgentStatsRequest => $crate::api::AgentStatsResponse,
                 false, [Owner, Agent], false, 30, direct agent_stats(request, principal),
-                "Read sampled Agent statistics with freshness metadata.", {"id":"a1"};
+                checked, "Read sampled Agent statistics with freshness metadata.", {"id":"a1"};
             ObserveHeavy: "observe.heavy", $crate::api::ObserveHeavyRequest => $crate::api::ObserveHeavyResponse,
                 false, [Owner, Agent], false, 30, direct observe_heavy(request, principal),
-                "Read the windowed heavy-work episode rollup per Agent generation.", {};
+                checked, "Read the windowed heavy-work episode rollup per Agent generation.", {};
             HarnessDoctor: "harness.doctor", $crate::api::HarnessDoctorRequest => $crate::api::HarnessDoctorResponse,
                 false, [Owner], false, 30, direct harness_doctor(request, principal),
                 "Read installed-vs-verified harness versions, contract markers and missing profile executables.", {};
             UsageSummary: "usage.summary", $crate::api::UsageSummaryRequest => $crate::api::UsageSummaryResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct usage_summary(request, principal),
-                "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"};
+                checked, "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"};
             AgentGit: "agent.git", $crate::api::AgentGitRequest => $crate::api::AgentGitResponse,
                 false, [Owner, Agent], false, 30, direct agent_git(request, principal),
-                "Read Git observations for one Agent's workspace.", {"id":"a1"};
+                checked, "Read Git observations for one Agent's workspace.", {"id":"a1"};
             AgentDiff: "agent.diff", $crate::api::AgentDiffRequest => $crate::api::AgentDiffResponse,
                 false, [Owner, Agent], false, 30, boxed agent_diff(request, principal),
-                "Read one bounded unified patch for an Agent workspace and source.", {"id":"a1","source":"uncommitted"};
+                checked, "Read one bounded unified patch for an Agent workspace and source.", {"id":"a1","source":"uncommitted"};
             AgentPatchDigest: "agent.patch_digest", $crate::api::AgentPatchDigestRequest => $crate::api::AgentPatchDigestResponse,
                 false, [Owner, Agent], false, 30, direct agent_patch_digest(request, principal),
-                "Digest an Agent's patch for review: files, packages, new dependencies, public interface, checker changes and suppressions.", {"id":"a1"};
+                checked, "Digest an Agent's patch for review: files, packages, new dependencies, public interface, checker changes and suppressions.", {"id":"a1"};
             AgentEdits: "agent.edits", $crate::api::AgentEditsRequest => $crate::api::AgentEditsResponse,
                 false, [Owner, Agent], false, 30, direct agent_edits(request, principal),
-                "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20};
+                checked, "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20};
             TurnGet: "turn.get", $crate::api::TurnGetRequest => $crate::Turn,
                 false, [Owner, Agent], false, 30, direct turn_get(request, principal),
                 "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
             TurnPreviewWatch: "turn.preview.watch", $crate::api::TurnPreviewWatchRequest => $crate::api::TurnPreviewWatchResponse,
                 false, [Owner, Agent], false, 30, direct turn_preview_watch(request, principal),
-                "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
+                checked, "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
             TurnResolve: "turn.resolve", $crate::api::TurnResolveRequest => $crate::api::TurnResolveResponse,
                 true, [Owner], false, 30, direct turn_resolve(request, principal),
-                "Record an owner resolution for one uncertain exact turn.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":1,"turn_id":"turn-1","status":"completed","reason":"Owner verified completion."};
+                checked, "Record an owner resolution for one uncertain exact turn.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","generation":1,"turn_id":"turn-1","status":"completed","reason":"Owner verified completion."};
             Diagnose: "diagnose", $crate::api::DiagnoseRequest => $crate::api::DiagnoseResponse,
                 false, [Owner], false, 30, direct diagnose(request, principal),
-                "Explain a failed command, Agent or agent:turn: origin, where, exits, stderr tail (Owner).", {"target":"a1"};
+                checked, "Explain a failed command, Agent or agent:turn: origin, where, exits, stderr tail (Owner).", {"target":"a1"};
             EventsBounds: "events.bounds", $crate::api::EventsBoundsRequest => $crate::api::EventsBoundsResponse,
                 false, [Owner, Agent], false, 30, direct events_bounds(request, principal),
-                "Read retained event bounds in your visible scope.", {};
+                checked, "Read retained event bounds in your visible scope.", {};
             EventsRead: "events.read", $crate::api::EventsReadRequest => $crate::api::EventsReadResponse,
                 false, [Owner, Agent], false, 30, direct events_read(request, principal),
-                "Read a bounded event page; history gaps remain explicit.", {"after":0,"limit":20};
+                checked, "Read a bounded event page; history gaps remain explicit.", {"after":0,"limit":20};
             EventsSubscribe: "events.subscribe", $crate::api::EventsSubscribeRequest => $crate::api::EventsSubscribeResponse,
                 false, [Owner, Agent], false, 65, direct events_subscribe(request, principal),
-                "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000};
+                checked, "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000};
             ChildRun: "child.run", $crate::api::ChildRunRequest => $crate::api::ChildRunResponse,
                 true, [Agent], false, 30, direct child_run(request, principal),
                 "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Review the requested source and summarize the result."};
             AgentWake: "agent.wake", $crate::api::AgentWakeRequest => $crate::api::AgentWakeResponse,
                 true, [Agent], false, 30, direct agent_wake(request, principal),
-                "Arm one wake for your own active turn and return immediately. Use file_appears for a completion file in your managed worktree or process_exit for an exact owned process. After the turn settles, Swarm sends one completion fact.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"file_appears","path":"out/build.done"},"timeout_secs":7200};
+                checked, "Arm one wake for your own active turn and return immediately. Use file_appears for a completion file in your managed worktree or process_exit for an exact owned process. After the turn settles, Swarm sends one completion fact.", {"id":$crate::api::discovery::EXAMPLE_ID,"condition":{"kind":"file_appears","path":"out/build.done"},"timeout_secs":7200};
             SwarmWait: "swarm.wait", $crate::api::SwarmWaitRequest => $crate::api::SwarmWaitResponse,
                 false, [Owner, Agent], false, 30, direct swarm_wait(request, principal),
                 "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};
@@ -892,10 +917,10 @@ macro_rules! swarm_methods {
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
                 true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
-                "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
+                checked, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
-                "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]};
+                checked, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]};
             CommandCancel: "command.cancel", $crate::api::CommandCancelRequest => $crate::api::CommandCancelResponse,
                 true, [Owner, Agent], false, 30, direct command_cancel(request, principal),
                 "Withdraw one undispatched SEND; Owner for handoff, issuer-manager in scope incl. selector child.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"retained-handoff/send-0"};
@@ -919,31 +944,31 @@ macro_rules! swarm_methods {
                 "Release the current manager by expected epoch.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_epoch":1};
             ProjectBroadcast: "project.broadcast", $crate::api::ProjectBroadcastRequest => $crate::api::ProjectBroadcastResponse,
                 true, [Owner, Agent], false, 30, direct project_broadcast(request, principal, owner_process),
-                "Queue soonest context for each visible working Agent in a project; Owner or current manager.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","text":"Please report progress."};
+                checked, "Queue soonest context for each visible working Agent in a project; Owner or current manager.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","text":"Please report progress."};
             ProjectGet: "project.get", $crate::api::discovery::ProjectGetRequest => $crate::api::ProjectRegistrationView,
                 false, [Owner], false, 30, direct project_get(request, principal),
                 "Read one approved project registration.", {"id":"project-1"};
             ProjectOverview: "project.overview", $crate::api::ProjectOverviewRequest => $crate::api::ProjectOverviewResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct project_overview(request, principal),
-                "Read project teams with authorized workspace Git status and token usage, queue, capacity and whole-fleet totals.", {"project":"project-1"};
+                "Read project teams, authorized workspace Git status, token usage and capacity. Remote managers receive totals for the requested Project.", {"project":"project-1"};
             WorkspaceList: "workspace.list", $crate::api::WorkspaceListRequest => $crate::api::WorkspaceListResponse,
                 false, [Owner], false, 30, direct workspace_list(request, principal),
-                "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100};
+                checked, "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100};
             ProjectList: "project.list", $crate::api::discovery::ProjectListViewRequest => Vec<$crate::api::ProjectRegistrationView>,
                 false, [Owner], false, 30, direct project_list(request, principal),
                 "Read approved project registrations, bounded by the daemon page limit.", {};
             ProjectDiscover: "project.discover", $crate::api::ProjectDiscoverRequest => $crate::api::ProjectDiscoverResponse,
                 true, [Owner], false, 30, direct project_discover(request, principal),
-                "Register an Owner-opened Git checkout; non-Git paths are a no-op.", {"workspace":"C:/work/repo"};
+                checked, "Register an Owner-opened Git checkout; non-Git paths are a no-op.", {"workspace":"C:/work/repo"};
             ProfileList: "profile.list", $crate::api::ProfileListRequest => $crate::api::ProfileListResponse,
                 false, [Owner], false, 30, direct profile_list(request, principal),
-                "List configured profiles as sanitized summaries with resolvability.", {};
+                checked, "List configured profiles as sanitized summaries with resolvability.", {};
             SettingsRead: "settings.read", $crate::api::SettingsReadRequest => $crate::api::SettingsReadResponse,
                 false, [Owner], false, 30, direct settings_read(request, principal),
-                "Read typed settings sections, revision, restart classification and bounded metadata history.", {};
+                checked, "Read typed settings sections, revision, restart classification and bounded metadata history.", {};
             SettingsSave: "settings.save", $crate::api::SettingsSaveRequest => $crate::api::SettingsSaveResponse,
                 true, [Owner], false, 30, direct settings_save(request, principal),
-                "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
+                checked, "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
             RoutesGet: "routes.get", $crate::api::RoutesGetRequest => $crate::api::RoutesGetResponse,
                 false, [Owner], false, 30, direct routes_get(request, principal),
                 "Read the accepted routes definition and revision.", {};
@@ -973,28 +998,28 @@ macro_rules! swarm_methods {
                 "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
-                "Preview the routing decision for a role; advisory only.", {"role":"worker"};
+                checked, "Preview the routing decision for a role; advisory only.", {"role":"worker"};
             ProviderHolds: "provider.holds", $crate::api::ProviderHoldsRequest => $crate::api::ProviderHoldsResponse,
                 false, [Owner], false, 30, direct provider_holds(request, principal),
-                "Page provider holds without credential values.", {"limit":20};
+                checked, "Page provider holds without credential values.", {"limit":20};
             ProviderClearHold: "provider.clear_hold", $crate::api::ProviderClearHoldRequest => $crate::api::ProviderClearHoldResponse,
                 true, [Owner], false, 30, direct provider_clear_hold(request, principal),
-                "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
+                checked, "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
             GoalSet: "goal.set", $crate::api::GoalSetRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_set(request, principal),
-                "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
+                checked, "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
-                "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
+                checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
             GoalPause: "goal.pause", $crate::api::GoalPauseRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_pause(request, principal),
-                "Pause an Eliot Goal without replaying an uncertain round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};
+                checked, "Pause an Eliot Goal without replaying an uncertain round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};
             GoalClear: "goal.clear", $crate::api::GoalClearRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_clear(request, principal),
-                "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_resume(request, principal),
-                "Resume a paused Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Resume a paused Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
                 true, [Owner], false, 30, direct goal_round(request, principal),
                 "Request one exact idle-event or cadence-slot Goal round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};
@@ -1003,37 +1028,37 @@ macro_rules! swarm_methods {
                 "Assert that the checker for a burned historical Eliot Goal round has no remaining process custody.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
             MailSend: "mail.send", $crate::api::MailSendRequest => $crate::api::MailSendResponse,
                 true, [Owner, Agent, RemoteManager], true, 30, direct mail_send(request, principal),
-                "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};
+                checked, "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};
             MailInbox: "mail.inbox", $crate::api::MailInboxRequest => $crate::api::MailInboxResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct mail_inbox(request, principal),
-                "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000};
+                checked, "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000};
             MailRead: "mail.read", $crate::api::MailReadRequest => $crate::api::MailDelivery,
                 false, [Owner, Agent], false, 30, direct mail_read(request, principal),
-                "Read one exact delivery id without acknowledging it.", {"delivery_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV/a1"};
+                checked, "Read one exact delivery id without acknowledging it.", {"delivery_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV/a1"};
             MailAck: "mail.ack", $crate::api::MailAckRequest => $crate::api::MailAckResponse,
                 true, [Owner, Agent], false, 30, direct mail_ack(request, principal),
-                "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
+                checked, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":$crate::api::discovery::EXAMPLE_ID,"deliveries":["previous-write/a1"]};
             VarSet: "var.set", $crate::api::VarSetRequest => $crate::api::VarSetResponse,
                 true, [Owner, Agent], false, 30, direct var_set(request, principal, owner_process),
-                "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
+                checked, "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
                 false, [Owner, Agent], false, 30, direct var_get(request, principal),
                 "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"};
             VarList: "var.list", $crate::api::VarListRequest => $crate::api::VarListResponse,
                 false, [Owner, Agent], false, 30, direct var_list(request, principal),
-                "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
+                checked, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
             Who: "who", $crate::api::WhoRequest => $crate::api::WhoResponse,
                 false, [Owner, Agent], false, 30, direct who(request, principal),
-                "Read advisory Git/workspace attribution and work claims.", {};
+                checked, "Read advisory Git/workspace attribution and work claims.", {};
             ClaimSet: "claim.set", $crate::api::ClaimSetRequest => $crate::api::ClaimSetResponse,
                 true, [Owner, Agent], false, 30, direct claim_set(request, principal),
-                "Set an expiring advisory work claim for an Agent.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+                checked, "Set an expiring advisory work claim for an Agent.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ClaimList: "claim.list", $crate::api::ClaimListRequest => $crate::api::ClaimListResponse,
                 false, [Owner, Agent], false, 30, direct claim_list(request, principal),
-                "List bounded current work claims.", {};
+                checked, "List bounded current work claims.", {};
             ClaimRelease: "claim.release", $crate::api::ClaimReleaseRequest => $crate::api::ClaimReleaseResponse,
                 true, [Owner, Agent], false, 30, direct claim_release(request, principal),
-                "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
+                checked, "Release one advisory work claim.", {"id":$crate::api::discovery::EXAMPLE_ID,"glob":"src/**"};
             ConfigGet: "config.get", $crate::api::ConfigGetRequest => $crate::api::ConfigGetResponse,
                 false, [Owner], false, 30, direct config_get(request, principal),
                 "Read the accepted extension configuration and revision.", {};
@@ -1051,6 +1076,7 @@ macro_rules! define_methods {
     ($($(#[$attr:meta])* $variant:ident: $name:literal, $request:ty => $response:ty,
         $mutates:literal, [$($principal:ident),+], $remote:literal, $deadline:literal,
         $style:ident $handler:ident($($argument:ident),*),
+        $($checked:ident,)?
         $summary:literal, $example:tt;)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(usize)]
@@ -1065,6 +1091,10 @@ macro_rules! define_methods {
                 }
             }
         }
+
+        $(
+            $(impl_checked_method!($checked, $request => $response, $variant);)?
+        )*
 
         pub static METHODS: [Method; [$($(#[$attr])* stringify!($variant),)*].len()] = [
             $($(#[$attr])* Method {
@@ -1093,131 +1123,6 @@ macro_rules! define_methods {
 }
 
 swarm_methods!(define_methods);
-
-/// A shared RPC request with pure request and request-relative reply checks.
-pub trait Checked: Serialize {
-    type Reply: DeserializeOwned;
-    const METHOD: &'static str;
-    fn check(&self) -> Result<()>;
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
-}
-
-macro_rules! checked_requests {
-    ($($request:ty => $reply:ty, $method:ident;)*) => {$(
-        impl Checked for $request {
-            type Reply = $reply;
-            const METHOD: &'static str = MethodHandler::$method.name();
-
-            fn check(&self) -> Result<()> {
-                self.validate()
-            }
-
-            fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-                self.validate_response(reply)
-            }
-        }
-    )*};
-}
-
-checked_requests! {
-    super::AgentListRequest => super::AgentListResponse, AgentList;
-    super::AgentGetRequest => super::AgentGetResponse, AgentGet;
-    super::AgentDiscoverRequest => super::DiscoverPage, AgentDiscover;
-    super::TurnPreviewWatchRequest => super::TurnPreviewWatchResponse, TurnPreviewWatch;
-    super::AgentResultRequest => super::AgentResultResponse, AgentResult;
-    super::DiagnoseRequest => super::DiagnoseResponse, Diagnose;
-    super::DaemonStatusRequest => super::DaemonStatusResponse, DaemonStatus;
-    super::ProjectDiscoverRequest => super::ProjectDiscoverResponse, ProjectDiscover;
-    super::MailReadRequest => super::MailDelivery, MailRead;
-    super::CommandSubmitRequest => super::CommandSubmitResponse, CommandSubmit;
-    super::CommandGetRequest => crate::Command, CommandGet;
-    super::CommandChildrenRequest => super::CommandChildrenResponse, CommandChildren;
-    super::CommandResolveRequest => super::CommandResolveResponse, CommandResolve;
-    super::ChatOrganizationRequest => super::ChatOrganizationResponse, ChatOrganization;
-    super::ChatAttachRequest => super::ChatOrganizationMutationResponse, ChatAttach;
-    super::ChatDetachRequest => super::ChatOrganizationMutationResponse, ChatDetach;
-    super::ChatTagRequest => super::ChatOrganizationMutationResponse, ChatTag;
-    super::HandoffRequest => super::HandoffResponse, SwarmHandoff;
-    super::SwitchRequest => super::SwitchResponse, SwarmSwitch;
-    super::HarnessModelsRequest => super::HarnessModelsResponse, HarnessModels;
-    super::UsageSummaryRequest => super::UsageSummaryResponse, UsageSummary;
-    super::GoalGetRequest => Option<super::GoalView>, GoalGet;
-    super::WorkspaceListRequest => super::WorkspaceListResponse, WorkspaceList;
-    super::RoutingPreviewRequest => super::RoutingPreviewResponse, RoutingPreview;
-    super::harness::ModelsCatalogWatchRequest => super::harness::ModelsCatalogWatchResponse, ModelsCatalogWatch;
-    super::ModelsCatalogRequest => super::ModelsCatalogResponse, ModelsCatalog;
-    super::HarnessQuotaRequest => super::HarnessQuotaResponse, HarnessQuota;
-    super::ProviderHoldsRequest => super::ProviderHoldsResponse, ProviderHolds;
-    super::ProviderClearHoldRequest => super::ProviderClearHoldResponse, ProviderClearHold;
-    super::ProfileListRequest => super::ProfileListResponse, ProfileList;
-    super::WhoRequest => super::WhoResponse, Who;
-    super::SettingsReadRequest => super::SettingsReadResponse, SettingsRead;
-    super::SettingsSaveRequest => super::SettingsSaveResponse, SettingsSave;
-    super::AgentGitRequest => super::AgentGitResponse, AgentGit;
-    super::AgentPatchDigestRequest => super::AgentPatchDigestResponse, AgentPatchDigest;
-    super::AgentDiffRequest => super::AgentDiffResponse, AgentDiff;
-    super::AgentProcessesRequest => super::AgentProcessesResponse, AgentProcesses;
-    super::AgentStatsRequest => super::AgentStatsResponse, AgentStats;
-    super::BindingListRequest => super::BindingListResponse, BindingList;
-    super::BindingGetRequest => super::BindingGetResponse, BindingGet;
-    super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
-    super::TaskAdoptRequest => super::TaskAdoptResponse, TaskAdopt;
-    super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
-    super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
-    super::TaskStopRequest => super::TaskControlResponse, TaskStop;
-    super::TaskResumeRequest => super::TaskControlResponse, TaskResume;
-    super::TaskSteerRequest => super::TaskTurnControlReceipt, TaskSteer;
-    super::TaskInterruptRequest => super::TaskTurnControlReceipt, TaskInterrupt;
-    super::TaskTurnControlGetRequest => super::TaskTurnControlReceipt, TaskTurnControlGet;
-    super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
-    super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;
-    super::TaskGateDecisionRequest => super::TaskMutationResponse, TaskGateDecide;
-    super::TaskListRequest => super::TaskListResponse, TaskList;
-    super::TaskGetRequest => super::TaskGetResponse, TaskGet;
-    super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
-    super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
-    super::ClaimListRequest => super::ClaimListResponse, ClaimList;
-    super::MailInboxRequest => super::MailInboxResponse, MailInbox;
-    super::GoalSetRequest => super::GoalView, GoalSet;
-    super::GoalPauseRequest => super::GoalView, GoalPause;
-    super::GoalResumeRequest => super::GoalView, GoalResume;
-    super::GoalClearRequest => super::GoalView, GoalClear;
-    super::ProjectBroadcastRequest => super::ProjectBroadcastResponse, ProjectBroadcast;
-}
-
-/// The event reads check their reply against the cursor they read after.
-impl Checked for super::EventsBoundsRequest {
-    type Reply = super::EventsBoundsResponse;
-    const METHOD: &'static str = MethodHandler::EventsBounds.name();
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &super::EventsBoundsResponse) -> Result<()> {
-        reply.validate()
-    }
-}
-
-impl Checked for super::EventsReadRequest {
-    type Reply = super::EventsReadResponse;
-    const METHOD: &'static str = MethodHandler::EventsRead.name();
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &super::EventsReadResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
-}
-
-impl Checked for super::EventsSubscribeRequest {
-    type Reply = super::EventsSubscribeResponse;
-    const METHOD: &'static str = MethodHandler::EventsSubscribe.name();
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &super::EventsSubscribeResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
-}
 
 /// Unknown methods are classified conservatively by the transport.
 pub fn is_read_only(name: &str) -> bool {

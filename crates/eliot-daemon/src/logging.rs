@@ -170,12 +170,7 @@ pub(crate) fn record(
 
 /// The HTTP origin is a separate process. Its stderr is drained by the managed
 /// supervisor, or by the operator for a manual HTTP listener.
-pub fn log_origin_rejection(
-    status: u16,
-    reason: &'static str,
-    ray: Option<&str>,
-    call_id: Option<&str>,
-) {
+pub fn log_origin_rejection(status: u16, reason: &str, ray: Option<&str>, call_id: Option<&str>) {
     let mut detail = Map::from_iter([
         ("status".to_owned(), json!(status)),
         ("reason".to_owned(), json!(reason)),
@@ -301,6 +296,27 @@ pub(crate) fn record_counts(
     error: Option<&Error>,
 ) {
     write_record(policy, code, &[], Some(counts), None, error)
+}
+
+pub(crate) fn record_writer_holds(policy: &SecretPolicy, sites: Vec<Value>) {
+    const SITES_PER_RECORD: usize = 64;
+    let report = ulid::Ulid::generate().to_string();
+    let parts = sites.len().div_ceil(SITES_PER_RECORD);
+    for (part, sites) in sites.chunks(SITES_PER_RECORD).enumerate() {
+        write_record(
+            policy,
+            "daemon.store_writer_holds",
+            &[],
+            None,
+            Some(Map::from_iter([
+                ("report".to_owned(), json!(report)),
+                ("part".to_owned(), json!(part)),
+                ("parts".to_owned(), json!(parts)),
+                ("sites".to_owned(), json!(sites)),
+            ])),
+            None,
+        );
+    }
 }
 
 fn write_record(

@@ -1,5 +1,15 @@
 use super::*;
-use eliot_core::TaskExecutionEvent;
+use eliot_core::{TASK_REMOTE_INPUT_WAIT, TaskExecutionEvent};
+
+const REMOTE_PROVIDER_POLL: &str = "rr.terminal_id IS NULL OR (rr.state_class='terminal_ok' AND rr.result_oid IS NULL AND rr.orphan=0)";
+
+// An older daemon can settle the Attempt without lifting the newer input hold.
+const REMOTE_INPUT_TERMINAL_HOLD: &str = "
+    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+    JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id AND rr.rev=t.rev AND rr.gen=t.gen
+       AND rr.attempt_id=a.attempt_id AND rr.rev=a.authorized_rev
+    WHERE t.status='held' AND t.held_reason=?1 AND rr.terminal_id IS NOT NULL
+      AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -224,14 +234,19 @@ impl Store {
                 "Remote Task Runtime page size",
             ));
         }
-        let mut statement = self.connection.prepare(
-            "SELECT scope_json FROM task_remote_runtimes
-             WHERE (terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0))
-               AND next_poll_at_ms<=?1
-             ORDER BY next_poll_at_ms,op_id LIMIT ?2",
-        ).map_err(sql_error!())?;
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT scope_json FROM (
+                SELECT scope_json,next_poll_at_ms,op_id FROM task_remote_runtimes rr
+                WHERE ({REMOTE_PROVIDER_POLL}) AND next_poll_at_ms<=?2
+                UNION ALL SELECT rr.scope_json,rr.next_poll_at_ms,rr.op_id {REMOTE_INPUT_TERMINAL_HOLD}
+                AND NOT ({REMOTE_PROVIDER_POLL}) AND rr.next_poll_at_ms<=?2
+             )
+             ORDER BY next_poll_at_ms,op_id LIMIT ?3",
+        )).map_err(sql_error!())?;
         let scopes = statement
-            .query_map(params![now, limit as i64], |row| row.get::<_, String>(0))
+            .query_map(params![TASK_REMOTE_INPUT_WAIT, now, limit as i64], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
@@ -259,16 +274,56 @@ impl Store {
     ) -> Result<Option<TaskRemoteRuntime>> {
         self.ensure_committed_reads()?;
         let scope = self.connection.query_row(
-            "SELECT scope_json FROM task_remote_runtimes
-             WHERE swarm_task_id=?1 AND (terminal_id IS NULL OR (state_class='terminal_ok' AND result_oid IS NULL AND orphan=0))
-               AND next_poll_at_ms<=?2
-             ORDER BY next_poll_at_ms,op_id LIMIT 1",
-            params![task_id,now], |row| row.get::<_, String>(0),
+            &format!("SELECT scope_json FROM (
+                SELECT scope_json,next_poll_at_ms,op_id FROM task_remote_runtimes rr
+                WHERE ({REMOTE_PROVIDER_POLL}) AND swarm_task_id=?2 AND next_poll_at_ms<=?3
+                UNION ALL SELECT rr.scope_json,rr.next_poll_at_ms,rr.op_id {REMOTE_INPUT_TERMINAL_HOLD}
+                AND NOT ({REMOTE_PROVIDER_POLL}) AND t.id=?2 AND rr.next_poll_at_ms<=?3
+             )
+             ORDER BY next_poll_at_ms,op_id LIMIT 1"),
+            params![TASK_REMOTE_INPUT_WAIT,task_id,now], |row| row.get::<_, String>(0),
         ).optional().map_err(sql_error!())?;
         let Some(scope) = scope else { return Ok(None) };
         let scope: CommandScope = serde_json::from_value(decode_json(&scope)?)
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Remote scope is invalid"))?;
         load_remote_runtime_on(&self.connection, &scope)
+    }
+
+    pub fn reconcile_remote_input_terminal(
+        &mut self,
+        scope: &CommandScope,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let Some(runtime) = load_remote_runtime_on(tx, scope)? else {
+                return Ok(Change {
+                    value: false,
+                    events: Vec::new(),
+                });
+            };
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if runtime.terminal_id.is_none()
+                || !runtime.state_class.is_terminal()
+                || scope.rev != state.rev
+                || state.status != TaskStatus::Held
+                || state.held_reason.as_deref() != Some(TASK_REMOTE_INPUT_WAIT)
+                || !state.current_attempt.as_ref().is_some_and(|attempt| {
+                    remote_scope_matches_attempt(scope, attempt)
+                        && attempt.status == AttemptStatus::Stopped
+                })
+            {
+                return Ok(Change {
+                    value: false,
+                    events: Vec::new(),
+                });
+            }
+            let events =
+                apply_remote_terminal_task_tx(tx, &state, &runtime, runtime.state_class, now)?;
+            Ok(Change {
+                value: true,
+                events,
+            })
+        })
     }
 
     pub fn next_task_remote_import(
@@ -369,18 +424,50 @@ impl Store {
                     state_class.as_str(),next_poll_at_ms,now,encode_json(scope)?],
             ));
             let mut events = Vec::new();
-            if before.task_id.is_none() && task_id.is_some() && !before.orphan {
-                let state = load_task_execution_state_on(tx, &scope.task)?;
-                if state.current_attempt.as_ref().is_some_and(|attempt| {
+            if !before.orphan {
+                let first_task = before.task_id.is_none() && task_id.is_some();
+                let input = session_id
+                    .and(match state_class {
+                        RemoteProviderStateClass::WaitingInput => Some(true),
+                        RemoteProviderStateClass::Active if provider_state != Some("unmapped") => Some(false),
+                        _ => None,
+                    });
+                if first_task || input.is_some() {
+                    let mut state = load_task_execution_state_on(tx, &scope.task)?;
+                    if first_task && state.current_attempt.as_ref().is_some_and(|attempt| {
                     remote_scope_matches_attempt(scope, attempt) && attempt.status == AttemptStatus::Starting
-                }) && matches!(state.status,TaskStatus::Claimed|TaskStatus::Running) {
-                    let transition = reduce_task_execution(&state, &TaskExecutionEvent::LaunchApplied {
-                        scope: scope.clone(),native_work: NativeWorkEvidence::Observed,
-                        now_ms: now,stop_op_id: remote_stop_op_id(scope),
-                    })?;
-                    events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                    }) && matches!(state.status,TaskStatus::Claimed|TaskStatus::Running) {
+                        let transition = reduce_task_execution(&state, &TaskExecutionEvent::LaunchApplied {
+                            scope: scope.clone(),native_work: NativeWorkEvidence::Observed,
+                            now_ms: now,stop_op_id: remote_stop_op_id(scope),
+                        })?;
+                        events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                        state = transition.state;
+                    }
+                    if first_task {
+                        settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
+                    }
+                    if let Some(waiting) = input
+                        && scope.rev == state.rev
+                        && !state.pending_cancel
+                        && state.current_attempt.as_ref().is_some_and(|attempt| {
+                            remote_scope_matches_attempt(scope, attempt)
+                                && attempt.status == AttemptStatus::Running
+                                && attempt.native_work == NativeWorkEvidence::Observed
+                        })
+                        && if waiting {
+                            state.status == TaskStatus::Running
+                        } else {
+                            state.status == TaskStatus::Held
+                                && state.held_reason.as_deref() == Some(TASK_REMOTE_INPUT_WAIT)
+                        }
+                    {
+                        let transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteInputWait {
+                            scope: scope.clone(), waiting,
+                        })?;
+                        events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                    }
                 }
-                settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
             }
             events.push(insert_daemon_event(tx,now,"task.remote_observed","task",None,None,
                 json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
@@ -536,25 +623,7 @@ impl Store {
                     matches!(attempt.status,AttemptStatus::Starting|AttemptStatus::Running|AttemptStatus::Stopping|AttemptStatus::Lost)
                 })
             {
-                let transition = reduce_task_execution(&state,&TaskExecutionEvent::RemoteTerminal {
-                    scope:scope.clone(),
-                })?;
-                events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
-                if (matches!(state_class,RemoteProviderStateClass::TerminalFail|RemoteProviderStateClass::TerminalCancel)
-                    || runtime.orphan)
-                {
-                    let settled = load_task_execution_state_on(tx,&scope.task)?;
-                    if settled.status == TaskStatus::Running
-                        && settled.current_attempt.as_ref().is_some_and(|attempt| {
-                            remote_scope_matches_attempt(scope,attempt) && attempt.status == AttemptStatus::Stopped
-                        })
-                    {
-                        let transition = reduce_task_execution(&settled,&TaskExecutionEvent::RemoteTerminalFailure {
-                            scope:scope.clone(),
-                        })?;
-                        events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
-                    }
-                }
+                events.extend(apply_remote_terminal_task_tx(tx, &state, &runtime, state_class, now)?);
             } else {
                 settle_noncurrent_remote_attempt_tx(tx, scope, now)?;
             }
@@ -669,6 +738,39 @@ impl Store {
             Ok(Change {value:(),events})
         })
     }
+}
+
+fn apply_remote_terminal_task_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    runtime: &TaskRemoteRuntime,
+    state_class: RemoteProviderStateClass,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let scope = runtime.scope.clone();
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::RemoteTerminal {
+            scope: scope.clone(),
+        },
+    )?;
+    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    if transition.state.status == TaskStatus::Running
+        && (runtime.orphan
+            || matches!(
+                state_class,
+                RemoteProviderStateClass::TerminalFail | RemoteProviderStateClass::TerminalCancel
+            ))
+    {
+        let failed = reduce_task_execution(
+            &transition.state,
+            &TaskExecutionEvent::RemoteTerminalFailure { scope },
+        )?;
+        events.extend(persist_task_execution_transition_tx(
+            tx, &failed, None, now,
+        )?);
+    }
+    Ok(events)
 }
 
 pub(crate) fn load_remote_runtime_on(

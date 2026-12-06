@@ -27,13 +27,13 @@ use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use eliot_plugin::{
     acp::Client as AcpClient,
     native_transport::{
-        NativeChild, NativeLabels, NativeLaunch, NativeStreamFault, PendingGuard, PumpAction,
-        PumpMode, spawn_pumped,
+        NativeChild, NativeFrameReceiver, NativeLabels, NativeLaunch, NativeStreamFault,
+        PendingGuard, PumpAction, PumpMode, spawn_pumped,
     },
 };
 use serde_json::Value;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Instant, timeout_at},
 };
 
@@ -142,7 +142,7 @@ pub(crate) struct AgyClient {
 pub(crate) struct AgyProcess {
     pub transport: NativeChild,
     client: AgyClient,
-    frames: Option<mpsc::Receiver<AgyFrame>>,
+    frames: Option<NativeFrameReceiver<AgyFrame>>,
     stream: watch::Receiver<StreamState>,
 }
 
@@ -208,7 +208,7 @@ impl AgyProcess {
         self.client.clone()
     }
 
-    pub fn take_frames(&mut self) -> Result<mpsc::Receiver<AgyFrame>> {
+    pub fn take_frames(&mut self) -> Result<NativeFrameReceiver<AgyFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
@@ -425,7 +425,7 @@ fn classify_agy_frame(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            return PumpAction::Emit(AgyFrame::ServerRequest {
+            return PumpAction::Request(AgyFrame::ServerRequest {
                 id,
                 method,
                 params: value.get("params").cloned().unwrap_or(Value::Null),

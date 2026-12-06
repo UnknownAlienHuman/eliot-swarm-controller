@@ -17,6 +17,7 @@ use eliot_plugin::{
     event_actor::{EventActor, StopDrain, StopRequest},
     event_buffer::EarlyEventBuffer,
     native_stdio::StreamState,
+    native_transport::NativeFrameReceiver,
     protocol::{HookEvent, HookResponse},
     session::{
         EVENT_DEADLINE, StreamSource, approval_reply_args, attach_final_text, attach_native_error,
@@ -489,7 +490,7 @@ struct EventProcessor {
 }
 
 pub(crate) fn spawn(
-    frames: mpsc::Receiver<ClaudeFrame>,
+    frames: NativeFrameReceiver<ClaudeFrame>,
     stream: watch::Receiver<StreamState>,
     host: PeerClient,
     config: EventConfig,
@@ -769,7 +770,7 @@ impl EventHandle {
 }
 
 async fn run(
-    mut frames: mpsc::Receiver<ClaudeFrame>,
+    mut frames: NativeFrameReceiver<ClaudeFrame>,
     mut stream: watch::Receiver<StreamState>,
     mut processor: EventProcessor,
     mut control: mpsc::Receiver<Control>,

@@ -619,6 +619,8 @@ pub struct HarnessCapabilities {
     pub executable_stems: &'static [&'static str],
     /// This adapter can run in a separately owned Runtime on qualified platforms.
     pub detached_runtime: bool,
+    /// Windows native launch requires an unpackaged PowerShell on its private PATH.
+    pub windows_powershell_custody: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
     pub version_prefixes: &'static [&'static str],
     /// Retained turn status can be a native print result subtype.

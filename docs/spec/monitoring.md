@@ -58,8 +58,8 @@ count unavailable-view episodes and their outcomes per agent. Count
 
 ## Process identity and custody
 
-Process identity is `(host_boot_id,pid,start_time)`, never PID alone. Windows birth time
-comes from `GetProcessTimes`; Linux uses boot id plus `/proc/<pid>/stat` start ticks.
+Windows process identity is `(pid,start_time)` using the exact creation FILETIME from
+`GetProcessTimes`. Linux uses `(host_boot_id,pid,start_time)` with `/proc/<pid>/stat` start ticks.
 
 Custody owners are simple strings:
 
@@ -213,7 +213,7 @@ When a candidate's ancestor also qualifies, the ancestor wins. On Windows Swarm 
 identity and keeps it only once the wake commits, so the exact exit code survives the harness closing
 its own handle. A refused or failed arm, a self-wake and every retirement close
 it. Without a handle (after a restart or a failed open), each check probes the
-exact boot, PID and start time directly and reopens the handle while the process
+exact PID and creation FILETIME directly and reopens the handle while the process
 runs, so exit detection does not depend on the monitor target. An exit observed
 without a handle has an unknown code unless custody recorded one; on Unix the
 exit code is always unknown.
@@ -310,10 +310,10 @@ unknown. The workspace source remains open across steps and later removal. Exact
 removed/retired lifetime closes it only when no running/unknown rows remain; otherwise
 the retained source is stale. Neither PID discovery nor preparation grants native control.
 
-The Windows boot marker is currently an estimate captured once per daemon and retains
-its `windows-boot-filetime-estimate` label. Exact creation FILETIME and verified Job
-membership bind owned processes; the estimate is not used to adopt surviving processes
-across daemon replacement. Observer query handles cannot extend owned execution.
+Windows keeps `host_boot_id` in process records and the database key for compatibility.
+Readers match PID and creation FILETIME and reuse the stored key when updating legacy
+rows. New Windows identities carry the placeholder `windows`. Verified Job membership
+still binds owned processes. Observer query handles cannot extend owned execution.
 
 ```sql
 CREATE TABLE processes (
@@ -1324,7 +1324,7 @@ are per kind under [daemon attention](configuration.md#automatic-attention-setti
 | --- | --- |
 | `no_progress` | Read native status, queue one short question for the bound turn, and route one attention notice. With `interrupt = true`, wait another full quiet window before interrupting and routing the notice. A newer Owner send or steer bound to that turn vetoes the automatic interrupt. |
 | `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
-| Process loss | After exact custody exit and reader drain, reopen the retained idle session without input once. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Startup uses the existing promptless restart reconciliation and honors `on_restart`. Unresolved work stays fenced. |
+| Process loss | After exact custody exit and reader drain, reopen the retained session once, after delivering its loss notice. For an active turn, read the exact native history and keep the turn unknown when no terminal is proven. A proven-undispatched direct SEND waits for Resume to reopen its exact native session and keeps its original command ID. The same loss path handles retained active-turn losses at startup and honors `on_restart = "hold"`. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Other unresolved work stays fenced. |
 | Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If the hold's automatic probe budget is exhausted or a probe stays unresolved, send one Owner notice. |
 
 | Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |

@@ -182,6 +182,9 @@ impl Router {
             }
             (status.markers.clone(), status.truncated)
         };
+        if request.rpc_latency {
+            self.inner.store.log_writer_holds(&policy);
+        }
         RpcReply::encode(DaemonStatusResponse {
             rpc_latency: request
                 .rpc_latency

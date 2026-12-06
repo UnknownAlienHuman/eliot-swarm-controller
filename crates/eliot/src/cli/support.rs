@@ -4,9 +4,10 @@ use super::{
     render,
     waits::{WaitClient, wait_read},
 };
+use eliot_client::{CheckedCallError, CheckedReplyShape};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
+    Checked, CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
     CommandSubmitResponse, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
@@ -288,18 +289,53 @@ impl Failure {
     }
 }
 
+pub(super) async fn read_checked<R: Checked>(
+    data_dir: &Path,
+    request: &R,
+) -> Result<R::Reply, Failure> {
+    eliot_client::client_call_checked(data_dir, request, CheckedReplyShape::ObjectOrNull)
+        .await
+        .map_err(|error| match error {
+            CheckedCallError::Call(error) => Failure::for_read(error),
+            CheckedCallError::Encode => Failure::for_read(CoreError::new(
+                ErrorCode::Invalid,
+                "daemon RPC parameters could not be serialized",
+            )),
+            CheckedCallError::Decode(_) => {
+                Failure::for_read(eliot_client::unreadable_daemon_result(R::METHOD))
+            }
+            CheckedCallError::Reply(error) => Failure::invalid_response(error),
+        })
+}
+
+/// Validate a typed mutation around the CLI's existing lost-reply recovery.
+pub(super) async fn mutate_checked<R: Checked>(
+    data_dir: &Path,
+    request: &R,
+) -> Result<R::Reply, Failure> {
+    request.check().map_err(Failure::for_mutation)?;
+    let reply = call_typed(data_dir, R::METHOD, request)
+        .await
+        .map_err(Failure::for_mutation)?;
+    request
+        .check_reply(&reply)
+        .map_err(Failure::invalid_response)?;
+    Ok(reply)
+}
+
+pub(super) fn encode_checked_reply<R: Checked>(_: &R, reply: &R::Reply) -> Result<Value, Failure>
+where
+    R::Reply: Serialize,
+{
+    serde_json::to_value(reply)
+        .map_err(|_| Failure::new(4, format!("{} response is invalid", R::METHOD)))
+}
+
 macro_rules! read_and_print {
-    ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty) => {{
+    ($data_dir:expr, $json_output:expr, $params:expr) => {{
         let params = $params;
-        params.validate().map_err(Failure::for_read)?;
-        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
-            .await
-            .map_err(Failure::for_read)?;
-        params
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
-        let result = serde_json::to_value(response)
-            .map_err(|_| Failure::new(4, concat!($method, " response is invalid")))?;
+        let response = $crate::cli::support::read_checked($data_dir, &params).await?;
+        let result = $crate::cli::support::encode_checked_reply(&params, &response)?;
         print_value(&result, $json_output);
         Ok(0)
     }};
@@ -307,17 +343,10 @@ macro_rules! read_and_print {
 pub(crate) use read_and_print;
 
 macro_rules! mutate_and_print {
-    ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty) => {{
+    ($data_dir:expr, $json_output:expr, $params:expr) => {{
         let params = $params;
-        params.validate().map_err(Failure::for_mutation)?;
-        let response: $response = $crate::cli::support::call_typed($data_dir, $method, &params)
-            .await
-            .map_err(Failure::for_mutation)?;
-        params
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
-        let result = serde_json::to_value(response)
-            .map_err(|_| Failure::new(4, concat!($method, " response is invalid")))?;
+        let response = $crate::cli::support::mutate_checked($data_dir, &params).await?;
+        let result = $crate::cli::support::encode_checked_reply(&params, &response)?;
         print_value(&result, $json_output);
         Ok(0)
     }};
@@ -330,18 +359,11 @@ pub(crate) use mutate_and_print;
 /// same validation order, error text, exit codes and stdout as the
 /// previously duplicated inline sequences.
 macro_rules! read_and_print_or_human {
-    ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty, $human:expr) => {{
+    ($data_dir:expr, $json_output:expr, $params:expr, $human:expr) => {{
         let params = $params;
-        params.validate().map_err(Failure::for_read)?;
-        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
-            .await
-            .map_err(Failure::for_read)?;
-        params
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
+        let response = $crate::cli::support::read_checked($data_dir, &params).await?;
         if $json_output {
-            let result = serde_json::to_value(&response)
-                .map_err(|_| Failure::new(4, concat!($method, " response is invalid")))?;
+            let result = $crate::cli::support::encode_checked_reply(&params, &response)?;
             print_value(&result, true);
         } else {
             $human(response);

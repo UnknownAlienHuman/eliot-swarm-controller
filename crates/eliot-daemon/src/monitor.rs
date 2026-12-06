@@ -3017,10 +3017,8 @@ pub(crate) fn workspace_owner(agent: &str, target_generation: i64) -> String {
 }
 
 fn episode_key(identity: &ProcessIdentity) -> String {
-    format!(
-        "{}/{}/{}",
-        identity.host_boot_id, identity.pid, identity.start_time
-    )
+    let (boot, pid, start_time) = identity.key();
+    format!("{boot}/{pid}/{start_time}")
 }
 
 fn apply_sample(open: &mut OpenHeavyEpisode, sample: &ProcessSample, now: i64) {

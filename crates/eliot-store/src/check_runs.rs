@@ -7,7 +7,7 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    PENDING_TASK_DONE, bind_task_secret_scan_tx, record_report_gate_tx,
+    PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE, bind_task_secret_scan_tx, record_report_gate_tx,
     record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
     task_summary,
 };
@@ -22,7 +22,6 @@ use eliot_core::{
 };
 use std::num::NonZeroU64;
 
-const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
 pub(super) const MISSING_REPORT_DETAIL: &str = "Swarm found no report content in this submission. Submit the complete report that addresses the Task criteria in task.done text. Include the findings themselves so Swarm can retain them as the report artifact.";
 
 const READY_CHECK: &str = "
@@ -329,7 +328,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?1");
         let sql = format!(
-            "SELECT t.id {PENDING_TASK_DONE} {CURRENT_DONE}
+            "SELECT t.id {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
@@ -349,7 +348,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1
+            "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
@@ -685,7 +684,7 @@ impl Store {
         self.write_local_check_receipt(run, |receipt| {
             if !receipt.armed
                 || receipt.process.is_some()
-                || receipt.boot_id != process.host_boot_id
+                || (!cfg!(windows) && receipt.boot_id != process.host_boot_id)
             {
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
@@ -1284,7 +1283,7 @@ pub(crate) fn task_scope_workspace_on(
 
 fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
     let sql = format!(
-        "SELECT e.seq,e.data {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1 ORDER BY e.seq LIMIT 1"
+        "SELECT e.seq,e.data {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 ORDER BY e.seq LIMIT 1"
     );
     let row: Option<(i64, String)> = db!(conn
         .query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)),)

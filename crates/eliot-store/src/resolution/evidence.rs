@@ -312,25 +312,18 @@ fn reconcile_command_tx(
     } else if matches!(command.verb.as_str(), "send" | "inject" | "resume")
         && let Some((seq, receipt)) = applied_command_receipt(tx, record, target, generation)?
     {
-        events.push(settle_evidence_tx(
+        apply_native_receipt_tx(
             tx,
             record,
-            CommandState::Applied,
             receipt,
             &CommandEvidence::NativeCommandReceipt { seq },
             now,
-        )?);
+            events,
+        )?;
     } else if let Some((evidence, outcome)) =
         native_lifecycle_receipt(tx, record, target, generation)?
     {
-        events.push(settle_evidence_tx(
-            tx,
-            record,
-            CommandState::Applied,
-            outcome,
-            &evidence,
-            now,
-        )?);
+        apply_native_receipt_tx(tx, record, outcome, &evidence, now, events)?;
     }
     Ok(())
 }
@@ -589,6 +582,25 @@ fn applied_command_receipt(
         }
     }
     Ok(None)
+}
+
+fn apply_native_receipt_tx(
+    tx: &Transaction<'_>,
+    record: &CommandRecord,
+    outcome: Value,
+    evidence: &CommandEvidence<'_>,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    events.push(settle_evidence_tx(
+        tx,
+        record,
+        CommandState::Applied,
+        outcome,
+        evidence,
+        now,
+    )?);
+    crate::restart_queue::settle_applied_resume_tx(tx, record, now, events)
 }
 
 fn settle_evidence_tx(

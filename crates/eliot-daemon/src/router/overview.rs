@@ -11,6 +11,7 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::ProjectOverviewResponse>> {
         let request: ProjectOverviewRequest = params.decode()?;
         request.validate()?;
+        let project_only = matches!(principal, Principal::RemoteAccess(..));
         // A remote manager reads a granted Project as the Owner would.
         let principal = match principal {
             Principal::Owner | Principal::RemoteAccess(..) => "owner".to_owned(),
@@ -25,7 +26,7 @@ impl Router {
         let limits = crate::config::load_scope_limits(&self.inner.data_root)?;
         let response = {
             let store = self.inner.store.lock().await;
-            store.project_overview(&limits, &request, &principal, now_ms())?
+            store.project_overview(&limits, &request, &principal, project_only, now_ms())?
         };
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "project overview could not be encoded"))

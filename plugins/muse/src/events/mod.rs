@@ -14,6 +14,7 @@ use eliot_plugin::{
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
     native_child::{ChildAction, binding_from_ack, is_admission_rejection, register_child},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
+    native_transport::NativeFrameReceiver,
     protocol::{MAX_COMMAND_ID_BYTES, MAX_TEXT_BYTES},
     session::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text, attach_native_error,
@@ -659,15 +660,13 @@ struct EventProcessor {
 }
 
 struct NativeInbox {
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
     deferred: VecDeque<NativeFrame>,
 }
 
 impl NativeInbox {
     fn try_recv(&mut self) -> Option<NativeFrame> {
-        self.deferred
-            .pop_front()
-            .or_else(|| self.frames.try_recv().ok())
+        self.deferred.pop_front().or_else(|| self.frames.try_recv())
     }
 
     async fn recv(&mut self) -> Option<NativeFrame> {
@@ -687,7 +686,7 @@ impl NativeInbox {
     /// original RPC deadline remains in force.
     async fn await_reply<T>(&mut self, reply: impl Future<Output = T>) -> T {
         tokio::pin!(reply);
-        while self.deferred.len() < self.frames.max_capacity() {
+        while self.deferred.len() < self.frames.notification_capacity() {
             tokio::select! {
                 biased;
                 result = &mut reply => return result,
@@ -707,7 +706,7 @@ struct StashedPending {
 }
 
 pub(crate) fn spawn(
-    frames: mpsc::Receiver<NativeFrame>,
+    frames: NativeFrameReceiver<NativeFrame>,
     stream: watch::Receiver<StreamState>,
     native: NativeClient,
     host: PeerClient,
@@ -1049,7 +1048,7 @@ impl EventHandle {
 impl EventProcessor {
     fn new(
         native: NativeClient,
-        frames: mpsc::Receiver<NativeFrame>,
+        frames: NativeFrameReceiver<NativeFrame>,
         host: PeerClient,
         sink: CommitSink,
         config: EventConfig,

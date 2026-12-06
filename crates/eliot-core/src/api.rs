@@ -85,23 +85,24 @@ pub use agent_views::{
     AgentProcessesResponse, AgentProviderHold, AgentResumeFailure, AgentStateTotal,
     AgentStatsResponse, AgentSummary, AgentWorkTruthView, AttentionStepReadback,
     AutomaticCleanupPolicy, AutomaticCleanupSweep, AutomaticCleanupView, ChildProcessCounts,
-    CloudMcpCustody, CloudMcpHealth, CloudMcpStatus, CommandWithoutDispatcherStatus, CrashMarker,
-    DaemonBuildIdentity, DaemonHealthSummary, DaemonPanicTestResponse, DaemonSidebarResponse,
-    DaemonStatusResponse, DiagnoseResponse, DiagnoseStep, DiskUsageDirectory, DiskUsageView,
-    DrainReport, GitCheckpointState, GitCheckpointView, GitCheckpointWithheld, GitCredentialHelper,
-    GitHubAppCredential, HardenedGitHubPublication, MAX_DIAGNOSE_ATTENTION_STEPS,
-    MAX_DIAGNOSE_MESSAGE_CHARS, MAX_DIAGNOSE_STEPS, MAX_DIAGNOSE_SUMMARY_CHARS,
-    MAX_PATCH_DIGEST_OUTSIDE_CLAIMS, MAX_PATCH_DIGEST_PATH_BYTES, NativeDiagnosticCounts,
-    NativeNotice, NativeNoticeKind, OwnedProcessKind, OwnedProcessSummary,
-    OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
-    PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES, PROJECT_POLICY_OPTOUTS_MAX,
-    PatchDigestFile, ProcessPageCursor, ProjectCheckoutView, ProjectDiscoverResponse,
-    ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView, ProjectPolicyOptOutView,
-    ProjectPolicyUsageView, ProjectRegistrationView, RetainedUnknownSummary, RetentionView,
-    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, TaskPublicationMode,
-    UnsettledCommandSummary, WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView,
-    activity_state_name, agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
-    repository_name_from_url, sanitize_project_policy_opt_out_reason, stats_coverage_name,
+    CleanupDiskUsage, CleanupHeldUsage, CloudMcpCustody, CloudMcpHealth, CloudMcpStatus,
+    CommandWithoutDispatcherStatus, CrashMarker, DaemonBuildIdentity, DaemonHealthSummary,
+    DaemonPanicTestResponse, DaemonSidebarResponse, DaemonStatusResponse, DiagnoseResponse,
+    DiagnoseStep, DiskUsageDirectory, DiskUsageView, DrainReport, GitCheckpointState,
+    GitCheckpointView, GitCheckpointWithheld, GitCredentialHelper, GitHubAppCredential,
+    HardenedGitHubPublication, MAX_DIAGNOSE_ATTENTION_STEPS, MAX_DIAGNOSE_MESSAGE_CHARS,
+    MAX_DIAGNOSE_STEPS, MAX_DIAGNOSE_SUMMARY_CHARS, MAX_PATCH_DIGEST_OUTSIDE_CLAIMS,
+    MAX_PATCH_DIGEST_PATH_BYTES, NativeDiagnosticCounts, NativeNotice, NativeNoticeKind,
+    OwnedProcessKind, OwnedProcessSummary, OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus,
+    OwnerRulesDeliveryView, PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES,
+    PROJECT_POLICY_OPTOUTS_MAX, PatchDigestFile, ProcessPageCursor, ProjectCheckoutView,
+    ProjectDiscoverResponse, ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView,
+    ProjectPolicyOptOutView, ProjectPolicyUsageView, ProjectRegistrationView,
+    RetainedUnknownSummary, RetentionView, RunningTurnSummary, SourceOwner, SourceState,
+    StatusBlocker, TaskPublicationMode, UnsettledCommandSummary, WorkerTaskHealth,
+    WorkerTaskStatus, WorkspaceCustodyView, activity_state_name, agent_state_name,
+    agent_status_line, diagnosis_reason, process_state_name, repository_name_from_url,
+    sanitize_project_policy_opt_out_reason, stats_coverage_name,
     valid_project_policy_opt_out_reason,
 };
 pub use config_views::{
@@ -344,6 +345,10 @@ impl EventsBoundsRequest {
     pub fn validate(&self) -> Result<()> {
         self.filter.validate()
     }
+
+    pub fn validate_response(&self, reply: &EventsBoundsResponse) -> Result<()> {
+        reply.validate()
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +396,10 @@ impl EventsReadRequest {
     pub fn validate(&self) -> Result<()> {
         validate_query(self.after, self.limit, &self.filter)
     }
+
+    pub fn validate_response(&self, reply: &EventsReadResponse) -> Result<()> {
+        reply.validate(self.after)
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +436,10 @@ impl EventsSubscribeRequest {
     /// Large wait values are valid and are clamped when decoded from the wire.
     pub fn validate(&self) -> Result<()> {
         validate_query(self.after, self.limit, &self.filter)
+    }
+
+    pub fn validate_response(&self, reply: &EventsSubscribeResponse) -> Result<()> {
+        reply.validate(self.after)
     }
 }
 

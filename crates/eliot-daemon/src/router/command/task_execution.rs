@@ -49,25 +49,26 @@ impl From<Error> for TaskStartInputError {
 
 #[derive(Clone)]
 enum TaskDispatch {
-    Runtime(CommandScope),
+    Runtime(CommandScope, bool),
     CloudPoll(CommandScope),
-    Result(String),
-    Analysis(String),
-    Cleanup(String),
-    InfraProbe(String),
+    Result,
+    Analysis,
+    Cleanup,
+    InfraProbe,
     Steer(TaskDetectorSteer),
 }
 
 impl TaskDispatch {
-    fn task(&self) -> &str {
-        match self {
-            Self::Runtime(scope) | Self::CloudPoll(scope) => &scope.task,
-            Self::Result(task)
-            | Self::Analysis(task)
-            | Self::Cleanup(task)
-            | Self::InfraProbe(task) => task,
-            Self::Steer(steer) => &steer.scope.task,
-        }
+    fn control(&self) -> bool {
+        matches!(
+            self,
+            Self::Runtime(_, true) | Self::CloudPoll(_) | Self::Steer(_)
+        )
+    }
+
+    fn owns_runtime(&self) -> bool {
+        // Serialize Runtime operations for a Task independently of its checks or cleanup.
+        self.control() || matches!(self, Self::Runtime(..))
     }
 }
 
@@ -89,6 +90,10 @@ impl TaskQueue {
         self.keys.remove(&key);
         Some(key)
     }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = String>) {
+        keys.into_iter().for_each(|key| self.push(key));
+    }
 }
 
 impl Router {
@@ -107,17 +112,22 @@ impl Router {
         let mut recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
         self.note_worker_task_running(Self::TASK_CONTROLLER);
         let mut workers = JoinSet::new();
-        let mut dispatches: HashMap<_, TaskDispatch> = HashMap::new();
+        let mut dispatches: HashMap<_, (String, TaskDispatch)> = HashMap::new();
+        // Keep wakes that couldn't dispatch until a worker releases capacity.
+        let mut waiting = TaskQueue::default();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let in_flight = dispatches
-                .values()
-                .map(|dispatch| dispatch.task().to_owned())
-                .collect();
+            let mut in_flight = HashMap::new();
+            let mut controls = 0;
+            for (key, dispatch) in dispatches.values() {
+                *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
+                controls += usize::from(dispatch.control());
+            }
             let excluded = queue.keys.union(&deferred).cloned().collect();
-            let dispatch_capacity = workers.len() < DISPATCH_LIMIT;
+            let control_capacity = controls < DISPATCH_LIMIT;
+            let work_capacity = workers.len() - controls < DISPATCH_LIMIT;
             let deadline = self
                 .inner
                 .store
@@ -127,16 +137,13 @@ impl Router {
                     now_ms(),
                     &in_flight,
                     &excluded,
-                    dispatch_capacity,
+                    work_capacity,
+                    control_capacity,
                 )?;
             let wake_at = deadline.as_ref().map_or(recovery_at, |(_, at)| {
-                let delay = at.saturating_sub(now_ms()).max(0).unsigned_abs();
-                recovery_at.min(
-                    Instant::now()
-                        + Duration::from_millis(
-                            delay.min(WAKE_RECOVERY_INTERVAL.as_millis() as u64),
-                        ),
-                )
+                let delay =
+                    Duration::from_millis(at.saturating_sub(now_ms()).max(0).unsigned_abs());
+                recovery_at.min(Instant::now() + delay.min(WAKE_RECOVERY_INTERVAL))
             });
             tokio::select! {
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
@@ -149,10 +156,9 @@ impl Router {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
-                        self.queue_due_cloud_tasks(&mut queue).await?;
-                        for task in self.inner.store.lock().await.task_replacement_disk_wait_keys()? {
-                            queue.push(task);
-                        }
+                        let store = self.inner.store.lock().await;
+                        queue.extend(store.due_remote_task_runtimes(now_ms(), BATCH)?.into_iter().map(|runtime| runtime.scope.task));
+                        queue.extend(store.task_replacement_disk_wait_keys()?);
                         recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
                     }
                     if let Some((key, at)) = deadline && at <= now_ms() {
@@ -187,30 +193,39 @@ impl Router {
                     cursor = self.rebuild_task_queue(&mut queue).await?;
                     deferred.clear();
                 }
-                () = std::future::ready(()), if dispatch_capacity && !queue.order.is_empty() => {
+                () = std::future::ready(()), if !queue.order.is_empty() => {
                     let key = queue.pop().expect("a nonempty Task queue");
                     if deferred.contains(&key) {
                         continue;
                     }
-                    let can_dispatch = dispatch_capacity && !in_flight.contains(&key);
-                    match self.reconcile_task(&key, can_dispatch).await {
+                    let admit = work_capacity && !in_flight.contains_key(&key);
+                    match self.reconcile_task(&key, admit).await {
                         Ok(Some(dispatch)) => {
+                            let available = if dispatch.control() {
+                                control_capacity && !in_flight.get(&key).copied().unwrap_or_default()
+                            } else { admit };
+                            if !available {
+                                waiting.push(key);
+                                continue;
+                            }
                             let router = self.clone();
                             let work = dispatch.clone();
+                            let task = key.clone();
                             let check_shutdown = shutdown.clone();
                             let worker = workers.spawn(async move {
                                 match work {
-                                    TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope, check_shutdown).await,
+                                    TaskDispatch::Runtime(scope, _) => router.dispatch_task_intent(&scope, check_shutdown).await,
                                     TaskDispatch::CloudPoll(scope) => router.poll_cloud_runtime(&scope, check_shutdown).await,
-                                    TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
-                                    TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await,
-                                    TaskDispatch::Cleanup(task) => router.cleanup_terminal_task_workspace(&task, check_shutdown).await,
-                                    TaskDispatch::InfraProbe(task) => router.probe_task_infra(&task, check_shutdown).await,
+                                    TaskDispatch::Result => router.drive_task_result(&task, check_shutdown).await,
+                                    TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await,
+                                    TaskDispatch::Cleanup => router.cleanup_terminal_task_workspace(&task, check_shutdown).await,
+                                    TaskDispatch::InfraProbe => router.probe_task_infra(&task, check_shutdown).await,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
                                 }
                             });
-                            dispatches.insert(worker.id(), dispatch);
+                            dispatches.insert(worker.id(), (key, dispatch));
                         }
+                        Ok(None) if !admit => waiting.push(key),
                         Ok(None) => {}
                         Err(error) => self.defer_task_reconcile(&key, &error, &mut deferred).await?,
                     }
@@ -222,36 +237,27 @@ impl Router {
                             ErrorCode::WorkerTaskFailed, "Task dispatch did not complete"
                         ))),
                     };
-                    let dispatch = dispatches.remove(&id).expect("a registered Task dispatch");
+                    let (task, dispatch) = dispatches.remove(&id).expect("a registered Task dispatch");
+                    while let Some(key) = waiting.pop() { queue.push(key); }
                     match (dispatch,result) {
-                        (TaskDispatch::Result(task) | TaskDispatch::Cleanup(task),Ok(())) => queue.push(task),
-                        (TaskDispatch::Analysis(task),Ok(())) => {
-                            if self.inner.store.lock().await.next_task_runtime_intent(&task, now_ms())?.is_some() {
-                                queue.push(task);
-                            }
+                        (dispatch,Ok(())) => {
+                            let requeue = match dispatch {
+                                TaskDispatch::Analysis => self.inner.store.lock().await.next_task_runtime_intent(&task, now_ms())?.is_some(),
+                                TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(_) => self.inner.store.lock().await.has_task_result_work(&task, now_ms())?,
+                                TaskDispatch::InfraProbe => false,
+                                _ => true,
+                            };
+                            if requeue { queue.push(task); }
                         }
-                        (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
-                        (TaskDispatch::InfraProbe(_),Ok(())) => {}
-                        (TaskDispatch::Runtime(scope) | TaskDispatch::CloudPoll(scope),Ok(())) => {
-                            if self.inner.store.lock().await.has_task_result_work(&scope.task, now_ms())? {
-                                queue.push(scope.task);
-                            }
-                        }
-                        (TaskDispatch::Runtime(scope),Err(error)) => {
+                        (TaskDispatch::Runtime(scope, _),Err(error)) => {
                             if let Err(defer_error) = self.defer_task_intent(
                                 &scope, TaskIntentWork::Readback, "task.dispatch_blocked", &error,
                             ).await {
-                                self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
+                                self.defer_task_reconcile(&task, &defer_error, &mut deferred).await?;
                             }
                         }
-                        (TaskDispatch::CloudPoll(scope),Err(error)) => {
-                            self.defer_task_reconcile(&scope.task, &error, &mut deferred).await?;
-                        }
-                        (TaskDispatch::Result(task) | TaskDispatch::Analysis(task) | TaskDispatch::Cleanup(task) | TaskDispatch::InfraProbe(task),Err(error)) => {
+                        (_,Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
-                        }
-                        (TaskDispatch::Steer(steer),Err(error)) => {
-                            self.defer_task_reconcile(&steer.scope.task, &error, &mut deferred).await?;
                         }
                     }
                 }
@@ -266,52 +272,33 @@ impl Router {
         let _ = self.flush_task_controls(&mut store);
         store.ensure_committed_reads()?;
         let cursor = store.high_water()?;
-        for key in store.task_controller_keys(now_ms(), false)? {
-            queue.push(key);
-        }
-        for key in store.task_aggregate_work_keys()? {
-            queue.push(key);
-        }
-        for key in store.task_result_work_keys(now_ms())? {
-            queue.push(key);
-        }
-        for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
-            queue.push(runtime.scope.task);
-        }
+        queue.extend(store.task_controller_keys(now_ms(), false)?);
+        queue.extend(store.task_aggregate_work_keys()?);
+        queue.extend(store.task_result_work_keys(now_ms())?);
+        queue.extend(
+            store
+                .due_remote_task_runtimes(now_ms(), BATCH)?
+                .into_iter()
+                .map(|runtime| runtime.scope.task),
+        );
         Ok(cursor)
-    }
-
-    async fn queue_due_cloud_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
-        let store = self.inner.store.lock().await;
-        for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
-            queue.push(runtime.scope.task);
-        }
-        Ok(())
     }
 
     async fn queue_ready_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
         let store = self.inner.store.lock().await;
-        for key in store.task_controller_keys(now_ms(), true)? {
-            queue.push(key);
-        }
-        for key in store.task_aggregate_work_keys()? {
-            queue.push(key);
-        }
+        queue.extend(store.task_controller_keys(now_ms(), true)?);
+        queue.extend(store.task_aggregate_work_keys()?);
         Ok(())
     }
 
-    async fn reconcile_task(
-        &self,
-        task_id: &str,
-        can_dispatch: bool,
-    ) -> Result<Option<TaskDispatch>> {
+    async fn reconcile_task(&self, task_id: &str, admit: bool) -> Result<Option<TaskDispatch>> {
         {
             let mut store = self.inner.store.lock().await;
             if let Err(error) = store.ensure_task_control_durable() {
-                if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())?
+                if let Some((scope, true)) = store.next_task_runtime_intent(task_id, now_ms())?
                     && emergency_task_stop(&store, &scope)?.is_some()
                 {
-                    return Ok(can_dispatch.then_some(TaskDispatch::Runtime(scope)));
+                    return Ok(Some(TaskDispatch::Runtime(scope, true)));
                 }
                 return Err(error);
             }
@@ -323,36 +310,46 @@ impl Router {
             // returns. Settle recorded custody even when its slot is busy.
             let events = store.advance_task_infra_retry(task_id, now_ms())?;
             self.publish_locked(&events);
+            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
+            self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
-        self.reconcile_retained_route(task_id).await?;
-        self.reconcile_task_executor_replacement(task_id).await?;
-        self.claim_ready_task(task_id).await?;
-        self.reconcile_task_manager(task_id).await?;
-        self.claim_task_aggregate_reviewer(task_id).await?;
-        self.claim_task_reviewer(task_id).await?;
-        if can_dispatch {
-            let store = self.inner.store.lock().await;
-            if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Runtime(scope)));
-            }
-            if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
+        if admit {
+            self.reconcile_retained_route(task_id).await?;
+            self.reconcile_task_executor_replacement(task_id).await?;
+            self.claim_ready_task(task_id).await?;
+            self.claim_task_manager(task_id).await?;
+            self.claim_task_aggregate_reviewer(task_id).await?;
+            self.claim_task_reviewer(task_id).await?;
+        }
+        let store = self.inner.store.lock().await;
+        let intent = store.next_task_runtime_intent(task_id, now_ms())?;
+        if let Some((scope, true)) = intent {
+            return Ok(Some(TaskDispatch::Runtime(scope, true)));
+        }
+        if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
+            return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
+        }
+        if admit {
+            if let Some((scope, false)) = intent {
+                return Ok(Some(TaskDispatch::Runtime(scope, false)));
             }
             if store.has_task_result_work(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
+                return Ok(Some(TaskDispatch::Result));
             }
             if store.task_analysis_subject(task_id)?.is_some() {
-                return Ok(Some(TaskDispatch::Analysis(task_id.to_owned())));
+                return Ok(Some(TaskDispatch::Analysis));
             }
-            if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Steer(steer)));
-            }
+        }
+        if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
+            return Ok(Some(TaskDispatch::Steer(steer)));
+        }
+        if admit {
             if store.has_due_task_cleanup(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Cleanup(task_id.to_owned())));
+                return Ok(Some(TaskDispatch::Cleanup));
             }
             if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
-                return Ok(Some(TaskDispatch::InfraProbe(task_id.to_owned())));
+                return Ok(Some(TaskDispatch::InfraProbe));
             }
         }
         Ok(None)
@@ -554,7 +551,8 @@ impl Router {
                 .lock()
                 .await
                 .task_definition(&steer.scope.task)?;
-            self.ensure_disk_reserve_for_new_claim(&definition.project_id)
+            let disk_blocker = self
+                .project_disk_reserve_blocker(&definition.project_id)
                 .await?;
             let input = {
                 let mut store = self.inner.store.lock().await;
@@ -564,7 +562,8 @@ impl Router {
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
                 );
                 // Store can still supersede a stale steer if no context was renderable.
-                let change = store.begin_task_detector_steer(steer, text, now_ms())?;
+                let change =
+                    store.begin_task_detector_steer(steer, text, disk_blocker, now_ms())?;
                 self.publish_locked(&change.events);
                 change.value
             };
@@ -766,7 +765,7 @@ impl Router {
                 Some(proof.clone())
             } else {
                 #[cfg(any(windows, target_os = "linux"))]
-                if adopt {
+                if adopt && !intent.initial_turn_proven_unsent() {
                     match self
                         .inner
                         .plugin_host
@@ -934,7 +933,9 @@ impl Router {
             return self.finish_local_task_stop(&intent, proof, shutdown).await;
         }
         match intent.intent_kind {
-            TaskIntentKind::Start if intent.recovery_deferred => {
+            TaskIntentKind::Start
+                if intent.recovery_deferred || intent.initial_turn_proven_unsent() =>
+            {
                 if let Err(error) = self.reconcile_task_start(&intent, true).await {
                     return self
                         .defer_task_intent(
@@ -1280,9 +1281,10 @@ impl Router {
                     )?;
                     self.publish_locked(&change.events);
                     if store.task_runtime_intent(&scope)?.is_some_and(|start| {
-                        start.continuation.is_some()
-                            && start.process_identity.is_some()
-                            && start.initial_turn_op_id.is_none()
+                        start.process_identity.is_some()
+                            && (start.initial_turn_proven_unsent()
+                                || (start.continuation.is_some()
+                                    && start.initial_turn_op_id.is_none()))
                     }) {
                         TaskIntentWork::RecoverStart
                     } else {
@@ -1652,7 +1654,7 @@ impl Router {
             );
             store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
-        let Some(input) = input else {
+        let Some((turn_op_id, input)) = input else {
             return Ok(());
         };
         let turn_id = match self
@@ -1664,11 +1666,22 @@ impl Router {
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
-                self.inner.store.lock().await.mark_task_turn_unknown(
-                    scope,
+                self.inner.store.lock().await.note_task_turn_send_failure(
+                    &input,
                     &turn_op_id,
+                    error.code == ErrorCode::NativeNotDispatched,
                     now_ms(),
                 )?;
+                if error.code == ErrorCode::NativeNotDispatched {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_turn_deferred",
+                            &error,
+                        )
+                        .await;
+                }
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
                     "task.revision_turn_unconfirmed",
@@ -2227,14 +2240,12 @@ impl Router {
         Ok(routes)
     }
 
-    async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
-        let task = {
-            let mut store = self.inner.store.lock().await;
-            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
-            self.publish_locked(&events);
+    async fn claim_task_manager(&self, task_id: &str) -> Result<()> {
+        let ready = {
+            let store = self.inner.store.lock().await;
             store.ready_task_manager(task_id, None)?
         };
-        let Some((task, needs_owner)) = task else {
+        let Some((task, needs_owner)) = ready else {
             return Ok(());
         };
         let request = TaskManagerStartRequest {

@@ -1,8 +1,8 @@
 use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
-    is_owner_stop, task_has_open_integration_tx, task_infra_custody_open_on, task_result_on,
-    update_task_pending_tx, write_previous_hold_tx,
+    is_owner_stop, supersede_owner_pauses_tx, task_has_open_integration_tx,
+    task_infra_custody_open_on, task_result_on, update_task_pending_tx, write_previous_hold_tx,
 };
 use super::*;
 use eliot_core::api::{TaskControlResponse, TaskResumeRequest, TaskStopRequest};
@@ -63,7 +63,11 @@ impl Store {
         request.validate()?;
         let admission =
             self.owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
-        self.apply_owner_task_control(admission, |tx| resume_tx(tx, request, now))
+        self.apply_owner_task_control(admission, |tx| {
+            let outcome = resume_tx(tx, request, now)?;
+            supersede_owner_pauses_tx(tx, &request.task_id, &request.id)?;
+            Ok(outcome)
+        })
     }
 
     fn apply_owner_task_control(
@@ -486,19 +490,61 @@ fn current_pause_admission_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<(String, PauseEvidence)>> {
-    let raw: Option<(String, String)> = db!(conn
-        .query_row(
-            "SELECT id,json_extract(receipt,'$.pause') FROM task_admissions
-         WHERE task_id=?1 AND method='task.stop' AND principal='owner'
-           AND json_type(receipt,'$.pause')='object'
-           AND control_seq > COALESCE((SELECT MAX(control_seq) FROM task_admissions
-             WHERE task_id=?1 AND method='task.resume' AND principal='owner'),0)
-         ORDER BY control_seq DESC LIMIT 1",
-            [task],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional());
-    raw.map(|(id, raw)| Ok((id, decode(&raw)?))).transpose()
+    // The current pause is the newest pausing Stop that no resume marked. A
+    // resume admitted by an earlier release did not mark its pauses, so an
+    // unmarked pause must also be newer than every resume. Admission order is
+    // the stamped or retained admission Event sequence; pruned events are a
+    // prefix, so they sort first, by Owner control sequence and then by
+    // admission time, which only approximates order for those older rows.
+    // Resolve missing stamps for the whole Task in one event scan. Resumes
+    // do not carry a receipt stamp, so a correlated lookup rescans retained
+    // events for each earlier resume while holding the writer.
+    // Lead the event join with a zero-or-one-row guard so stamped-only Tasks
+    // never enter the events scan.
+    type Order = (Option<i64>, Option<i64>, i64);
+    let mut statement = db!(conn.prepare(
+        "WITH controls AS MATERIALIZED (
+            SELECT id, method, control_seq, created_at,
+                json_extract(receipt,'$.admission_seq') AS admission_seq,
+                CASE WHEN method='task.stop' AND json_type(receipt,'$.pause')='object'
+                     AND json_extract(receipt,'$.resumed_by') IS NULL
+                     THEN json_extract(receipt,'$.pause') END AS pause
+            FROM task_admissions
+            WHERE task_id=?1 AND method IN ('task.stop','task.resume')
+              AND (principal='owner' OR principal GLOB 'remote_access:*')
+         ), event_order AS (
+            SELECT json_extract(data,'$.id') AS id, MIN(seq) AS seq
+            FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM controls WHERE admission_seq IS NULL))
+            CROSS JOIN events
+            WHERE kind IN ('task.paused','task.owner_resumed','task.pause_withdrawn','task.resume_unchanged')
+              AND json_extract(data,'$.id') IN (SELECT id FROM controls WHERE admission_seq IS NULL)
+            GROUP BY json_extract(data,'$.id')
+         )
+         SELECT a.id, a.method, a.pause, COALESCE(a.admission_seq,e.seq), a.control_seq, a.created_at
+         FROM controls a LEFT JOIN event_order e ON e.id=a.id"
+    ));
+    let rows = db!(statement.query_map([task], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            (row.get(3)?, row.get(4)?, row.get(5)?),
+        ))
+    }));
+    let rows = rows
+        .collect::<rusqlite::Result<Vec<(String, String, Option<String>, Order)>>>()
+        .map_err(sql_error!())?;
+    let newest_resume = rows
+        .iter()
+        .filter(|(_, method, ..)| method == "task.resume")
+        .map(|(.., order)| *order)
+        .max();
+    rows.into_iter()
+        .filter_map(|(id, _, pause, order)| pause.map(|pause| (id, pause, order)))
+        .filter(|(_, _, order)| newest_resume.is_none_or(|resume| *order > resume))
+        .max_by_key(|(_, _, order)| *order)
+        .map(|(id, raw, _)| Ok((id, decode(&raw)?)))
+        .transpose()
 }
 
 fn current_definition(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskDefinition> {
