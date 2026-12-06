@@ -472,13 +472,13 @@ impl PluginHost {
             } else {
                 None
             };
-            let rules = if caps.owner_rules_delivery
-                != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
-            {
-                store.get_agent_owner_rules_delivery(&agent.id)?
-            } else {
-                None
-            };
+            let delivery = caps.owner_rules_delivery;
+            let rules = store
+                .get_agent_owner_rules_delivery(&agent.id)?
+                .filter(|receipt| {
+                    delivery != eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
+                        && receipt.method == delivery
+                });
             (overlay, rules)
         };
         let owner_rules = rules_receipt

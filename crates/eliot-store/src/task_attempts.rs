@@ -40,6 +40,12 @@ use eliot_core::{
     reduce_task_execution,
 };
 
+pub enum TaskRevisionOutcome<'a> {
+    Acknowledged(&'a eliot_core::TaskRevisionAck),
+    Absent,
+    AccountRefused,
+}
+
 impl Store {
     /// Project the Owner wait of a Task whose executor route set is empty.
     /// A cyber-policy refusal names no Hold, so its wait is the Task's own.
@@ -57,27 +63,6 @@ impl Store {
             provider_holds::activate_task_provider_wait_tx(tx, task, now)
         })
     }
-}
-
-fn begin_remote_runtime_intent_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<bool> {
-    Ok(db!(tx.execute(
-        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-         WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-           AND kind='start' AND state='planned' AND scope_json=?7",
-        params![
-            scope.op_id,
-            now,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            encode_json(scope)?
-        ],
-    )) == 1)
 }
 
 fn settle_remote_start_intent_tx(
@@ -1659,56 +1644,49 @@ pub(super) mod runtime {
         }))
     }
 
-    pub(super) fn validate_remote_start_dispatch_on(
+    pub(super) fn begin_task_start_tx(
         tx: &Transaction<'_>,
-        scope: &CommandScope,
+        intent: &TaskRuntimeIntent,
+        qualification: &RouteQualificationBinding,
+        executable: &RouteExecutableIdentity,
         now: i64,
     ) -> Result<bool> {
-        let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
-            return Ok(false);
-        };
-        let (status, current_attempt, held_reason): (TaskStatus, Option<String>, Option<String>) = tx
-            .query_row(
-                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
-                params![scope.task,scope.rev,scope.r#gen],
-                |row| Ok((read_runtime_enum_from_row(row,0)?,row.get(1)?,row.get(2)?)),
-            ).optional().map_err(sql_error!())?
-            .unwrap_or((TaskStatus::Cancelled,None,None));
-        if intent.intent_kind != TaskIntentKind::Start
-            || intent.dispatch_state != TaskDispatchState::Planned
-            || intent.scope != *scope
-            || intent.attempt.role != AttemptRole::Executor
-            || intent.attempt.route_binding.harness != "copilot"
-            || intent.attempt.status != AttemptStatus::Starting
-            || !intent
-                .attempt
-                .role
-                .matches_task(status, held_reason.as_deref())
-            || current_attempt.as_deref() != Some(scope.attempt_id.as_str())
-            || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
-        {
+        if !task_start_authority_on(tx, intent, qualification, executable, now)? {
             return Ok(false);
         }
-        if !super::admission_gate::claim_sender_admitted_on(
-            tx,
-            scope,
-            &intent.attempt.route_binding,
-        )? {
+        let scope = &intent.scope;
+        let changed = tx
+            .execute(
+                "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+             WHERE op_id=?1 AND kind='start' AND state='planned'",
+                params![scope.op_id, now],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
             return Ok(false);
         }
-        let (Some(qualification), Some(executable)) = (
-            intent.qualification_binding.as_ref(),
-            intent.qualified_executable.as_ref(),
-        ) else {
-            return Ok(false);
-        };
-        route_qualification_is_exact(
-            tx,
-            &intent.attempt.route_binding,
-            qualification,
-            executable,
-            scope,
-        )
+        let changed = tx
+            .execute(
+                "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
+                qualification_binding_json=?6
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![
+                    scope.task,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    encode_runtime_json(executable)?,
+                    now,
+                    encode_runtime_json(qualification)?,
+                ],
+            )
+            .map_err(sql_error!())?;
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task qualification custody changed",
+            ));
+        }
+        Ok(true)
     }
 
     impl Store {
@@ -1855,17 +1833,17 @@ pub(super) mod runtime {
             })
         }
 
-        /// Settle an exact revision receipt. A null readback is an absence
-        /// proof only for the current live revision; an obsolete revision is
-        /// retired instead of being made dispatchable again.
+        /// Settle an exact revision outcome. Only absence re-arms a current
+        /// revision. An account refusal settles the intent and holds the Task
+        /// together, while an obsolete revision retires without a Hold.
         pub fn settle_task_revision(
             &mut self,
             request: &eliot_core::TaskRevisionChangedParams,
-            ack: Option<&eliot_core::TaskRevisionAck>,
+            outcome: TaskRevisionOutcome<'_>,
             now: i64,
         ) -> Result<Change<bool>> {
             request.validate()?;
-            if let Some(ack) = ack {
+            if let TaskRevisionOutcome::Acknowledged(ack) = outcome {
                 ack.scope.validate()?;
                 eliot_core::TaskRevisionChangedParams {
                     scope: ack.scope.clone(),
@@ -1925,7 +1903,7 @@ pub(super) mod runtime {
                                 || (state.status == TaskStatus::Claimed
                                     && now < attempt.deadline_ms))
                     });
-                if ack.is_some() {
+                if matches!(outcome, TaskRevisionOutcome::Acknowledged(_)) {
                     if dispatch == "applied" {
                         return Ok(Change {
                             value: current,
@@ -1967,8 +1945,12 @@ pub(super) mod runtime {
                         events,
                     });
                 }
-                let next_state = if current { "planned" } else { "superseded" };
-                let _changed = tx
+                let next_state = match (current, outcome) {
+                    (true, TaskRevisionOutcome::AccountRefused) => "refused",
+                    (true, _) => "planned",
+                    (false, _) => "superseded",
+                };
+                let changed = tx
                     .execute(
                         "UPDATE task_runtime_intents SET state=?2,updated_at=?3
                          WHERE op_id=?1 AND kind='revision_changed'
@@ -1976,9 +1958,14 @@ pub(super) mod runtime {
                         params![request.scope.op_id, next_state, now, scope_json],
                     )
                     .map_err(sql_error!())?;
+                let events = if changed == 1 && next_state == "refused" {
+                    hold_running_task_provider_auth_tx(tx, &request.scope, now)?
+                } else {
+                    Vec::new()
+                };
                 Ok(Change {
                     value: false,
-                    events: Vec::new(),
+                    events,
                 })
             })
         }
@@ -2216,40 +2203,7 @@ pub(super) mod runtime {
                 let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                     return Ok(false);
                 };
-                if !task_start_authority_on(tx, &intent, qualification, executable, now)? {
-                    return Ok(false);
-                }
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
-                     WHERE op_id=?1 AND kind='start' AND state='planned'",
-                        params![scope.op_id, now],
-                    )
-                    .map_err(sql_error!())?;
-                if changed != 1 {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
-                        qualification_binding_json=?6
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(executable)?,
-                        now,
-                        encode_runtime_json(qualification)?,
-                    ],
-                )
-                .map_err(sql_error!())?;
-                if tx.changes() != 1 {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task qualification custody changed",
-                    ));
-                }
-                Ok(true)
+                begin_task_start_tx(tx, &intent, qualification, executable, now)
             })
         }
 
@@ -4685,10 +4639,15 @@ mod workspaces {
          FROM task_attempt_custody c
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
          ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, String>(0))
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
+            // Reservation requires a planned start intent, so production rows
+            // always resolve; a reserved custody row without one was never
+            // dispatched and has no workspace to page. Skip it instead of
+            // failing offline readers such as stand cleanup.
+            .flatten()
             .map(|encoded| {
                 let scope = parse_workspace_scope(&encoded)?;
                 let intent =
@@ -4699,6 +4658,7 @@ mod workspaces {
                     scope,
                     custody,
                     attempt_status: intent.attempt.status,
+                    process_identity: intent.process_identity.clone(),
                 })
             })
             .collect()
@@ -5301,6 +5261,7 @@ pub struct TaskWorkspaceCustodyRow {
     pub project_id: String,
     pub attempt_status: AttemptStatus,
     pub custody: TaskWorkspaceCustody,
+    pub process_identity: Option<ProcessIdentity>,
 }
 
 /// Read one committed wait per Task, keyset ordered by Task id.
@@ -6645,24 +6606,32 @@ impl Store {
                 )
                 .map(|change| change.events);
         }
-        self.task_write(|tx| {
-            let state = load_task_execution_state_on(tx, &scope.task)?;
-            let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-                scope.validate_for(attempt).is_ok() && attempt.status == AttemptStatus::Running
-            }) else {
-                return Ok(Vec::new());
-            };
-            let hold = provider_holds::record_task_launch_hold_tx(
-                tx,
-                &attempt.route_binding,
-                core::ProviderRestrictionKind::Auth,
-                now,
-            )?;
-            let mut events = hold.events;
-            events.extend(enter_task_provider_hold_tx(tx, scope, &hold.value, now)?);
-            Ok(events)
-        })
+        self.task_write(|tx| hold_running_task_provider_auth_tx(tx, scope, now))
     }
+}
+
+fn hold_running_task_provider_auth_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        state.status == TaskStatus::Running
+            && scope.validate_for(attempt).is_ok()
+            && attempt.status == AttemptStatus::Running
+    }) else {
+        return Ok(Vec::new());
+    };
+    let hold = provider_holds::record_task_launch_hold_tx(
+        tx,
+        &attempt.route_binding,
+        core::ProviderRestrictionKind::Auth,
+        now,
+    )?;
+    let mut events = hold.events;
+    events.extend(enter_task_provider_hold_tx(tx, scope, &hold.value, now)?);
+    Ok(events)
 }
 
 pub(super) fn enter_task_provider_hold_tx(
@@ -10072,14 +10041,41 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
 }
 
 impl Store {
-    /// Return the current plan's child outcomes and the exact prior review
-    /// findings as input to the next manager Attempt.
+    /// Return current child outcomes and any rejection of this Task revision
+    /// as input to the next manager Attempt.
     pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
         self.ensure_committed_reads()?;
-        let (children, rejected): (String, Option<String>) = db!(self.connection.query_row(
-            "SELECT (SELECT json_group_array(json_object(
+        let (definition, children, rejected_review, rejected_acceptance): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = db!(self.connection.query_row(
+            "SELECT d.definition, (SELECT json_group_array(json_object(
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
-                     'criteria', json_extract(member.value,'$.criteria')))
+                     'planned_rev', json_extract(member.value,'$.rev'),
+                     'criteria', json_extract(member.value,'$.criteria'),
+                     'terminal_event', json((
+                         SELECT json_object('seq', e.seq, 'kind', e.kind)
+                         FROM events e
+                         LEFT JOIN integration_steps step
+                             ON e.kind='task.step_merged'
+                             AND step.id=json_extract(e.data,'$.step_id') AND step.task_id=c.id
+                         WHERE e.source='daemon'
+                           AND e.kind IN ('task.done','task.step_merged','task.cancelled',
+                                          'task.integration_cancel_applied')
+                           AND COALESCE(json_extract(e.data,'$.task_id'),
+                                        json_extract(e.data,'$.scope.task'))=c.id
+                           AND ((c.status='cancelled'
+                                 AND e.kind IN ('task.cancelled','task.integration_cancel_applied'))
+                                OR (c.status='done' AND c.rev=json_extract(member.value,'$.rev')
+                                    AND ((e.kind='task.done'
+                                          AND COALESCE(json_extract(e.data,'$.scope.rev'),
+                                                       json_extract(e.data,'$.subject.rev'))=c.rev)
+                                         OR (e.kind='task.step_merged'
+                                             AND step.rev=c.rev AND step.gen=c.gen))))
+                         ORDER BY e.seq DESC LIMIT 1
+                     ))))
                  FROM json_each(t.children) member
                  JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
                (SELECT json_extract(e.data,'$.verdict.request') FROM events e
@@ -10088,13 +10084,22 @@ impl Store {
                    AND json_extract(e.data,'$.scope.rev')=t.rev
                    AND json_extract(e.data,'$.verdict.request.kind')='review'
                    AND json_extract(e.data,'$.verdict.request.verdict')='reject'
+                 ORDER BY e.seq DESC LIMIT 1),
+               (SELECT json_object('gate_id',v.id,'reason',json_extract(e.data,'$.reason'))
+                 FROM events e JOIN task_admissions v ON v.id=json_extract(e.data,'$.gate_id')
+                 WHERE e.kind='task.gate_rejected' AND v.method='task.verdict' AND v.task_id=t.id
+                   AND json_extract(e.data,'$.task_id')=t.id
+                   AND json_extract(e.data,'$.held_reason')='children'
+                   AND json_extract(v.receipt,'$.verdict.request.subject.rev')=t.rev
+                   AND json_extract(v.receipt,'$.verdict.request.subject.gen')=t.gen
                  ORDER BY e.seq DESC LIMIT 1)
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             JOIN export_pending d ON d.task_id=t.id AND d.rev=t.rev
              WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
                AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
                AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ));
         let decode = |raw: &str| {
             serde_json::from_str::<Value>(raw).map_err(|_| {
@@ -10105,8 +10110,10 @@ impl Store {
             })
         };
         Ok(json!({
+            "definition": decode(&definition)?,
             "children": decode(&children)?,
-            "rejected_review": rejected.as_deref().map(decode).transpose()?,
+            "rejected_review": rejected_review.as_deref().map(decode).transpose()?,
+            "rejected_acceptance": rejected_acceptance.as_deref().map(decode).transpose()?,
         }))
     }
 

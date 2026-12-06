@@ -899,7 +899,8 @@ impl MusePlugin {
             }
         };
         let policy = SecretPolicy::new(secrets.iter());
-        let native = match NativeProcess::spawn(launch.clone(), policy.clone()).await {
+        let native = match NativeProcess::spawn_backpressured(launch.clone(), policy.clone()).await
+        {
             Ok(native) => native,
             Err(error) => return self.fail_start_preparation(&params, "spawn", error, None),
         };
@@ -1587,6 +1588,7 @@ impl MusePlugin {
             || !status.ready
             || status.active_command_id.is_some()
             || status.active_turn_id.is_some()
+            || status.send_queued
             || status.source_unknown
             || status.needs_idle_proof
         {
@@ -1766,6 +1768,12 @@ impl MusePlugin {
             return Ok(json!({
                 "state": "rejected",
                 "reason": "Muse already has an active turn; configure the model between turns",
+            }));
+        }
+        if event_status.send_queued {
+            return Ok(json!({
+                "state": "rejected",
+                "reason": "Muse has a send queued for its next turn; configure the model between turns",
             }));
         }
         let deadline = Instant::now() + RPC_TIMEOUT;
@@ -2634,6 +2642,7 @@ impl MusePlugin {
                     && !event_status.stopped
                     && event_status.active_turn_id.is_none()
                     && event_status.active_command_id.is_none()
+                    && !event_status.send_queued
                     && !event_status.source_unknown
                     && !event_status.batch_unknown
                     && !event_status.needs_idle_proof
@@ -2935,8 +2944,19 @@ impl MusePlugin {
                     "Muse Task Stop has no exact native session",
                 )
             })?;
-            let offered = json!({"native_ref": session_id, "turn_id": turn});
+            // Shared runtime journal schema ({threadId, turnId}); see task.rs.
+            let offered = json!({"threadId": session_id, "turnId": turn});
             let events = session.events.clone();
+            // Retain the shutdown receipt first (like Codex): restore
+            // requires a task_shutdown_interrupt notice naming this Stop
+            // scope alongside the journaled native interrupt.
+            events
+                .retain_task_event(
+                    "turn.notice",
+                    scope.op_id.clone(),
+                    json!({"code": "task_shutdown_interrupt", "turn_id": turn.clone(), "stop": scope}),
+                )
+                .await?;
             if source
                 .journal
                 .begin_task_interrupt(scope.op_id.clone(), scope.rev, &offered)
@@ -4127,18 +4147,48 @@ async fn read_owned_turn(
             terminal: false,
         }));
     }
-    // The turn is not the live foreground turn. Prove its terminal state,
-    // native failure text and final text from the durable-sourced view
-    // records, newest first.
+    read_owned_turn_history(client, session_id, turn_id, command_id, secrets, true).await
+}
+
+pub(crate) async fn prove_owned_terminal_turn(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    secrets: &[String],
+) -> Result<bool> {
+    Ok(
+        read_owned_turn_history(client, session_id, turn_id, None, secrets, false)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn read_owned_turn_history(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    command_id: Option<String>,
+    secrets: &[String],
+    needs_final_text: bool,
+) -> Result<Option<TurnFacts>> {
+    // Late item admission needs only the exact terminal receipt. Snapshot
+    // readback also looks for final text, including on earlier view pages.
     let policy = SecretPolicy::new(secrets.iter().cloned());
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut terminal: Option<String> = None;
     let mut final_text: Option<String> = None;
     let mut native_error: Option<String> = None;
-    for _ in 0..MAX_VIEW_PAGES {
+    'pages: for _ in 0..MAX_VIEW_PAGES {
         let response = read_backward_page(client, session_id, cursor.clone()).await?;
         for event in response.events.iter().rev() {
+            if !needs_final_text
+                && (event.method != "turn/completed"
+                    || event.params["sessionId"].as_str() != Some(session_id)
+                    || event.params["turnId"].as_str() != Some(turn_id))
+            {
+                continue;
+            }
             observe_view_event(
                 event,
                 session_id,
@@ -4148,12 +4198,9 @@ async fn read_owned_turn(
                 &mut final_text,
                 &mut native_error,
             )?;
-            if terminal.is_some() && final_text.is_some() {
-                break;
+            if terminal.is_some() && (!needs_final_text || final_text.is_some()) {
+                break 'pages;
             }
-        }
-        if terminal.is_some() && final_text.is_some() {
-            break;
         }
         match response.next_cursor {
             Some(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {

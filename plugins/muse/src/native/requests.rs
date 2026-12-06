@@ -306,6 +306,7 @@ fn public_approval_details(details: &Map<String, Value>) -> Result<Value> {
                 label: choice.label.clone(),
                 decision,
                 feedback_allowed: choice.accepts_feedback,
+                scope: Some(choice_scope_label(&choice.decision).to_owned()),
             })
         })
         .collect::<Vec<_>>();
@@ -335,6 +336,17 @@ fn public_decision(decision: &str) -> Option<ApprovalDecision> {
         }
         "denied" | "deniedPolicyAmendment" => Some(ApprovalDecision::Deny),
         _ => None,
+    }
+}
+
+/// Owner-facing scope for an offered approval decision. Only decisions
+/// admitted by `public_decision` reach the public offer.
+fn choice_scope_label(decision: &str) -> &'static str {
+    match decision {
+        "approved" | "denied" => "one-shot",
+        "approvedForSession" => "session",
+        "approvedPolicyAmendment" | "deniedPolicyAmendment" => "policy",
+        _ => "unknown",
     }
 }
 
@@ -657,18 +669,40 @@ fn resolve_choice<'a>(
         }
         return Ok(choice);
     }
-    let mut candidates = choices.iter().filter(|choice| compatible(&choice.decision));
-    match (candidates.next(), candidates.next()) {
+    let compatible: Vec<&OfferedChoice> = choices
+        .iter()
+        .filter(|choice| compatible(&choice.decision))
+        .collect();
+    if compatible.is_empty() {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            format!("no approval choice is currently offered for {verb}"),
+        ));
+    }
+    // A bare verb selects only a unique explicit one-shot choice: anything
+    // broader (session, policy) or ambiguous needs an explicit choice_id,
+    // with the offered scopes shown in the inbox. The owner inbox offers
+    // bare verbs, so refusing here must stay decidable there.
+    let mut one_shots = compatible
+        .iter()
+        .copied()
+        .filter(|choice| is_one_shot_decision(&choice.decision));
+    match (one_shots.next(), one_shots.next()) {
         (Some(only), None) => Ok(only),
         (None, _) => Err(Error::new(
             ErrorCode::Invalid,
-            format!("no approval choice is currently offered for {verb}"),
+            format!("no one-shot approval choice is offered for {verb}; name choice_id"),
         )),
         (Some(_), Some(_)) => Err(Error::new(
             ErrorCode::Invalid,
-            format!("more than one approval choice is offered for {verb}; name choice_id"),
+            format!("more than one one-shot approval choice is offered for {verb}; name choice_id"),
         )),
     }
+}
+
+/// Whether a native approval decision is an explicit one-shot grant.
+fn is_one_shot_decision(decision: &str) -> bool {
+    matches!(decision, "approved" | "denied")
 }
 
 fn reply_to_user_input(
@@ -897,20 +931,23 @@ fn reply_to_user_input_cancel(
     command_id: &str,
     session_id: &str,
 ) -> Result<NativeReply> {
-    let args = args.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "cancel reply args must be an object with only reason",
-        )
-    })?;
-    if args.keys().any(|key| key != "reason") {
+    // Deny commands arrive in the universal approve/deny shape
+    // ({choice_id?, feedback?}, enforced at admission): a bare inbox deny
+    // carries nulls. A cancel takes no choice; owner feedback, when given,
+    // travels as the native cancel reason.
+    let args = eliot_plugin::session::approval_reply_args(args)?;
+    if args
+        .get("choice_id")
+        .is_some_and(|choice_id| !choice_id.is_null())
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "cancel reply args must be an object with only reason",
+            "cancel reply takes no choice",
         ));
     }
-    let reason = match args.get("reason") {
+    let reason = match args.get("feedback") {
         None => None,
+        Some(Value::Null) => None,
         Some(Value::String(reason)) if !reason.is_empty() => Some(reason.clone()),
         Some(_) => {
             return Err(Error::new(

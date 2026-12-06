@@ -11,11 +11,12 @@ use eliot_core::api::{
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
     ErrorCode, Event, FailureOrigin, NativeWorkEvidence, ProviderRestrictionKind, Result,
-    RuntimeDeadlines, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams, TaskRouteWait,
+    RuntimeDeadlines, TaskNativeSession, TaskRevisionChangedParams, TaskRouteWait,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
-    TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopProof,
+    TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRevisionOutcome, TaskRuntimeIntent,
+    TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1547,48 +1548,41 @@ impl Router {
             }
         };
 
-        if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
-            match self.inner.plugin_host.apply_task_revision(&params).await {
-                Ok(ack) => self.settle_task_revision(&params, Some(ack)).await,
-                Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => {
-                    let mut store = self.inner.store.lock().await;
-                    let events = store.hold_task_provider_auth(&scope, now_ms())?;
-                    self.publish_locked(&events);
-                    Ok(())
-                }
-                Err(error) => {
-                    self.defer_task_intent(
-                        &scope,
-                        TaskIntentWork::Readback,
-                        "task.revision_unconfirmed",
-                        &error,
-                    )
-                    .await
-                }
-            }
+        let result = if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
+            self.inner
+                .plugin_host
+                .apply_task_revision(&params)
+                .await
+                .map(Some)
         } else {
-            match self.inner.plugin_host.read_task_revision(&params).await {
-                Ok(Some(ack)) => self.settle_task_revision(&params, Some(ack)).await,
-                Ok(None) => self.settle_task_revision(&params, None).await,
-                Err(error) => {
-                    self.defer_task_intent(
+            self.inner.plugin_host.read_task_revision(&params).await
+        };
+        let outcome = match &result {
+            Ok(Some(ack)) => TaskRevisionOutcome::Acknowledged(ack),
+            Ok(None) => TaskRevisionOutcome::Absent,
+            Err(error) if eliot_core::api::harness::is_codex_account_fence(error) => {
+                TaskRevisionOutcome::AccountRefused
+            }
+            Err(error) => {
+                return self
+                    .defer_task_intent(
                         &scope,
                         TaskIntentWork::Readback,
                         "task.revision_unconfirmed",
-                        &error,
+                        error,
                     )
-                    .await
-                }
+                    .await;
             }
-        }
+        };
+        self.settle_task_revision(&params, outcome).await
     }
 
     async fn settle_task_revision(
         &self,
         params: &TaskRevisionChangedParams,
-        ack: Option<TaskRevisionAck>,
+        outcome: TaskRevisionOutcome<'_>,
     ) -> Result<()> {
-        if let Some(ack) = ack.as_ref()
+        if let TaskRevisionOutcome::Acknowledged(ack) = outcome
             && (ack.scope != params.scope || ack.task_md_digest != params.task_md_digest)
         {
             let error = Error::new(
@@ -1609,7 +1603,7 @@ impl Router {
                 .store
                 .lock()
                 .await
-                .settle_task_revision(params, ack.as_ref(), now_ms())?;
+                .settle_task_revision(params, outcome, now_ms())?;
         self.publish_locked(&change.events);
         if change.value {
             self.send_task_revision_initial_turn(&params.scope).await?;
@@ -1857,13 +1851,17 @@ impl Router {
                 ));
             }
             format!(
-                "Read .swarm/task.md and plan the goal without editing project files. \
+                "Read the Task definition below, including the original request and goal, and plan without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include each child's allocation and the original criterion IDs it covers. \
+                 Include the original criterion IDs each child covers. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
-                 Use the committed child and review evidence below when updating a plan.\n\n{context}",
-                scope.task, scope.rev, scope.r#gen, scope.attempt_id,
+                 Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id,
+                context = eliot_core::fence_untrusted_text(&context.to_string()),
             )
         } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self

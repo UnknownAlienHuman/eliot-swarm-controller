@@ -121,6 +121,81 @@ impl Store {
             .and_then(|mut stmt| stmt.query_row(params![variables, agents], |row| row.get(0)))
             .map_err(sql_error!())
     }
+
+    /// Resolve a compaction hole `(after, through]` for one event
+    /// subscription. A tombstoned row still duplicates a surviving first
+    /// reply, but that reply may sit below the subscriber's cursor without
+    /// ever being scanned, so a kind-matching tombstone after the cursor is
+    /// a firing the trigger would have seen: fire it when the filter needs
+    /// no removed data, hold it as a gap otherwise. Only holes no tombstone
+    /// can match pass silently.
+    pub fn event_compaction_gap(
+        &self,
+        after: i64,
+        through: i64,
+        kind: &str,
+        filter_empty: bool,
+    ) -> Result<CompactionGap> {
+        let gap = through.checked_sub(after).unwrap_or(0);
+        if gap <= 0 {
+            return Ok(CompactionGap::Skip);
+        }
+        let (tombstoned, matching, unkinded, first_match): (i64, i64, i64, Option<i64>) = self
+            .connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(kind = ?3), 0), COALESCE(SUM(kind IS NULL), 0),
+                        MIN(CASE WHEN kind = ?3 THEN seq END)
+                 FROM event_compaction_coverage WHERE seq > ?1 AND seq <= ?2",
+                params![after, through, kind],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(sql_error!())?;
+        if tombstoned != gap || unkinded > 0 {
+            // An untombstoned sequence, or a tombstone without recorded
+            // kind, is unproven history: fail closed.
+            return Ok(CompactionGap::Hold);
+        }
+        if matching == 0 {
+            return Ok(CompactionGap::Skip);
+        }
+        if !filter_empty {
+            return Ok(CompactionGap::Hold);
+        }
+        match first_match {
+            Some(seq) => Ok(CompactionGap::FireAt(seq)),
+            None => Ok(CompactionGap::Hold),
+        }
+    }
+}
+
+/// How the trigger scan resolves a fully tombstoned hole.
+pub enum CompactionGap {
+    /// No tombstone can match the subscription: skip silently.
+    Skip,
+    /// The first kind-matching tombstone fires once like the event it
+    /// replaced; the cursor advances past it on settlement.
+    FireAt(i64),
+    /// An untombstoned sequence, an unrecorded kind, or a filter that needs
+    /// the removed data: surface as a gap.
+    Hold,
+}
+
+/// Tombstone every sequence removed by a non-destructive compaction. Each
+/// removed row duplicates a surviving first reply; the trigger scan resolves
+/// these holes per subscription (skip, fire, or hold) instead of mistaking
+/// them for a restore gap. Recorded kinds arrive with the coverage table's
+/// kind column: tombstones without one fail closed at scan time.
+pub(super) fn record_event_compaction_tx(
+    tx: &Transaction<'_>,
+    predicate: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        &format!(
+            "INSERT INTO event_compaction_coverage(seq) SELECT seq FROM events WHERE {predicate}"
+        ),
+        params,
+    )
 }
 
 /// Retain only the filter keys and highest removed sequence per key. The

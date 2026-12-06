@@ -29,7 +29,7 @@ use eliot_plugin::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::{path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, timeout_at},
@@ -55,9 +55,9 @@ use crate::native::{
         NativeSessionStartedNotification, NativeSessionTokenUsageNotification,
         NativeSessionViewHealthChangedNotification, NativeTurnCompletedNotification,
         NativeTurnModelAttemptStartedNotification, NativeTurnStartedNotification,
-        NativeTurnTerminal, NativeUserInputAnswerResult, NativeUserInputCancelResult,
-        NativeUserInputSettledNotification, NativeViewHealth, NativeWorkflowChild,
-        NativeWorkflowItemNotification, session_usage_from_context_usage,
+        NativeTurnTerminal, NativeTurnUnqueuedNotification, NativeUserInputAnswerResult,
+        NativeUserInputCancelResult, NativeUserInputSettledNotification, NativeViewHealth,
+        NativeWorkflowChild, NativeWorkflowItemNotification, session_usage_from_context_usage,
         session_usage_from_token_usage, turn_usage, turn_usage_from_native,
     },
 };
@@ -144,6 +144,10 @@ pub(crate) struct EventStatus {
     pub session_id: Option<String>,
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
+    /// A send sits parked in `queued_send`: native owns the input but its
+    /// turn has not started. Idle gates (compact, configure, interrupt)
+    /// must treat this as non-idle even though no turn is active.
+    pub send_queued: bool,
     /// The retained generation's `unknown` turn id, when a resume continues
     /// it. Its late native facts name expected history: they are gapped,
     /// never replayed or associated, and never fail readiness. The turn
@@ -568,6 +572,7 @@ pub(crate) struct SendAssociation {
 
 struct EventProcessor {
     native: NativeClient,
+    inbox: NativeInbox,
     host: PeerClient,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
@@ -653,6 +658,49 @@ struct EventProcessor {
     frame_decide_diag: DecideViewDiag,
 }
 
+struct NativeInbox {
+    frames: mpsc::Receiver<NativeFrame>,
+    deferred: VecDeque<NativeFrame>,
+}
+
+impl NativeInbox {
+    fn try_recv(&mut self) -> Option<NativeFrame> {
+        self.deferred
+            .pop_front()
+            .or_else(|| self.frames.try_recv().ok())
+    }
+
+    async fn recv(&mut self) -> Option<NativeFrame> {
+        match self.deferred.pop_front() {
+            Some(frame) => Some(frame),
+            None => self.frames.recv().await,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.deferred.is_empty() && self.frames.is_empty()
+    }
+
+    /// Keep the pump moving while the actor owns an event or control that
+    /// awaits a native reply. Apply intervening frames in wire order after
+    /// the operation. A full reserve reapplies backpressure and the caller's
+    /// original RPC deadline remains in force.
+    async fn await_reply<T>(&mut self, reply: impl Future<Output = T>) -> T {
+        tokio::pin!(reply);
+        while self.deferred.len() < self.frames.max_capacity() {
+            tokio::select! {
+                biased;
+                result = &mut reply => return result,
+                frame = self.frames.recv() => match frame {
+                    Some(frame) => self.deferred.push_back(frame),
+                    None => break,
+                },
+            }
+        }
+        reply.await
+    }
+}
+
 struct StashedPending {
     request: PendingRequest,
     capture: u64,
@@ -667,12 +715,12 @@ pub(crate) fn spawn(
     config: EventConfig,
 ) -> EventHandle {
     let task = config.task.clone();
-    let processor = EventProcessor::new(native, host, sink, config);
+    let processor = EventProcessor::new(native, frames, host, sink, config);
     let actor = EventActor::spawn(
         CONTROL_QUEUE,
         EventStatus::default(),
         move |control_rx, status_tx| async move {
-            run(frames, stream, processor, control_rx, status_tx).await;
+            run(stream, processor, control_rx, status_tx).await;
         },
     );
     EventHandle { actor, task }
@@ -999,9 +1047,19 @@ impl EventHandle {
 }
 
 impl EventProcessor {
-    fn new(native: NativeClient, host: PeerClient, sink: CommitSink, config: EventConfig) -> Self {
+    fn new(
+        native: NativeClient,
+        frames: mpsc::Receiver<NativeFrame>,
+        host: PeerClient,
+        sink: CommitSink,
+        config: EventConfig,
+    ) -> Self {
         Self {
             native,
+            inbox: NativeInbox {
+                frames,
+                deferred: VecDeque::new(),
+            },
             host,
             progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             sink,
@@ -1060,11 +1118,7 @@ impl EventProcessor {
         self.status.observation
     }
 
-    async fn handle_control(
-        &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
-        control: Control,
-    ) -> bool {
+    async fn handle_control(&mut self, control: Control) -> bool {
         match control {
             Control::RetainUnknownTurn { turn_id, reply } => {
                 self.status.retained_unknown_turn = Some(turn_id);
@@ -1160,7 +1214,7 @@ impl EventProcessor {
                 reply,
             } => {
                 let result = self
-                    .reply_request(frames, &command_id, &request_id, &turn_id, &verb, &args)
+                    .reply_request(&command_id, &request_id, &turn_id, &verb, &args)
                     .await;
                 let _ = reply.send(result);
                 true
@@ -1616,12 +1670,13 @@ impl EventProcessor {
             ));
         }
         self.provider_subscription = Some(
-            provider::subscribe(
-                &self.native,
-                &session_id,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .await?,
+            self.inbox
+                .await_reply(provider::subscribe(
+                    &self.native,
+                    &session_id,
+                    Instant::now() + Duration::from_secs(5),
+                ))
+                .await?,
         );
         let native_id = format!("muse:{session_id}:session.ready");
         self.commit_event(
@@ -1666,6 +1721,7 @@ impl EventProcessor {
                 ));
             }
             self.queued_send = Some(send);
+            self.status.send_queued = true;
             return self.associate_queued_turn().await;
         }
         self.associate_turn(send).await?;
@@ -1695,6 +1751,7 @@ impl EventProcessor {
                 "Muse queued send association disappeared",
             )
         })?;
+        self.status.send_queued = false;
         self.associate_turn(send).await?;
         Ok(true)
     }
@@ -1804,7 +1861,15 @@ impl EventProcessor {
         if self.task.is_some() {
             // A native wake has no authorized Task input binding.
             let deadline = cancellation_deadline();
-            let proof = provider::cancel(&self.native, &session_id, &turn_id, deadline).await;
+            let proof = self
+                .inbox
+                .await_reply(provider::cancel(
+                    &self.native,
+                    &session_id,
+                    &turn_id,
+                    deadline,
+                ))
+                .await;
             self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
             return self
                 .record_gap("Muse started a native turn without Task input authority")
@@ -1817,7 +1882,15 @@ impl EventProcessor {
         self.messages = TurnMessages::default();
         if cancellation.is_some() {
             let deadline = cancellation_deadline();
-            let proof = provider::cancel(&self.native, &session_id, &turn_id, deadline).await;
+            let proof = self
+                .inbox
+                .await_reply(provider::cancel(
+                    &self.native,
+                    &session_id,
+                    &turn_id,
+                    deadline,
+                ))
+                .await;
             self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
             return Ok(());
         }
@@ -2201,7 +2274,6 @@ impl EventProcessor {
     /// write, never renewed) and stream EOF both end the wait unproven.
     async fn pump_decide_proof(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         capture: &DecideCapture,
         deadline: Instant,
         admission_proven: bool,
@@ -2214,10 +2286,10 @@ impl EventProcessor {
         self.frame_decide_diag = DecideViewDiag::default();
         let proven = 'outer: loop {
             while Instant::now() < deadline {
-                let Ok(frame) = frames.try_recv() else {
+                let Some(frame) = self.inbox.try_recv() else {
                     break;
                 };
-                let frame_proven = self.pump_one_decide_frame(frames, frame, diag).await;
+                let frame_proven = self.pump_one_decide_frame(frame, diag).await;
                 if frame_proven {
                     break 'outer true;
                 }
@@ -2228,9 +2300,9 @@ impl EventProcessor {
             if Instant::now() >= deadline {
                 break false;
             }
-            match timeout_at(deadline, frames.recv()).await {
+            match timeout_at(deadline, self.inbox.recv()).await {
                 Ok(Some(frame)) => {
-                    let frame_proven = self.pump_one_decide_frame(frames, frame, diag).await;
+                    let frame_proven = self.pump_one_decide_frame(frame, diag).await;
                     if frame_proven {
                         break true;
                     }
@@ -2253,7 +2325,6 @@ impl EventProcessor {
     /// when the owning path proved this decide applied.
     async fn pump_one_decide_frame(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         frame: NativeFrame,
         diag: &mut DecideViewDiag,
     ) -> bool {
@@ -2263,7 +2334,7 @@ impl EventProcessor {
         // Decide pumps already run inside control processing, so the frame
         // path must not re-enter the live queues here.
         let _ = self.handle_frame(Some(frame)).await;
-        self.report_gap_if_queue_empty(frames.is_empty()).await;
+        self.report_gap_if_queue_empty(self.inbox.is_empty()).await;
         if self.frame_decide_diag.resolved_seen {
             diag.resolved_seen = true;
             diag.decider_present = self.frame_decide_diag.decider_present;
@@ -2333,7 +2404,6 @@ impl EventProcessor {
 
     async fn reply_request(
         &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
         command_id: &str,
         request_id: &str,
         turn_id: &str,
@@ -2442,7 +2512,11 @@ impl EventProcessor {
         // ONE absolute deadline, captured before the write and carried
         // through the RPC and the view wait alike: never renewed.
         let deadline = Instant::now() + EVENT_DEADLINE;
-        let acknowledged = match self.native.call(reply.method, params, deadline).await {
+        let acknowledged = match self
+            .inbox
+            .await_reply(self.native.call(reply.method, params, deadline))
+            .await
+        {
             Ok(ack) => ack,
             Err(error)
                 if native_no_write(error.code.as_str())
@@ -2483,7 +2557,6 @@ impl EventProcessor {
                 };
                 return self
                     .qualify_decide(
-                        frames,
                         DecideQualification {
                             command_id,
                             request_id,
@@ -2567,21 +2640,17 @@ impl EventProcessor {
         // ambiguous RPC error (a resolution naming our decide still proves
         // the write applied).
         if acked {
-            self.qualify_decide(
-                frames,
-                DecideQualification {
-                    command_id,
-                    request_id,
-                    turn_id,
-                    capture: &capture,
-                    deadline,
-                    rpc: DecideRpcOutcome::Admitted,
-                },
-            )
+            self.qualify_decide(DecideQualification {
+                command_id,
+                request_id,
+                turn_id,
+                capture: &capture,
+                deadline,
+                rpc: DecideRpcOutcome::Admitted,
+            })
             .await
         } else {
             self.qualify_decide(
-                frames,
                 DecideQualification {
                     command_id,
                     request_id,
@@ -2614,11 +2683,7 @@ impl EventProcessor {
     /// exact native decide id can bind it (otherwise it closes unbound);
     /// an ambiguous write likewise stays fenced unknown. Never resends,
     /// never rearms Unknown.
-    async fn qualify_decide(
-        &mut self,
-        frames: &mut mpsc::Receiver<NativeFrame>,
-        qualification: DecideQualification<'_>,
-    ) -> Result<Value> {
+    async fn qualify_decide(&mut self, qualification: DecideQualification<'_>) -> Result<Value> {
         let DecideQualification {
             command_id,
             request_id,
@@ -2630,7 +2695,7 @@ impl EventProcessor {
         let admission_proven = matches!(rpc, DecideRpcOutcome::Admitted);
         let mut diag = DecideViewDiag::default();
         let proven = self
-            .pump_decide_proof(frames, capture, deadline, admission_proven, &mut diag)
+            .pump_decide_proof(capture, deadline, admission_proven, &mut diag)
             .await;
         if proven {
             if let Some(refreshed) = self
@@ -2939,26 +3004,6 @@ impl EventProcessor {
         if is_workflow_item_frame(&method, &params) {
             return self.observe_workflow_item(params).await;
         }
-        if matches!(
-            method.as_str(),
-            "item/started" | "item/updated" | "item/completed"
-        ) && params.pointer("/item/kind").and_then(Value::as_str) != Some("compaction")
-            && (method != "item/updated"
-                || self.status.session_id.as_deref().is_none_or(|session_id| {
-                    params.get("sessionId").and_then(Value::as_str) == Some(session_id)
-                }))
-            && (params.pointer("/item/kind").and_then(Value::as_str)
-                == Some("backgroundTerminalCompletion")
-                || self.status.active_turn_id.is_none()
-                || self.status.last_turn.as_ref().is_some_and(|last| {
-                    native_notification_turn_id(&params) == Some(last.turn_id.as_str())
-                }))
-        {
-            // Background receipts and idle view items can outlive their
-            // foreground turn. An update for another bound session goes
-            // through the session validation below even when idle.
-            return Ok(());
-        }
         match method.as_str() {
             "log/record" => self.observe_provider_model(&params).await?,
             "log/gap"
@@ -2971,13 +3016,14 @@ impl EventProcessor {
                     self.status.session_id.clone(),
                     self.status.active_turn_id.clone(),
                 ) {
-                    provider::cancel(
-                        &self.native,
-                        &session,
-                        &turn,
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .await;
+                    self.inbox
+                        .await_reply(provider::cancel(
+                            &self.native,
+                            &session,
+                            &turn,
+                            Instant::now() + Duration::from_secs(5),
+                        ))
+                        .await;
                 }
                 self.record_gap(reason).await?;
             }
@@ -3077,6 +3123,48 @@ impl EventProcessor {
                     }
                 }
             }
+            "turn/unqueued" => {
+                let notification: NativeTurnUnqueuedNotification = serde_json::from_value(params)
+                    .map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeProtocol,
+                        "Muse turn/unqueued did not match the 1.4 schema",
+                    )
+                })?;
+                if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
+                    return Ok(());
+                }
+                let parked = self.queued_send.as_ref().is_some_and(|send| {
+                    send.native_command_id == notification.command_id
+                        && send.turn_id == notification.turn_id
+                });
+                if !parked {
+                    // Replay, duplicate, or a reclaim for a submit this
+                    // session never parked: idempotent no-op, never a gap.
+                    return Ok(());
+                }
+                let send = self.queued_send.take().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse queued send association disappeared",
+                    )
+                })?;
+                self.status.send_queued = false;
+                self.pending_native_starts.remove(&send.native_command_id);
+                // The pre-minted turn never runs and no turn/started or
+                // turn/completed will follow for it: settle the stranded
+                // send through the daemon instead of leaving it
+                // dispatched forever.
+                let session_id = self.status.session_id.as_deref().unwrap_or_default();
+                let native_id =
+                    event_id(session_id, &send.turn_id, &send.turn_id, "turn.unqueued")?;
+                self.commit_event(
+                    "turn.unqueued",
+                    native_id,
+                    json!({"command_id": send.command_id, "turn_id": send.turn_id}),
+                )
+                .await?;
+            }
             "turn/modelAttemptStarted" => {
                 let notification: NativeTurnModelAttemptStartedNotification =
                     serde_json::from_value(params).map_err(|_| {
@@ -3124,11 +3212,15 @@ impl EventProcessor {
                         &notification.session_id,
                         notification.item.turn_id.as_deref(),
                     )?;
-                } else {
-                    self.validate_item_turn(
+                } else if !self
+                    .admit_ordinary_item(
+                        "muse.item.started.out_of_turn",
                         &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
+                        &notification.item,
+                    )
+                    .await?
+                {
+                    return Ok(());
                 }
                 self.start_tool(&notification.item).await?;
             }
@@ -3175,10 +3267,16 @@ impl EventProcessor {
                     self.complete_compaction(&notification.session_id, &notification.item)
                         .await?;
                 } else {
-                    self.validate_item_turn(
-                        &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
+                    if !self
+                        .admit_ordinary_item(
+                            "muse.item.completed.out_of_turn",
+                            &notification.session_id,
+                            &notification.item,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     if notification.item.kind == "agentMessage" {
                         let text = notification.item.text.as_deref().ok_or_else(|| {
                             Error::new(
@@ -3286,6 +3384,24 @@ impl EventProcessor {
             "session/started" => {
                 self.observe_session_started(&params).await?;
             }
+            "session/todoListChanged" => {
+                // Full todo-list snapshot (SessionTodoListChangedParams).
+                // This processor tracks no todo state; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "session/branchChanged" => {
+                // Durable workspace-branch observation
+                // (SessionBranchChangedParams). Branch tracking lives with
+                // Git custody outside this processor; ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
+            "turn/foregroundCompleted" => {
+                // Foreground work done while background reminder checks hold
+                // the turn open (TurnForegroundCompletedParams). Explicitly
+                // non-terminal: the turn ends only at turn/completed, which
+                // this processor already tracks. Ignored deliberately
+                // instead of recorded as unclassified noise.
+            }
             "session/closed" => {
                 let notification: NativeSessionClosedNotification = serde_json::from_value(params)
                     .map_err(|_| {
@@ -3347,32 +3463,80 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Items outside the exact active turn are gaps. A turn-less item (only
-    /// `userShell`) carries no Eliot turn binding and stays unmapped; a
-    /// turn-bound `userShell` normalizes like `toolCall` under its kind.
-    fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
+    /// Ordinary lifecycle items can commit only against their active turn.
+    /// A different exact turn requires a terminal receipt from this session.
+    async fn admit_ordinary_item(
+        &mut self,
+        site: &'static str,
+        session_id: &str,
+        item: &NativeItem,
+    ) -> Result<bool> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
             ));
         }
-        match turn_id.map(String::as_str) {
-            None => Ok(()),
-            Some(turn_id) if turn_id.trim().is_empty() => Err(Error::new(
+        let Some(turn_id) = item.turn_id.as_deref() else {
+            // Idle turn-less view items have no turn binding to normalize.
+            return Ok(self.status.active_turn_id.is_some());
+        };
+        if turn_id.trim().is_empty() {
+            return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
-            )),
-            Some(turn_id) => {
-                if self.status.active_turn_id.as_deref() != Some(turn_id) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Muse item was outside the exact active turn",
-                    ));
-                }
-                Ok(())
-            }
+            ));
         }
+        if self.status.active_turn_id.as_deref() == Some(turn_id) {
+            return Ok(true);
+        }
+        if item.item_id.trim().is_empty()
+            || item.kind.trim().is_empty()
+            || item.status.trim().is_empty()
+            || item.revision <= 0
+        {
+            return Err(Error::new(
+                ErrorCode::NativeProtocol,
+                "Muse late item did not carry a valid identity and revision",
+            ));
+        }
+        if self.proves_terminal_item_turn(session_id, turn_id).await {
+            self.record_unclassified_native(site, &item.kind).await?;
+            return Ok(false);
+        }
+        Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Muse item was outside the exact active turn and its turn was not proven terminal",
+        ))
+    }
+
+    async fn proves_terminal_item_turn(&mut self, session_id: &str, turn_id: &str) -> bool {
+        if self.status.last_turn.as_ref().is_some_and(|last| {
+            last.turn_id == turn_id
+                && last.terminal
+                && matches!(
+                    last.status.as_deref(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        }) {
+            return true;
+        }
+        if self.status.view_unavailable {
+            return false;
+        }
+        let readback = crate::host::prove_owned_terminal_turn(
+            &self.native,
+            session_id,
+            turn_id,
+            &self.secrets,
+        );
+        self.inbox
+            .await_reply(tokio::time::timeout_at(
+                Instant::now() + EVENT_DEADLINE,
+                readback,
+            ))
+            .await
+            .is_ok_and(|result| result.unwrap_or(false))
     }
 
     /// A compaction item can finish after the run it summarizes has settled.
@@ -3612,14 +3776,24 @@ impl EventProcessor {
                 // The hold and the exact native cancellation are independent.
                 let native = self.native.clone();
                 let deadline = cancellation_deadline();
-                let (committed, proof) = tokio::join!(
-                    self.commit_event(
+                let cancel = provider::cancel(&native, signal.session_id, signal.turn_id, deadline);
+                tokio::pin!(cancel);
+                let (committed, proof) = {
+                    let commit = self.commit_event(
                         "turn.model_observed",
                         native_id,
                         json!({ "turn_id": signal.turn_id, "model_mismatch": mismatch }),
-                    ),
-                    provider::cancel(&native, signal.session_id, signal.turn_id, deadline),
-                );
+                    );
+                    tokio::pin!(commit);
+                    tokio::select! {
+                        committed = &mut commit => (committed, None),
+                        proof = &mut cancel => (commit.await, Some(proof)),
+                    }
+                };
+                let proof = match proof {
+                    Some(proof) => proof,
+                    None => self.inbox.await_reply(cancel).await,
+                };
                 self.status.model_stop_at = Some(stop_after_cancel(deadline, proof));
                 return committed;
             }
@@ -3952,7 +4126,7 @@ impl EventProcessor {
     /// before serving other items. Any failure or timeout returns no paths
     /// with the page marked incomplete, and the caller keeps today's
     /// empty-paths coverage gap.
-    async fn read_patch_hint_paths(&self, item: &NativeItem) -> (Vec<String>, bool) {
+    async fn read_patch_hint_paths(&mut self, item: &NativeItem) -> (Vec<String>, bool) {
         let incomplete: (Vec<String>, bool) = (Vec::new(), false);
         let Some(patch_ref) = item.patch_ref.as_ref() else {
             return incomplete;
@@ -3970,8 +4144,14 @@ impl EventProcessor {
         let Some(session_id) = self.status.session_id.clone() else {
             return incomplete;
         };
-        let client = self.native.clone();
-        fetch_patch_page_paths(&client, &session_id, &item.item_id, patch_ref).await
+        self.inbox
+            .await_reply(fetch_patch_page_paths(
+                &self.native,
+                &session_id,
+                &item.item_id,
+                patch_ref,
+            ))
+            .await
     }
 
     /// The exact Eliot turn/command a tool item binds to, or `None` for a
@@ -4266,9 +4446,14 @@ impl EventProcessor {
             if self.dropped_native_at.contains_key(native_id) {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval resolution did not match a retained open")
-                .await;
+            // Terminal close for an approval this generation never retained:
+            // the native host may resolve approvals it decided itself without
+            // ever opening a request (observed live under the automatic
+            // posture). Nothing is retained, so nothing needs protection;
+            // remember the id so repeats stay silent instead of wedging input.
+            self.observe();
+            self.remember_resolved(native_id.to_owned());
+            return Ok(());
         };
         let Some(entry) = self.pending_requests.get(&request_id) else {
             return self
@@ -4388,12 +4573,21 @@ impl EventProcessor {
         let Some(request_id) = self.native_index.get(native_id).cloned() else {
             if self.resolved_native_ids.contains(native_id)
                 || self.expected_requests.contains(native_id)
+                || self.dropped_native_at.contains_key(native_id)
             {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval update arrived without its retained open")
-                .await;
+            // The native host may narrate (reviewing/updated/resolved) an
+            // approval it decides itself without ever opening a request
+            // (observed live under the automatic posture). The update
+            // announces native-tracked pending state: expect its lifecycle
+            // instead of gapping. A late request still opens fresh and a
+            // resolution closes silently through the expected arm; nothing is
+            // committed and no owner decision is fabricated.
+            if !native_id.trim().is_empty() {
+                self.expected_requests.insert(native_id.to_owned());
+            }
+            return Ok(());
         };
         let observed = self.observe();
         let policy = SecretPolicy::new(self.secrets.iter().cloned());
@@ -5240,7 +5434,6 @@ fn is_owned_subagent_presentation(
 }
 
 async fn run(
-    mut frames: mpsc::Receiver<NativeFrame>,
     mut stream: watch::Receiver<StreamState>,
     mut processor: EventProcessor,
     mut controls: mpsc::Receiver<Control>,
@@ -5253,7 +5446,7 @@ async fn run(
         // turn, never a still-live one.
         tokio::select! {
             biased;
-            frame = frames.recv(), if accept_frames => {
+            frame = processor.inbox.recv(), if accept_frames => {
                 if frame.is_none() {
                     let current = *stream.borrow_and_update();
                     processor.handle_stream_state(current).await;
@@ -5265,7 +5458,7 @@ async fn run(
                     processor.status.source_unknown = true;
                     processor.defer_gap(*error.message);
                 }
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
             }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {
@@ -5273,19 +5466,19 @@ async fn run(
                     Err(_) => StreamState::Closed,
                 };
                 processor.handle_stream_state(current).await;
-                processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
             }
             control = controls.recv() => {
                 match control {
                     Some(control) => {
-                        if !processor.handle_control(&mut frames, control).await {
+                        if !processor.handle_control(control).await {
                             break;
                         }
                         // Associate flushes buffered frames inline and request
                         // handling defers loss the same way frames do; report
                         // here too so a deferred gap never waits on a frame
                         // that never comes.
-                        processor.report_gap_if_queue_empty(frames.is_empty()).await;
+                        processor.report_gap_if_queue_empty(processor.inbox.is_empty()).await;
                     }
                     None => break,
                 }

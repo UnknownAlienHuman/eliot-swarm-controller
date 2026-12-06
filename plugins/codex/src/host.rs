@@ -7,7 +7,7 @@ use crate::{
         require_minimal_own_server, synthetic_apps_disable, synthetic_swarm_owner_disables,
     },
     native::{
-        NativeClient, NativeFrame, NativeLaunch, NativeProcess,
+        NativeClient, NativeFrame, NativeLaunch, NativeProcess, WORKSPACE_ROUTING_TIMEOUT_LOCATION,
         types::{
             NativeClientInfo, NativeCollaborationMode, NativeCollaborationModeKind,
             NativeCollaborationSettings, NativeInitializeCapabilities, NativeInitializeParams,
@@ -47,6 +47,7 @@ use eliot_plugin::{
         ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
+    retry::{Readiness, Retry, RetryFact, RetryOperation, settle_readiness},
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
         ensure_reader_harness, initialize_fields_valid, is_passed_env, is_secret_name,
@@ -401,7 +402,23 @@ enum CodexPrincipal {
 fn account_fence_error() -> Error {
     Error::new(
         ErrorCode::NativeNotDispatched,
-        "Codex could not prove the original provider Account. Restore that login or use an admitted route for the new Account.",
+        "Codex provider Account differs from the retained Account. Restore that login or use an admitted route for the new Account.",
+    )
+    .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
+}
+
+fn account_unavailable_error() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex automatic resume is waiting for proof of the retained provider Account",
+    )
+    .with_where("plugin.codex.restart.account_unavailable")
+}
+
+fn task_original_account_unproven() -> Error {
+    Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Codex did not retain proof of the provider Account that opened this Task session",
     )
     .with_where(eliot_core::api::harness::CODEX_ACCOUNT_FENCE_LOCATION)
 }
@@ -422,54 +439,69 @@ fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
 
 /// Prove the live native identity for automatic-resume comparison. A ChatGPT
 /// route reads its non-secret digest via `account/read`; an adopted proxy
-/// route carries its frozen selector marker. Any failure yields `None` and
-/// the replacement comparison fails closed. This gates only automatic
-/// replacement: launches are never refused here, and no thread or input is
-/// dispatched by this read.
+/// route carries its frozen selector marker. Preserve errors for replacement
+/// callers. An initial launch may proceed without a retained proof.
 async fn prove_current_principal(
     client: &NativeClient,
     route: &CodexRoute,
-) -> Option<CodexPrincipal> {
+) -> Result<Option<CodexPrincipal>> {
     if !route.requires_chatgpt() {
-        return match route {
+        return Ok(match route {
             CodexRoute::Responses(binding) if binding.client_key_env_name.is_some() => {
                 Some(CodexPrincipal::FrozenProxyKey)
             }
             _ => None,
-        };
+        });
     }
-    let account = client
-        .call(
-            "account/read",
-            json!({"refreshToken": false}),
-            Instant::now() + RPC_TIMEOUT,
-        )
-        .await
-        .ok()?;
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    let mut retry = Retry::new(RetryOperation::SessionBinding);
+    let account = loop {
+        match client
+            .call("account/read", json!({"refreshToken": false}), deadline)
+            .await
+        {
+            Ok(account) => break account,
+            Err(error)
+                if error.failure_where.as_deref() == Some(WORKSPACE_ROUTING_TIMEOUT_LOCATION) =>
+            {
+                if !retry.wait(RetryFact::Idempotent, Some(deadline)).await {
+                    return Err(error.with_code(ErrorCode::Timeout));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if account
         .get("account")
         .and_then(|value| value.get("type"))
         .and_then(Value::as_str)
         != Some("chatgpt")
     {
-        return None;
+        return Ok(None);
     }
-    chatgpt_principal(&account)
+    Ok(chatgpt_principal(&account))
 }
 
 /// Compare the retained provider Account against the replacement's proof
 /// before an automatic resume. A store path stays the same when its
 /// signed-in user or workspace changes, so scope and thread checks alone
-/// cannot prove the Account. A missing or changed principal refuses before
-/// dispatch and needs an explicit route/admission decision.
-fn verify_principal_replacement(
+/// cannot prove the Account. Only unequal proofs establish an Account change.
+async fn prove_replacement_principal(
+    native: &mut NativeProcess,
+    route: &CodexRoute,
     retained: Option<&CodexPrincipal>,
-    current: Option<&CodexPrincipal>,
-) -> Result<()> {
-    match (retained, current) {
-        (Some(retained), Some(current)) if retained == current => Ok(()),
-        _ => Err(account_fence_error()),
+) -> Result<CodexPrincipal> {
+    let result = prove_current_principal(&native.client(), route)
+        .await
+        .and_then(|current| match (retained, current) {
+            (Some(retained), Some(current)) if retained == &current => Ok(current),
+            (Some(_), Some(_)) => Err(account_fence_error()),
+            _ => Err(account_unavailable_error()),
+        });
+    if result.is_err() {
+        native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
     }
+    result
 }
 
 struct AgentDeadlineGuard {
@@ -3075,14 +3107,10 @@ impl CodexPlugin {
             },
         )
         .await?;
-        let principal = prove_current_principal(&client, &route).await;
-        if let Some(previous) = previous {
-            if let Err(error) =
-                verify_principal_replacement(previous.principal.as_ref(), principal.as_ref())
-            {
-                native.terminate(true, Instant::now() + RPC_TIMEOUT).await?;
-                return Err(error);
-            }
+        let principal = if let Some(previous) = previous {
+            let principal =
+                prove_replacement_principal(&mut native, &route, previous.principal.as_ref())
+                    .await?;
             previous.require_deadline_turn_authority()?;
             let until = Instant::now() + RPC_TIMEOUT;
             previous.native.terminate(false, until).await?;
@@ -3091,7 +3119,13 @@ impl CodexPlugin {
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?;
             previous.event_actor = None;
             drained?;
-        }
+            Some(principal)
+        } else {
+            prove_current_principal(&client, &route)
+                .await
+                .ok()
+                .flatten()
+        };
         let developer_instructions = format!(
             "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{TASK_REPORTING_INSTRUCTIONS}"
         );
@@ -3207,15 +3241,25 @@ impl CodexPlugin {
         };
         // The native shell sandbox can deny local IPC. Verify that the
         // separate managed reporting path is usable before sending Task input.
-        Self::read_mcp_status(
-            &client,
-            &native_ref,
-            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
-            Some(&server),
-            &["swarm_search", "swarm_run"],
-            &metadata_secrets,
-        )
+        settle_readiness(Instant::now() + Duration::from_secs(5), async |deadline| {
+            let status = Self::read_mcp_status(
+                &client,
+                &native_ref,
+                (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+                Some(&server),
+                &["swarm_search", "swarm_run"],
+                &metadata_secrets,
+                Some(deadline),
+            )
+            .await;
+            if status.as_ref().is_err_and(|error| error.code == ErrorCode::Busy) {
+                Readiness::Pending(status)
+            } else {
+                Readiness::Settled(status)
+            }
+        })
         .await
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
                 "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
@@ -3466,6 +3510,9 @@ impl CodexPlugin {
             ));
         }
         if !first_resume_ack {
+            if session.principal.is_none() {
+                return Err(task_original_account_unproven());
+            }
             let credential = credential.as_ref().and_then(Value::as_str).ok_or_else(|| {
                 Error::new(ErrorCode::NotAllowed, "Task revision has no new credential")
             })?;
@@ -3558,7 +3605,7 @@ impl CodexPlugin {
             )
         })?;
         if session.principal.is_none() {
-            return Err(account_fence_error());
+            return Err(account_unavailable_error());
         }
         let mut launch = session.launch.clone();
         launch.scope = session.authorized_scope.clone();
@@ -3586,6 +3633,11 @@ impl CodexPlugin {
             .as_ref()
             .filter(|ack| ack.scope.op_id == params.scope.op_id)
         else {
+            // The original proof cannot be acquired by a later account read.
+            // Replay the refusal after a lost reply, without guessing an ACK.
+            if params.scope.rev > session.authorized_scope.rev && session.principal.is_none() {
+                return Err(task_original_account_unproven());
+            }
             return Ok(Value::Null);
         };
         if ack.scope != params.scope || ack.task_md_digest != params.task_md_digest {
@@ -4616,7 +4668,10 @@ impl CodexPlugin {
         session.selected_model = selected.id.clone();
         session.selected_effort = selected.effort.clone();
         session.native_scope = native_scope;
-        session.principal = prove_current_principal(&session.native_client, &plan.route).await;
+        session.principal = prove_current_principal(&session.native_client, &plan.route)
+            .await
+            .ok()
+            .flatten();
 
         #[cfg(windows)]
         if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
@@ -4925,6 +4980,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await
             {
@@ -5307,12 +5363,14 @@ impl CodexPlugin {
         own_mcp_server: Option<&str>,
         required_own_tools: &[&str],
         metadata_secrets: &[String],
+        deadline: Option<Instant>,
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
         let mut own_tools_ready = required_own_tools.is_empty();
+        let mut own_tools_starting = false;
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -5323,7 +5381,11 @@ impl CodexPlugin {
                 params["cursor"] = Value::String(cursor.to_owned());
             }
             let response = client
-                .call("mcpServerStatus/list", params, Instant::now() + RPC_TIMEOUT)
+                .call(
+                    "mcpServerStatus/list",
+                    params,
+                    deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
+                )
                 .await
                 .map_err(|error| {
                     // The inventory is a read: no input was dispatched, so a
@@ -5340,16 +5402,22 @@ impl CodexPlugin {
                 own_mcp_server.unwrap_or_default(),
             )?;
             if !own_tools_ready && let Some(entries) = response["data"].as_array() {
-                own_tools_ready = entries.iter().any(|entry| {
-                    entry["name"].as_str() == own_mcp_server
-                        && entry["runtimeStatus"].as_str() == Some("connected")
-                        && entry["toolsError"].is_null()
-                        && entry["tools"].as_object().is_some_and(|tools| {
-                            required_own_tools
-                                .iter()
-                                .all(|tool| tools.contains_key(*tool))
-                        })
-                });
+                for entry in entries
+                    .iter()
+                    .filter(|entry| entry["name"].as_str() == own_mcp_server)
+                {
+                    match entry["runtimeStatus"].as_str() {
+                        Some("notStarted" | "starting") => own_tools_starting = true,
+                        Some("connected") if entry["toolsError"].is_null() => {
+                            own_tools_ready |= entry["tools"].as_object().is_some_and(|tools| {
+                                required_own_tools
+                                    .iter()
+                                    .all(|tool| tools.contains_key(*tool))
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
@@ -5371,6 +5439,12 @@ impl CodexPlugin {
             ));
         }
         if !own_tools_ready {
+            if own_tools_starting {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Codex managed reporting tools are still starting",
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Codex did not connect the managed Swarm MCP server with its reporting tools",
@@ -5845,7 +5919,7 @@ impl CodexPlugin {
 
     async fn restart_agent(session: &mut AgentSession, peer: &PeerClient) -> Result<()> {
         if session.principal.is_none() {
-            return Err(account_fence_error());
+            return Err(account_unavailable_error());
         }
         let restart = session.restart.as_ref().ok_or_else(|| {
             Error::new(
@@ -5888,15 +5962,8 @@ impl CodexPlugin {
             },
         )
         .await?;
-        let principal = prove_current_principal(&client, &plan.route).await;
-        if let Err(error) =
-            verify_principal_replacement(session.principal.as_ref(), principal.as_ref())
-        {
-            replacement
-                .terminate(true, Instant::now() + RPC_TIMEOUT)
-                .await?;
-            return Err(error);
-        }
+        prove_replacement_principal(&mut replacement, &plan.route, session.principal.as_ref())
+            .await?;
         if scope != session.native_scope {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
@@ -5984,6 +6051,7 @@ impl CodexPlugin {
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
                 &[],
                 &plan.metadata_secrets,
+                None,
             )
             .await?;
         }

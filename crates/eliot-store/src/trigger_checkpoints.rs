@@ -196,6 +196,18 @@ pub enum TriggerSettlement {
     SourceGap,
 }
 
+/// What a reserved trigger slot proves about its source row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TriggerSlotSource {
+    /// A cron slot: no event row is involved.
+    Cron,
+    /// A surviving event row: floor and presence are proven here.
+    Event,
+    /// A compacted event row: the caller already proved the tombstone, so
+    /// only the floor is rechecked and no source row is bound.
+    CompactedEvent,
+}
+
 impl Store {
     /// Read the ordinary admission receipt before preparing an action again.
     /// Once fenced, the old firing cannot create a receipt after this transaction.
@@ -234,11 +246,13 @@ impl Store {
 
     /// Advance a nonmatching Event page or reserve one matching Event/cron
     /// slot. A concurrent config edit wins the revision/cursor comparison.
+    /// A compacted firing keeps the original admission ID: its digest is the
+    /// event firing's for the same trigger, revision and sequence.
     pub fn select_trigger_slot(
         &mut self,
         checkpoint: &TriggerCheckpointView,
         cursor: i64,
-        event: bool,
+        source: TriggerSlotSource,
         matches: bool,
     ) -> Result<Option<TriggerFiringView>> {
         let pending = if matches {
@@ -246,7 +260,7 @@ impl Store {
                 "trigger-firing",
                 checkpoint.trigger_id,
                 checkpoint.revision,
-                event,
+                !matches!(source, TriggerSlotSource::Cron),
                 cursor
             ]))?;
             let bytes = digest[..16].try_into().map_err(|_| {
@@ -262,13 +276,22 @@ impl Store {
             None
         };
         self.write_trigger_checkpoint(|tx| {
-            if event {
-                let floor = retention::coverage_pruned_through(tx)?;
-                let present: bool = tx
-                    .query_row("SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get(0))
-                    .map_err(sql_error!())?;
-                if checkpoint.cursor < floor || !present {
-                    return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
+            match source {
+                TriggerSlotSource::Cron => {}
+                TriggerSlotSource::Event => {
+                    let floor = retention::coverage_pruned_through(tx)?;
+                    let present: bool = tx
+                        .query_row("SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get(0))
+                        .map_err(sql_error!())?;
+                    if checkpoint.cursor < floor || !present {
+                        return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
+                    }
+                }
+                TriggerSlotSource::CompactedEvent => {
+                    let floor = retention::coverage_pruned_through(tx)?;
+                    if checkpoint.cursor < floor {
+                        return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
+                    }
                 }
             }
             let changed = tx
@@ -282,7 +305,8 @@ impl Store {
                      WHERE trigger_id=?1 AND revision=?2 AND cursor=?3 AND cursor < ?4
                        AND pending_id IS NULL AND enabled=1 AND retired=0 AND disabled_reason IS NULL",
                     params![checkpoint.trigger_id, checkpoint.revision, checkpoint.cursor, cursor,
-                            pending.as_ref().map(|firing| firing.id.as_str()), event],
+                            pending.as_ref().map(|firing| firing.id.as_str()),
+                            matches!(source, TriggerSlotSource::Event)],
                 )
                 .map_err(sql_error!())?;
             Ok(pending.filter(|_| changed == 1))

@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_ADOPTION_PENDING_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_COMPACTION_KIND_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -91,6 +91,8 @@ const TASK_ADOPTION_RECEIPT_VERSION: i64 = 198;
 const SUPERSEDED_READBACK_SETTLE_VERSION: i64 = 199;
 const TASK_PLAN_REPLAY_PROOF_VERSION: i64 = 200;
 const TASK_ADOPTION_PENDING_VERSION: i64 = 201;
+const EVENT_COMPACTION_COVERAGE_VERSION: i64 = 202;
+const EVENT_COMPACTION_KIND_VERSION: i64 = 203;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -481,6 +483,50 @@ impl Store {
             )
             .map_err(sql_error!())?;
         }
+        tx.commit().map_err(sql_error!(@ "COMMIT"))
+    }
+
+    fn migrate_task_plan_replay_proof(&mut self) -> Result<()> {
+        // Keep the first observed reply of each kind and its original sequence.
+        // The removed duplicates are non-destructive compaction: each shares its
+        // identity with the surviving first reply, so tombstone every removed
+        // sequence in the same transaction. The trigger scan skips proven
+        // compaction holes instead of mistaking them for a restore gap.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                 seq INTEGER PRIMARY KEY
+             );",
+        )
+        .map_err(sql_error!())?;
+        crate::event_coverage::record_event_compaction_tx(
+            &tx,
+            "kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'))",
+            [],
+        )
+        .map_err(sql_error!())?;
+        tx.execute_batch(
+            "DELETE FROM events WHERE kind='task.plan_replayed' AND seq NOT IN (
+                 SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
+                 GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
+                          json_extract(data,'$.receipt.status'));
+             CREATE UNIQUE INDEX events_task_plan_replay_reply ON events(
+                 json_extract(data,'$.receipt.plan_pending_id'),
+                 json_extract(data,'$.receipt.status'))
+             WHERE kind='task.plan_replayed';",
+        )
+        .map_err(sql_error!())?;
+        tx.execute(
+            "INSERT INTO schema_migrations(version) VALUES (?1)",
+            [TASK_PLAN_REPLAY_PROOF_VERSION],
+        )
+        .map_err(sql_error!())?;
         tx.commit().map_err(sql_error!(@ "COMMIT"))
     }
 
@@ -4187,18 +4233,7 @@ impl Store {
             )?;
         }
         if current < TASK_PLAN_REPLAY_PROOF_VERSION {
-            // Keep the first observed reply of each kind and its original sequence.
-            self.migrate_sql(
-                "DELETE FROM events WHERE kind='task.plan_replayed' AND seq NOT IN (
-                     SELECT MIN(seq) FROM events WHERE kind='task.plan_replayed'
-                     GROUP BY json_extract(data,'$.receipt.plan_pending_id'),
-                              json_extract(data,'$.receipt.status'));
-                 CREATE UNIQUE INDEX events_task_plan_replay_reply ON events(
-                     json_extract(data,'$.receipt.plan_pending_id'),
-                     json_extract(data,'$.receipt.status'))
-                 WHERE kind='task.plan_replayed';",
-                Some(TASK_PLAN_REPLAY_PROOF_VERSION),
-            )?;
+            self.migrate_task_plan_replay_proof()?;
         }
         if current < TASK_ADOPTION_PENDING_VERSION {
             // Adoptions that wait for an Owner claim gate keep their Task,
@@ -4225,6 +4260,29 @@ impl Store {
                  CREATE INDEX task_adoption_pending_task
                      ON task_adoption_pending(task_id);",
                 Some(TASK_ADOPTION_PENDING_VERSION),
+            )?;
+        }
+        if current < EVENT_COMPACTION_COVERAGE_VERSION {
+            // Stores that applied the original migration 200 keep their
+            // unrecorded holes: the scheduler holds on those until the Owner
+            // accepts a fresh trigger revision past them.
+            self.migrate_sql(
+                "CREATE TABLE IF NOT EXISTS event_compaction_coverage (
+                     seq INTEGER PRIMARY KEY
+                 );",
+                Some(EVENT_COMPACTION_COVERAGE_VERSION),
+            )?;
+        }
+        if current < EVENT_COMPACTION_KIND_VERSION {
+            // The trigger scan resolves a tombstoned hole against the
+            // subscriber's kind, so record each removed row's kind. Every
+            // tombstone ever written comes from the plan-replay compaction,
+            // which only removes task.plan_replayed rows.
+            self.migrate_sql(
+                "ALTER TABLE event_compaction_coverage ADD COLUMN kind TEXT;
+                 UPDATE event_compaction_coverage SET kind='task.plan_replayed'
+                 WHERE kind IS NULL;",
+                Some(EVENT_COMPACTION_KIND_VERSION),
             )?;
         }
         Ok(())

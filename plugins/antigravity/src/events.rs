@@ -13,8 +13,7 @@ use eliot_core::{
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, MAX_FRAME_BYTES, PeerClient,
     native_transport::{
-        NativeStreamFault, ProcessBirthIdentity, StreamState, process_birth_boundary,
-        process_birth_identity,
+        NativeStreamFault, ProcessBirthIdentity, StreamState, process_birth_identity,
     },
     protocol::{HookEvent, HookResponse},
     session::{
@@ -72,9 +71,15 @@ const NATIVE_TRIGGER: &str = "PreInvocation";
 fn quota_warning_hint(text: &str) -> Option<Value> {
     let text = text.trim();
     let text = text.strip_prefix("⚠ ").unwrap_or(text);
-    let suffix = text.strip_prefix(
-        "Individual quota reached. Please upgrade your subscription to increase your limits.",
-    )?;
+    let suffix = text
+        .strip_prefix(
+            "Individual quota reached. Please upgrade your subscription to increase your limits.",
+        )
+        .or_else(|| {
+            text.strip_prefix(
+                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.",
+            )
+        })?;
     let mut hint = json!({
         "kind": "quota_exhausted",
         "source": "text_warning",
@@ -111,16 +116,20 @@ fn quota_warning_error() -> Value {
 }
 
 fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
-    if has_error || reason.eq_ignore_ascii_case("error") {
+    if has_error {
         return TurnOutcome::Failure;
     }
-    if ["no_tool_call", "model_stop", "max_steps_exceeded"]
-        .iter()
-        .any(|known| reason.eq_ignore_ascii_case(known))
-    {
-        TurnOutcome::Success
-    } else {
-        TurnOutcome::Unknown
+    match reason.to_ascii_uppercase().as_str() {
+        "NO_TOOL_CALL" | "MODEL_STOP" => TurnOutcome::Success,
+        "USER_CANCELED" => TurnOutcome::Interrupted,
+        "ERROR"
+        | "MAX_STEPS_EXCEEDED"
+        | "MAX_INVOCATIONS"
+        | "MAX_FORCED_INVOCATIONS"
+        | "MAX_TOKEN_BUDGET_EXCEEDED" => TurnOutcome::Failure,
+        // A custom hook or injected response may end execution without
+        // establishing whether the work completed.
+        _ => TurnOutcome::Unknown,
     }
 }
 
@@ -248,12 +257,12 @@ struct PendingNativeRequest {
 }
 
 impl PendingNativeRequest {
-    fn begin_cancel(&mut self, command_id: &str) -> Option<Value> {
+    fn begin_refusal(&mut self, command_id: Option<&str>) -> Option<Value> {
         if self.reply_state != NativeReplyState::Available {
             return None;
         }
         self.reply_state = NativeReplyState::Writing;
-        self.reply_command_id = Some(command_id.to_owned());
+        self.reply_command_id = command_id.map(str::to_owned);
         Some(self.native_id.clone())
     }
 }
@@ -320,6 +329,8 @@ pub(crate) struct State {
     agent: String,
     generation: i64,
     policy: SecretPolicy,
+    runtime_quota: Option<crate::install::RuntimeQuotaReader>,
+    quota_model: Option<String>,
     pub conversation: String,
     workspace: String,
     pending: Option<Pending>,
@@ -400,6 +411,35 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn bind_runtime_quota(&mut self, launch: &eliot_plugin::native_transport::NativeLaunch) {
+        self.runtime_quota = crate::install::RuntimeQuotaReader::for_launch(launch);
+    }
+
+    pub fn observe_quota_model(&mut self, model: &str) {
+        self.quota_model = (!model.is_empty()).then(|| model.to_owned());
+    }
+
+    async fn attach_quota_evidence(&self, data: &mut Value, hint: Value) {
+        data["provider_hint"] = hint;
+        // Prose identifies which failures to verify. Only a structured,
+        // exhausted window for this session's effective model creates a Hold.
+        if let Some(reader) = self.runtime_quota.as_ref()
+            && let Some(model) = self.quota_model.as_deref()
+            && !self.policy.contains_text(model)
+            && let Some(restriction) = reader.confirm_exhaustion(model).await
+            && eliot_plugin::session::attach_provider_restriction(data, restriction, &self.policy)
+        {
+            data["provider_quota_model"] = json!(model);
+            eliot_plugin::session::attach_failure_origin(
+                data,
+                "antigravity",
+                eliot_core::FailureOrigin::Provider,
+                "agy usage --json confirmed an exhausted quota window for the native model",
+                &self.policy,
+            );
+        }
+    }
+
     pub fn live_turn_for_command(&self, command_id: &str) -> Option<&str> {
         self.pending
             .as_ref()
@@ -441,6 +481,8 @@ impl State {
             agent,
             generation,
             policy,
+            runtime_quota: None,
+            quota_model: None,
             conversation,
             workspace,
             pending: None,
@@ -1009,7 +1051,10 @@ impl State {
                 terminal: true,
             });
             self.unknown_native_turn = None;
-            self.record_settlement(target.turn_id.clone(), false);
+            self.record_settlement(
+                target.turn_id.clone(),
+                stop.outcome == TurnOutcome::Interrupted,
+            );
             return self.commit_turn_session_usage(&target.turn_id).await;
         }
         self.settle_native_stop(target.turn_id, stop).await
@@ -1066,7 +1111,7 @@ impl State {
             data["native_error"] = error;
         }
         if let Some(hint) = provider_hint {
-            data["provider_hint"] = hint;
+            self.attach_quota_evidence(&mut data, hint).await;
         } else if status == "failed" {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,
@@ -1092,7 +1137,7 @@ impl State {
         if let Some(last) = self.last_turn.as_mut() {
             last.final_text = final_text;
         }
-        self.record_settlement(turn_id, false);
+        self.record_settlement(turn_id, outcome == TurnOutcome::Interrupted);
         self.pending = None;
         self.unknown_native_turn = None;
         session_usage
@@ -1197,6 +1242,7 @@ impl State {
         command: String,
         turn: String,
         manual_compaction_requested: bool,
+        opened_at: u64,
     ) -> Result<oneshot::Receiver<Result<()>>> {
         if self.source_unknown || self.failure.is_some() {
             return Err(Error::new(
@@ -1222,7 +1268,6 @@ impl State {
                 "Antigravity has one outstanding input",
             ));
         }
-        let opened_at = process_birth_boundary()?;
         let (reply, result) = oneshot::channel();
         self.pending = Some(Pending {
             command: Some(command),
@@ -1471,6 +1516,7 @@ impl State {
                     label: option.name.clone(),
                     decision,
                     feedback_allowed: false,
+                    scope: None,
                 })
             })
             .collect();
@@ -1507,6 +1553,7 @@ impl State {
         }
         let publication = self
             .publish_permission_request(
+                client,
                 data,
                 PendingNativeRequest {
                     turn_id: turn_id.clone(),
@@ -1554,6 +1601,7 @@ impl State {
 
     async fn publish_permission_request(
         &mut self,
+        client: &AgyClient,
         mut data: Value,
         entry: PendingNativeRequest,
     ) -> Result<()> {
@@ -1585,10 +1633,33 @@ impl State {
         // The session and pending binding were validated before publication.
         // A native ask is itself evidence that AGY accepted this input.
         self.associate().await?;
-        self.source()
-            .commit_event("request.opened", native_event, data)
+        let refusal = self
+            .source()
+            .commit_request_event(native_event, data)
             .await?;
-        self.pending_requests.insert(request_id, entry);
+        if refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != self.agent
+                || refusal.generation != self.generation
+                || refusal.request_id != request_id
+                || refusal.turn_id != entry.turn_id
+        }) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity guard refusal did not bind to its exact permission request",
+            ));
+        }
+        let outcome = refusal.map(|_| {
+            entry.options.iter()
+                .find(|option| option.kind == PermissionOptionKind::RejectOnce)
+                .map_or_else(cancelled_permission_outcome, |option| {
+                    json!({"outcome": {"outcome": "selected", "optionId": option.option_id}})
+                })
+        });
+        self.pending_requests.insert(request_id.clone(), entry);
+        if let Some(outcome) = outcome {
+            self.answer_pending_refusal(client, &request_id, None, outcome)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1882,58 +1953,61 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         for request_id in ids {
-            let Some(entry) = self.pending_requests.get_mut(&request_id) else {
-                continue;
-            };
-            let turn = entry.turn_id.clone();
-            let Some(native_id) = entry.begin_cancel(command_id) else {
-                continue;
-            };
-            match client
-                .respond_permission(
-                    native_id,
+            let _ = self
+                .answer_pending_refusal(
+                    client,
+                    &request_id,
+                    Some(command_id),
                     cancelled_permission_outcome(),
-                    Instant::now() + EVENT_DEADLINE,
                 )
-                .await
-            {
-                Ok(()) => {
-                    let data = json!({
-                        "request_id": request_id,
-                        "turn_id": turn,
-                    });
-                    match request_event_id(&request_id, "request.closed", "agy", "Antigravity") {
-                        Ok(native_event) => {
-                            if self
-                                .source()
-                                .commit_event("request.closed", native_event, data)
-                                .await
-                                .is_ok()
-                            {
-                                self.pending_requests.remove(&request_id);
-                                continue;
-                            }
-                            self.retain_unknown_reply(&request_id, command_id);
-                        }
-                        Err(_) => self.retain_unknown_reply(&request_id, command_id),
-                    }
+                .await;
+        }
+    }
+
+    async fn answer_pending_refusal(
+        &mut self,
+        client: &AgyClient,
+        request_id: &str,
+        command_id: Option<&str>,
+        outcome: Value,
+    ) -> Result<()> {
+        let event_id = request_event_id(request_id, "request.closed", "agy", "Antigravity")?;
+        let Some(entry) = self.pending_requests.get_mut(request_id) else {
+            return Ok(());
+        };
+        let Some(native_id) = entry.begin_refusal(command_id) else {
+            return Ok(());
+        };
+        let data = json!({"request_id": request_id, "turn_id": entry.turn_id});
+        let result = match client
+            .respond_permission(native_id, outcome, Instant::now() + EVENT_DEADLINE)
+            .await
+        {
+            Ok(()) => {
+                self.source()
+                    .commit_event("request.closed", event_id, data)
+                    .await
+            }
+            Err(error) => {
+                if let Some(entry) = self.pending_requests.get_mut(request_id)
+                    && matches!(
+                        error.code,
+                        ErrorCode::NativeNotDispatched | ErrorCode::FrameTooLarge
+                    )
+                {
+                    entry.reply_state = NativeReplyState::Available;
+                    entry.reply_command_id = None;
+                    return Err(error);
                 }
                 Err(error)
-                    if matches!(
-                        error.code.as_str(),
-                        "native_not_dispatched" | "frame_too_large"
-                    ) =>
-                {
-                    if let Some(entry) = self.pending_requests.get_mut(&request_id)
-                        && entry.reply_state == NativeReplyState::Writing
-                    {
-                        entry.reply_state = NativeReplyState::Available;
-                        entry.reply_command_id = None;
-                    }
-                }
-                Err(_) => self.retain_unknown_reply(&request_id, command_id),
             }
+        };
+        if result.is_ok() {
+            self.pending_requests.remove(request_id);
+        } else if let Some(entry) = self.pending_requests.get_mut(request_id) {
+            entry.reply_state = NativeReplyState::Unknown;
         }
+        result
     }
 
     /// Close every retained ask of one finished turn (or of the stopped
@@ -2172,8 +2246,14 @@ impl State {
                 // not enough to attribute a compaction fact.
                 Ok(())
             }
-            // Bookkeeping: neither input acknowledgement nor assistant output.
-            AcpUpdate::ThoughtChunk | AcpUpdate::UserChunk | AcpUpdate::Ignored => Ok(()),
+            AcpUpdate::ThoughtChunk => {
+                if self.pending.is_some() {
+                    self.associate().await?;
+                }
+                Ok(())
+            }
+            // User replay and bookkeeping cannot acknowledge an input.
+            AcpUpdate::UserChunk | AcpUpdate::Ignored => Ok(()),
             AcpUpdate::SessionUsage {
                 used,
                 size,
@@ -2820,7 +2900,7 @@ impl State {
         }
         if let Some(hint) = provider_hint {
             data["native_error"] = quota_warning_error();
-            data["provider_hint"] = hint;
+            self.attach_quota_evidence(&mut data, hint).await;
         } else if failed {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,
@@ -3298,6 +3378,7 @@ async fn handle_hook_callback(
     } else {
         None
     };
+    let native_execution_open = opened.is_some();
     binding = opened.or(binding);
     let Some(binding) = binding else {
         let _ = callback.respond(HookOutput::empty()).await;
@@ -3306,6 +3387,7 @@ async fn handle_hook_callback(
     let live_binding = {
         let mut state = state.lock().await;
         if origin_is_live && state.hook_binding_is_live(&binding) {
+            state.associate().await?;
             if state.checkpoints.is_none()
                 && let Some(path) = callback.input().transcript_path.as_deref()
                 && let Some(root) = state.checkpoint_root.as_deref()
@@ -3408,6 +3490,15 @@ async fn handle_hook_callback(
             )));
         }
         return Ok(());
+    }
+    // The native runner waits for this first hook's response. Give its
+    // later Stop helper a strictly newer birth clock even on a coarse tick.
+    if native_execution_open {
+        crate::session::await_newer_hook_tick(
+            binding.prompt_opened_at,
+            Instant::now() + Duration::from_millis(100),
+        )
+        .await?;
     }
     if callback.respond(output).await.is_err() {
         if let Some(steer) = steer {
