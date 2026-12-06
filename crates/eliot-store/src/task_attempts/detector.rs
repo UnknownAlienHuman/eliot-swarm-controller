@@ -419,7 +419,7 @@ fn task_detector_readback_after_exit_on(
         return Ok(None);
     }
     let mut statement = db!(conn.prepare(
-        "SELECT s.scope,s.op_id,o.native_turn_id,s.state
+        "SELECT s.scope,s.op_id,o.native_turn_id,s.state,o.rev
          FROM task_detector_steers s
          JOIN task_counter_observations o ON o.source_seq=s.source_seq
               AND o.task_id=s.task_id AND o.attempt_id=s.attempt_id
@@ -429,27 +429,22 @@ fn task_detector_readback_after_exit_on(
          JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
               AND a.attempt_id=t.current_attempt_id
          WHERE s.task_id=?1 AND s.attempt_id=?3
-           AND o.gen=?2 AND o.runtime_id=?4 AND o.rev=?5
+           AND o.gen=?2 AND o.runtime_id=?4 AND o.rev=t.rev
            AND s.state IN ('sending','unknown')
            AND c.turn_id=o.native_turn_id AND c.turn_start_state='applied'
-           AND t.gen=?2 AND t.rev=?5 AND t.current_attempt_id=?3
+           AND t.gen=?2 AND t.current_attempt_id=?3
            AND a.authorized_rev=t.rev
          ORDER BY s.source_seq LIMIT 2"
     ));
     let rows = db!(statement.query_map(
-        params![
-            scope.task,
-            scope.r#gen,
-            scope.attempt_id,
-            original.op_id,
-            scope.rev,
-        ],
+        params![scope.task, scope.r#gen, scope.attempt_id, original.op_id],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 read_task_enum::<TaskDispatchState>(row, 3)?,
+                row.get::<_, i64>(4)?,
             ))
         },
     ));
@@ -459,12 +454,16 @@ fn task_detector_readback_after_exit_on(
     if candidates.len() > 1 {
         return Err(invalid_detector_readback());
     }
-    let Some((frozen_scope, op_id, previous_turn_id, state)) = candidates.into_iter().next() else {
+    let Some((frozen_scope, op_id, previous_turn_id, state, revision)) =
+        candidates.into_iter().next()
+    else {
         return Ok(None);
     };
     let frozen_scope: CommandScope = super::runtime::decode_runtime_json(&frozen_scope)?;
     frozen_scope.validate()?;
-    if frozen_scope.execution_scope() != scope.execution_scope() || frozen_scope.rev != scope.rev {
+    // A Runtime's custody readback retains its launch revision. The steer
+    // belongs to the revision authorized when its previous turn completed.
+    if frozen_scope.execution_scope() != scope.execution_scope() || frozen_scope.rev != revision {
         return Err(invalid_detector_readback());
     }
     let Some(target) = super::task_terminal_readback_for_turn_on(
