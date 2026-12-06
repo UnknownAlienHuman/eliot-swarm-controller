@@ -3397,6 +3397,15 @@ src = "checked"
 edits = [{ stage = 8, what = "Keep startup materialization and private atomic writes for bundled skills and declared wrappers.", refs = ["crates/eliot-daemon/src/skill.rs:22"], symbols = ["materialize"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/store_task_controls.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Owned Task Stop and Resume operations with ordered, durable control journal acknowledgements"
+why = "the writer owns each transition and its Owner acknowledgement boundary"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/stand_cleanup.rs"
 fate = "keep"
 stage = 0
