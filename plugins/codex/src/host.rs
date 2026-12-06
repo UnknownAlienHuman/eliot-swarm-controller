@@ -1171,6 +1171,9 @@ async fn observe_task_facts(
                 }
             }
             pending_bytes = 0;
+        } else if matches!(&turn, TaskEventTurn::Idle) {
+            pending.clear();
+            pending_bytes = 0;
         }
         let now = events::task_clock_now()?;
         let connected = daemon.borrow_and_update().is_some();
@@ -3270,7 +3273,9 @@ impl CodexPlugin {
             error.with_message(message)
         })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
-        let (commit_boundary, completed_turn) = watch::channel(None);
+        // A replacement starts idle but keeps the previous transport's
+        // acknowledged terminal boundary, which was rechecked before resume.
+        let (commit_boundary, completed_turn) = watch::channel(retained_turn.map(str::to_owned));
         let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
         let (revoked, network_permission_revoked) = watch::channel(false);
         let (retained, _available) = watch::channel(false);
@@ -4114,9 +4119,14 @@ impl CodexPlugin {
                 "Task detector prior turn is not terminal",
             ));
         }
-        let previous = session.event_turn.borrow().clone();
-        if !matches!(&previous,TaskEventTurn::Bound { turn_id, .. } if turn_id == &previous_turn_id)
-        {
+        let prior_is_current = match &*session.event_turn.borrow() {
+            TaskEventTurn::Bound { turn_id, .. } => turn_id == &previous_turn_id,
+            TaskEventTurn::Idle => {
+                session.completed_turn.borrow().as_ref() == Some(&previous_turn_id)
+            }
+            TaskEventTurn::Pending => false,
+        };
+        if !prior_is_current {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Task detector steer no longer names the current turn",
@@ -4147,7 +4157,28 @@ impl CodexPlugin {
         } else {
             session
         };
+        let encoded = serde_json::to_value(NativeTurnStartParams {
+            thread_id: session.native_ref.clone(),
+            input: task_native_input(params.text, params.correction_texts),
+            cwd: None,
+            model: Some(session.selected_model.clone()),
+            cyber_access_program: session.cyber_access_program,
+            effort: params
+                .config
+                .effort_override
+                .or_else(|| session.selected_effort.clone()),
+            collaboration_mode: None,
+            sandbox_policy: None,
+            client_user_message_id: Some(op_id.clone()),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task detector steer params could not be encoded",
+            )
+        })?;
         let started_at = events::task_clock_now()?;
+        let previous = session.event_turn.borrow().clone();
         session
             .event_turn
             .send(TaskEventTurn::Pending)
@@ -4157,42 +4188,27 @@ impl CodexPlugin {
                     "Task fact source closed before detector steer",
                 )
             })?;
-        session.last_detector_steer = Some(TaskDetectorSteer {
+        let previous_steer = session.last_detector_steer.replace(TaskDetectorSteer {
             scope: params.scope.clone(),
-            op_id: op_id.clone(),
+            op_id,
             previous_turn_id,
             input_digest,
             corrections: params.corrections.clone(),
             started_at,
             turn_id: None,
         });
-        let turn = session
+        let turn = match session
             .client
-            .call(
-                "turn/start",
-                serde_json::to_value(NativeTurnStartParams {
-                    thread_id: session.native_ref.clone(),
-                    input: task_native_input(params.text, params.correction_texts),
-                    cwd: None,
-                    model: Some(session.selected_model.clone()),
-                    cyber_access_program: session.cyber_access_program,
-                    effort: params
-                        .config
-                        .effort_override
-                        .or_else(|| session.selected_effort.clone()),
-                    collaboration_mode: None,
-                    sandbox_policy: None,
-                    client_user_message_id: Some(op_id),
-                })
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task detector steer params could not be encoded",
-                    )
-                })?,
-                Instant::now() + RPC_TIMEOUT,
-            )
-            .await?;
+            .call("turn/start", encoded, Instant::now() + RPC_TIMEOUT)
+            .await
+        {
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                session.last_detector_steer = previous_steer;
+                session.event_turn.send_replace(previous);
+                return Err(error);
+            }
+            result => result?,
+        };
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
             Error::new(
                 ErrorCode::NativeReadback,
