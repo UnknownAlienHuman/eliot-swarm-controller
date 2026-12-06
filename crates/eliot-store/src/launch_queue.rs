@@ -228,8 +228,10 @@ impl Store {
                 "launch intent was not found",
             ));
         };
-        if method == crate::tasks::LAUNCH_TASK_CREATE_METHOD
-            && owner == "owner"
+        if matches!(
+            method.as_str(),
+            crate::tasks::LAUNCH_TASK_CREATE_METHOD | crate::tasks::BOUND_LAUNCH_TASK_CREATE_METHOD
+        ) && owner == "owner"
             && principal == owner
         {
             let project = self
