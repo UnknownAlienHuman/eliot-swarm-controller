@@ -41,6 +41,8 @@
 
 ErrorCode имеет стабильные строки на проводе. Миграция не переименовывает существующие ошибки молча. Новое поле входа описывается в схеме и передаётся всеми нужными мостами; неизвестные поля и методы дают явный отказ. Удалённому клиенту не показываются скрытые методы через help/search.
 
+Within one daemon RPC protocol version, replies may add object fields without changing the meaning or type of existing fields. Typed desktop reads, subscriptions and mutation readback ignore additional fields in known reply objects, including nested objects, and keep the existing DTO and request-relative checks for the remaining fields. Opaque payloads and ambiguous variants retain their original decode behavior. This applies only at the client reply boundary. Request admission, Store records, retained receipts and their replay digests use their existing contracts. Update desktop clients before deploying a daemon that emits fields an older desktop would refuse.
+
 Поле code сериализуется одной JSON-строкой для известного и неизвестного варианта. Внешняя схема ответа и сохранённые строки ошибок сохраняются при переходе на Rust enum.
 
 На этапе 1 собственные коды ошибок становятся именованными вариантами ErrorCode с прежними wire strings. Для совместимого чтения старого Store/ответа более новой стороны нужен `Unrecognized(bounded_string)`: он сохраняет неизвестную wire-строку до 128 Unicode scalar values (существующий предел собственных code), не классифицирует её как quota/auth и не выбирает переход Task. Более длинное поле — повреждённый/неподдержанный ответ протокола; его не обрезают до похожего известного кода и не превращают в успешный decode. Этот вариант используется при декодировании/пересылке, а не как новый общий конструктор собственных ошибок. Динамические вызовы конструктора инвентаризируются по источнику: конечный набор собственного кода переводится в варианты enum; уже полученная wire-ошибка сохраняется как тот же ErrorCode. Произвольная строка провайдера остаётся ограниченным evidence с typed class unknown. Поля message/details/where/origin и их redaction не теряются при замене типа code; количества старых вызовов не определяют число вариантов.
@@ -180,6 +182,15 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 - `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
 - `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
 
+`cleanup.plan` сохраняет план, `maintenance.run` применяет retention, а отладочный `daemon.panic_test` останавливает процесс. В реестре все три метода имеют `mutates=true`.
+
+The local daemon endpoint record advertises `supports_rpc_intent`. A bridge
+uses `_rpc_intent: "read"` for `swarm_read` and discovery. The authenticated
+daemon checks its own method registry before dispatch. Calls to the three
+reclassified methods also require explicit write intent, so an older bridge
+or CLI must be updated to use them against the new daemon. Current clients
+omit the intent field for older daemons and enforce the read restriction locally.
+
 Признак чтения выводится из реестра, отдельного списка нет: чтение — это запись METHODS с `mutates=false`. `task.list` и `task.get` объявлены чтением, как и `api.methods`/`api.help`, поэтому обнаружение работает и через `swarm_read`. Дескриптор `swarm_read` в списке инструментов несёт `readOnlyHint=true, destructiveHint=false, openWorldHint=false`; дескриптор `swarm_run` не менялся (`readOnlyHint=false`). Разрешённые чтения идут через тот же вызов диспетчера, что и `swarm_run`, поэтому principal, Grant, область проекта и аудит одинаковы для обоих инструментов.
 
 Это вызов зарегистрированных методов, не исполнение присланного JavaScript/Rust. Для remote_manager одновременно нужны principals, remote=true и действующий Grant для метода/проекта. SWARM_TASK, SWARM_GEN и SWARM_RUNTIME_SOCK — метки/адреса; полномочия выводятся из handshake с credential данного Attempt по [runtime.md](runtime.md), включая attempt_id. Одного peer UID или знания адреса недостаточно; агентский клиент не читает owner token.
@@ -248,6 +259,8 @@ Replay `task.stop` or `task.resume` with its original ID and arguments to read t
 Fluent opens individual Task decisions in the same Task detail from the Project list and the Owner Inbox. Edit goal keeps the rest of the exact Task definition and uses the existing edit admission, including its pending Integration disposition. Cancel and pause use their existing scoped controls. Gate buttons come from committed Inbox choices, whose revision and frozen arguments are rechecked at admission.
 
 `owner.decide.bulk` accepts an ordered batch of up to 100 explicit `decisions` with a distinct retained ID for each exact item reference, choice and input. The encoded decisions share the 16 KiB bound used by recommended item refs. Fluent reports each acceptance, refusal or missing proof, then refreshes the committed views. Reconnect readback uses the original batch and decision IDs with `readback: true` and only reads retained receipts. An absent receipt leaves the outcome unknown.
+
+For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
 
 Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 

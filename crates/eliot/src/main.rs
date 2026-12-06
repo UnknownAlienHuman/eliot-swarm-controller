@@ -164,6 +164,7 @@ fn main() -> ExitCode {
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
                 "store_replacement_protocol": eliot_daemon::operator::STORE_REPLACEMENT_PROTOCOL,
+                "control_reader_version": eliot_daemon::operator::CONTROL_READER_VERSION,
                 "update_readiness_v1": true,
                 "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),
             }),
@@ -264,6 +265,10 @@ async fn run_inner(cli: Cli) -> ExitCode {
     // Keep command futures out of the runtime entry frame. In debug builds
     // those nested frames can exhaust the default Windows main-thread stack.
     let result = match command {
+        CliCommand::Plugin(PluginArgs {
+            command: PluginCommand::CodexStopHook,
+            ..
+        }) => Box::pin(cli::run_codex_stop_hook(&data_dir)).await,
         CliCommand::Plugin(PluginArgs {
             command,
             detached_runtime,
@@ -437,6 +442,10 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)
         }
+        PluginCommand::CodexStopHook => Err(Failure::new(
+            2,
+            "codex-stop-hook runs with its resolved data directory",
+        )),
     }
 }
 

@@ -14,6 +14,7 @@ allowed_violations = []
 "crates/eliot-daemon/src" = 17
 "crates/eliot-plugin/src" = 0
 "crates/eliot-store/src" = 2
+"plugins/claude/src" = 0
 
 # Автоматы (check.py) должны давать 0 проблем.
 [automata]
@@ -26,3 +27,4 @@ spec = "docs/swarm/implementation/automata.md"
 "crates/eliot-daemon/src" = [["adhoc", "automation", "bootstrap", "config", "daemon", "fs_invalidation", "git_actions", "git_integration", "maintenance", "monitor", "operator", "restart_capacity", "router", "setup", "stand_cleanup", "workspace_git", "workspaces"]]
 "crates/eliot-plugin/src" = []
 "crates/eliot-store/src" = [["coordination", "provider_holds"], ["owner_decisions", "owner_inbox"]]
+"plugins/claude/src" = []

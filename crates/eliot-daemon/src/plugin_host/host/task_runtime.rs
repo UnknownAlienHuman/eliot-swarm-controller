@@ -121,6 +121,7 @@ impl PluginEndpoint {
         let mut retained = params.clone();
         if let Some(object) = retained.as_object_mut() {
             object.remove("task_credential");
+            object.remove("task_stop_secret");
             object.remove("target_environment");
         }
         self.journal
@@ -432,6 +433,15 @@ impl PluginHost {
         Ok(credential)
     }
 
+    /// Issue the Runtime's Stop hook secret. The harness passes it only to
+    /// native hook processes; agent tools hold the Attempt credential but not
+    /// this secret, so they cannot decide a Stop execution.
+    fn issue_task_stop_secret(&self, scope: &CommandScope) -> Result<String> {
+        let secret = crate::common::task_stop_secret(&self.state.owner_token, scope)?;
+        self.state.secrets.lock_recover().insert(secret.clone());
+        Ok(secret)
+    }
+
     /// Read back the native revision after an uncertain revision update.
     pub(crate) async fn read_task_revision(
         &self,
@@ -464,6 +474,7 @@ impl PluginHost {
         request: &TaskAttemptInitialSendParams,
     ) -> Result<String> {
         const METHOD: &str = "task.initial_send";
+        crate::platform::assert_turn_power();
         let scope = &request.scope;
         request.validate()?;
         if request
@@ -565,6 +576,27 @@ impl PluginHost {
                     "Task input Runtime is no longer attached",
                 )
             })
+    }
+
+    pub(crate) async fn prove_task_detector_steer_unsent(
+        &self,
+        steer: &eliot_store::TaskDetectorSteer,
+    ) -> Result<bool> {
+        let Some(runtime) = steer
+            .runtime
+            .as_ref()
+            .filter(|runtime| runtime.execution_scope() == steer.scope.execution_scope())
+        else {
+            return Ok(false);
+        };
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
+        else {
+            return Ok(false);
+        };
+        journal
+            .proves_unsent_task_input(runtime.op_id.clone(), steer.op_id.clone())
+            .await
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -681,6 +713,7 @@ impl PluginHost {
         &self,
         mut request: TaskAttemptRuntime,
     ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
+        crate::platform::assert_turn_power();
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
             process: None,
@@ -891,6 +924,7 @@ impl PluginHost {
             None
         };
         let attempt_credential = self.issue_task_credential(&request.scope).await?;
+        let stop_secret = self.issue_task_stop_secret(&request.scope)?;
         let startup = self.state.startup_gate.lock().await;
         if self
             .state
@@ -995,6 +1029,7 @@ impl PluginHost {
             workspace: request.workspace.to_string_lossy().into_owned(),
             target_environment: request.target_environment.clone(),
             task_credential: attempt_credential,
+            task_stop_secret: stop_secret,
             task_data_root: self.state.data_root.to_string_lossy().into_owned(),
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),

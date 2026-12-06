@@ -336,6 +336,7 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
+    dispatch_queue: command::DispatchQueue,
     var_writes: Mutex<coordination::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -895,6 +896,7 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
+                dispatch_queue: command::DispatchQueue::default(),
                 var_writes: Mutex::new(coordination::VarWriteQueue::default()),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -958,9 +960,13 @@ impl Router {
             .get_mut("_auth")
             .and_then(Value::as_object_mut)
             .and_then(|auth| auth.remove("swarm_mcp_call_id"));
+        let intent = wire_params
+            .as_object_mut()
+            .and_then(|envelope| envelope.remove(eliot_core::rpc::DAEMON_RPC_INTENT_FIELD));
         let (principal, params, owner_peer) = self.authenticate(method, wire_params, peer).await?;
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
+        validate_rpc_intent(method, intent)?;
         let owner_process = (matches!(principal, Principal::Owner)
             && registered_method(method).is_some_and(|method| method.mutates))
         .then(|| self.owner_process(owner_peer.as_ref()));
@@ -1160,6 +1166,120 @@ impl Router {
                 ErrorCode::Internal,
                 "Task submission receipt could not be encoded",
             )
+        })
+    }
+
+    /// One native Stop execution of the current executor. The hook command
+    /// minted `request.id` once per execution and reuses it on retry; the Store
+    /// retains the decision by that key and digest. Anything late, stale or
+    /// unavailable continues the native turn.
+    async fn task_stop_callback(
+        &self,
+        params: RpcParams<'_, eliot_core::TaskStopCallbackRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::TaskStopCallbackResponse>> {
+        use eliot_core::TaskStopCallbackResponse as Reply;
+        use eliot_store::TaskStopDecision;
+
+        let Principal::Attempt(scope, _) = principal else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task Stop callback requires an Attempt",
+            ));
+        };
+        let request = params.decode()?;
+        request.validate()?;
+        let encode = |reply: Reply| {
+            RpcReply::encode(reply).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Task Stop callback reply could not be encoded",
+                )
+            })
+        };
+        // The Attempt credential also reaches agent tools. Only the Runtime's
+        // native Stop hook holds the secret its start issued, so an executor
+        // cannot decide, or use up, its own Stop gate.
+        let (runtime, native_scope) = {
+            let store = self.inner.store.lock().await;
+            let Some(runtime) = store.task_source_runtime(scope)? else {
+                return encode(Reply::Continue);
+            };
+            let expected = crate::common::task_stop_secret(&self.inner.owner_token, &runtime)?;
+            if !crate::common::secure_eq(&expected, &request.stop_secret) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task Stop callback requires this Runtime's Stop hook secret",
+                ));
+            }
+            let native_scope = store
+                .task_runtime_intent(&runtime)?
+                .and_then(|intent| intent.native_scope);
+            (runtime, native_scope)
+        };
+        // The native reply budget bounds the whole decision, including F.
+        let remaining_ms = request.deadline_ms.saturating_sub(now_ms());
+        let Some(remaining) = u64::try_from(remaining_ms)
+            .ok()
+            .filter(|remaining| (1..=2_000).contains(remaining))
+        else {
+            return encode(Reply::Continue);
+        };
+        let live_until = tokio::time::Instant::now() + Duration::from_millis(remaining);
+        let Some(native_scope) = native_scope else {
+            return encode(Reply::Continue);
+        };
+        let callback = eliot_store::TaskStopCallback {
+            runtime,
+            scope: scope.clone(),
+            session: eliot_core::TaskNativeSession {
+                native_scope,
+                native_ref: request.session_id.clone(),
+            },
+            turn_id: request.turn_id.clone(),
+            invocation_id: request.id.clone(),
+            deadline_ms: request.deadline_ms,
+        };
+        let readback = self
+            .inner
+            .store
+            .lock()
+            .await
+            .read_live_task_stop_callback(&callback, live_until.into_std())?;
+        let decision = if let Some(retained) = readback {
+            retained
+        } else {
+            let capture = plugin_host::task_turn_capture(
+                &self.inner.store,
+                Some(&self.inner.data_root),
+                &callback.runtime,
+                scope,
+                &callback.turn_id,
+                live_until,
+            )
+            .await;
+            let mut store = self.inner.store.lock().await;
+            let change = store.decide_task_stop_callback(
+                &callback,
+                live_until.into_std(),
+                capture.as_ref(),
+            )?;
+            self.publish_locked(&change.events);
+            change.value
+        };
+        encode(match decision {
+            TaskStopDecision::Continue => Reply::Continue,
+            TaskStopDecision::Block {
+                check_run_id,
+                correction,
+            } => Reply::Block {
+                reason: format!(
+                    "Swarm: a required check failed on this work. Address these findings before stopping.
+{}",
+                    eliot_core::bound_chars(&correction, 4096)
+                ),
+                check_run_id,
+            },
         })
     }
 
@@ -2656,7 +2776,9 @@ impl Router {
     async fn flush_command_submissions(&self) {
         use eliot_store::MAX_COMMAND_SUBMIT_GROUP;
 
-        let mut store = self.inner.store.lock().await;
+        // Group acquisition on behalf of the batch: outside the leader's
+        // own timing scope, since every item reports its own wait.
+        let mut store = self.inner.store.lock_for_group().await;
         let acquired_at = std::time::Instant::now();
         let mut batch: Vec<PendingCommandSubmission> = {
             let mut pending = self.inner.command_submits.pending.lock_recover();
@@ -4411,6 +4533,8 @@ impl Router {
                     crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
                     let authority_matches = if routing.growth_switch {
                         eliot_core::growth_switch_authority_matches(source, &snapshot)?
+                    } else if routing.provider_failover {
+                        eliot_core::provider_failover_authority_matches(source, &snapshot)?
                     } else {
                         eliot_core::provider_switch_authority(&snapshot)?
                             == eliot_core::provider_switch_authority(source)?
@@ -4975,16 +5099,19 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::ObserveHeavyResponse>> {
         let request: ObserveHeavyRequest = params.decode()?;
         request.validate()?;
-        let filter: Option<Vec<String>> = match principal {
-            Principal::Owner => request.agent.clone().map(|agent| vec![agent]),
-            Principal::Agent { id, .. } => {
-                if let Some(target) = request.agent.as_deref() {
-                    let store = self.inner.store.lock().await;
-                    hierarchy::authorize_agent_read(&store, principal, target, request.generation)?;
-                    Some(vec![target.to_owned()])
+        let (filter, generation) = match principal {
+            Principal::Owner => (
+                request.agent.clone().map(|agent| vec![agent]),
+                request.generation,
+            ),
+            Principal::Agent { id, generation } => {
+                let target = request.agent.as_deref().unwrap_or(id);
+                let generation_filter = if target == id {
+                    Some(request.generation.unwrap_or(*generation))
                 } else {
-                    Some(vec![id.clone()])
-                }
+                    request.generation
+                };
+                (Some(vec![target.to_owned()]), generation_filter)
             }
             Principal::RemoteAccess(..)
             | Principal::MemoryInference { .. }
@@ -5001,9 +5128,13 @@ impl Router {
             now_ms().saturating_sub(i64::try_from(window_secs).unwrap_or(0).saturating_mul(1000));
         let (rows, truncated) = {
             let store = self.inner.store.lock().await;
+            if let Principal::Agent { id, .. } = principal {
+                let target = request.agent.as_deref().unwrap_or(id);
+                hierarchy::authorize_agent_read(&store, principal, target, request.generation)?;
+            }
             store.heavy_episodes(
                 filter.as_deref(),
-                request.generation,
+                generation,
                 since,
                 eliot_core::api::MAX_HEAVY_EPISODES,
             )?
@@ -5848,14 +5979,13 @@ impl Router {
         let response = {
             let store = self.inner.store.lock().await;
             store.ensure_committed_reads()?;
-            let resolved = store.resolve_usage_scope(&request)?;
-            let truncated = resolved.truncated;
-            let (pairs, agents_included) = match principal {
+            let (pairs, agents_included, truncated) = match principal {
                 // A remote manager's usage scope was checked before dispatch.
                 Principal::Owner | Principal::RemoteAccess(..) => {
-                    (resolved.pairs, resolved.agents_included)
+                    let resolved = store.resolve_usage_scope(&request)?;
+                    (resolved.pairs, resolved.agents_included, resolved.truncated)
                 }
-                Principal::Agent { id, .. } => {
+                Principal::Agent { id, generation } => {
                     if let Some(target) = request.agent.as_deref() {
                         hierarchy::authorize_agent_read(
                             &store,
@@ -5866,19 +5996,9 @@ impl Router {
                     } else if let Some(root) = request.root.as_deref() {
                         hierarchy::authorize_agent_read(&store, principal, root, None)?;
                     }
-                    let caller = store.get_agent(id)?.ok_or_else(|| {
-                        Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-                    })?;
-                    let mut pairs = Vec::new();
-                    let mut agents = HashSet::new();
-                    for (num, generation) in resolved.pairs.iter().copied() {
-                        let target = format!("a{num}");
-                        if target == *id || store.agent_in_scope(&caller, &target)? {
-                            agents.insert(num);
-                            pairs.push((num, generation));
-                        }
-                    }
-                    (pairs, agents.len())
+                    let resolved =
+                        store.resolve_usage_scope_for_agent(&request, id, *generation)?;
+                    (resolved.pairs, resolved.agents_included, resolved.truncated)
                 }
                 Principal::MemoryInference { .. }
                 | Principal::Attempt(..)
@@ -9436,6 +9556,30 @@ fn require_owner(principal: &Principal) -> Result<()> {
             "method requires the owner principal",
         ))
     }
+}
+
+fn validate_rpc_intent(method: &str, intent: Option<Value>) -> Result<()> {
+    use eliot_core::rpc::{RpcIntent, requires_explicit_write_intent};
+
+    let intent = intent
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid daemon RPC intent"))?;
+    let operation = registered_method(method);
+    if intent == Some(RpcIntent::Read) && operation.is_none_or(|method| method.mutates) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "method is not a read-only Swarm operation",
+        ));
+    }
+    if intent.is_none() && operation.is_some() && requires_explicit_write_intent(method) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "method requires explicit write intent. Update the Swarm CLI or restart MCP with the current Swarm binary",
+        )
+        .with_where("daemon.rpc.intent"));
+    }
+    Ok(())
 }
 
 fn diagnostic_principal(principal: &Principal) -> String {

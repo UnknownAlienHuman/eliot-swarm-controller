@@ -502,9 +502,13 @@ fn selector_child_ids(parent: &Command) -> Vec<String> {
 fn authorize_agent_command_read_scope(
     store: &Store,
     caller_id: &str,
+    caller_generation: i64,
     command: &Command,
 ) -> Result<()> {
     let caller = caller_row(store, caller_id)?;
+    if caller.generation != caller_generation {
+        return Err(not_allowed_scope());
+    }
     match command.target.as_deref() {
         Some(target) => {
             if store.agent_in_scope(&caller, target)? {
@@ -514,7 +518,17 @@ fn authorize_agent_command_read_scope(
             }
         }
         None => {
-            if command.principal == format!("agent:{caller_id}:{}", caller.generation) {
+            let caller_principal = format!("agent:{caller_id}:{caller_generation}");
+            // Switch admission records the requester in args while retaining
+            // an Owner command row for its Owner-owned settlement state
+            // machine. Permit the exact live requester to read that retained
+            // parent receipt without changing its execution principal.
+            let requested_by = command.args.get("requested_by").and_then(Value::as_str);
+            if command.principal == caller_principal
+                || (command.method == "swarm.switch"
+                    && command.principal == "owner"
+                    && requested_by == Some(caller_principal.as_str()))
+            {
                 Ok(())
             } else {
                 Err(not_allowed_scope())
@@ -545,13 +559,13 @@ pub(super) fn authorize_command_read(
     match authorize_command_read_self(principal, command) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let Principal::Agent { id, .. } = principal else {
+            let Principal::Agent { id, generation } = principal else {
                 return Err(error);
             };
             if command.target.as_deref() == Some(id.as_str()) {
                 return Err(error);
             }
-            authorize_agent_command_read_scope(store, id, command)
+            authorize_agent_command_read_scope(store, id, *generation, command)
         }
     }
 }

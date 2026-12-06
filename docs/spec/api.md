@@ -3418,6 +3418,8 @@ Force admission is monotonic; a later, in-flight, or replayed drain cannot downg
 An admitted shutdown of either mode writes the data directory's `owner-stop` marker
 (see [configuration](configuration.md)) before it replies, so a desktop does not
 start the stopped daemon again on its own; the next daemon start clears it.
+Explicit `swarm daemon` startup checks the local Owner identity before it
+starts a background process or serves in the foreground.
 
 Drain is a pure read-side report: no effects run before the shutdown-ID claim, and
 the pre-change effect behavior is unchanged. Drain returns `state:"applied"` with an
@@ -3762,10 +3764,11 @@ an optional alternate Swarm binary and
 `--ttl DURATION` (default `DEFAULT_STAND_TTL_MS` = 24 hours, max `MAX_ARTIFACT_TTL_MS` = 30 days in [`api/cleanup.rs`](../../crates/eliot-core/src/api/cleanup.rs)). It prints the new
 data directory as the only line of stdout after the daemon is ready. `--json`
 returns the structured creation result. Operate on the printed directory
-through explicit `--data-dir`. `--read-only-copy DATA_DIR` instead takes a
-consistent SQLite snapshot into an offline stand and prints its directory.
-`status` and `ls` read the copied Store without a daemon. Launches, mutation,
-and daemon startup are rejected against this directory.
+through explicit `--data-dir`. The local Owner can use `--read-only-copy DATA_DIR`
+to take a consistent SQLite snapshot into an offline stand and print its
+directory. The local Owner can read it with `status`, `ls`, and
+`store retention-preview` without a daemon. Launches, mutation, and daemon
+startup are rejected against this directory.
 
 The stand creates `<stand>/codex-home` on first use and pins the effective
 `CODEX_SQLITE_HOME` to this directory for
@@ -3827,6 +3830,12 @@ by another principal are skipped with `stand_not_owned`. Both commands
 report every registry file they cannot use with its path and
 reason. `stand prune` never tears down such an entry, because it cannot prove
 its expiry or root, and exits 4.
+
+`stand down` accepts the local Owner or the current Agent generation that
+registered the stand, using the same ownership record as `stand prune`.
+This check also applies to offline Store copies, which have no live daemon
+to authenticate teardown. The local Owner can tear down a registered stand
+even if the selected daemon data directory is unavailable.
 
 For a published stand, `stand down` requires the registry binding, stand
 marker and owner binding before any action. It refuses every daemon root the caller could resolve

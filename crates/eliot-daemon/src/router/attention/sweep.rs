@@ -1,10 +1,12 @@
 //! Bounded attention sweeps, check queues, and incident reservations.
 
 use super::{
-    ActiveIncident, AgentKey, AttentionState, FrozenReport, IncidentKey, Router, Trigger,
+    ActiveIncident, AgentKey, AttentionState, FrozenReport, IncidentKey, IncidentKind, Router,
+    Trigger,
     delivery::{persist_and_notify, persist_loss_delivery},
     incidents::{deliver_active_incident, retire_superseded_incidents},
     inspect_agent,
+    observe::source_incident_recovered,
 };
 use eliot_core::Result;
 use std::{
@@ -112,7 +114,7 @@ fn reserve_check(state: &Arc<Mutex<AttentionState>>, key: &AgentKey) -> bool {
     state.in_flight.len() < MAX_CHECKS_IN_FLIGHT && state.in_flight.insert(key.clone())
 }
 
-fn queue_check(state: &Arc<Mutex<AttentionState>>, key: AgentKey, trigger: Trigger) {
+pub(super) fn queue_check(state: &Arc<Mutex<AttentionState>>, key: AgentKey, trigger: Trigger) {
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(pending) = state.pending_checks.get_mut(&key) {
         *pending = merge_trigger(*pending, trigger);
@@ -660,7 +662,28 @@ async fn retry_pending_deliveries(router: &Router, state: Arc<Mutex<AttentionSta
             // Loss retries reuse the idempotent loss delivery (per-thread
             // presence skips mail that is already delivered); the generic
             // path would treat a retained duplicate mail binding as failure.
-            let delivered = if is_loss && !recovery {
+            let source_recovered =
+                if !is_loss && !recovery && key.kind == IncidentKind::SourceUnhealthy {
+                    match source_incident_recovered(&router, &key.agent, key.generation).await {
+                        Ok(recovered) => recovered,
+                        Err(error) => {
+                            crate::logging::record(
+                                &eliot_core::SecretPolicy::default(),
+                                "daemon.attention_source_health_read_failed",
+                                &[],
+                                Some(&error),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    false
+                };
+            let delivered = if source_recovered {
+                // Leave the active incident for the normal capture pass to
+                // publish its recovery report, but suppress its stale notice.
+                Ok(())
+            } else if is_loss && !recovery {
                 persist_loss_delivery(
                     &router,
                     &delivery,

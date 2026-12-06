@@ -672,6 +672,166 @@ impl Store {
         Ok(scope)
     }
 
+    /// Resolve a usage scope for an authenticated Agent. Apply frozen Agent
+    /// control while expanding the selector, before the hierarchy bound is
+    /// applied, so out-of-scope rows cannot affect either membership or the
+    /// truncation bit. The caller's own history is fenced to its authenticated
+    /// generation; other authorized Agents retain their historical coverage.
+    pub fn resolve_usage_scope_for_agent(
+        &self,
+        request: &UsageSummaryRequest,
+        caller_id: &str,
+        caller_generation: i64,
+    ) -> Result<ResolvedUsageScope> {
+        request.validate()?;
+        let caller = self.get_agent(caller_id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                format!("Agent {caller_id} was not found"),
+            )
+        })?;
+        if caller.generation != caller_generation {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "caller generation changed",
+            ));
+        }
+
+        let caller_num = parse_agent_id(caller_id)?;
+        let bound = usize::try_from(self.hierarchy_limits.max_selector_targets).unwrap_or(0);
+        let mut agents = Vec::new();
+        let mut truncated = false;
+        let mut include = |num: i64, generation: i64| -> Result<bool> {
+            let id = format_agent_id(num);
+            if !self.agent_in_scope(&caller, &id)? {
+                return Ok(false);
+            }
+            if agents.iter().any(|(existing, _)| *existing == num) {
+                return Ok(false);
+            }
+            if agents.len() == bound {
+                truncated = true;
+                return Ok(true);
+            }
+            agents.push((num, generation));
+            Ok(false)
+        };
+
+        let mut requested_agent_num = None;
+        let mut requested_agent_generation = None;
+        if let Some(agent) = request.agent.as_deref() {
+            let num = parse_agent_id(agent)?;
+            let row = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+            })?;
+            let generation = if num == caller_num {
+                caller_generation
+            } else {
+                request.generation.unwrap_or(row.generation)
+            };
+            requested_agent_num = Some(num);
+            requested_agent_generation = if num == caller_num || request.generation.is_some() {
+                Some(generation)
+            } else {
+                None
+            };
+            let _ = include(num, generation)?;
+
+            // Native descendants are candidates too. Read them in stable
+            // order and apply caller scope before stopping at the bound.
+            let mut statement = self
+                .connection
+                .prepare(
+                    "WITH RECURSIVE native(id) AS (
+                    SELECT r.child FROM native_child_registrations r
+                    WHERE r.parent = ?1 AND (?2 IS NULL OR r.parent_generation = ?2)
+                    UNION
+                    SELECT r.child FROM native_child_registrations r
+                    JOIN native n ON n.id = r.parent
+                 )
+                 SELECT a.id, a.generation FROM native n JOIN agents a ON a.id = n.id
+                 ORDER BY a.id",
+                )
+                .map_err(sql_error!())?;
+            let parent_generation = if num == caller_num {
+                Some(caller_generation)
+            } else {
+                request.generation
+            };
+            let rows = statement
+                .query_map(params![num, parent_generation], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(sql_error!())?;
+            for row in rows {
+                let (child, child_generation) = row.map_err(sql_error!())?;
+                if include(child, child_generation)? {
+                    break;
+                }
+            }
+        } else if let Some(project) = request.project.as_deref() {
+            let mut statement = self
+                .connection
+                .prepare("SELECT id, generation FROM agents WHERE project = ?1 ORDER BY id")
+                .map_err(sql_error!())?;
+            let rows = statement
+                .query_map([project], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(sql_error!())?;
+            for row in rows {
+                let (num, generation) = row.map_err(sql_error!())?;
+                if include(num, generation)? {
+                    break;
+                }
+            }
+        } else if let Some(root) = request.root.as_deref() {
+            let root_num = parse_agent_id(root)?;
+            if load_agent_by_num(&self.connection, root_num)?.is_none() {
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    format!("Agent {root} was not found"),
+                ));
+            }
+            let mut statement = self
+                .connection
+                .prepare(
+                    "WITH RECURSIVE subtree(id) AS (
+                    SELECT ?1
+                    UNION
+                    SELECT a.id FROM agents a JOIN subtree s ON a.parent = s.id
+                 )
+                 SELECT a.id, a.generation FROM subtree s JOIN agents a ON a.id = s.id
+                 ORDER BY a.id",
+                )
+                .map_err(sql_error!())?;
+            let rows = statement
+                .query_map([root_num], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(sql_error!())?;
+            for row in rows {
+                let (num, generation) = row.map_err(sql_error!())?;
+                if include(num, generation)? {
+                    break;
+                }
+            }
+        }
+        drop(include);
+
+        let mut resolved = resolve_agent_scope(&self.connection, agents)?;
+        if let (Some(num), Some(generation)) = (requested_agent_num, requested_agent_generation) {
+            resolved
+                .pairs
+                .retain(|(agent, retained)| *agent != num || *retained == generation);
+        }
+        resolved
+            .pairs
+            .retain(|(agent, generation)| *agent != caller_num || *generation == caller_generation);
+        resolved.truncated = truncated;
+        Ok(resolved)
+    }
+
     fn usage_native_descendants(
         &self,
         parent: i64,

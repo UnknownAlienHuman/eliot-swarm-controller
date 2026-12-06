@@ -150,6 +150,9 @@ impl Router {
                             deferred.clear();
                         }
                         self.queue_due_cloud_tasks(&mut queue).await?;
+                        for task in self.inner.store.lock().await.task_replacement_disk_wait_keys()? {
+                            queue.push(task);
+                        }
                         recovery_at = Instant::now() + WAKE_RECOVERY_INTERVAL;
                     }
                     if let Some((key, at)) = deadline && at <= now_ms() {
@@ -230,7 +233,7 @@ impl Router {
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::InfraProbe(_),Ok(())) => {}
                         (TaskDispatch::Runtime(scope) | TaskDispatch::CloudPoll(scope),Ok(())) => {
-                            if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
+                            if self.inner.store.lock().await.has_task_result_work(&scope.task, now_ms())? {
                                 queue.push(scope.task);
                             }
                         }
@@ -269,7 +272,7 @@ impl Router {
         for key in store.task_aggregate_work_keys()? {
             queue.push(key);
         }
-        for key in store.task_result_work_keys()? {
+        for key in store.task_result_work_keys(now_ms())? {
             queue.push(key);
         }
         for runtime in store.due_remote_task_runtimes(now_ms(), BATCH)? {
@@ -336,7 +339,7 @@ impl Router {
             if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
             }
-            if store.has_task_result_work(task_id)? {
+            if store.has_task_result_work(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
             }
             if store.task_analysis_subject(task_id)?.is_some() {
@@ -561,7 +564,9 @@ impl Router {
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
                 );
                 // Store can still supersede a stale steer if no context was renderable.
-                store.begin_task_detector_steer(steer, text, now_ms())?
+                let change = store.begin_task_detector_steer(steer, text, now_ms())?;
+                self.publish_locked(&change.events);
+                change.value
             };
             let Some(input) = input else {
                 return Ok(());
@@ -578,6 +583,14 @@ impl Router {
                 }
                 Err(_) => (TaskDispatchState::Unknown, None),
             }
+        } else if self
+            .inner
+            .plugin_host
+            .prove_task_detector_steer_unsent(steer)
+            .await
+            .unwrap_or(false)
+        {
+            (TaskDispatchState::Refused, None)
         } else {
             match self
                 .inner
@@ -1234,6 +1247,7 @@ impl Router {
         match sending {
             Ok(true) => {}
             Ok(false) => return Ok(()),
+            Err(error) if error.code == ErrorCode::Busy => return Ok(()),
             Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
                 return self
                     .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
@@ -1351,7 +1365,8 @@ impl Router {
                 })?;
         if !intent.accepts_start_qualification(&qualification)
             || (!retained_resume
-                && accepted_task_route(intent.attempt.route_binding.routes_rev, &qualification)
+                && qualification
+                    .accepted_route(intent.attempt.route_binding.routes_rev)
                     .as_ref()
                     != Some(&intent.attempt.route_binding))
             || self
@@ -1727,7 +1742,7 @@ impl Router {
         Ok(())
     }
 
-    fn task_process_profile(
+    pub(in crate::router) fn task_process_profile(
         &self,
         binding: &AcceptedRouteBinding,
         executable: &eliot_core::api::RouteExecutableIdentity,
@@ -2077,7 +2092,7 @@ impl Router {
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
         crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
         let qualification = self.task_route_qualification(&route, false).await?;
-        let binding = accepted_task_route(routes_rev, &qualification).ok_or_else(|| {
+        let binding = qualification.accepted_route(routes_rev).ok_or_else(|| {
             Error::new(
                 ErrorCode::ProfileError,
                 "Adoption requires a complete Task route qualification",
@@ -2379,8 +2394,7 @@ impl Router {
                 for (revision, route) in routes {
                     match self.task_route_qualification(&route, true).await {
                         Ok(qualification) => {
-                            let Some(binding) = accepted_task_route(revision, &qualification)
-                            else {
+                            let Some(binding) = qualification.accepted_route(revision) else {
                                 route_errors.push(ClaimBlocker {
                                     reason: ClaimBlockerReason::RouteQualification,
                                     blocking_ids: vec![route.id.clone()],
@@ -2604,23 +2618,6 @@ fn emergency_task_stop(
         _ => false,
     };
     Ok(allowed.then_some(intent))
-}
-
-fn accepted_task_route(
-    revision: i64,
-    binding: &RouteQualificationBinding,
-) -> Option<AcceptedRouteBinding> {
-    let target = &binding.target;
-    Some(AcceptedRouteBinding {
-        route_id: target.route_id.clone(),
-        routes_rev: revision,
-        harness: target.harness.clone(),
-        verified_version: binding.version.clone()?,
-        model: target.model.clone(),
-        account_id: target.account_id.clone(),
-        process_profile_id: target.process_profile_id.clone(),
-        process_profile_rev: target.process_profile_rev.clone()?,
-    })
 }
 
 fn operation_id() -> String {

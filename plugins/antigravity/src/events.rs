@@ -1517,6 +1517,7 @@ impl State {
                     label: option.name.clone(),
                     decision,
                     feedback_allowed: false,
+                    scope: None,
                 })
             })
             .collect();

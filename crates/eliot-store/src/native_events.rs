@@ -279,6 +279,174 @@ impl PendingCommandEvent {
     }
 }
 
+impl Store {
+    /// Retain the exact native ACK without treating it as a turn terminal.
+    pub fn acknowledge_interrupt(
+        &mut self,
+        id: &str,
+        reported_command: Option<&str>,
+        reported_turn: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            let record = load_command_record(&tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "Interrupt command was not found")
+            })?;
+            let command = record.command;
+            if command.state.is_terminal() {
+                return Ok(Vec::new());
+            }
+            let (Some(agent), Some(generation), Some(turn_id)) = (
+                record.target,
+                command.generation,
+                command.turn_id.as_deref(),
+            ) else {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Interrupt has no captured turn",
+                ));
+            };
+            if reported_command != Some(id) || reported_turn != Some(turn_id) {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Interrupt acknowledgement did not match its command and turn",
+                ));
+            }
+            if command.verb != "interrupt"
+                || !matches!(
+                    command.state,
+                    CommandState::Dispatched | CommandState::Unknown
+                )
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Interrupt is not awaiting acknowledgement",
+                ));
+            }
+            let mut events = Vec::new();
+            let acknowledged: bool = db!(tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+                   AND kind='command.interrupt_acknowledged' AND source='daemon'
+                   AND json_extract(data,'$.command_id')=?3)",
+                params![agent, generation, id],
+                |row| row.get(0),
+            ));
+            if !acknowledged {
+                events.push(insert_daemon_command_event(
+                    &tx,
+                    now,
+                    "command.interrupt_acknowledged",
+                    Some(agent),
+                    Some(generation),
+                    id,
+                    json!({"command_id":id, "turn_id":turn_id}),
+                )?);
+            }
+            if let Some(outcome) = interrupt_ack_terminal_on(&tx, agent, generation, turn_id)? {
+                let event = settle_acknowledged_interrupt_tx(&tx, id, turn_id, outcome, now)?;
+                events.push(event.commit(&tx, agent, generation, now)?);
+            }
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(events)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+fn interrupt_ack_terminal_on(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> Result<Option<TurnOutcome>> {
+    let Some(turn) = load_turn(tx, agent, generation, turn_id)?
+        .filter(|turn| turn.state == TurnState::Completed)
+    else {
+        return Ok(None);
+    };
+    if turn.resolution_source.is_none() {
+        return Ok(Some(turn.outcome.unwrap_or(TurnOutcome::Unknown)));
+    }
+    if turn.resolution_source != Some(core::TurnResolutionSource::Owner)
+        || turn.status.as_deref() != Some("interrupted_by_owner")
+        || turn.outcome != Some(TurnOutcome::Interrupted)
+    {
+        return Ok(None);
+    }
+
+    // Owner attribution can relabel a native terminal or record an Owner
+    // assertion. Only the native evidence settles a concurrent interrupt.
+    if turn.native_status.as_deref() == Some("interrupted") {
+        return Ok(Some(TurnOutcome::Interrupted));
+    }
+    let native: bool = db!(tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+           AND json_extract(data,'$.turn_id')=?3 AND json_extract(data,'$.outcome')='interrupted'
+           AND ((kind='turn.completed' AND source='stream' AND native_id IS NOT NULL)
+                OR (kind='turn.resolved' AND source='daemon'
+                    AND json_extract(data,'$.resolution_source')='native')))",
+        params![agent, generation, turn_id],
+        |row| row.get(0),
+    ));
+    Ok(native.then_some(TurnOutcome::Interrupted))
+}
+
+fn settle_acknowledged_interrupt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    turn_id: &str,
+    terminal_outcome: TurnOutcome,
+    now: i64,
+) -> Result<PendingCommandEvent> {
+    let outcome = json!({
+        "state": "applied",
+        "command_id": id,
+        "turn_id": turn_id,
+        "interrupt_confirmed": terminal_outcome == TurnOutcome::Interrupted,
+    });
+    update_command_state(tx, id, CommandState::Applied, Some(&outcome), None, now)?;
+    Ok(PendingCommandEvent {
+        command_id: id.to_owned(),
+        state: CommandState::Applied,
+        data: json!({"command_id": id, "state": "applied", "outcome": outcome}),
+    })
+}
+
+/// Settle acknowledged interrupts only for the exact native terminal proof.
+pub(super) fn settle_acknowledged_interrupts_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+    terminal_outcome: TurnOutcome,
+    now: i64,
+) -> Result<Vec<PendingCommandEvent>> {
+    let mut statement = db!(tx.prepare_cached(
+        "SELECT c.id FROM commands c
+         WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
+           AND c.state IN ('dispatched','unknown')
+           AND EXISTS (SELECT 1 FROM events e WHERE e.agent=c.target AND e.generation=c.generation
+             AND e.kind='command.interrupt_acknowledged' AND e.source='daemon'
+             AND json_extract(e.data,'$.command_id')=c.id
+             AND json_extract(e.data,'$.turn_id')=c.turn_id)
+         ORDER BY c.rowid"
+    ));
+    let ids = db!(
+        statement.query_map(params![agent, generation, turn_id], |row| row
+            .get::<_, String>(0))
+    )
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .map_err(sql_error!())?;
+    ids.iter()
+        .map(|id| settle_acknowledged_interrupt_tx(tx, id, turn_id, terminal_outcome, now))
+        .collect()
+}
+
 /// Inputs shared by the native-effect persistence helpers, in the caller's transaction.
 #[derive(Clone, Copy)]
 struct EffectScope<'a, 'b> {
@@ -347,6 +515,17 @@ pub(super) fn persist_effects(
             } => {
                 command_events.extend(persist_turn_associated(scope, command_id, turn_id, effort)?);
             }
+            Effect::CommandTurnUnqueued {
+                command_id,
+                turn_id,
+            } => {
+                command_events.extend(persist_turn_unqueued(
+                    scope,
+                    command_id,
+                    turn_id,
+                    &mut provider_events,
+                )?);
+            }
             Effect::NativeTurnStarted { turn_id, trigger } => {
                 persist_native_turn_started(scope, turn_id, trigger)?;
             }
@@ -403,6 +582,20 @@ pub(super) fn persist_effects(
                     *completed_at,
                 )?);
                 if native_event.kind == "turn.completed" && *state == TurnState::Completed {
+                    let terminal_outcome = outcome.unwrap_or_else(|| {
+                        TurnOutcome::classify_legacy_status_for_harness(
+                            &next_agent.harness,
+                            status.as_deref(),
+                        )
+                    });
+                    command_events.extend(settle_acknowledged_interrupts_tx(
+                        tx,
+                        agent_num,
+                        generation,
+                        turn_id,
+                        terminal_outcome,
+                        now,
+                    )?);
                     super::goals::resolve_pending_goal_cost_base_tx(
                         tx, agent_num, next_agent, turn_id, None, now,
                     )?;
@@ -687,6 +880,57 @@ fn persist_turn_associated(
         now,
     )?);
     Ok(command_events)
+}
+
+/// Settle a natively unqueued send as rejected: its pre-minted turn never
+/// runs and no turn.started or turn.completed will follow for it, so the
+/// input was provably never delivered. Stale frames (settled send, running
+/// turn, foreign binding) are silent no-ops; only an unresolved send of
+/// this agent and generation settles.
+fn persist_turn_unqueued(
+    scope: EffectScope<'_, '_>,
+    command_id: &str,
+    turn_id: &str,
+    provider_events: &mut Vec<Event>,
+) -> Result<Vec<PendingCommandEvent>> {
+    let EffectScope {
+        tx,
+        agent_num,
+        generation,
+        now,
+        ..
+    } = scope;
+    let Some(command) = load_command_record(tx, command_id)? else {
+        return Ok(Vec::new());
+    };
+    if command.target != Some(agent_num)
+        || command.command.generation != Some(generation)
+        || command.command.verb != "send"
+        || !matches!(
+            command.command.state,
+            CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+        )
+        || !core::command_transition_allowed(command.state, CommandState::Rejected)
+        || load_turn(tx, agent_num, generation, turn_id)?.is_some()
+    {
+        return Ok(Vec::new());
+    }
+    let outcome = json!({
+        "turn_id": turn_id,
+        "reason": "native unqueued the send before launch; resend to retry",
+    });
+    db!(tx.execute(
+        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
+        params![encode_json(&outcome)?, now, command_id],
+    ));
+    context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
+    Ok(vec![PendingCommandEvent {
+        command_id: command_id.to_owned(),
+        state: CommandState::Rejected,
+        data: json!({
+            "command_id": command_id, "state": "rejected", "outcome": outcome,
+        }),
+    }])
 }
 
 pub(super) fn explicit_input_principal(principal: &str) -> bool {
@@ -1677,6 +1921,24 @@ fn effect_cause_tx(
                     .expected_turn_id
                     .as_deref()
                     .is_none_or(|expected| expected == turn_id);
+            if bound {
+                command_cause_tx(tx, command_id)
+            } else {
+                Ok(None)
+            }
+        }
+        Effect::CommandTurnUnqueued { command_id, .. } => {
+            let Some(command) = load_command_record(tx, command_id)? else {
+                return Ok(None);
+            };
+            let bound = command.target == Some(agent_num)
+                && command.command.generation == Some(generation)
+                && command.command.verb == "send"
+                && matches!(
+                    command.command.state,
+                    CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+                )
+                && command.command.turn_id.is_none();
             if bound {
                 command_cause_tx(tx, command_id)
             } else {

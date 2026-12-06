@@ -12,8 +12,125 @@ use eliot_core::api::{
     TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
     TaskTurnControlReceipt, TaskTurnControlState,
 };
-use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
-use std::path::PathBuf;
+use eliot_core::{
+    ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
+    TaskStopCallbackResponse,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::time::{Instant, timeout_at};
+
+/// Codex gives the managed Stop hook a two-second deadline, and PowerShell
+/// startup before this process spends part of it. The daemon call, including
+/// the turn fingerprint, must finish well inside the rest.
+const STOP_HOOK_BUDGET: Duration = Duration::from_millis(1_000);
+const STOP_HOOK_RETRY: Duration = Duration::from_millis(100);
+const STOP_HOOK_INPUT_LIMIT: u64 = 1024 * 1024;
+
+/// Codex runs the managed Task Stop hook once per Stop execution, in its own
+/// process, and never retries a command hook. This process therefore mints
+/// the invocation ID once and reuses it for every retry of its daemon call.
+/// Any failure prints nothing and exits 0, which Codex applies as continue.
+/// The Runtime passes its Stop hook secret only to hook processes; agent
+/// tools see it masked, so without it there is nothing to decide.
+pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> {
+    let until = Instant::now() + STOP_HOOK_BUDGET;
+    let Some(stop_secret) = std::env::var("ELIOT_TASK_STOP_SECRET")
+        .ok()
+        .filter(|secret| eliot_core::is_task_stop_secret(secret))
+    else {
+        return Ok(0);
+    };
+    let id = ulid::Ulid::generate().to_string();
+    let deadline_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from((now + STOP_HOOK_BUDGET).as_millis()).ok());
+    let mut input = Vec::new();
+    let mut stdin = tokio::io::stdin().take(STOP_HOOK_INPUT_LIMIT);
+    if !matches!(
+        timeout_at(until, stdin.read_to_end(&mut input)).await,
+        Ok(Ok(_))
+    ) {
+        return Ok(0);
+    }
+    let Ok(input) = serde_json::from_slice::<serde_json::Value>(&input) else {
+        return Ok(0);
+    };
+    let (Some(session_id), Some(turn_id), Some(deadline_ms)) = (
+        input["session_id"].as_str(),
+        input["turn_id"].as_str(),
+        deadline_ms,
+    ) else {
+        return Ok(0);
+    };
+    if input["hook_event_name"] != "Stop" {
+        return Ok(0);
+    }
+    let request = TaskStopCallbackRequest {
+        id,
+        session_id: session_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        deadline_ms,
+        stop_secret,
+    };
+    let (true, Ok(params)) = (request.validate().is_ok(), serde_json::to_value(&request)) else {
+        return Ok(0);
+    };
+    loop {
+        let reply = timeout_at(
+            until,
+            eliot_client::client_call(data_dir, "task.stop_callback", params.clone()),
+        )
+        .await;
+        match reply {
+            Ok(Ok(value)) => {
+                if let Ok(TaskStopCallbackResponse::Block { reason, .. }) =
+                    serde_json::from_value(value)
+                {
+                    // PowerShell re-encodes native output with its console
+                    // code page, so the reply carries only ASCII.
+                    let block = serde_json::json!({"decision": "block", "reason": reason});
+                    let mut line = String::new();
+                    for unit in block.to_string().encode_utf16() {
+                        match u8::try_from(unit) {
+                            Ok(byte) if byte.is_ascii() => line.push(char::from(byte)),
+                            _ => {
+                                use std::fmt::Write as _;
+                                let _ = write!(line, "\\u{unit:04x}");
+                            }
+                        }
+                    }
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{line}");
+                    let _ = stdout.flush();
+                }
+                return Ok(0);
+            }
+            // A lost reply (`unknown` outcome), a refused connection or a
+            // restarting daemon retries under the same ID; the Store returns
+            // the retained decision, or continue once the deadline has passed.
+            Ok(Err(error))
+                if matches!(
+                    error.code,
+                    ErrorCode::Unknown
+                        | ErrorCode::Unavailable
+                        | ErrorCode::Busy
+                        | ErrorCode::PlatformIo
+                ) && Instant::now() + STOP_HOOK_RETRY < until =>
+            {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The Swarm CLI hook retries its own bounded daemon call."
+                )]
+                tokio::time::sleep(STOP_HOOK_RETRY).await;
+            }
+            _ => return Ok(0),
+        }
+    }
+}
 
 fn fact_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<Option<String>, Failure> {
     load_text(text, text_file.as_deref())

@@ -56,9 +56,9 @@ use crate::native::{
         NativeSessionStartedNotification, NativeSessionTokenUsageNotification,
         NativeSessionViewHealthChangedNotification, NativeTurnCompletedNotification,
         NativeTurnModelAttemptStartedNotification, NativeTurnStartedNotification,
-        NativeTurnTerminal, NativeUserInputAnswerResult, NativeUserInputCancelResult,
-        NativeUserInputSettledNotification, NativeViewHealth, NativeWorkflowChild,
-        NativeWorkflowItemNotification, session_usage_from_context_usage,
+        NativeTurnTerminal, NativeTurnUnqueuedNotification, NativeUserInputAnswerResult,
+        NativeUserInputCancelResult, NativeUserInputSettledNotification, NativeViewHealth,
+        NativeWorkflowChild, NativeWorkflowItemNotification, session_usage_from_context_usage,
         session_usage_from_token_usage, turn_usage, turn_usage_from_native,
     },
 };
@@ -145,6 +145,10 @@ pub(crate) struct EventStatus {
     pub session_id: Option<String>,
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
+    /// A send sits parked in `queued_send`: native owns the input but its
+    /// turn has not started. Idle gates (compact, configure, interrupt)
+    /// must treat this as non-idle even though no turn is active.
+    pub send_queued: bool,
     /// The retained generation's `unknown` turn id, when a resume continues
     /// it. Its late native facts name expected history: they are gapped,
     /// never replayed or associated, and never fail readiness. The turn
@@ -1041,21 +1045,6 @@ impl EventHandle {
     }
 }
 
-/// A well-formed item frame of the owned session naming a settled turn (a
-/// late background completion, a stale replay): observable but not
-/// committable against the active turn. Callers record it as unclassified
-/// instead of gapping the source, so one odd notification never blocks
-/// all later input.
-fn item_names_idle_turn(
-    owned_session: Option<&str>,
-    active_turn: Option<&str>,
-    frame_session: &str,
-    frame_turn: Option<&str>,
-) -> bool {
-    owned_session == Some(frame_session)
-        && frame_turn.is_some_and(|turn| !turn.trim().is_empty() && active_turn != Some(turn))
-}
-
 impl EventProcessor {
     fn new(
         native: NativeClient,
@@ -1731,6 +1720,7 @@ impl EventProcessor {
                 ));
             }
             self.queued_send = Some(send);
+            self.status.send_queued = true;
             return self.associate_queued_turn().await;
         }
         self.associate_turn(send).await?;
@@ -1760,6 +1750,7 @@ impl EventProcessor {
                 "Muse queued send association disappeared",
             )
         })?;
+        self.status.send_queued = false;
         self.associate_turn(send).await?;
         Ok(true)
     }
@@ -3012,26 +3003,6 @@ impl EventProcessor {
         if is_workflow_item_frame(&method, &params) {
             return self.observe_workflow_item(params).await;
         }
-        if matches!(
-            method.as_str(),
-            "item/started" | "item/updated" | "item/completed"
-        ) && params.pointer("/item/kind").and_then(Value::as_str) != Some("compaction")
-            && (method != "item/updated"
-                || self.status.session_id.as_deref().is_none_or(|session_id| {
-                    params.get("sessionId").and_then(Value::as_str) == Some(session_id)
-                }))
-            && (params.pointer("/item/kind").and_then(Value::as_str)
-                == Some("backgroundTerminalCompletion")
-                || self.status.active_turn_id.is_none()
-                || self.status.last_turn.as_ref().is_some_and(|last| {
-                    native_notification_turn_id(&params) == Some(last.turn_id.as_str())
-                }))
-        {
-            // Background receipts and idle view items can outlive their
-            // foreground turn. An update for another bound session goes
-            // through the session validation below even when idle.
-            return Ok(());
-        }
         match method.as_str() {
             "log/record" => self.observe_provider_model(&params).await?,
             "log/gap"
@@ -3151,6 +3122,48 @@ impl EventProcessor {
                     }
                 }
             }
+            "turn/unqueued" => {
+                let notification: NativeTurnUnqueuedNotification = serde_json::from_value(params)
+                    .map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeProtocol,
+                        "Muse turn/unqueued did not match the 1.4 schema",
+                    )
+                })?;
+                if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
+                    return Ok(());
+                }
+                let parked = self.queued_send.as_ref().is_some_and(|send| {
+                    send.native_command_id == notification.command_id
+                        && send.turn_id == notification.turn_id
+                });
+                if !parked {
+                    // Replay, duplicate, or a reclaim for a submit this
+                    // session never parked: idempotent no-op, never a gap.
+                    return Ok(());
+                }
+                let send = self.queued_send.take().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse queued send association disappeared",
+                    )
+                })?;
+                self.status.send_queued = false;
+                self.pending_native_starts.remove(&send.native_command_id);
+                // The pre-minted turn never runs and no turn/started or
+                // turn/completed will follow for it: settle the stranded
+                // send through the daemon instead of leaving it
+                // dispatched forever.
+                let session_id = self.status.session_id.as_deref().unwrap_or_default();
+                let native_id =
+                    event_id(session_id, &send.turn_id, &send.turn_id, "turn.unqueued")?;
+                self.commit_event(
+                    "turn.unqueued",
+                    native_id,
+                    json!({"command_id": send.command_id, "turn_id": send.turn_id}),
+                )
+                .await?;
+            }
             "turn/modelAttemptStarted" => {
                 let notification: NativeTurnModelAttemptStartedNotification =
                     serde_json::from_value(params).map_err(|_| {
@@ -3198,24 +3211,15 @@ impl EventProcessor {
                         &notification.session_id,
                         notification.item.turn_id.as_deref(),
                     )?;
-                } else {
-                    if item_names_idle_turn(
-                        self.status.session_id.as_deref(),
-                        self.status.active_turn_id.as_deref(),
+                } else if !self
+                    .admit_ordinary_item(
+                        "muse.item.started.out_of_turn",
                         &notification.session_id,
-                        notification.item.turn_id.as_deref(),
-                    ) {
-                        return self
-                            .record_unclassified_native(
-                                "muse.item.started.out_of_turn",
-                                &notification.item.kind,
-                            )
-                            .await;
-                    }
-                    self.validate_item_turn(
-                        &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
+                        &notification.item,
+                    )
+                    .await?
+                {
+                    return Ok(());
                 }
                 self.start_tool(&notification.item).await?;
             }
@@ -3262,23 +3266,16 @@ impl EventProcessor {
                     self.complete_compaction(&notification.session_id, &notification.item)
                         .await?;
                 } else {
-                    if item_names_idle_turn(
-                        self.status.session_id.as_deref(),
-                        self.status.active_turn_id.as_deref(),
-                        &notification.session_id,
-                        notification.item.turn_id.as_deref(),
-                    ) {
-                        return self
-                            .record_unclassified_native(
-                                "muse.item.completed.out_of_turn",
-                                &notification.item.kind,
-                            )
-                            .await;
+                    if !self
+                        .admit_ordinary_item(
+                            "muse.item.completed.out_of_turn",
+                            &notification.session_id,
+                            &notification.item,
+                        )
+                        .await?
+                    {
+                        return Ok(());
                     }
-                    self.validate_item_turn(
-                        &notification.session_id,
-                        notification.item.turn_id.as_ref(),
-                    )?;
                     if notification.item.kind == "agentMessage" {
                         let text = notification.item.text.as_deref().ok_or_else(|| {
                             Error::new(
@@ -3465,34 +3462,80 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Items outside the exact active turn are gaps here; callers divert
-    /// well-formed idle-turn items to unclassified first (see
-    /// `item_names_idle_turn`). A turn-less item (only `userShell`) carries
-    /// no Eliot turn binding and stays unmapped; a turn-bound `userShell`
-    /// normalizes like `toolCall` under its kind.
-    fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
+    /// Ordinary lifecycle items can commit only against their active turn.
+    /// A different exact turn requires a terminal receipt from this session.
+    async fn admit_ordinary_item(
+        &mut self,
+        site: &'static str,
+        session_id: &str,
+        item: &NativeItem,
+    ) -> Result<bool> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
             ));
         }
-        match turn_id.map(String::as_str) {
-            None => Ok(()),
-            Some(turn_id) if turn_id.trim().is_empty() => Err(Error::new(
+        let Some(turn_id) = item.turn_id.as_deref() else {
+            // Idle turn-less view items have no turn binding to normalize.
+            return Ok(self.status.active_turn_id.is_some());
+        };
+        if turn_id.trim().is_empty() {
+            return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
-            )),
-            Some(turn_id) => {
-                if self.status.active_turn_id.as_deref() != Some(turn_id) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Muse item was outside the exact active turn",
-                    ));
-                }
-                Ok(())
-            }
+            ));
         }
+        if self.status.active_turn_id.as_deref() == Some(turn_id) {
+            return Ok(true);
+        }
+        if item.item_id.trim().is_empty()
+            || item.kind.trim().is_empty()
+            || item.status.trim().is_empty()
+            || item.revision <= 0
+        {
+            return Err(Error::new(
+                ErrorCode::NativeProtocol,
+                "Muse late item did not carry a valid identity and revision",
+            ));
+        }
+        if self.proves_terminal_item_turn(session_id, turn_id).await {
+            self.record_unclassified_native(site, &item.kind).await?;
+            return Ok(false);
+        }
+        Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Muse item was outside the exact active turn and its turn was not proven terminal",
+        ))
+    }
+
+    async fn proves_terminal_item_turn(&mut self, session_id: &str, turn_id: &str) -> bool {
+        if self.status.last_turn.as_ref().is_some_and(|last| {
+            last.turn_id == turn_id
+                && last.terminal
+                && matches!(
+                    last.status.as_deref(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        }) {
+            return true;
+        }
+        if self.status.view_unavailable {
+            return false;
+        }
+        let readback = crate::host::prove_owned_terminal_turn(
+            &self.native,
+            session_id,
+            turn_id,
+            &self.secrets,
+        );
+        self.inbox
+            .await_reply(tokio::time::timeout_at(
+                Instant::now() + EVENT_DEADLINE,
+                readback,
+            ))
+            .await
+            .is_ok_and(|result| result.unwrap_or(false))
     }
 
     /// A compaction item can finish after the run it summarizes has settled.
@@ -4402,9 +4445,14 @@ impl EventProcessor {
             if self.dropped_native_at.contains_key(native_id) {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval resolution did not match a retained open")
-                .await;
+            // Terminal close for an approval this generation never retained:
+            // the native host may resolve approvals it decided itself without
+            // ever opening a request (observed live under the automatic
+            // posture). Nothing is retained, so nothing needs protection;
+            // remember the id so repeats stay silent instead of wedging input.
+            self.observe();
+            self.remember_resolved(native_id.to_owned());
+            return Ok(());
         };
         let Some(entry) = self.pending_requests.get(&request_id) else {
             return self
@@ -4524,12 +4572,21 @@ impl EventProcessor {
         let Some(request_id) = self.native_index.get(native_id).cloned() else {
             if self.resolved_native_ids.contains(native_id)
                 || self.expected_requests.contains(native_id)
+                || self.dropped_native_at.contains_key(native_id)
             {
                 return Ok(());
             }
-            return self
-                .record_gap("Muse approval update arrived without its retained open")
-                .await;
+            // The native host may narrate (reviewing/updated/resolved) an
+            // approval it decides itself without ever opening a request
+            // (observed live under the automatic posture). The update
+            // announces native-tracked pending state: expect its lifecycle
+            // instead of gapping. A late request still opens fresh and a
+            // resolution closes silently through the expected arm; nothing is
+            // committed and no owner decision is fabricated.
+            if !native_id.trim().is_empty() {
+                self.expected_requests.insert(native_id.to_owned());
+            }
+            return Ok(());
         };
         let observed = self.observe();
         let policy = SecretPolicy::new(self.secrets.iter().cloned());

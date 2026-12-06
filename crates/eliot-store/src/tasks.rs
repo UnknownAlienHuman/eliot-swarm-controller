@@ -19,6 +19,7 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
+pub(super) const TASK_REPLACEMENT_DISK_WAIT: &str = "replacement_disk_reserve";
 pub(super) const LAUNCH_TASK_CREATE_METHOD: &str = "task.create_from_launch";
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -302,6 +303,17 @@ const MAX_AGGREGATE_REPORT_BYTES: usize = core::limits::MAX_FRAME_BYTES / 2;
 
 const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
 const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
+const CONTROL_REPLAY_GUARD: &str = "task_control_replay_guard";
+
+pub(super) fn task_control_replay_active(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND name=?1)",
+            [CONTROL_REPLAY_GUARD],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -394,6 +406,7 @@ pub(super) struct TaskAdmission<'a> {
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
     remote: Option<RemoteFence>,
+    replay_adopt_outcome: Option<&'a str>,
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -429,7 +442,13 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger: None,
             remote: None,
+            replay_adopt_outcome: None,
         })
+    }
+
+    pub(super) fn with_replay_adopt_outcome(mut self, outcome: &'a str) -> Self {
+        self.replay_adopt_outcome = Some(outcome);
+        self
     }
 
     fn commit(
@@ -477,6 +496,7 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger,
             remote,
+            replay_adopt_outcome,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -526,9 +546,7 @@ impl<'a> TaskAdmission<'a> {
         {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
         }
-        db!(insert_write_tx(
-            tx, id, principal, method, &digest, "null", now
-        ));
+        insert_write_tx(tx, id, principal, method, &digest, "null", now)?;
         insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
         let mut event_data = json!(value);
         if matches!(method, "task.steer" | "task.interrupt") {
@@ -551,7 +569,17 @@ impl<'a> TaskAdmission<'a> {
             events.push(fence.audit_tx(tx, now, id, method, &project, outcome)?);
         }
         record_task_control_tx(
-            tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
+            tx,
+            control,
+            principal,
+            method,
+            &digest,
+            payload,
+            secrets,
+            &value,
+            &events,
+            now,
+            replay_adopt_outcome,
         )?;
         if let Some(trigger) = trigger {
             trigger.complete_tx(tx)?;
@@ -1426,21 +1454,16 @@ impl Store {
 
     /// Store's last acknowledged journal frame. The empty digest denotes genesis.
     pub fn task_control_watermark(&self) -> Result<(i64, String)> {
-        self.ensure_committed_reads()?;
-        control_position(&self.connection, true)
+        self.task_control_reader()?.watermark()
     }
 
     pub fn next_task_control(&self, after: i64) -> Result<Option<(i64, String, String)>> {
+        self.task_control_reader()?.next_pending(after)
+    }
+
+    pub fn task_control_reader(&self) -> Result<TaskControlReader<'_>> {
         self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT control_seq,control_hash,control_record FROM task_admissions
-             WHERE control_record IS NOT NULL AND control_seq>?1 ORDER BY control_seq LIMIT 1",
-                [after],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())
+        Ok(TaskControlReader(&self.connection))
     }
 
     pub fn ensure_task_control_durable(&self) -> Result<()> {
@@ -1521,7 +1544,7 @@ impl Store {
         let hash = core::task_revision_digest(raw.as_bytes());
         self.connection
             .execute_batch(&format!(
-                "CREATE TEMP TRIGGER task_control_replay_guard
+                "CREATE TEMP TRIGGER {CONTROL_REPLAY_GUARD}
              BEFORE UPDATE OF control_hash ON main.task_admissions
              WHEN NEW.control_hash IS NOT '{hash}' BEGIN
                  SELECT RAISE(ABORT, '{CONTROL_REPLAY_MISMATCH}');
@@ -1551,6 +1574,7 @@ impl Store {
                     })?,
                     secrets,
                     record.at,
+                    &record.outcome,
                 ),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
@@ -1601,14 +1625,11 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
-                TASK_GATE_DECIDE => self
-                    .decide_task_gate(
-                        "owner",
-                        &decode_control_payload(&record)?,
-                        secrets,
-                        record.at,
-                    )
-                    .map(|_| ()),
+                TASK_GATE_DECIDE => self.replay_task_gate_decision(
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
                 TASK_INFRA_FIXED_METHOD => self
                     .mark_task_infra_fixed(
                         "owner",
@@ -1631,7 +1652,7 @@ impl Store {
         })();
         let cleanup = self
             .connection
-            .execute_batch("DROP TRIGGER temp.task_control_replay_guard;")
+            .execute_batch(&format!("DROP TRIGGER temp.{CONTROL_REPLAY_GUARD};"))
             .map_err(sql_error!());
         applied.and(cleanup)
     }
@@ -2043,6 +2064,43 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
         .map_err(|_| control_error("invalid owner control payload"))
 }
 
+/// The Store evidence used to recover an owner control journal.
+pub struct TaskControlReader<'a>(&'a Connection);
+
+impl TaskControlReader<'_> {
+    pub fn watermark(&self) -> Result<(i64, String)> {
+        control_position(self.0, true)
+    }
+
+    pub fn high_water(&self) -> Result<i64> {
+        super::event_high_water(self.0)
+    }
+
+    pub fn next_pending(&self, after: i64) -> Result<Option<(i64, String, String)>> {
+        self.0
+            .query_row(
+                "SELECT control_seq,control_hash,control_record FROM task_admissions
+             WHERE control_record IS NOT NULL AND control_seq>?1 ORDER BY control_seq LIMIT 1",
+                [after],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+}
+
+/// Read one consistent snapshot of the recovery evidence without migrating the Store.
+pub fn read_task_control_store<T>(
+    store_path: &std::path::Path,
+    read: impl FnOnce(TaskControlReader<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut connection =
+        Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error!())?;
+    let snapshot = connection.transaction().map_err(sql_error!())?;
+    read(TaskControlReader(&snapshot))
+}
+
 pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, String)> {
     let sql = if durable {
         "SELECT control_seq,control_hash FROM task_admissions WHERE control_seq IS NOT NULL
@@ -2123,6 +2181,51 @@ fn control_submission_method(method: &str) -> &str {
     }
 }
 
+/// `task.adopt` response as releases before the adoption `state` field
+/// encoded it (e1adfd20d): same field order, no `state`, both ids required.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreStateAdoptResponse {
+    id: String,
+    task_id: String,
+    attempt_id: String,
+    start_id: String,
+}
+
+/// Outcome digest of a `task.adopt` result as a binary predating the adoption
+/// `state` field encoded it: `state` removed from the response and from the
+/// adopted/pending event data, the response re-encoded through its old shape
+/// so the bytes match the original. Only an admitted adoption existed then, so
+/// a response without both ids cannot match. Claim-event bytes are untouched:
+/// the claim flow did not change across the releases that wrote adopt frames.
+fn adopt_compat_outcome(response: &impl serde::Serialize, events: &[Event]) -> Result<String> {
+    let mut response_value = serde_json::to_value(response)
+        .map_err(|_| control_error("Task adoption replay response is not JSON"))?;
+    if let Some(object) = response_value.as_object_mut() {
+        let _removed = object.remove("state");
+    }
+    let mut events_value = serde_json::to_value(events)
+        .map_err(|_| control_error("Task adoption replay events are not JSON"))?;
+    if let Some(items) = events_value.as_array_mut() {
+        for item in items {
+            let is_adopt = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "task.adopted" || kind == "task.adoption_pending");
+            if is_adopt && let Some(data) = item.get_mut("data").and_then(Value::as_object_mut) {
+                let _removed = data.remove("state");
+            }
+        }
+    }
+    let response: PreStateAdoptResponse = serde_json::from_value(response_value)
+        .map_err(|_| control_error(CONTROL_REPLAY_MISMATCH))?;
+    let events: Vec<Event> = serde_json::from_value(events_value)
+        .map_err(|_| control_error("Task adoption replay events changed shape"))?;
+    Ok(core::task_revision_digest(
+        encode_json(&(&response, &events))?.as_bytes(),
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The journal frame binds the original command to its transaction and outcome"
@@ -2138,6 +2241,7 @@ pub(super) fn record_task_control_tx(
     response: &impl serde::Serialize,
     events: &[Event],
     at: i64,
+    replay_adopt_outcome: Option<&str>,
 ) -> Result<()> {
     let Some((before, context)) = context else {
         return Ok(());
@@ -2175,6 +2279,18 @@ pub(super) fn record_task_control_tx(
             "Task adoption claim contains a credential",
         ));
     }
+    let mut outcome = core::task_revision_digest(encode_json(&(response, events))?.as_bytes());
+    if method == "task.adopt"
+        && let Some(expected) = replay_adopt_outcome
+        && outcome != expected
+    {
+        // Only the outcome encoding changed. Regenerate the rest of the
+        // frame, including the accepted Project, under the exact hash guard.
+        outcome = adopt_compat_outcome(response, events)?;
+        if outcome != expected {
+            return Err(control_error(CONTROL_REPLAY_MISMATCH));
+        }
+    }
     let record = ControlRecord {
         version: 1,
         seq: previous_seq
@@ -2190,7 +2306,7 @@ pub(super) fn record_task_control_tx(
         before,
         after: event_high_water(tx)?,
         context,
-        outcome: core::task_revision_digest(encode_json(&(response, events))?.as_bytes()),
+        outcome,
         dependency_gate: method == "task.edit"
             && events
                 .iter()
@@ -2260,6 +2376,7 @@ pub(super) fn latest_task_cyber_policy_refusal_on(
                 json_extract(e.data,'$.final'),e.ts
              FROM tasks t JOIN events e INDEXED BY events_kind ON e.kind=?2
                AND json_extract(e.data,'$.task_id')=t.id AND json_extract(e.data,'$.rev')=t.rev
+               AND json_extract(e.data,'$.auxiliary') IS NOT 1
              WHERE t.id=?1 ORDER BY e.seq DESC LIMIT 1",
             params![task, TASK_CYBER_POLICY_REFUSED],
             |row| Ok(TaskCyberPolicyRefusal {
@@ -2554,6 +2671,11 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             Some(
                 "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
             ),
+        ),
+        "infra:cloud_import" => (
+            reason,
+            "Swarm will retry the same terminal result before admitting a Candidate.",
+            None,
         ),
         "blocked:secret_scan" => (
             "blocked:secret_scan",
@@ -2877,7 +2999,19 @@ pub(super) fn task_owner_wait_on(
             wait.owner_action = None;
         }
     }
-    if reason == "infra" {
+    if reason == "infra:cloud_import" {
+        wait.next_at_ms = db!(conn
+            .query_row(
+                "SELECT rr.next_poll_at_ms FROM tasks t JOIN task_remote_runtimes rr
+             ON rr.swarm_task_id=t.id AND rr.rev=t.rev AND rr.gen=t.gen
+             AND rr.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND rr.state_class='terminal_ok' AND rr.terminal_id IS NOT NULL
+               AND rr.result_oid IS NOT NULL AND rr.orphan=0",
+                [task],
+                |row| row.get(0),
+            )
+            .optional());
+    } else if reason == "infra" {
         let rev = db!(
             conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
                 .get::<_, i64>(0))
@@ -3102,6 +3236,7 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
     receipt: &T,
     now: i64,
 ) -> Result<()> {
+    validate_mutation_admission(tx, id)?;
     db!(tx.execute(
         "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",

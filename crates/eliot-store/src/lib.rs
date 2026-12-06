@@ -386,7 +386,7 @@ pub const MAX_COMMAND_SUBMIT_GROUP: usize = 8;
 pub const MAX_COMMAND_SUBMIT_QUEUE: usize = 128;
 mod digests;
 mod dispatch;
-pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
+pub use dispatch::{GroupedUserEventOutcome, HARNESS_UPGRADE_PRINCIPAL, MAX_DISPATCH_GROUP};
 mod event_coverage;
 mod fleet;
 mod git;
@@ -437,7 +437,9 @@ mod resolution;
 mod retention;
 mod schema;
 mod source_batches;
-pub use source_batches::{CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch};
+pub use source_batches::{
+    CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
+};
 mod source_handoff;
 mod source_install;
 mod switch;
@@ -474,8 +476,8 @@ pub use task_integration::{
     TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
 };
 pub use tasks::{
-    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskCyberPolicyRefusal, TaskExport,
-    TaskExportNotice,
+    TASK_CYBER_POLICY_REFUSED, TaskAggregateReview, TaskControlReader, TaskCyberPolicyRefusal,
+    TaskExport, TaskExportNotice, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
@@ -491,6 +493,55 @@ pub use background_wakes::{
     BackgroundWakeToolWindow,
 };
 mod workspace;
+
+/// Freeze the Owner-rules snapshot of `generation` inside the transaction
+/// that commits that generation, so the column always describes the Agent's
+/// current generation. An unchanged digest keeps the stored receipt, delivery
+/// state and input binding; a changed digest stores the pending view, and
+/// `None` clears the slot.
+pub(crate) fn freeze_generation_owner_rules_tx(
+    tx: &rusqlite::Transaction<'_>,
+    agent_num: i64,
+    generation: i64,
+    view: Option<&OwnerRulesDeliveryView>,
+) -> Result<()> {
+    let retained: Option<String> = db!(tx.query_row(
+        "SELECT owner_rules_delivery FROM agents WHERE id = ?1 AND generation = ?2",
+        params![agent_num, generation],
+        |row| row.get(0),
+    ));
+    let retained = retained
+        .as_deref()
+        .map(decode_owner_rules_delivery)
+        .transpose()?;
+    let unchanged = match (&retained, view) {
+        (None, None) => true,
+        (Some(stored), Some(view)) => stored.view.digest == view.digest,
+        _ => false,
+    };
+    if unchanged {
+        return Ok(());
+    }
+    let encoded = view
+        .map(|view| {
+            encode_json(&StoredOwnerRulesDelivery {
+                view: view.clone(),
+                input_command_id: None,
+            })
+        })
+        .transpose()?;
+    let changed = db!(tx.execute(
+        "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2 AND generation = ?3",
+        params![encoded, agent_num, generation],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Agent generation changed before its owner rules were frozen",
+        ));
+    }
+    Ok(())
+}
 
 fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> {
     let stored: StoredOwnerRulesDelivery = serde_json::from_str(value).map_err(|_| {
@@ -758,7 +809,8 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: String,
+    pub profile: Option<String>,
+    pub route: Option<core::AcceptedRouteBinding>,
 }
 
 /// Maximum due probes admitted by one daemon maintenance pass.
@@ -812,6 +864,7 @@ pub struct Store {
     // Each admitted apply holds a clone until its effects and settlement end.
     // Reconciliation can only replace a fence with no live apply holder.
     cleanup_attempts: Arc<()>,
+    cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
     /// connection-local data_version invalidates it; no TTL is involved.
     autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
@@ -974,6 +1027,7 @@ impl Store {
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&connection)?;
+        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
         // A read-only stand can contain an older Store, which it cannot migrate.
         let has_first_owner_message = connection
             .query_row(
@@ -996,6 +1050,7 @@ impl Store {
             has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
@@ -1083,6 +1138,7 @@ impl Store {
             )
             .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::PragmasApplied);
+        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
 
         let mut store = Self {
             connection,
@@ -1090,6 +1146,7 @@ impl Store {
             has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Arc::new(()),
+            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
@@ -1106,6 +1163,22 @@ impl Store {
             remote_fence: None,
         };
         store.migrate()?;
+        // These partial indexes support refusal of case collisions with
+        // retained IDs. They contain only noncanonical keys and older
+        // readers can ignore them.
+        store
+            .connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
+                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS completion_digests_noncanonical_id
+                 ON completion_digests(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
+            )
+            .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
@@ -2025,8 +2098,7 @@ impl Store {
             }
         }
         validate_external_call_id(&tx, id, now)?;
-        insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)?;
         let committed = if seal {
             tx.pragma_update(None, "query_only", true)
                 .map_err(sql_error!())
@@ -2083,14 +2155,18 @@ impl Store {
                 events: change.events,
             });
         }
-        let result = self.dispatch_inner(id, now, None, None, None);
+        let result = self.dispatch_inner(id, now, None, None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
 
-    /// Dispatch a send and claim its next-input context and deferred mail in
-    /// the same transaction. The returned command retains its original args.
-    pub fn dispatch_with_context(&mut self, id: &str, now: i64) -> Result<Change<ContextDispatch>> {
+    /// Bind Owner rules and claim next-input context when the send can dispatch.
+    pub fn dispatch_with_context(
+        &mut self,
+        id: &str,
+        now: i64,
+        render_owner_rules: impl Fn(&OwnerRulesDeliveryView, &str) -> Result<String>,
+    ) -> Result<Change<ContextDispatch>> {
         self.ensure_writer_healthy()?;
         let command = self.get_command(id)?.ok_or_else(|| {
             Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
@@ -2102,7 +2178,11 @@ impl Store {
             ));
         }
         let mut input = SendInput::default();
-        let result = self.dispatch_inner(id, now, None, None, Some(&mut input));
+        let send = dispatch::SendDispatch {
+            input: &mut input,
+            render_owner_rules: &render_owner_rules,
+        };
+        let result = self.dispatch_inner(id, now, None, None, Some(send), None);
         self.fault_on_persistence_error(&result);
         let change = result?;
         Ok(Change {
@@ -2124,23 +2204,36 @@ impl Store {
         binding: &core::ProfileStoreResult,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
-        let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None);
+        let result =
+            self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None, None);
         self.fault_on_persistence_error(&result);
         result
     }
 
-    /// Refresh the executable pinned by an ordinary Agent's retained route
-    /// while atomically dispatching its exact admitted Resume.
-    pub fn dispatch_with_resume_executable(
+    /// Dispatch an exact admitted Resume. The same transaction that commits
+    /// its new generation freezes `owner_rules` (the current settings
+    /// snapshot, `None` for no rules) and, for an ordinary Agent's retained
+    /// route, refreshes its pinned executable. A refused dispatch leaves the
+    /// previous generation's Owner-rules receipt unchanged.
+    pub fn dispatch_resume(
         &mut self,
         id: &str,
         now: i64,
-        expected_agent: &Agent,
-        qualification: &core::api::RouteQualificationBinding,
+        executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
+        owner_rules: Option<&OwnerRulesDeliveryView>,
     ) -> Result<Change<Command>> {
+        if let Some(view) = owner_rules {
+            view.validate()?;
+        }
         self.ensure_writer_healthy()?;
-        let result =
-            self.dispatch_inner(id, now, None, Some((expected_agent, qualification)), None);
+        let result = self.dispatch_inner(
+            id,
+            now,
+            None,
+            executable,
+            None,
+            Some(dispatch::ResumeOwnerRules(owner_rules)),
+        );
         self.fault_on_persistence_error(&result);
         result
     }
@@ -2302,32 +2395,9 @@ impl Store {
             .map(|stored| stored.view))
     }
 
-    /// The exact send binding is used to reuse a prepared input without fencing it twice.
-    pub fn get_agent_owner_rules_offer(
-        &self,
-        id: &str,
-    ) -> Result<Option<(OwnerRulesDeliveryView, Option<String>)>> {
-        Ok(self
-            .read_owner_rules_delivery(id)?
-            .map(|stored| (stored.view, stored.input_command_id)))
-    }
-
     fn read_owner_rules_delivery(&self, id: &str) -> Result<Option<StoredOwnerRulesDelivery>> {
         self.ensure_committed_reads()?;
-        let value: Option<Option<String>> = self
-            .connection
-            .query_row(
-                "SELECT owner_rules_delivery FROM agents WHERE id = ?1",
-                [parse_agent_id(id)?],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        value
-            .flatten()
-            .as_deref()
-            .map(decode_owner_rules_delivery)
-            .transpose()
+        read_owner_rules_delivery_on(&self.connection, parse_agent_id(id)?)
     }
 
     /// Freeze delivery metadata even when a launch has no applicable linked input.
@@ -2359,149 +2429,6 @@ impl Store {
             .map_err(sql_error!());
         self.fault_on_persistence_error(&result);
         Ok(result? == 1)
-    }
-
-    /// Retain a first owner-rules receipt when reopening a legacy Agent.
-    pub fn record_resume_owner_rules_snapshot(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        view: &OwnerRulesDeliveryView,
-    ) -> Result<bool> {
-        view.validate()?;
-        self.ensure_writer_healthy()?;
-        let stored = StoredOwnerRulesDelivery {
-            view: view.clone(),
-            input_command_id: None,
-        };
-        let result = self
-            .connection
-            .execute(
-                "UPDATE agents SET owner_rules_delivery = ?1
-             WHERE id = ?2 AND generation = ?3 AND owner_rules_delivery IS NULL",
-                params![encode_json(&stored)?, parse_agent_id(agent)?, generation],
-            )
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        Ok(result? == 1)
-    }
-
-    /// Bind a prepared first input to the retained digest before native I/O.
-    /// Reuse the exact prepared command, or rebind after a terminal refusal.
-    pub fn record_send_owner_rules_offer(
-        &mut self,
-        command_id: &str,
-        digest: &str,
-        expected_text: &str,
-        delivered_text: Option<&str>,
-        now: i64,
-    ) -> Result<bool> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let Some(command) = load_command(&tx, command_id)? else {
-                return Err(Error::new(
-                    ErrorCode::NotFound,
-                    "send command was not found",
-                ));
-            };
-            if command.verb != "send"
-                || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
-            {
-                return Ok(false);
-            }
-            let target = command.target.as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "send command has no Agent")
-            })?;
-            let agent_num = parse_agent_id(target)?;
-            let agent: Option<(i64, Option<String>)> = tx
-                .query_row(
-                    "SELECT generation, owner_rules_delivery FROM agents WHERE id = ?1",
-                    [agent_num],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some((generation, Some(encoded))) = agent else {
-                return Ok(false);
-            };
-            if command.generation.is_some_and(|value| value != generation) {
-                return Ok(false);
-            }
-            let mut stored = decode_owner_rules_delivery(&encoded)?;
-            if stored.view.digest != digest {
-                return Ok(false);
-            }
-            match stored.view.status {
-                OwnerRulesDeliveryStatus::Delivered | OwnerRulesDeliveryStatus::Unknown => {
-                    return Ok(true);
-                }
-                OwnerRulesDeliveryStatus::Offered => {
-                    if stored.input_command_id.as_deref() == Some(command_id) {
-                        return Ok(true);
-                    }
-                    let Some(previous_id) = stored.input_command_id.as_deref() else {
-                        return Ok(false);
-                    };
-                    let Some(previous) = load_command(&tx, previous_id)? else {
-                        return Ok(false);
-                    };
-                    if !matches!(
-                        previous.state,
-                        CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
-                    ) {
-                        return Ok(false);
-                    }
-                }
-                OwnerRulesDeliveryStatus::Pending | OwnerRulesDeliveryStatus::NotDelivered => {}
-            }
-            if command.args.get("text").and_then(Value::as_str) != Some(expected_text) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "send text changed before owner rules delivery",
-                ));
-            }
-            if stored.view.method == eliot_core::api::OwnerRulesDeliveryMethod::FirstInput
-                && delivered_text.is_none()
-            {
-                return Ok(false);
-            }
-            if let Some(delivered_text) = delivered_text {
-                if delivered_text.len() > MAX_TEXT_BYTES {
-                    return Err(Error::new(
-                        ErrorCode::FrameTooLarge,
-                        "owner rules exceed the input byte budget",
-                    ));
-                }
-                tx.execute(
-                    "UPDATE commands SET args = json_set(args, '$.text', ?1, ?2, ?3), updated_at = ?4
-                     WHERE id = ?5",
-                    params![
-                        delivered_text,
-                        format!("$.{SEND_SOURCE_BASE_BYTES_ARG}"),
-                        expected_text.len() as i64,
-                        now,
-                        command_id
-                    ],
-                )
-                .map_err(sql_error!())?;
-            }
-            stored.view.status = OwnerRulesDeliveryStatus::Offered;
-            stored.view.delivered = false;
-            stored.input_command_id = Some(command_id.to_owned());
-            tx.execute(
-                "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2",
-                params![encode_json(&stored)?, agent_num],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(true)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
     }
 
     /// Retain the instruction facts and optional automatic primary source before
@@ -6241,13 +6168,69 @@ fn insert_write_tx(
     digest: &[u8],
     result_json: &str,
     now: i64,
-) -> rusqlite::Result<()> {
-    tx.execute(
+) -> Result<()> {
+    validate_mutation_admission(tx, id)?;
+    insert_write_receipt_tx(tx, id, principal, method, digest, result_json, now)
+}
+
+/// Persist a receipt for an ID already admitted by the caller's transaction.
+fn insert_write_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    result_json: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
         "INSERT INTO writes(id, principal, method, payload_digest, result, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, principal, method, digest, result_json, now],
-    )?;
+    ));
     Ok(())
+}
+
+/// Check the shared ULID namespace at insertion, after authorization and exact
+/// replay. Derived and opaque IDs retain their own format rules.
+fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> {
+    let Ok(ulid) = Ulid::from_string(id) else {
+        return Ok(());
+    };
+    let refusal = if ulid.to_string() != id {
+        Error::invalid_mutation_id()
+    } else {
+        let collides: bool = connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM commands WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM writes WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM task_admissions
+                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM completion_digests
+                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                )",
+            )
+            .map_err(sql_error!())?
+            .query_row([id], |row| row.get(0))
+            .map_err(sql_error!())?;
+        if !collides {
+            return Ok(());
+        }
+        Error::new(
+            ErrorCode::IdConflict,
+            "mutation ULID conflicts with a retained noncanonical spelling; use the original stored ID",
+        )
+    };
+    // Restore recreates previously admitted IDs under the exact journal hash
+    // guard. The original spelling is part of that evidence.
+    if tasks::task_control_replay_active(connection)? {
+        return Ok(());
+    }
+    Err(refusal)
 }
 
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
@@ -6258,7 +6241,7 @@ fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWrite
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit')
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6326,7 +6309,7 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit'))",
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),
         )
@@ -6769,6 +6752,7 @@ fn insert_command(
     reject_shaped_command_args(command.args)?;
     let project_binding = projects::capture_project_command_binding_tx(tx, command)?;
     let assignment_binding = project_assignment::capture_binding(tx, command)?;
+    validate_mutation_admission(tx, command.id)?;
     let args = encode_json(command.args)?;
     let outcome = encode_command_outcome(command.outcome)?;
     let cause = encode_json(cause)?;
@@ -6849,6 +6833,111 @@ fn update_command_state(
     provider_holds::command_terminal_tx(tx, id, previous, state, now)
 }
 
+fn read_owner_rules_delivery_on(
+    connection: &Connection,
+    agent_num: i64,
+) -> Result<Option<StoredOwnerRulesDelivery>> {
+    let encoded: Option<Option<String>> = connection
+        .query_row(
+            "SELECT owner_rules_delivery FROM agents WHERE id = ?1",
+            [agent_num],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    encoded
+        .flatten()
+        .as_deref()
+        .map(decode_owner_rules_delivery)
+        .transpose()
+}
+
+/// Called only after the generation, handoff brief and input-order gates pass.
+/// Commit the offer with the native dispatch decision so a waiting SEND cannot
+/// reserve the rules or inherit a preparation made for an earlier delivery.
+fn bind_send_owner_rules_tx(
+    tx: &Transaction<'_>,
+    agent_num: i64,
+    command: &mut Command,
+    render: &dispatch::RenderOwnerRules<'_>,
+    now: i64,
+) -> Result<()> {
+    let mut retained = read_owner_rules_delivery_on(tx, agent_num)?;
+    if let Some(stored) = &retained
+        && stored.view.status == OwnerRulesDeliveryStatus::Offered
+    {
+        if stored.input_command_id.as_deref() == Some(&command.id) {
+            return Ok(());
+        }
+        // Older daemons could reserve the rules before checking SEND order.
+        // The eligible SEND can replace such a reservation before native I/O.
+        let previous = stored
+            .input_command_id
+            .as_deref()
+            .map(|previous| load_command(tx, previous))
+            .transpose()?
+            .flatten();
+        if previous.is_none_or(|previous| {
+            matches!(
+                previous.state,
+                CommandState::Dispatched | CommandState::Applied | CommandState::Unknown
+            )
+        }) {
+            return Err(Error::new(
+                ErrorCode::OwnerRulesUnavailable,
+                "send could not bind the retained owner rules to this input",
+            ));
+        }
+    }
+    let mut args_changed = command.args.get(SEND_SOURCE_BASE_BYTES_ARG).is_some();
+    if args_changed {
+        let input = input_before_owner_rules(command).ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid retained Owner-rules input",
+            )
+        })?;
+        command.args["text"] = json!(input);
+        if let Some(args) = command.args.as_object_mut() {
+            args.remove(SEND_SOURCE_BASE_BYTES_ARG);
+        }
+    }
+    if let Some(stored) = &mut retained
+        && !matches!(
+            stored.view.status,
+            OwnerRulesDeliveryStatus::Delivered | OwnerRulesDeliveryStatus::Unknown
+        )
+    {
+        if stored.view.method == core::api::OwnerRulesDeliveryMethod::FirstInput {
+            let text = core::CommandText::required(&command.args)?.text;
+            let prepared = render(&stored.view, text)?;
+            if prepared.len() > MAX_TEXT_BYTES {
+                return Err(Error::new(
+                    ErrorCode::FrameTooLarge,
+                    "owner rules exceed the input byte budget",
+                ));
+            }
+            command.args[SEND_SOURCE_BASE_BYTES_ARG] = json!(text.len());
+            command.args["text"] = json!(prepared);
+            args_changed = true;
+        }
+        stored.view.status = OwnerRulesDeliveryStatus::Offered;
+        stored.view.delivered = false;
+        stored.input_command_id = Some(command.id.clone());
+        db!(tx.execute(
+            "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2",
+            params![encode_json(stored)?, agent_num],
+        ));
+    }
+    if args_changed {
+        db!(tx.execute(
+            "UPDATE commands SET args = ?1, updated_at = ?2 WHERE id = ?3",
+            params![encode_json(&command.args)?, now, command.id],
+        ));
+    }
+    Ok(())
+}
+
 fn settle_owner_rules_failure_tx(
     tx: &Transaction<'_>,
     command_id: &str,
@@ -6905,18 +6994,9 @@ fn update_owner_rules_input_status(
     command_id: &str,
     status: OwnerRulesDeliveryStatus,
 ) -> Result<()> {
-    let encoded: Option<Option<String>> = tx
-        .query_row(
-            "SELECT owner_rules_delivery FROM agents WHERE id = ?1",
-            [agent_num],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some(encoded) = encoded.flatten() else {
+    let Some(mut stored) = read_owner_rules_delivery_on(tx, agent_num)? else {
         return Ok(());
     };
-    let mut stored = decode_owner_rules_delivery(&encoded)?;
     if stored.input_command_id.as_deref() != Some(command_id) {
         return Ok(());
     }

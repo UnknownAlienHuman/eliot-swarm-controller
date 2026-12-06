@@ -262,9 +262,9 @@ pub async fn list_projects(data_dir: &Path) -> Result<Vec<ProjectRegistrationVie
             "project.list request could not be encoded",
         )
     })?;
-    let value = eliot_client::client_call(data_dir, "project.list", params).await?;
+    let mut value = eliot_client::client_call(data_dir, "project.list", params).await?;
     let registrations: Vec<ProjectRegistrationView> =
-        serde_json::from_value(value).map_err(|error| {
+        eliot_core::api::discovery::decode_reply("project.list", &mut value).map_err(|error| {
             crate::client::invalid_reply("project.list", &format!("its fields: {error}"))
         })?;
     for registration in &registrations {

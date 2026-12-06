@@ -16,6 +16,10 @@ pub struct TaskAttemptStartParams {
     pub workspace: String,
     pub target_environment: Value,
     pub task_credential: String,
+    /// Secret for the Runtime's native Stop hook command only. The harness
+    /// passes it to hook processes and withholds it from agent tools.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_stop_secret: String,
     pub task_data_root: String,
     pub task_data_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +51,8 @@ impl TaskAttemptStartParams {
                 .task_credential
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric())
+            || !(self.task_stop_secret.is_empty()
+                || crate::is_task_stop_secret(&self.task_stop_secret))
             || self.task_data_root.trim().is_empty()
             || !crate::is_lowercase_hex(&self.task_data_scope, 64)
             || self

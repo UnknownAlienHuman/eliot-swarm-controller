@@ -3,6 +3,8 @@
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
+#[cfg(windows)]
+use crate::platform::script_file::DirectoryLock;
 use eliot_core::ErrorCode;
 use eliot_core::api::{is_git_oid, validate_integration_branch};
 use eliot_core::{
@@ -245,8 +247,53 @@ fn is_generated_task_card(path: &[u8]) -> bool {
 #[cfg(windows)]
 pub(crate) struct ScratchReclaimScan {
     subject: Subject,
-    index: BTreeSet<String>,
+    pub(crate) git: std::sync::Arc<CacheGitCheck>,
+    pub(crate) creation_identity: String,
     pub(crate) directories: Vec<PathBuf>,
+}
+
+#[cfg(windows)]
+pub(crate) struct CacheGitCheck {
+    checkout: DiffCheckout,
+    stamp: CheckoutReadStamp,
+    index_identity: eliot_plugin::FileIdentity,
+}
+
+#[cfg(windows)]
+impl CacheGitCheck {
+    pub(crate) fn require_creation_identity(&self, expected: &str) -> Result<()> {
+        if self.checkout.root.creation_identity()? != expected {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git checkout differs from the created worktree",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lock_for_removal(&self) -> Result<(Vec<DirectoryLock>, fs::File)> {
+        let locks = self.checkout.lock_cache_metadata(&self.stamp)?;
+        Ok((locks, self.confirm_with_index_pin()?))
+    }
+
+    pub(crate) fn confirm(&self) -> Result<()> {
+        self.confirm_with_index_pin().map(drop)
+    }
+
+    fn confirm_with_index_pin(&self) -> Result<fs::File> {
+        let checkout = DiffCheckout::open(
+            &path_text(&self.checkout.root.path)?,
+            Some(&path_text(self.checkout.binding().common_dir)?),
+        )?;
+        let (index_identity, index_pin) = checkout.pin_cache_index()?;
+        if index_identity != self.index_identity || checkout.read_stamp()? != self.stamp {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Git checkout changed before cache reclaim",
+            ));
+        }
+        Ok(index_pin)
+    }
 }
 
 impl WorkspaceGit {
@@ -848,6 +895,7 @@ impl WorkspaceGit {
                 worktree_path: path_text(&subject.target.root)?,
                 branch: preparation.requested_branch.clone(),
                 head: subject.head,
+                worktree_identity: None,
                 branch_drift: None,
             })
         }
@@ -1014,6 +1062,7 @@ impl WorkspaceGit {
                 worktree_path: path_text(&subject.target.root)?,
                 branch: observed,
                 head: subject.head,
+                worktree_identity: None,
                 branch_drift: branch_drift.map(Box::new),
             })
         }
@@ -1184,6 +1233,7 @@ impl WorkspaceGit {
             worktree_path: path_text(&subject.target.root)?,
             branch: preparation.requested_branch.clone(),
             head: subject.head,
+            worktree_identity: None,
             branch_drift: None,
         })
     }
@@ -1504,12 +1554,41 @@ impl WorkspaceGit {
         Ok(())
     }
 
+    /// Exclude cache directories that overlap paths in the exact index or HEAD.
+    #[cfg(windows)]
+    pub(crate) async fn screen_cache_directories(
+        &self,
+        root: &Path,
+        common_dir: &str,
+        directories: &mut BTreeSet<PathBuf>,
+        deadline: Instant,
+    ) -> Result<CacheGitCheck> {
+        let checkout = DiffCheckout::open(&path_text(root)?, Some(common_dir))?;
+        // Git lists a missing index as empty. Keep the stamped index in place
+        // while Git lists its paths, including staged-only files.
+        let (index_identity, _index_pin) = checkout.pin_cache_index()?;
+        let stamp = checkout.read_stamp()?;
+        let tracked = self
+            .git
+            .tracked_workspace_paths(root, checkout.binding(), &stamp.head, deadline)
+            .await?;
+        exclude_tracked_directories(root, directories, &tracked, deadline)?;
+        let check = CacheGitCheck {
+            checkout,
+            stamp,
+            index_identity,
+        };
+        check.confirm()?;
+        Ok(check)
+    }
+
     /// Admit only frozen scratch directories outside the tracked Git paths.
     #[cfg(windows)]
     pub(crate) async fn scratch_reclaim_scan(
         &self,
         preparation: &WorkspacePreparation,
         scratch: &[String],
+        creation_identity: &str,
         deadline: Instant,
     ) -> Result<ScratchReclaimScan> {
         let subject = self.subject(preparation, deadline).await?;
@@ -1548,35 +1627,15 @@ impl WorkspaceGit {
             }
             directories.insert(path);
         }
-        let index = self.git.cached_index_paths(root, deadline).await?;
-        let head = self.git.head_tree_paths(root, deadline).await?;
-        for tracked in index.union(&head) {
-            if Instant::now() >= deadline {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "scratch preflight deadline elapsed",
-                ));
-            }
-            let path = root.join(scratch_relative(tracked)?);
-            let key = workspace_path_key(&path_text(&path)?).into_owned();
-            // Resolve Windows aliases when the tracked path exists.
-            let resolved = fs::canonicalize(&path)
-                .ok()
-                .and_then(|path| path_text(&path).ok())
-                .map(|path| workspace_path_key(&path).into_owned());
-            directories.retain(|directory| {
-                let directory = directory.to_string_lossy();
-                let directory = workspace_path_key(&directory);
-                let directory = Path::new(directory.as_ref());
-                [Some(key.as_str()), resolved.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .all(|tracked| {
-                        let tracked = Path::new(tracked);
-                        !tracked.starts_with(directory) && !directory.starts_with(tracked)
-                    })
-            });
-        }
+        let git = self
+            .screen_cache_directories(
+                root,
+                &preparation.repo_common_dir,
+                &mut directories,
+                deadline,
+            )
+            .await?;
+        git.require_creation_identity(creation_identity)?;
         let mut selected: Vec<PathBuf> = Vec::new();
         for directory in directories {
             if !selected
@@ -1588,7 +1647,8 @@ impl WorkspaceGit {
         }
         Ok(ScratchReclaimScan {
             subject,
-            index,
+            git: std::sync::Arc::new(git),
+            creation_identity: creation_identity.to_owned(),
             directories: selected,
         })
     }
@@ -1600,15 +1660,11 @@ impl WorkspaceGit {
         scan: &ScratchReclaimScan,
         deadline: Instant,
     ) -> Result<()> {
-        let root = &scan.subject.target.root;
-        if self.git.cached_index_paths(root, deadline).await? != scan.index {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "Git index changed before scratch reclaim",
-            ));
-        }
         self.confirm_subject(preparation, &scan.subject, deadline)
-            .await
+            .await?;
+        scan.git
+            .require_creation_identity(&scan.creation_identity)?;
+        scan.git.confirm()
     }
 
     async fn scratch_listing(
@@ -2663,6 +2719,46 @@ fn creation_committer(preparation: &WorkspacePreparation) -> String {
     format!("Eliot workspace {}", preparation.start_command_id)
 }
 
+#[cfg(windows)]
+fn exclude_tracked_directories<'a>(
+    root: &Path,
+    directories: &mut BTreeSet<PathBuf>,
+    tracked: impl IntoIterator<Item = &'a String>,
+    deadline: Instant,
+) -> Result<()> {
+    for tracked in tracked {
+        if directories.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "scratch preflight deadline elapsed",
+            ));
+        }
+        let path = root.join(scratch_relative(tracked)?);
+        let key = workspace_path_key(&path_text(&path)?).into_owned();
+        // Resolve Windows aliases when the tracked path exists.
+        let resolved = fs::canonicalize(&path)
+            .ok()
+            .and_then(|path| path_text(&path).ok())
+            .map(|path| workspace_path_key(&path).into_owned());
+        directories.retain(|directory| {
+            let directory = directory.to_string_lossy();
+            let directory = workspace_path_key(&directory);
+            let directory = Path::new(directory.as_ref());
+            [Some(key.as_str()), resolved.as_deref()]
+                .into_iter()
+                .flatten()
+                .all(|tracked| {
+                    let tracked = Path::new(tracked);
+                    !tracked.starts_with(directory) && !directory.starts_with(tracked)
+                })
+        });
+    }
+    Ok(())
+}
+
 fn scratch_relative(path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     if path.as_os_str().is_empty()
@@ -2763,6 +2859,12 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
         }
     }
     Ok(absent(path)?.then_some(guard))
+}
+
+#[cfg(windows)]
+pub(crate) fn worktree_directory_identity(preparation: &WorkspacePreparation) -> Result<String> {
+    let directory = Directory::open(Path::new(&preparation.worktree_path))?;
+    directory.creation_identity()
 }
 
 pub(crate) fn confirm_worktree_absence(path: &Path, previous: &Directory) -> Result<()> {

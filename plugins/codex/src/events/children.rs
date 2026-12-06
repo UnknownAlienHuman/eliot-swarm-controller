@@ -18,8 +18,15 @@ pub(super) enum UnavailableChild {
     Retired,
 }
 
-/// A bounded native child observation completed outside the event actor.
+/// A bounded native observation completed outside the event actor.
 pub(super) enum ChildReadback {
+    OwnedLateItem {
+        thread_id: String,
+        site: &'static str,
+        native_tag: String,
+        terminal: bool,
+        gap_reason: &'static str,
+    },
     LateActivity(LateChildActivity),
     UnannouncedParents {
         owned: String,
@@ -383,6 +390,25 @@ impl ChildThreads {
 impl EventProcessor {
     pub(super) async fn handle_child_readback(&mut self, result: ChildReadback) {
         match result {
+            ChildReadback::OwnedLateItem {
+                thread_id,
+                site,
+                native_tag,
+                terminal,
+                gap_reason,
+            } => {
+                self.status.pending_late_item_readbacks -= 1;
+                let result = if terminal && self.status.thread_id.as_deref() == Some(&thread_id) {
+                    self.record_unclassified_native(site, &native_tag).await
+                } else {
+                    self.record_gap(gap_reason).await
+                };
+                if let Err(error) = result {
+                    self.stream_source()
+                        .note_event_failure(&error, gap_reason)
+                        .await;
+                }
+            }
             ChildReadback::LateActivity(result) => {
                 // A completed lookup cannot overtake the earlier spawn announcement.
                 self.children

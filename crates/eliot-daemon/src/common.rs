@@ -22,6 +22,42 @@ pub(crate) fn secure_eq(left: &str, right: &str) -> bool {
         == 0
 }
 
+/// The Stop hook secret of one Task Runtime: HMAC-SHA256 keyed by the Owner
+/// token over the Runtime's start scope, as lowercase hex. Only the native
+/// Stop hook receives it; the daemon re-derives it to authenticate a Stop
+/// callback, so nothing is stored and a daemon restart keeps it valid.
+pub(crate) fn task_stop_secret(
+    owner_token: &str,
+    runtime: &eliot_core::CommandScope,
+) -> eliot_core::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let scope = serde_json::to_vec(runtime).map_err(|_| {
+        eliot_core::Error::new(
+            eliot_core::ErrorCode::Internal,
+            "Task Runtime scope could not be encoded",
+        )
+    })?;
+    let mut key = [0_u8; 64];
+    if owner_token.len() > key.len() {
+        key[..32].copy_from_slice(&Sha256::digest(owner_token.as_bytes()));
+    } else {
+        key[..owner_token.len()].copy_from_slice(owner_token.as_bytes());
+    }
+    let mut inner = Sha256::new();
+    inner.update(key.map(|byte| byte ^ 0x36));
+    inner.update(b"eliot.task-stop-hook.v1\n");
+    inner.update(&scope);
+    let mut outer = Sha256::new();
+    outer.update(key.map(|byte| byte ^ 0x5c));
+    outer.update(inner.finalize());
+    let mut secret = String::with_capacity(64);
+    for byte in outer.finalize() {
+        let _ = write!(secret, "{byte:02x}");
+    }
+    Ok(secret)
+}
+
 /// Syntax only: trimming, bounds, reserved names and platform key policy belong
 /// to callers.
 pub(crate) fn valid_environment_name(name: &str) -> bool {

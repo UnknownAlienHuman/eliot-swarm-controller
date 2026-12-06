@@ -9,6 +9,7 @@ use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
 use futures_util::{StreamExt as _, TryStreamExt as _};
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use tokio::time::timeout;
 
@@ -19,6 +20,8 @@ mod jobs;
 mod ownership;
 mod projects;
 mod reconciliation;
+#[cfg(windows)]
+mod worktree_cache;
 
 const CLEANUP_BACKFILL_BATCH: usize = 8;
 const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
@@ -168,6 +171,10 @@ pub(super) struct AutomaticCleanupState {
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
+    #[cfg(windows)]
+    cache_pass: worktree_cache::CachePass,
+    #[cfg(windows)]
+    cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     runtime_retention_after: Option<String>,
     terminal_scratch_after: Option<String>,
     terminal_scratch_done: HashSet<(String, i64)>,
@@ -1673,6 +1680,15 @@ impl Router {
                 CleanupScope::SelfTree
             };
         }
+        if !cfg!(windows)
+            || auto_cleanup
+            || bulk
+            || !matches!(principal, Principal::Owner)
+            || !matches!(request.scope, CleanupScope::All | CleanupScope::Project)
+            || request.older_than.is_some()
+        {
+            request.worktree_cache_boot = None;
+        }
         let name = principal_name(principal);
         let mut page = request
             .continuation
@@ -1690,6 +1706,8 @@ impl Router {
                 backfill_after: None,
                 owned_backfill_after: None,
                 owned_root_scan: None,
+                worktree_cache_scan: None,
+                worktree_cache_boot: None,
                 inventory_rank: None,
                 inventory_seq_after: None,
                 request_binding: None,
@@ -1698,20 +1716,64 @@ impl Router {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
+            worktree_caches: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,
         };
         let binding = cleanup_plan_request_binding(&name, &request, bulk)?;
-        if page
-            .request_binding
-            .as_deref()
-            .is_some_and(|saved| saved != binding.as_str())
+        #[cfg(windows)]
+        if let Some(boot) = &request.worktree_cache_boot {
+            let current = eliot_client::daemon_info(&self.inner.data_root)?;
+            if current
+                .as_ref()
+                .map(eliot_client::DaemonInfo::instance_id)
+                .as_ref()
+                != Some(boot)
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "cleanup preview daemon changed",
+                ));
+            }
+        }
+        if (request.continuation.is_some()
+            && page.worktree_cache_boot != request.worktree_cache_boot)
+            || page
+                .request_binding
+                .as_deref()
+                .is_some_and(|saved| saved != binding.as_str())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "cleanup continuation is stale",
             ));
+        }
+        #[cfg(windows)]
+        if request.worktree_cache_boot.is_some()
+            && page.snapshot_seq.is_none()
+            && page.worktree_cache_scan.as_deref() != Some("done")
+        {
+            let (caches, next) = self
+                .cache_plan_page(
+                    page.worktree_cache_scan.as_deref(),
+                    &binding,
+                    request.project.as_deref(),
+                )
+                .await?;
+            if let Some(next) = next {
+                page.worktree_cache_scan = Some(next);
+                page.worktree_cache_boot
+                    .clone_from(&request.worktree_cache_boot);
+                page.request_binding = Some(binding);
+                plan.worktree_caches = caches;
+                plan.truncated = true;
+                plan.continuation = Some(page.encode()?);
+                return Ok(plan);
+            }
+            page.worktree_cache_scan = Some("done".to_owned());
+            page.worktree_cache_boot
+                .clone_from(&request.worktree_cache_boot);
         }
         if page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
@@ -2097,6 +2159,8 @@ impl Router {
                     backfill_after: None,
                     owned_backfill_after: None,
                     owned_root_scan: None,
+                    worktree_cache_scan: page.worktree_cache_scan,
+                    worktree_cache_boot: page.worktree_cache_boot,
                     inventory_rank: keep_scan_cursor.then_some(next_rank),
                     inventory_seq_after: if keep_scan_cursor { next_seq } else { None },
                     request_binding: Some(binding),
@@ -2161,7 +2225,7 @@ impl Router {
                         &mut candidate,
                         false,
                         !matches!(principal, Principal::Owner),
-                        false,
+                        true,
                         false,
                         deadline,
                     )
@@ -2217,7 +2281,7 @@ impl Router {
         bulk: bool,
     ) -> Result<bool> {
         let store = self.inner.store.lock().await;
-        let eligible = (|| {
+        let eligible: Result<bool> = (|| {
             if candidate.artifact.kind == ArtifactKind::NativeSession
                 && (!store
                     .get_agent(&candidate.artifact.agent)?
@@ -2227,7 +2291,11 @@ impl Router {
                 candidate.reason = "no_native_archive".to_owned();
                 return Ok(false);
             }
-            store.cleanup_agent_quiescent(&candidate.artifact)
+            let quiescent = store.cleanup_agent_quiescent(&candidate.artifact)?;
+            if !quiescent && store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
+                candidate.reason = "retained_unknown_turn".to_owned();
+            }
+            Ok(quiescent)
         })();
         match eligible {
             Err(error) if bulk && !store.is_write_faulted() => {
@@ -2358,6 +2426,9 @@ impl Router {
                     "clean_worktree"
                 }
                 .to_owned();
+                if measure {
+                    candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                }
             }
             Err(error) => {
                 candidate.reason = if !measure
@@ -2558,17 +2629,21 @@ impl Router {
             {
                 continue;
             }
-            {
+            let previous_diagnostic = {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
                 if let Some(refusal) = state.terminal_scratch_refusals.get_mut(&key) {
                     refusal.seen = true;
-                    if !refusal.changed(&workspace) {
+                    if !refusal.observation.changed(&workspace) {
                         continue;
                     }
-                    state.terminal_scratch_refusals.remove(&key);
                 }
-            }
-            let observation = TerminalScratchRefusal::observe(&self.inner.data_root, &workspace);
+                state
+                    .terminal_scratch_refusals
+                    .remove(&key)
+                    .map(|refusal| refusal.diagnostic)
+            };
+            let observation =
+                TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
             // One bounded Git preflight per scheduler tick, plus one retry for
             // transient preflight failures. A slow scan writes nothing, so a
             // retried worktree may already be healthy; the cursor advances even
@@ -2608,11 +2683,26 @@ impl Router {
                     // even after the retry: only proven persistent refusals earn
                     // change-based suppression.
                     if error.code != ErrorCode::Unavailable {
+                        let diagnostic = (
+                            error.code.clone(),
+                            Sha256::digest(error.message.as_bytes()).into(),
+                        );
+                        let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
                         self.inner
                             .automatic_cleanup
                             .lock_recover()
                             .terminal_scratch_refusals
-                            .insert(key, observation);
+                            .insert(
+                                key,
+                                TerminalScratchRefusal {
+                                    seen: true,
+                                    observation,
+                                    diagnostic,
+                                },
+                            );
+                        if repeated {
+                            return Ok(());
+                        }
                     }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -2632,6 +2722,15 @@ impl Router {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
                 "daemon.terminal_workspace_scratch_cleanup_failed",
+                &[],
+                Some(&error),
+            );
+        }
+        #[cfg(windows)]
+        if let Err(error) = self.sweep_worktree_caches().await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.worktree_cache_sweep_failed",
                 &[],
                 Some(&error),
             );
@@ -2728,6 +2827,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
+            worktree_caches: Vec::new(),
             inventory_issues: inventory_issue.into_iter().collect(),
             continuation: None,
         };
@@ -4454,9 +4554,14 @@ impl Router {
     }
 }
 
-#[cfg(windows)]
 struct TerminalScratchRefusal {
     seen: bool,
+    observation: TerminalScratchObservation,
+    diagnostic: (ErrorCode, [u8; 32]),
+}
+
+#[cfg(windows)]
+struct TerminalScratchObservation {
     workspace_update: i64,
     root_stamp: Option<(u64, u64, u32)>,
     dot_git_stamp: Option<(u64, u64, u32)>,
@@ -4465,7 +4570,7 @@ struct TerminalScratchRefusal {
 }
 
 #[cfg(windows)]
-impl TerminalScratchRefusal {
+impl TerminalScratchObservation {
     fn observe(data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
         use crate::platform::windows::DirectoryChange;
 
@@ -4479,7 +4584,6 @@ impl TerminalScratchRefusal {
             DirectoryChange::watch(&admin)
         });
         Self {
-            seen: true,
             workspace_update: workspace.updated_at,
             root_stamp: Self::stamp(root),
             dot_git_stamp: Self::stamp(&root.join(".git")),
@@ -4517,19 +4621,17 @@ impl TerminalScratchRefusal {
 }
 
 #[cfg(not(windows))]
-struct TerminalScratchRefusal {
-    seen: bool,
+struct TerminalScratchObservation {
     workspace_update: i64,
     root_stamp: Option<(std::time::SystemTime, u64)>,
     dot_git_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 #[cfg(not(windows))]
-impl TerminalScratchRefusal {
+impl TerminalScratchObservation {
     fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
         let root = Path::new(&workspace.worktree_path);
         Self {
-            seen: true,
             workspace_update: workspace.updated_at,
             root_stamp: Self::stamp(root),
             dot_git_stamp: Self::stamp(&root.join(".git")),
@@ -4572,6 +4674,8 @@ fn cleanup_plan_request_binding(
         older_than: Option<i64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         bulk: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        worktree_cache_boot: Option<&'a str>,
     }
     let value = serde_json::to_value(PlanBinding {
         principal,
@@ -4579,6 +4683,7 @@ fn cleanup_plan_request_binding(
         project: request.project.as_deref(),
         older_than: request.older_than,
         bulk,
+        worktree_cache_boot: request.worktree_cache_boot.as_deref(),
     })
     .map_err(|_| {
         Error::new(
@@ -4913,6 +5018,7 @@ impl Router {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
+            worktree_caches: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,

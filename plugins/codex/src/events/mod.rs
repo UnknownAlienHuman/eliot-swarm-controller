@@ -227,6 +227,7 @@ pub(crate) struct EventStatus {
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
     pub last_turn: Option<TurnFacts>,
+    pub pending_late_item_readbacks: usize,
     pub failure: Option<String>,
     pub batch_unknown: bool,
     pub source_unknown: bool,
@@ -345,6 +346,7 @@ enum Control {
         reply: oneshot::Sender<Result<()>>,
     },
     BeginRestart {
+        readback: RestartReadback,
         reply: oneshot::Sender<Result<()>>,
     },
     ReplaceTransport {
@@ -413,6 +415,7 @@ struct EventProcessor {
     accept_frames: bool,
     loss_reason: Option<String>,
     stop_drain: StopDrain,
+    restart_readback: Option<RestartReadback>,
     writes_blocked: bool,
     gap_reported: bool,
     final_text: Option<String>,
@@ -463,6 +466,11 @@ struct EventProcessor {
     source_health_attempted: bool,
     deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
+}
+
+struct RestartReadback {
+    replacement: NativeClient,
+    retiring: watch::Receiver<bool>,
 }
 
 pub(crate) fn spawn(
@@ -610,8 +618,20 @@ impl EventHandle {
         self.send(|reply| Control::BeginStop { reply }).await
     }
 
-    pub(crate) async fn begin_restart(&self) -> Result<()> {
-        self.send(|reply| Control::BeginRestart { reply }).await
+    pub(crate) async fn begin_restart(
+        &self,
+        replacement: NativeClient,
+    ) -> Result<watch::Sender<bool>> {
+        let (retire, retiring) = watch::channel(false);
+        self.send(|reply| Control::BeginRestart {
+            readback: RestartReadback {
+                replacement,
+                retiring,
+            },
+            reply,
+        })
+        .await?;
+        Ok(retire)
     }
 
     pub(crate) async fn replace_transport(
@@ -709,6 +729,7 @@ impl EventProcessor {
             accept_frames: true,
             loss_reason: None,
             stop_drain: StopDrain::default(),
+            restart_readback: None,
             writes_blocked: false,
             gap_reported: false,
             final_text: None,
@@ -813,15 +834,9 @@ impl EventProcessor {
                 let _ = reply.send(Ok(()));
                 true
             }
-            Control::BeginRestart { reply } => {
-                let result = self.require_idle_restart();
-                if result.is_ok() {
-                    self.stop_drain.begin();
-                }
-                let _ = reply.send(result);
-                true
+            Control::BeginRestart { .. } | Control::ReplaceTransport { .. } => {
+                unreachable!("handled by the transport loop")
             }
-            Control::ReplaceTransport { .. } => unreachable!("handled by the transport loop"),
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
@@ -873,7 +888,46 @@ impl EventProcessor {
         Ok(())
     }
 
+    async fn qualify_restart_items(
+        &mut self,
+        frames: &NativeFrameReceiver<NativeFrame>,
+    ) -> Result<bool> {
+        self.require_idle_restart()?;
+        if !frames.is_empty() || self.status.pending_late_item_readbacks != 0 {
+            return Ok(false);
+        }
+        self.qualify_buffered_items().await;
+        self.require_idle_restart()?;
+        // A frame can arrive during normalization. Keep processing the live
+        // queue and readback completions before authorizing the close.
+        Ok(frames.is_empty() && self.status.pending_late_item_readbacks == 0)
+    }
+
+    fn restart_readback(&self) -> Option<&NativeClient> {
+        self.restart_readback
+            .as_ref()
+            .filter(|readback| *readback.retiring.borrow())
+            .map(|readback| &readback.replacement)
+    }
+
+    async fn qualify_buffered_items(&mut self) {
+        // No turn/start is awaiting association at this boundary. Check the
+        // buffered items for exact terminal proof.
+        while let Some(BufferedNativeFrame::Notification { method, params }) =
+            self.buffer.take_first(|frame| {
+                matches!(frame, BufferedNativeFrame::Notification { method, params }
+                    if matches!(method.as_str(), "item/started" | "item/completed")
+                        && params["threadId"].as_str() == self.status.thread_id.as_deref())
+            })
+        {
+            self.normalize_owned_notification(&method, params).await;
+        }
+    }
+
     async fn handle_stream_state(&mut self, current: StreamState) {
+        if self.restart_readback().is_some() {
+            self.stop_drain.begin();
+        }
         if current == StreamState::Open {
             return;
         }
@@ -961,8 +1015,13 @@ impl EventProcessor {
             }
             None => {
                 self.accept_frames = false;
+                if self.restart_readback().is_some() {
+                    // Finish anything buffered between preparation and the host
+                    // committing to retirement. The old stdin is now closed.
+                    self.qualify_buffered_items().await;
+                }
                 // The pump has failed pending RPCs before closing the queue.
-                // Apply their receipts before settling child state and stop.
+                // Settle readbacks before allowing replacement.
                 while let Some(readback) = self.child_readbacks.join_next().await {
                     self.apply_child_readback(readback).await;
                 }
@@ -1012,7 +1071,13 @@ impl EventProcessor {
                 BufferedNativeFrame::Notification { method, params },
                 &mut self.loss_reason,
             );
-        } else if let Err(error) = self.process_notification(&method, params).await {
+        } else {
+            self.normalize_owned_notification(&method, params).await;
+        }
+    }
+
+    async fn normalize_owned_notification(&mut self, method: &str, params: Value) {
+        if let Err(error) = self.process_notification(method, params).await {
             // Method and error code only: no native payload text.
             let reason = format!(
                 "Codex {method} notification could not be normalized ({})",
@@ -1088,6 +1153,19 @@ impl EventProcessor {
 
     fn should_buffer(&self, method: &str, params: &Value) -> bool {
         if self.is_repeated_terminal(method, params) {
+            return false;
+        }
+        // During retirement there is no new association to wait for. Outside
+        // retirement, only the last settled turn can bypass idle buffering.
+        if matches!(method, "item/started" | "item/completed")
+            && self.status.ready
+            && params.get("threadId").and_then(Value::as_str) == self.status.thread_id.as_deref()
+            && (self.restart_readback().is_some()
+                || params
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|turn| self.is_last_terminal_turn(turn)))
+        {
             return false;
         }
         if method == "serverRequest/resolved"
@@ -1267,6 +1345,7 @@ impl EventProcessor {
             || command_id.trim().is_empty()
             || self.writes_blocked
             || self.status.source_unknown
+            || self.status.pending_late_item_readbacks != 0
             || self
                 .status
                 .compaction
@@ -2007,6 +2086,83 @@ impl EventProcessor {
         .await
     }
 
+    fn is_last_terminal_turn(&self, turn_id: &str) -> bool {
+        self.status.last_turn.as_ref().is_some_and(|last| {
+            last.turn_id == turn_id
+                && last.terminal
+                && matches!(
+                    last.status.as_deref(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+        })
+    }
+
+    async fn qualify_out_of_turn_item(
+        &mut self,
+        site: &'static str,
+        thread_id: &str,
+        turn_id: &str,
+        item: &Value,
+        gap_reason: &'static str,
+    ) -> Result<()> {
+        let malformed = || {
+            Error::new(
+                ErrorCode::NativeProtocol,
+                "Codex out-of-turn item omitted its native type or item id",
+            )
+        };
+        let item_type = item["type"]
+            .as_str()
+            .filter(|item_type| !item_type.trim().is_empty())
+            .ok_or_else(malformed)?;
+        if item["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+            return Err(malformed());
+        }
+        if self.is_last_terminal_turn(turn_id) {
+            return self.record_unclassified_native(site, item_type).await;
+        }
+        if self.child_readbacks.len() >= children::MAX_CHILD_THREADS {
+            return self.record_gap(gap_reason).await;
+        }
+        // The old transport proves queued frames during preparation. Once
+        // stdin is being closed, the verified replacement can read the same
+        // retained thread while the actor consumes the old stdout tail.
+        let client = self.restart_readback().unwrap_or(&self.native).clone();
+        let thread_id = thread_id.to_owned();
+        let turn_id = turn_id.to_owned();
+        let native_tag = if eliot_core::is_native_discriminator(item_type) {
+            item_type.to_owned()
+        } else {
+            String::new()
+        };
+        self.status.pending_late_item_readbacks += 1;
+        self.child_readbacks.spawn(async move {
+            let terminal = crate::host::find_owned_turn(
+                &client,
+                &thread_id,
+                &turn_id,
+                Instant::now() + EVENT_DEADLINE,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|turn| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            });
+            ChildReadback::OwnedLateItem {
+                thread_id,
+                site,
+                native_tag,
+                terminal,
+                gap_reason,
+            }
+        });
+        Ok(())
+    }
+
     async fn observe_account_quota(&mut self, params: &Value) -> Result<()> {
         if !self.publish_account_quota || !self.status.ready {
             return Ok(());
@@ -2102,8 +2258,25 @@ impl EventProcessor {
                     &notification.turn_id,
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+                    // The start DTO carries a raw item for the ordinary
+                    // projection. Validate known item shapes before treating
+                    // an out-of-turn start as diagnostic evidence.
+                    serde_json::from_value::<NativeThreadItem>(notification.item.clone()).map_err(
+                        |_| {
+                            Error::new(
+                                ErrorCode::NativeProtocol,
+                                "Codex out-of-turn item/started did not match the native schema",
+                            )
+                        },
+                    )?;
                     return self
-                        .record_gap("Codex item/started was outside the exact active turn")
+                        .qualify_out_of_turn_item(
+                            "codex.native_rpc.item_started.out_of_turn",
+                            &notification.thread_id,
+                            &notification.turn_id,
+                            &notification.item,
+                            "Codex item/started was outside the exact active turn",
+                        )
                         .await;
                 }
                 let item_type = notification
@@ -2187,7 +2360,13 @@ impl EventProcessor {
                 )?;
                 if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
                     return self
-                        .record_gap("Codex item/completed was outside the exact active turn")
+                        .qualify_out_of_turn_item(
+                            "codex.native_rpc.item_completed.out_of_turn",
+                            &notification.thread_id,
+                            &notification.turn_id,
+                            &params["item"],
+                            "Codex item/completed was outside the exact active turn",
+                        )
                         .await;
                 }
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);
@@ -3289,6 +3468,7 @@ async fn run(
     status_tx: watch::Sender<EventStatus>,
 ) {
     let mut input_failure_reported = false;
+    let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
@@ -3301,6 +3481,16 @@ async fn run(
             }
             control = controls.recv() => {
                 match control {
+                    Some(Control::BeginRestart { readback, reply }) => {
+                        if restart.as_ref().is_some_and(|(_, pending)| !pending.is_closed()) {
+                            let _ = reply.send(Err(Error::new(
+                                ErrorCode::NativeNotDispatched,
+                                "Codex idle restart is already being prepared",
+                            )));
+                        } else {
+                            restart = Some((readback, reply));
+                        }
+                    }
                     Some(Control::ReplaceTransport { native, frames: replacement, stream: replacement_stream, reply }) => {
                         let result = if processor.stop_drain.is_drained() {
                             processor.require_idle_restart()
@@ -3312,6 +3502,7 @@ async fn run(
                             stream = replacement_stream;
                             processor.native = native;
                             processor.stop_drain = StopDrain::default();
+                            processor.restart_readback = None;
                             processor.accept_frames = true;
                             processor.status.network_permission_revoked = false;
                             processor.resolved_transport_ids.clear();
@@ -3349,6 +3540,21 @@ async fn run(
                     frames.is_empty() && processor.child_readbacks.is_empty(),
                 )
                 .await;
+        }
+        if let Some((readback, reply)) = restart.take()
+            && !reply.is_closed()
+        {
+            match processor.qualify_restart_items(&frames).await {
+                Ok(false) => restart = Some((readback, reply)),
+                Ok(true) => {
+                    if reply.send(Ok(())).is_ok() {
+                        processor.restart_readback = Some(readback);
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
         }
         // Full gaps close the Store gate when committed. A batch failure can
         // latch input locally without such a gap. Report that before exposing

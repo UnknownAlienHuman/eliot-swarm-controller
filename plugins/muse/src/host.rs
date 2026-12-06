@@ -8,7 +8,7 @@ use crate::{
         turn_native_error,
     },
     native::{
-        NativeClient, NativeLaunch, NativeProcess,
+        NativeClient, NativeLaunch, NativeProcess, native_error_code,
         requests::describe_request,
         types::{
             NativeApprovalListPendingParams, NativeApprovalListPendingResult,
@@ -121,6 +121,174 @@ fn validate_steer_readback(readback: Result<Value>, session_id: &str, turn_id: &
         return Err(refusal());
     }
     Ok(())
+}
+
+/// Verdict of the post-steer absorption readback.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SteerAbsorption {
+    Absorbed,
+    NoExactMatch,
+    Unreadable,
+}
+
+/// Settle wait before the absorption readback: native commits the steered
+/// item asynchronously after the turn/steer ack (observed under concurrent
+/// steers on 1.4.25), so an immediate read can miss a landed input.
+const STEER_READBACK_SETTLE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// A token-like native string (enum or opaque id) is safe to persist
+/// verbatim; anything else is content-shaped and persists as its length.
+fn steer_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn truncate_str(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        text.to_owned()
+    } else {
+        text.chars().take(max).collect()
+    }
+}
+
+/// Redacted shape of a turn/steer result for the command outcome: ids become
+/// echo booleans, the admission status stays verbatim when token-like.
+/// Bounded and content-free.
+fn steer_result_shape(value: &Value, command_id: &str, turn_id: &str) -> Value {
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    json!({
+        "status": if steer_token(status) {
+            Value::String(status.to_owned())
+        } else {
+            json!({"non_token_len": status.len()})
+        },
+        "command_echo": value.get("commandId").and_then(Value::as_str) == Some(command_id),
+        "turn_echo": value.get("turnId").and_then(Value::as_str) == Some(turn_id),
+    })
+}
+
+/// Redacted shape of a turn/steer transport outcome: mapped code, location,
+/// origin and bounded evidence. The native message itself is never persisted.
+fn steer_error_shape(error: &Error) -> Value {
+    json!({
+        "error_code": error.code.as_str(),
+        "where": error.failure_where.as_deref().unwrap_or_default(),
+        "origin": format!("{:?}", error.origin_or_unknown()),
+        "origin_evidence": truncate_str(
+            error.origin_evidence.as_deref().unwrap_or_default(),
+            160,
+        ),
+        "native_code": native_error_code(error),
+    })
+}
+
+/// Match the submitted command to a turn item or a queue entry by native ID.
+/// A snapshot without a match cannot prove that Muse refused the input.
+fn steer_readback_verdict(read: &Value, command_id: &str) -> SteerAbsorption {
+    let items = read
+        .get("history")
+        .filter(|history| history.get("mode").and_then(Value::as_str) == Some("inline"))
+        .and_then(|history| history.get("items"))
+        .and_then(Value::as_array);
+    if let Some(items) = items
+        && items
+            .iter()
+            .any(|item| item.get("commandId").and_then(Value::as_str) == Some(command_id))
+    {
+        return SteerAbsorption::Absorbed;
+    }
+    let queued_inputs = read.get("queuedInputs");
+    let queued_entries = queued_inputs.and_then(Value::as_array);
+    if queued_entries.is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry["sourceCommandId"].as_str() == Some(command_id))
+    }) {
+        return SteerAbsorption::Absorbed;
+    }
+    if items.is_none() || (queued_inputs.is_some() && queued_entries.is_none()) {
+        return SteerAbsorption::Unreadable;
+    }
+    SteerAbsorption::NoExactMatch
+}
+
+/// Read back whether one steered input reached the native log: one bounded
+/// item read after a short settle wait. Read-only; never retries the input.
+async fn steer_absorption_readback(
+    client: &NativeClient,
+    session_id: &str,
+    command_id: &str,
+) -> SteerAbsorption {
+    eliot_plugin::retry::wait_until(Some(Instant::now() + STEER_READBACK_SETTLE)).await;
+    let params = match serde_json::to_value(NativeSessionReadParams {
+        session_id: session_id.to_owned(),
+        exclude_items: Some(false),
+    }) {
+        Ok(params) => params,
+        Err(_) => return SteerAbsorption::Unreadable,
+    };
+    match client
+        .call("session/read", params, Instant::now() + STEER_READ_DEADLINE)
+        .await
+    {
+        Ok(read) => steer_readback_verdict(&read, command_id),
+        Err(_) => SteerAbsorption::Unreadable,
+    }
+}
+
+/// Stamp one steer result with its evidence: whether the input provably
+/// reached the native log (`absorbed`; null means unresolved), the bounded
+/// native shape, and the readback verdict when one ran.
+fn attach_steer_settlement(
+    result: &mut Value,
+    absorbed: Option<bool>,
+    shape: Value,
+    readback: Option<SteerAbsorption>,
+) {
+    result["absorbed"] = absorbed.map_or(Value::Null, Value::Bool);
+    result["native_steer"] = shape;
+    if let Some(verdict) = readback {
+        result["readback"] = Value::String(
+            match verdict {
+                SteerAbsorption::Absorbed => "absorbed",
+                SteerAbsorption::NoExactMatch => "absent",
+                SteerAbsorption::Unreadable => "unreadable",
+            }
+            .to_owned(),
+        );
+    }
+}
+
+/// A steer refused before dispatch: nothing was sent, so the input provably
+/// did not reach the native log.
+fn predispatched_steer_rejection(reason: &str, stage: &str) -> Value {
+    let mut result = rejected_control(reason);
+    attach_steer_settlement(
+        &mut result,
+        Some(false),
+        json!({"dispatched": false, "stage": stage}),
+        None,
+    );
+    result
+}
+
+/// An unknown reached before dispatch: nothing was sent; the shape records
+/// where the command stopped.
+fn undispatched_steer_unknown(reason: &str, stage: &str) -> Value {
+    let mut result = unknown_control(reason);
+    attach_steer_settlement(
+        &mut result,
+        Some(false),
+        json!({"dispatched": false, "stage": stage}),
+        None,
+    );
+    result
 }
 
 /// Native `initialize` client identifier. The installed host requires a
@@ -1588,6 +1756,7 @@ impl MusePlugin {
             || !status.ready
             || status.active_command_id.is_some()
             || status.active_turn_id.is_some()
+            || status.send_queued
             || status.source_unknown
             || status.needs_idle_proof
         {
@@ -1767,6 +1936,12 @@ impl MusePlugin {
             return Ok(json!({
                 "state": "rejected",
                 "reason": "Muse already has an active turn; configure the model between turns",
+            }));
+        }
+        if event_status.send_queued {
+            return Ok(json!({
+                "state": "rejected",
+                "reason": "Muse has a send queued for its next turn; configure the model between turns",
             }));
         }
         let deadline = Instant::now() + RPC_TIMEOUT;
@@ -2393,7 +2568,10 @@ impl MusePlugin {
             .input_text()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "Muse steer requires args.text"))?;
         if params.verb != AgentCommandVerb::Inject && text.len() > MAX_TEXT_BYTES {
-            return Ok(rejected_control("Muse steer input exceeds 512 KiB"));
+            return Ok(predispatched_steer_rejection(
+                "Muse steer input exceeds 512 KiB",
+                "oversize",
+            ));
         }
         if session.secrets.iter().any(|secret| text.contains(secret)) {
             return Err(Error::new(
@@ -2402,16 +2580,16 @@ impl MusePlugin {
             ));
         }
         if session.phase != SessionPhase::Ready || session.events.status().source_unknown {
-            let result = rejected_control(
+            return Ok(predispatched_steer_rejection(
                 "Muse steer refused before dispatch: native source is unavailable; no turn/steer was sent",
-            );
-            return Ok(result);
+                "source",
+            ));
         }
         let Some(native_session) = session.session_id.clone() else {
-            let result = rejected_control(
+            return Ok(predispatched_steer_rejection(
                 "Muse steer refused before dispatch: session identity is unresolved",
-            );
-            return Ok(result);
+                "session",
+            ));
         };
         // A healthy local turn binding cannot prove that Muse can still read
         // its origin log. Long-log origin failures can be admitted by steer
@@ -2445,8 +2623,7 @@ impl MusePlugin {
                 .await;
         }
         if let Err(error) = validate_steer_readback(readback, &native_session, turn_id) {
-            let result = rejected_control(&error.message);
-            return Ok(result);
+            return Ok(predispatched_steer_rejection(&error.message, "readback"));
         }
         // The turn itself is gated authoritatively: the event task owns the
         // active turn and answers behind the terminal commit, so a steer
@@ -2454,23 +2631,23 @@ impl MusePlugin {
         let live = match session.events.check_turn(turn_id).await {
             Ok(live) => live,
             Err(error) => {
-                let result = unknown_control(&error.message);
-                return Ok(result);
+                return Ok(undispatched_steer_unknown(&error.message, "turn_gate"));
             }
         };
         if let Some((_, reason)) = session.events.status().model_mismatch {
-            return Ok(rejected_control(&reason));
+            return Ok(predispatched_steer_rejection(&reason, "model"));
         }
         if !live {
-            return Ok(rejected_control(
+            return Ok(predispatched_steer_rejection(
                 "Muse turn/steer does not match the exact active turn",
+                "exact_turn",
             ));
         }
         if session.events.status().source_unknown {
-            let result = rejected_control(
+            return Ok(predispatched_steer_rejection(
                 "Muse steer refused before dispatch: native source became unavailable during readback",
-            );
-            return Ok(result);
+                "source",
+            ));
         }
         // `expectedTurnId` always carries the exact active turn: input meant
         // for turn A can never leak into turn B, and the ack must confirm the
@@ -2483,13 +2660,15 @@ impl MusePlugin {
                 part_type: "text".to_owned(),
                 text: Some(text.to_owned()),
             }],
-            session_id: native_session,
+            session_id: native_session.clone(),
         };
         let encoded = match serde_json::to_value(steer_params) {
             Ok(encoded) => encoded,
             Err(_) => {
-                let result = unknown_control("Muse turn/steer params could not be encoded");
-                return Ok(result);
+                return Ok(undispatched_steer_unknown(
+                    "Muse turn/steer params could not be encoded",
+                    "encode",
+                ));
             }
         };
         let response = session
@@ -2502,7 +2681,10 @@ impl MusePlugin {
                     || error.code == ErrorCode::NativeRejected
                     || error.code == ErrorCode::FrameTooLarge =>
             {
+                // Proven no effect: native refused admission (1.4.25 answers
+                // a dead turn with commandRejected and lands nothing).
                 let mut result = rejected_control("Muse turn/steer was not applied");
+                attach_steer_settlement(&mut result, Some(false), steer_error_shape(&error), None);
                 eliot_plugin::session::attach_failure_origin(
                     &mut result,
                     "muse",
@@ -2515,46 +2697,85 @@ impl MusePlugin {
                 );
                 Ok(result)
             }
-            Err(_) => {
-                let result = unknown_control("Muse turn/steer outcome is unknown");
+            Err(error) => {
+                // Uncertain effect: a timeout, transport fault, or native
+                // error that leaves admission unruled-out. Read back before
+                // concluding; only a proven absorption settles applied.
+                let shape = steer_error_shape(&error);
+                let verdict = steer_absorption_readback(
+                    &session.native_client,
+                    &native_session,
+                    &native_command_id,
+                )
+                .await;
+                if verdict == SteerAbsorption::Absorbed {
+                    let mut result = json!({
+                        "state": "applied",
+                        "command_id": params.command_id.clone(),
+                        "turn_id": turn_id,
+                    });
+                    attach_steer_settlement(&mut result, Some(true), shape, Some(verdict));
+                    return Ok(result);
+                }
+                let mut result = unknown_control("Muse turn/steer outcome is unknown");
+                attach_steer_settlement(&mut result, None, shape, Some(verdict));
                 Ok(result)
             }
             Ok(value) => {
-                let steered: NativeTurnSteerResult = match serde_json::from_value(value) {
-                    Ok(steered) => steered,
-                    Err(_) => {
-                        let mut result = unknown_control("Muse turn/steer response was invalid");
+                let shape = steer_result_shape(&value, &native_command_id, turn_id);
+                let admitted = serde_json::from_value::<NativeTurnSteerResult>(value)
+                    .ok()
+                    .filter(|steered| {
+                        steered.command_id == native_command_id
+                            && steered.turn_id == turn_id
+                            && steered.status == "accepted"
+                    });
+                if admitted.is_some() {
+                    // Native owns the input now (an accepted steer also queues
+                    // for model delivery): never submit it again. Any other
+                    // echo-clean status (e.g. an undocumented `queued`) has no
+                    // measured landing evidence, so it reads back below instead
+                    // of settling applied unseen.
+                    let mut result = json!({
+                        "state": "applied",
+                        "command_id": params.command_id.clone(),
+                        "turn_id": turn_id,
+                    });
+                    attach_steer_settlement(&mut result, Some(true), shape.clone(), None);
+                    return Ok(result);
+                }
+                // Read back a contradictory or malformed response. Muse can
+                // publish the input later, so only an exact match settles it.
+                let verdict = steer_absorption_readback(
+                    &session.native_client,
+                    &native_session,
+                    &native_command_id,
+                )
+                .await;
+                match verdict {
+                    SteerAbsorption::Absorbed => {
+                        let mut result = json!({
+                            "state": "applied",
+                            "command_id": params.command_id.clone(),
+                            "turn_id": turn_id,
+                        });
+                        attach_steer_settlement(&mut result, Some(true), shape, Some(verdict));
+                        Ok(result)
+                    }
+                    SteerAbsorption::NoExactMatch | SteerAbsorption::Unreadable => {
+                        let mut result =
+                            unknown_control("Muse turn/steer absorption could not be confirmed");
+                        attach_steer_settlement(&mut result, None, shape, Some(verdict));
                         eliot_plugin::session::attach_failure_origin(
                             &mut result,
                             "muse",
                             eliot_core::FailureOrigin::HarnessContractMismatch,
-                            "docs/harnesses/muse.md#native-mapping: turn/steer response violates the installed result schema",
+                            "docs/harnesses/muse.md#native-mapping: turn/steer result contradicts the submitted command, expected turn or accepted status",
                             &eliot_core::SecretPolicy::new(session.secrets.iter()),
                         );
-                        return Ok(result);
+                        Ok(result)
                     }
-                };
-                if steered.command_id != native_command_id
-                    || steered.status != "accepted"
-                    || steered.turn_id != turn_id
-                {
-                    let mut result =
-                        unknown_control("Muse turn/steer was not absorbed by its turn");
-                    eliot_plugin::session::attach_failure_origin(
-                        &mut result,
-                        "muse",
-                        eliot_core::FailureOrigin::HarnessContractMismatch,
-                        "docs/harnesses/muse.md#native-mapping: turn/steer result contradicts the submitted command, expected turn or accepted status",
-                        &eliot_core::SecretPolicy::new(session.secrets.iter()),
-                    );
-                    return Ok(result);
                 }
-                let result = json!({
-                    "state": "applied",
-                    "command_id": params.command_id,
-                    "turn_id": turn_id,
-                });
-                Ok(result)
             }
         }
     }
@@ -2635,6 +2856,7 @@ impl MusePlugin {
                     && !event_status.stopped
                     && event_status.active_turn_id.is_none()
                     && event_status.active_command_id.is_none()
+                    && !event_status.send_queued
                     && !event_status.source_unknown
                     && !event_status.batch_unknown
                     && !event_status.needs_idle_proof
@@ -4139,18 +4361,48 @@ async fn read_owned_turn(
             terminal: false,
         }));
     }
-    // The turn is not the live foreground turn. Prove its terminal state,
-    // native failure text and final text from the durable-sourced view
-    // records, newest first.
+    read_owned_turn_history(client, session_id, turn_id, command_id, secrets, true).await
+}
+
+pub(crate) async fn prove_owned_terminal_turn(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    secrets: &[String],
+) -> Result<bool> {
+    Ok(
+        read_owned_turn_history(client, session_id, turn_id, None, secrets, false)
+            .await?
+            .is_some(),
+    )
+}
+
+async fn read_owned_turn_history(
+    client: &NativeClient,
+    session_id: &str,
+    turn_id: &str,
+    command_id: Option<String>,
+    secrets: &[String],
+    needs_final_text: bool,
+) -> Result<Option<TurnFacts>> {
+    // Late item admission needs only the exact terminal receipt. Snapshot
+    // readback also looks for final text, including on earlier view pages.
     let policy = SecretPolicy::new(secrets.iter().cloned());
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     let mut terminal: Option<String> = None;
     let mut final_text: Option<String> = None;
     let mut native_error: Option<String> = None;
-    for _ in 0..MAX_VIEW_PAGES {
+    'pages: for _ in 0..MAX_VIEW_PAGES {
         let response = read_backward_page(client, session_id, cursor.clone()).await?;
         for event in response.events.iter().rev() {
+            if !needs_final_text
+                && (event.method != "turn/completed"
+                    || event.params["sessionId"].as_str() != Some(session_id)
+                    || event.params["turnId"].as_str() != Some(turn_id))
+            {
+                continue;
+            }
             observe_view_event(
                 event,
                 session_id,
@@ -4160,12 +4412,9 @@ async fn read_owned_turn(
                 &mut final_text,
                 &mut native_error,
             )?;
-            if terminal.is_some() && final_text.is_some() {
-                break;
+            if terminal.is_some() && (!needs_final_text || final_text.is_some()) {
+                break 'pages;
             }
-        }
-        if terminal.is_some() && final_text.is_some() {
-            break;
         }
         match response.next_cursor {
             Some(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {

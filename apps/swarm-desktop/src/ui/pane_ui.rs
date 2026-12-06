@@ -2813,8 +2813,12 @@ fn merge_result(
             .outcome
             .as_ref()
             .filter(|body| body.get("base_oid").is_some())
-            .and_then(|body| serde_json::from_value::<GitIntegrateOutcome>(body.clone()).ok())
-        {
+            .and_then(|body| {
+                eliot_core::api::discovery::decode_reply_payload::<GitIntegrateOutcome>(
+                    &mut body.clone(),
+                )
+                .ok()
+            }) {
             None => (
                 format!(
                     "Merge and check {}",

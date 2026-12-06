@@ -907,6 +907,10 @@ impl WorkspaceManager {
         if !result.quiescent {
             return Ok(creation_unknown(result.code));
         }
+        #[cfg(windows)]
+        let created_identity = matches!(result.state, RunState::Exited(0))
+            .then(|| crate::workspace_git::worktree_directory_identity(preparation).ok())
+            .flatten();
         let mut outcome = git.inspect(preparation).await;
         let mut verification_error = match &outcome {
             WorkspaceCreationOutcome::Unknown { message, .. } => Some(message.clone()),
@@ -926,6 +930,17 @@ impl WorkspaceManager {
                 "the created worktree could not be secured: {}",
                 error.message
             ));
+        }
+        #[cfg(windows)]
+        if verification_error.is_none()
+            && let WorkspaceCreationOutcome::Verified {
+                worktree_identity, ..
+            } = &mut outcome
+        {
+            *worktree_identity = created_identity.filter(|expected| {
+                crate::workspace_git::worktree_directory_identity(preparation)
+                    .is_ok_and(|current| &current == expected)
+            });
         }
         if let Some(verification) = verification_error.as_deref() {
             let worktree = match git.prepare_created_worktree_rollback(preparation).await {
@@ -1110,7 +1125,7 @@ impl WorkspaceManager {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<u64>> {
-        use crate::platform::script_file::{CleanupTree, Directory};
+        use crate::platform::script_file::{CleanupPath, CleanupTree, Directory};
 
         require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
         let slot = self.register_slot(preparation).await?;
@@ -1118,20 +1133,41 @@ impl WorkspaceManager {
         if !workspace_git_effect_quiescent(&slot) {
             return Ok(None);
         }
-        let profile = {
+        let (profile, creation_identity) = {
             let store = self.inner.store.lock().await;
             let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
                 return Ok(None);
             };
-            profile
+            let scope = eliot_core::ExecutionScope::AgentGeneration {
+                agent_id: preparation.agent.clone(),
+                generation: preparation.target_generation,
+            };
+            let Some(identity) =
+                store.worktree_cache_identity(&scope, &preparation.worktree_path)?
+            else {
+                return Ok(None);
+            };
+            (profile, identity)
         };
         let scratch = frozen_scratch(&profile)?;
         if scratch.is_empty() {
             return Ok(Some(0));
         }
+        let binding = CleanupPath::open(Path::new(&preparation.worktree_path))?;
+        if !matches!(
+            binding.creation_identity(),
+            Ok(ref current) if current == &creation_identity
+        ) {
+            return Ok(None);
+        }
         let git = WorkspaceGit::new()?;
         let scan = git
-            .scratch_reclaim_scan(preparation, &scratch, Instant::now() + GIT_TIME)
+            .scratch_reclaim_scan(
+                preparation,
+                &scratch,
+                &creation_identity,
+                Instant::now() + GIT_TIME,
+            )
             .await?;
         let mut reclaimed = 0_u64;
         let mut first_error = None;
@@ -1147,6 +1183,33 @@ impl WorkspaceManager {
             }
             let directory = directory.clone();
             let deadline = Instant::now() + GIT_TIME;
+            git.confirm_scratch_reclaim(preparation, &scan, deadline)
+                .await?;
+            scan.git.require_creation_identity(&creation_identity)?;
+            let reservation = {
+                let _gate = slot.gate.clone().lock_owned().await;
+                let _startup = self.inner.startup_gate.lock().await;
+                if self.inner.startup_closed.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let store = self.inner.store.lock().await;
+                if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
+                    return Ok(None);
+                }
+                let scope = eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: preparation.agent.clone(),
+                    generation: preparation.target_generation,
+                };
+                let Some(reservation) = store.reserve_worktree_cache(
+                    &preparation.worktree_path,
+                    &scope,
+                    &creation_identity,
+                )?
+                else {
+                    return Ok(None);
+                };
+                reservation
+            };
             let tree = tokio::task::spawn_blocking(move || {
                 let identity = Directory::open(&directory)?.identity()?;
                 let parent = directory.parent().ok_or_else(|| {
@@ -1171,27 +1234,19 @@ impl WorkspaceManager {
                     continue;
                 }
             };
-            git.confirm_scratch_reclaim(preparation, &scan, deadline)
-                .await?;
-            let _gate = slot.gate.clone().lock_owned().await;
-            let _startup = self.inner.startup_gate.lock().await;
-            if self.inner.startup_closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let store = self.inner.store.lock().await;
-            if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
-                return Ok(None);
-            }
-            drop(store);
-            let removed =
-                tokio::task::spawn_blocking(move || tree.remove(|| Instant::now() >= deadline))
-                    .await
-                    .map_err(|_| {
-                        problem(
-                            ErrorCode::Unavailable,
-                            "scratch cleanup worker did not settle",
-                        )
-                    })?;
+            let git = Arc::clone(&scan.git);
+            let removed = tokio::task::spawn_blocking(move || {
+                let _reservation = reservation;
+                let _git_locks = git.lock_for_removal()?;
+                tree.remove(|| Instant::now() >= deadline)
+            })
+            .await
+            .map_err(|_| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "scratch cleanup worker did not settle",
+                )
+            })?;
             match removed {
                 Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
                 Err(error) => {

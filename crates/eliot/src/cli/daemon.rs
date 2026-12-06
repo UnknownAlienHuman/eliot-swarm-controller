@@ -4,7 +4,9 @@ use super::args::{
     DaemonAction, DaemonArgs, MaintenanceArgs, MaintenanceCommand, McpArgs,
     PurgeLegacyAttentionAdvisoriesArgs,
 };
-use super::support::{Failure, mutation_id, print_value, read_and_print, response_exit_code};
+use super::support::{
+    Failure, mutate_and_print, mutation_id, print_value, read_and_print, response_exit_code,
+};
 use crate::mcp;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
@@ -50,7 +52,7 @@ pub(crate) async fn run_daemon(
     if matches!(
         &args.action,
         Some(DaemonAction::Install { .. } | DaemonAction::Uninstall { .. })
-    ) && (agent_credentials_inherited() || std::env::var_os("ELIOT_AGENT_DATA_DIR").is_some())
+    ) && eliot_client::inherited_non_owner_context()
     {
         return Err(Failure::for_mutation(eliot_core::Error::new(
             ErrorCode::NotAllowed,
@@ -62,6 +64,14 @@ pub(crate) async fn run_daemon(
             2,
             "--foreground is only valid when starting the daemon",
         ));
+    }
+    if args.action.is_none()
+        && !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)?
+    {
+        return Err(Failure::for_read(eliot_core::Error::new(
+            ErrorCode::NotAllowed,
+            "daemon startup requires the local Owner",
+        )));
     }
     match args.action {
         Some(DaemonAction::Update {
@@ -265,7 +275,7 @@ pub(crate) async fn run_maintenance(
             json_output,
         ),
         MaintenanceCommand::Run => {
-            read_and_print!(
+            mutate_and_print!(
                 &data_dir,
                 json_output,
                 "maintenance.run",
@@ -282,13 +292,23 @@ pub(crate) async fn run_maintenance(
             let request = MaintenancePurgeLegacyAttentionRequest {
                 expected_message_count: if apply { expected_count } else { None },
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "maintenance.purge_legacy_attention_advisories",
-                request,
-                MaintenancePurgeLegacyAttentionResponse
-            )
+            if apply {
+                mutate_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            } else {
+                read_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            }
         }
     }
 }

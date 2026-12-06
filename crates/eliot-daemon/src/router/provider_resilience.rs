@@ -209,6 +209,11 @@ impl Router {
                 self.signal_progress();
                 self.signal_launch_arbitration();
             }
+            let recovery = store.prepare_provider_hold_recovery(now)?;
+            self.publish_locked(&recovery);
+            if !recovery.is_empty() {
+                self.signal_progress();
+            }
             let candidates = store
                 .due_provider_probes(now, available.min(eliot_store::PROVIDER_PROBE_BATCH_LIMIT))?;
             let scopes = candidates
@@ -221,48 +226,63 @@ impl Router {
 
         let mut started = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            if let Some(hold) = holds.get(&candidate.scope)
-                && hold.uses_passive_quota_readback()
-            {
+            let Some(hold) = holds.get(&candidate.scope) else {
+                continue;
+            };
+            if hold.uses_passive_quota_readback() {
                 // Match retained account evidence or the model that actually
                 // exhausted quota. Other Holds use the native SEND probe.
-                match self.recheck_quota_hold(hold).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "provider.quota_hold_read_failed",
-                        &[("scope", &hold.scope)],
-                        Some(&error),
-                    ),
-                }
+                let reason = match self.recheck_quota_hold(hold).await {
+                    Ok(Some(true)) => continue,
+                    Ok(Some(false)) => "quota_unavailable",
+                    Ok(None) => "quota_target_unavailable",
+                    Err(error) => {
+                        crate::logging::record(
+                            &self.secret_policy_snapshot(),
+                            "provider.quota_hold_read_failed",
+                            &[("scope", &hold.scope)],
+                            Some(&error),
+                        );
+                        "quota_unavailable"
+                    }
+                };
                 let mut store = self.inner.store.lock().await;
-                if store
-                    .provider_holds_for_scopes(std::slice::from_ref(&hold.scope))?
-                    .get(&hold.scope)
-                    == Some(hold)
-                {
-                    let deferred =
-                        store.defer_provider_probe(&hold.scope, now_ms(), "quota_unavailable")?;
-                    self.publish_locked(&deferred);
+                let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
+                self.publish_locked(&deferred);
+                if !deferred.is_empty() {
+                    self.signal_progress();
                 }
                 continue;
             }
-            match self.start_provider_probe(&candidate).await {
+            if hold
+                .source
+                .as_ref()
+                .is_some_and(|source| !HarnessCapabilities::of(&source.harness).provider_probe)
+            {
+                let mut store = self.inner.store.lock().await;
+                let deferred = store.defer_provider_probe(hold, now_ms(), "probe_unsupported")?;
+                self.publish_locked(&deferred);
+                if !deferred.is_empty() {
+                    self.signal_progress();
+                }
+                continue;
+            }
+            match self.start_provider_probe(&candidate, hold).await {
                 Ok(work) => started.push(work),
                 Err(error) => {
                     let reason = match error.code.as_str() {
                         "not_found" | "unavailable" => "profile_unavailable",
-                        "not_allowed" | "secret_in_payload" | "invalid" | "unsupported" => {
-                            "unsafe_profile"
-                        }
+                        "unsupported" => "probe_unsupported",
+                        "not_allowed" | "secret_in_payload" | "invalid" => "unsafe_profile",
                         _ => "probe_admission_failed",
                     };
                     {
                         let mut store = self.inner.store.lock().await;
-                        let deferred =
-                            store.defer_provider_probe(&candidate.scope, now_ms(), reason)?;
+                        let deferred = store.defer_provider_probe(hold, now_ms(), reason)?;
                         self.publish_locked(&deferred);
+                        if !deferred.is_empty() {
+                            self.signal_progress();
+                        }
                     }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -276,9 +296,10 @@ impl Router {
         Ok(started)
     }
 
-    async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<bool> {
+    /// None means the retained source no longer identifies a quota target.
+    async fn recheck_quota_hold(&self, hold: &eliot_core::ProviderHold) -> Result<Option<bool>> {
         let Some(agent) = self.inner.store.lock().await.quota_hold_target(hold)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let quota = self
             .quota_for_snapshot(
@@ -296,30 +317,100 @@ impl Router {
         let Some(projection) = super::catalog::projected_quota(&quota, model, now)
             .filter(|projection| projection.available)
         else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         let mut store = self.inner.store.lock().await;
         let released = store.clear_observed_quota_hold(hold, projection.observed_at_ms, now)?;
         self.publish_locked(&released);
         if released.is_empty() {
-            return Ok(false);
+            return Ok(Some(false));
         }
         self.signal_progress();
         self.signal_launch_arbitration();
-        Ok(true)
+        Ok(Some(true))
     }
 
     async fn start_provider_probe(
         &self,
         candidate: &ProviderProbeCandidate,
+        hold: &eliot_core::ProviderHold,
     ) -> Result<ProviderProbeWork> {
-        let profile = self.resolve_profile_cached(&candidate.profile)?;
-        let harness = profile
-            .get("harness")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+        let profile_id = candidate.profile.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "provider probe has no exact profile target",
+            )
+        })?;
+        let retained = if candidate.route.is_none()
+            && let Some(source) = &hold.source
+            && profile_id == crate::adhoc::adhoc_profile_name(&source.harness)
+        {
+            Some(
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .retained_route_probe_profile(&candidate.scope, profile_id, &source.harness)?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Unavailable,
+                            "ad hoc probe has no retained profile for the exact Hold scope",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let profile = if let Some(binding) = candidate.route.as_ref() {
+            if binding.process_profile_id != profile_id {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe profile does not match its accepted route",
+                ));
+            }
+            let route = self
+                .inner
+                .store
+                .lock()
+                .await
+                .selected_route(&binding.route_id)?;
+            if route.harness != binding.harness {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route harness changed after acceptance",
+                ));
+            }
+            let qualification = self.task_route_qualification(&route, false).await?;
+            let accepted = qualification.accepted_route(binding.routes_rev);
+            if accepted.as_ref() != Some(binding)
+                || self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .check_route_qualification(&qualification)?
+                    != eliot_core::api::RouteQualificationStatus::Qualified
+            {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route qualification no longer matches its accepted binding",
+                ));
+            }
+            let executable = qualification.target.executable.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "provider probe route qualification has no executable evidence",
+                )
             })?;
+            self.task_process_profile(binding, executable)?
+        } else if let Some((snapshot, _)) = &retained {
+            snapshot.clone()
+        } else {
+            self.resolve_profile_cached(profile_id)?
+        };
+        let harness = profile["harness"].as_str().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+        })?;
         if !HarnessCapabilities::of(harness).provider_probe {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -330,7 +421,8 @@ impl Router {
         // omitted model during launch preparation. A probe is one minimal
         // inference request, so defer profiles without an already frozen
         // model instead of doing extra provider work.
-        if profile.get("route_binding").is_none_or(Value::is_null)
+        if candidate.route.is_none()
+            && profile.get("route_binding").is_none_or(Value::is_null)
             && profile
                 .get("model")
                 .and_then(Value::as_str)
@@ -347,11 +439,25 @@ impl Router {
         }
 
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "launch");
-        request.args = json!({
-            "profile": candidate.profile,
-            "chat": true,
-            "text": eliot_core::PROVIDER_PROBE_PROMPT,
-        });
+        request.args = json!({"chat":true, "text":eliot_core::PROVIDER_PROBE_PROMPT});
+        let binding = candidate
+            .route
+            .as_ref()
+            .or_else(|| retained.as_ref().map(|(_, binding)| binding));
+        if let Some(binding) = binding
+            && profile_id == crate::adhoc::adhoc_profile_name(harness)
+        {
+            request.args["harness"] = json!(harness);
+            request.args["cmd"] = profile["cmd"].clone();
+            request.args["model"] = json!(binding.model);
+            if let Some((source, _)) = &retained
+                && let Some(auth) = source["auth_integration"].as_str()
+            {
+                request.args["auth"] = json!(auth);
+            }
+        } else {
+            request.args["profile"] = json!(profile_id);
+        }
         // This is a daemon-owned root chat with no project, registered
         // workspace, sources, or user task. The model can only affect its
         // private scratch context.
@@ -372,6 +478,27 @@ impl Router {
                 ErrorCode::Unsupported,
                 "provider probe harness changed during preparation",
             ));
+        }
+        if candidate.route.is_some() {
+            *snapshot = profile.as_object().cloned().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProfileError,
+                    "provider probe route process profile is not an object",
+                )
+            })?;
+        } else if let Some((source, _)) = retained {
+            if source["cmd_version"].as_str().is_some()
+                && snapshot.get("cmd_version") != source.get("cmd_version")
+            {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "ad hoc probe executable version changed since the refusal",
+                ));
+            }
+            // Store admission rechecks the ordinary Agent digest from the
+            // fresh isolated launch. Do not substitute the Task profile digest.
+            let key = eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD;
+            snapshot.insert(key.to_owned(), source[key].clone());
         }
         snapshot.insert(
             eliot_core::PROVIDER_PROBE_LAUNCH_ARG.to_owned(),

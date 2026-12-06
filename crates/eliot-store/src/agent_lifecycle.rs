@@ -502,8 +502,7 @@ impl Store {
         tx.execute_batch("DELETE FROM deleted_agents; DELETE FROM deleted_commands;")
             .map_err(sql_error!())?;
         let result = encode_json(&agent_delete_pending_value())?;
-        insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, id, "owner", "agent.delete", &digest, &result, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -765,15 +764,15 @@ impl Store {
                 archived: Some(archived),
                 deleted: false,
             };
-            db!(insert_write_tx(
+            insert_write_tx(
                 &tx,
                 id,
                 "owner",
                 METHOD,
                 &digest,
                 &encode_json(&result)?,
-                now
-            ));
+                now,
+            )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: result,

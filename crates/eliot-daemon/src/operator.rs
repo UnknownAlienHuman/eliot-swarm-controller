@@ -10,7 +10,7 @@ use eliot_store::{AgentListFilter, Store};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use crate::daemon::run_for_update_with_agent_mcp_url;
+pub use crate::daemon::{require_local_store_owner, run_for_update_with_agent_mcp_url};
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
@@ -25,8 +25,9 @@ pub use crate::stand_cleanup::{
     write_stand_registration,
 };
 pub use crate::update_backup::{
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_update_store_copy,
-    complete_legacy_update_backup, copy_rollback_store_for_update_check,
+    ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION, ControlReaderCheck,
+    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_control_reader,
+    check_update_store_copy, complete_legacy_update_backup, copy_rollback_store_for_update_check,
     copy_store_for_update_check, discard_update_backup, lock_update_publication,
     restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
 };
@@ -76,17 +77,16 @@ pub fn inherited_agent_parent_data_dir() -> Option<PathBuf> {
     Some(resolved)
 }
 
-pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
+pub fn stand_removal_parent() -> Result<Option<PathBuf>> {
+    if eliot_client::inherited_local_owner_context() {
+        return Ok(None);
+    }
     if let Some(parent) = inherited_agent_parent_data_dir() {
         return Ok(Some(parent));
     }
-    let target = eliot_client::data_dir::resolve_data_dir(None)?;
-    if eliot_client::client_is_owner(&target)? {
-        return Ok(None);
-    }
     Err(Error::new(
         ErrorCode::NotAllowed,
-        "stand prune requires the local Owner or a bound Agent principal",
+        "stand removal requires the local Owner or a bound Agent principal",
     ))
 }
 
@@ -391,6 +391,7 @@ pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>>
 }
 
 pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
+    require_local_store_owner("stand copy")?;
     let target = stand.join(READ_ONLY_STAND_STORE);
     if read_only_stand_exists(stand)? {
         return Err(Error::new(
@@ -414,6 +415,7 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
 }
 
 fn open_stand_copy(stand: &Path) -> Result<Store> {
+    require_local_store_owner("stand read")?;
     let data = DataDir::open_existing(stand)?;
     let path = data.path().join(READ_ONLY_STAND_STORE);
     validate_private_file(&path)?;
