@@ -1,5 +1,5 @@
-use super::{Principal, Router, hierarchy, principal_name};
-use super::{RpcParams, RpcReply};
+use super::{Principal, hierarchy, principal_name};
+use crate::{rpc_latency::StoreHandle, turn_preview::TurnPreviews};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
@@ -8,22 +8,20 @@ use eliot_core::{
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-impl Router {
-    pub(super) async fn turn_preview_watch(
+impl TurnPreviews {
+    pub(super) async fn watch(
         &self,
-        params: RpcParams<'_, eliot_core::api::TurnPreviewWatchRequest>,
+        store: &StoreHandle,
+        request: TurnPreviewWatchRequest,
         principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::TurnPreviewWatchResponse>> {
-        let request: TurnPreviewWatchRequest = params.decode()?;
-        request.validate()?;
-        let previews = &self.inner.bus.previews;
+    ) -> Result<TurnPreviewWatchResponse> {
         let principal_key = match principal {
             Principal::Agent { id, .. } => format!("agent:{id}"),
             Principal::RemoteAccess(_, call) => call.identity.principal(),
             other => principal_name(other),
         };
         let (mut watch, mut snapshot) = {
-            let store = self.inner.store.lock().await;
+            let store = store.lock().await;
             hierarchy::authorize_agent_read(
                 &store,
                 principal,
@@ -31,13 +29,13 @@ impl Router {
                 Some(request.generation),
             )?;
             if !active(&store, &request)? {
-                return encoded(ended());
+                return Ok(ended());
             }
             // Reserve before releasing the Store read so a committed terminal
             // cannot slip between the active-turn check and subscription.
             (
-                previews.subscribe(&request, principal_key)?,
-                previews.snapshot(&request),
+                self.subscribe(&request, principal_key)?,
+                self.snapshot(&request),
             )
         };
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -62,12 +60,12 @@ impl Router {
                     ended: false,
                 };
             }
-            snapshot = previews.snapshot(&request);
+            snapshot = self.snapshot(&request);
         };
         // Delegations and remote grants can change during a long poll.
         // Recheck once at disclosure, independently of wake frequency.
         if waited && !matches!(principal, Principal::Owner) {
-            let store = self.inner.store.lock().await;
+            let store = store.lock().await;
             hierarchy::authorize_retained_work_read(
                 &store,
                 principal,
@@ -80,7 +78,7 @@ impl Router {
         } else if *watch.updates.borrow() {
             response = ended();
         }
-        encoded(response)
+        Ok(response)
     }
 }
 
@@ -98,9 +96,4 @@ fn ended() -> TurnPreviewWatchResponse {
         preview: None,
         ended: true,
     }
-}
-
-fn encoded(response: TurnPreviewWatchResponse) -> Result<RpcReply<TurnPreviewWatchResponse>> {
-    RpcReply::encode(response)
-        .map_err(|_| Error::new(ErrorCode::Internal, "turn preview could not be encoded"))
 }

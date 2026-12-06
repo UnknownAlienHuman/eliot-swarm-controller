@@ -1,6 +1,7 @@
 //! Settle fences left by turn restores admitted before the cutover.
-use super::{Principal, Router, now_ms, require_owner};
-use eliot_core::{Error, ErrorCode, Result, api::discovery::decode_params};
+use super::{LockExt, WorkspaceManager, now_ms};
+use crate::router::owner_inbox::check_binding;
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy, api::discovery::decode_params};
 use eliot_store::CheckpointRestoreIntent;
 use serde_json::Value;
 
@@ -11,27 +12,15 @@ struct ResetRelease {
     restore_id: String,
 }
 
-impl Router {
-    pub(crate) async fn settle_legacy_reset_fences(&self) -> Result<()> {
-        let intents = self
-            .inner
-            .store
-            .lock()
-            .await
-            .checkpoint_restore_intents(None)?;
-        for intent in intents {
-            self.settle_legacy_reset_custody(&intent).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn recheck_legacy_reset_custody(&self, after: &str) -> Result<String> {
-        let intents = self
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_checkpoint_restore_writers(after)?;
+impl WorkspaceManager {
+    pub(crate) async fn settle_legacy_reset_fences(&self, after: Option<&str>) -> Result<String> {
+        let intents = {
+            let store = self.inner.store.lock().await;
+            match after {
+                Some(cursor) => store.pending_checkpoint_restore_writers(cursor)?,
+                None => store.checkpoint_restore_intents(None)?,
+            }
+        };
         let mut cursor = String::new();
         for intent in intents {
             self.settle_legacy_reset_custody(&intent).await?;
@@ -44,8 +33,9 @@ impl Router {
         let (closed, diagnostic) = match writer_closed(intent) {
             Ok(closed) => (closed, None),
             Err(error) => {
+                let policy = SecretPolicy::new(self.inner.secrets.lock_recover().iter());
                 crate::logging::record(
-                    &self.secret_policy_snapshot(),
+                    &policy,
                     "daemon.legacy_reset_custody_check_failed",
                     &[("restore_id", &intent.id)],
                     Some(&error),
@@ -64,12 +54,7 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn release_legacy_reset_fence(
-        &self,
-        params: &Value,
-        principal: &Principal,
-    ) -> Result<Value> {
-        require_owner(principal)?;
+    pub(crate) async fn release_legacy_reset_fence(&self, params: &Value) -> Result<Value> {
         let request: ResetRelease = decode_params(params.clone())?;
         let intent = self
             .inner
@@ -79,11 +64,7 @@ impl Router {
             .checkpoint_restore_intents(Some(&request.restore_id))?
             .pop();
         let _guard = match &intent {
-            Some(intent) => Some(
-                self.workspace_check_lock(&intent.workspace)
-                    .lock_owned()
-                    .await,
-            ),
+            Some(intent) => Some(self.check_lock(&intent.workspace).lock_owned().await),
             None => None,
         };
         let closed = match &intent {
@@ -102,7 +83,7 @@ impl Router {
             _ => false,
         };
         let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
+        check_binding(&store)?;
         let result =
             store.release_checkpoint_restore(&request.id, &request.restore_id, closed, now_ms())?;
         drop(store);

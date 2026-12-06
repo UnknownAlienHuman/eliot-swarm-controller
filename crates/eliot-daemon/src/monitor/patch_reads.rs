@@ -18,7 +18,7 @@ use tokio::sync::Mutex as AsyncMutex;
 const PATCH_READBACK_CAPACITY: usize = 8;
 
 #[derive(Default)]
-pub(in crate::router) struct PatchReadCache {
+pub(super) struct PatchReadCache {
     slots: Mutex<VecDeque<(String, Arc<AsyncMutex<PatchSlot>>)>>,
 }
 
@@ -41,9 +41,9 @@ struct ReadProof {
     stamp: CheckoutReadStamp,
 }
 
-impl PatchReadCache {
-    fn slot(&self, workspace: &str) -> Arc<AsyncMutex<PatchSlot>> {
-        let mut slots = self.slots.lock_recover();
+impl Monitoring {
+    fn patch_slot(&self, workspace: &str) -> Arc<AsyncMutex<PatchSlot>> {
+        let mut slots = self.inner.patch_reads.slots.lock_recover();
         let slot = slots
             .iter()
             .position(|(path, _)| path == workspace)
@@ -62,16 +62,15 @@ impl PatchReadCache {
         slot
     }
 
-    pub(in crate::router) async fn read(
+    pub(crate) async fn read_patch(
         &self,
-        monitoring: &Monitoring,
         workspace: &str,
         common: Option<&str>,
         base: Option<&str>,
     ) -> Result<Arc<PatchRead>> {
-        let slot = self.slot(workspace);
+        let slot = self.patch_slot(workspace);
         let mut slot = slot.lock().await;
-        if monitoring.git_watch_revision(workspace).is_none() && !slot.attempted_watch {
+        if self.git_watch_revision(workspace).is_none() && !slot.attempted_watch {
             slot.attempted_watch = true;
             let path = workspace.to_owned();
             let common = common.map(str::to_owned);
@@ -84,7 +83,7 @@ impl PatchReadCache {
             .ok()
             .flatten();
         }
-        let before = slot.proof(monitoring, workspace, common).await;
+        let before = slot.proof(self, workspace, common).await;
         if let (Some(proof), Some(cached)) = (before.as_ref(), slot.cached.as_ref())
             && cached.base.as_deref() == base
             && &cached.proof == proof
@@ -96,7 +95,7 @@ impl PatchReadCache {
         let read = Arc::new(GitProbe::new()?.patch_read(workspace, base).await?);
         if let Some(proof) = before
             && read.head.as_deref() == Some(proof.stamp.head.as_str())
-            && slot.proof(monitoring, workspace, common).await.as_ref() == Some(&proof)
+            && slot.proof(self, workspace, common).await.as_ref() == Some(&proof)
         {
             slot.cached = Some(CachedPatch {
                 proof,

@@ -1,11 +1,56 @@
-use super::{CapturedAgent, Router};
+use super::PluginHost;
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::api::SourceState;
-use eliot_core::{Agent, Result, TurnOutcome};
+use eliot_core::{Agent, Result, SecretPolicy, TurnOutcome};
+use eliot_plugin::sync::LockExt;
 use eliot_store::{ActiveTurnRecovery, RecoveredTurn};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::{HashSet, VecDeque},
+    time::Duration,
+};
+
+/// Historical native-turn readbacks already refused as unsupported, by
+/// (agent, generation): the stand refusal is stable for the generation,
+/// so a retry would only repeat the refused plugin open and its log.
+/// Bounded and in-memory only: caching a newer generation drops that
+/// agent's older generations, entries past the cap evict oldest-first,
+/// and a restart logs each refusal once more.
+#[derive(Default)]
+pub(super) struct TurnHistoryUnsupported {
+    seen: HashSet<(String, i64)>,
+    order: VecDeque<(String, i64)>,
+}
+
+impl TurnHistoryUnsupported {
+    /// Bound on retained refusals; far above one stand's agent generations.
+    const CAPACITY: usize = 4_096;
+
+    pub(super) fn contains_key(&self, key: &(String, i64)) -> bool {
+        self.seen.contains(key)
+    }
+
+    pub(super) fn insert(&mut self, key: (String, i64)) {
+        if !self.seen.insert(key.clone()) {
+            return;
+        }
+        // A newer generation supersedes the agent's older refusals.
+        self.order.retain(|prior| {
+            let superseded = prior.0 == key.0 && prior.1 < key.1;
+            if superseded {
+                self.seen.remove(prior);
+            }
+            !superseded
+        });
+        self.order.push_back(key);
+        while self.order.len() > Self::CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            }
+        }
+    }
+}
 
 const RETRY_DELAYS: [Duration; 4] = [
     Duration::ZERO,
@@ -37,125 +82,95 @@ fn can_recover_active_turn(agent: &Agent, sources: &[SourceState]) -> bool {
 /// has committed progress within the attention suspicion window. Past that
 /// window a busy read counts like any inconclusive one, so a source that
 /// stays busy still settles; its late terminal then resolves the turn.
-fn defers_busy_read(captured: &CapturedAgent, suspicion_window: Duration) -> bool {
+fn defers_busy_read(progress_basis_at: Option<i64>, suspicion_window: Duration) -> bool {
     let window_ms = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
-    captured
-        .progress_basis_at
-        .is_some_and(|at| now_ms().saturating_sub(at) < window_ms)
+    progress_basis_at.is_some_and(|at| now_ms().saturating_sub(at) < window_ms)
 }
 
-pub(super) async fn recover_active_turn(
-    router: &Router,
-    captured: &CapturedAgent,
-    suspicion_window: Duration,
-) -> Result<bool> {
-    let agent = &captured.agent;
-    if !can_recover_active_turn(agent, &captured.source_states) {
-        return Ok(false);
-    }
-    let mut binding = None;
-    for delay in RETRY_DELAYS {
-        if !delay.is_zero() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "This bounded wait is owned by the surrounding operation."
-            )]
-            tokio::time::sleep(delay).await;
+impl PluginHost {
+    pub(crate) async fn read_active_turn_recovery(
+        &self,
+        agent: &Agent,
+        sources: &[SourceState],
+        progress_basis_at: Option<i64>,
+        suspicion_window: Duration,
+    ) -> Result<Option<(ActiveTurnRecovery, RecoveredTurn)>> {
+        if !can_recover_active_turn(agent, sources) {
+            return Ok(None);
         }
-        let current = {
-            let store = router.inner.store.lock().await;
-            let Some(current) = store.get_agent(&agent.id)? else {
-                return Ok(false);
-            };
-            if current.generation != agent.generation
-                || current.active_turn != agent.active_turn
-                || current.native_scope != agent.native_scope
-                || current.native_ref != agent.native_ref
-            {
-                return Ok(false);
+        let mut binding = None;
+        for delay in RETRY_DELAYS {
+            if !delay.is_zero() {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "This bounded wait is owned by the surrounding operation."
+                )]
+                tokio::time::sleep(delay).await;
             }
-            store.active_turn_recovery(&current)?
-        };
-        let Some(current) = current else {
-            return Ok(false);
-        };
-        if binding
-            .as_ref()
-            .is_some_and(|previous| previous != &current)
-        {
-            // A newer episode gets its own budget on the queued check/sweep.
-            return Ok(false);
-        }
-        let Some(command_id) = current
-            .command_id
-            .clone()
-            .or_else(|| router.inner.plugin_host.session_start_command(agent))
-        else {
-            binding = Some(current);
-            continue;
-        };
-        let snapshot = router
-            .inner
-            .plugin_host
-            .probe_snapshot(agent, Some((&command_id, &current.turn_id)))
-            .await;
-        match snapshot {
-            Ok(snapshot) => {
-                match readback(agent, &command_id, &current, &snapshot) {
-                    Readback::Running => return Ok(false),
-                    Readback::Terminal(mut terminal) => {
-                        router.secret_policy_snapshot().redact_values(&mut terminal);
-                        return settle(router, agent, &current, RecoveredTurn::Terminal(terminal))
-                            .await;
-                    }
-                    // No terminal can follow a drained exit: settle at once.
-                    Readback::Exited => {
-                        return settle(router, agent, &current, RecoveredTurn::NativeExited).await;
-                    }
-                    Readback::Inconclusive => {}
+            let current = {
+                let store = self.state.store.lock().await;
+                let Some(current) = store.get_agent(&agent.id)? else {
+                    return Ok(None);
+                };
+                if current.generation != agent.generation
+                    || current.active_turn != agent.active_turn
+                    || current.native_scope != agent.native_scope
+                    || current.native_ref != agent.native_ref
+                {
+                    return Ok(None);
                 }
-            }
-            Err(error)
-                if error.code == ErrorCode::Busy
-                    && defers_busy_read(captured, suspicion_window) =>
+                store.active_turn_recovery(&current)?
+            };
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            if binding
+                .as_ref()
+                .is_some_and(|previous| previous != &current)
             {
-                return Ok(false);
+                // A newer episode gets its own budget on the queued check/sweep.
+                return Ok(None);
             }
-            Err(_) => {}
+            let Some(command_id) = current
+                .command_id
+                .clone()
+                .or_else(|| self.session_start_command(agent))
+            else {
+                binding = Some(current);
+                continue;
+            };
+            let snapshot = self
+                .probe_snapshot(agent, Some((&command_id, &current.turn_id)))
+                .await;
+            match snapshot {
+                Ok(snapshot) => {
+                    match readback(agent, &command_id, &current, &snapshot) {
+                        Readback::Running => return Ok(None),
+                        Readback::Terminal(mut terminal) => {
+                            let policy =
+                                SecretPolicy::new(self.state.secrets.lock_recover().iter());
+                            policy.redact_values(&mut terminal);
+                            return Ok(Some((current, RecoveredTurn::Terminal(terminal))));
+                        }
+                        // No terminal can follow a drained exit: settle at once.
+                        Readback::Exited => {
+                            return Ok(Some((current, RecoveredTurn::NativeExited)));
+                        }
+                        Readback::Inconclusive => {}
+                    }
+                }
+                Err(error)
+                    if error.code == ErrorCode::Busy
+                        && defers_busy_read(progress_basis_at, suspicion_window) =>
+                {
+                    return Ok(None);
+                }
+                Err(_) => {}
+            }
+            binding = Some(current);
         }
-        binding = Some(current);
+        Ok(binding.map(|binding| (binding, RecoveredTurn::Inconclusive)))
     }
-    if let Some(binding) = binding {
-        return settle(router, agent, &binding, RecoveredTurn::Inconclusive).await;
-    }
-    Ok(false)
-}
-
-async fn settle(
-    router: &Router,
-    agent: &Agent,
-    binding: &ActiveTurnRecovery,
-    outcome: RecoveredTurn,
-) -> Result<bool> {
-    let mut store = router.inner.store.lock().await;
-    // The adapter's own terminal write for this exact turn reached the host
-    // and intake has not finished it: that write commits the turn, or its
-    // failure clears the mark for the next sweep. This only spares a needless
-    // `unknown`; a terminal that commits after a settlement resolves it.
-    if router
-        .inner
-        .plugin_host
-        .terminal_write_in_flight(agent, &binding.turn_id)
-    {
-        return Ok(false);
-    }
-    let events = store.settle_recovered_turn(agent, binding, outcome, now_ms())?;
-    if events.is_empty() {
-        return Ok(false);
-    }
-    router.publish_locked(&events);
-    router.signal_progress();
-    Ok(true)
 }
 
 enum Readback {

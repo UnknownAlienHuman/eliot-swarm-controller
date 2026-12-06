@@ -1,5 +1,5 @@
 //! A bounded read-only plugin instance, independent of every Agent identity.
-use super::reader::{READER_CLOSE_BUDGET, ReaderTransport};
+use super::native_reader::{READER_CLOSE_BUDGET, ReaderTransport};
 use super::{
     AgentKey, PluginHost, build_process_environment, metadata_secret_snapshot, redact_native_error,
     require_proxy_capability, signal_progress,
@@ -130,7 +130,7 @@ impl PluginHost {
                         _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
                     };
                     let closure = reader
-                        .close_until(&host, None, metadata_reader_close_deadline(&stop))
+                        .close_until(&host, metadata_reader_close_deadline(&stop))
                         .await;
                     MetadataRead {
                         result: require_reader_cleanup(result, closure.closed, METHOD),
@@ -147,10 +147,16 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
     }
 
+    /// Skip generations whose native history reader already refused support.
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,
-    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
+    ) -> Option<Result<Option<TurnResolveStatus>>> {
+        let key = (turn.agent.id.clone(), turn.generation);
+        let refusals = &self.state.turn_history_unsupported;
+        if refusals.lock_recover().contains_key(&key) {
+            return None;
+        }
         let request = NativeTurnEvidenceRequest {
             native_scope: turn.native_scope.clone(),
             native_ref: turn.native_ref.clone(),
@@ -159,9 +165,13 @@ impl PluginHost {
             profile: turn.profile.clone(),
             detector_op_id: None,
         };
-        self.native_turn_evidence("native.turn_evidence", request)
-            .await
-            .map(|evidence| evidence.outcome)
+        let result = self
+            .native_turn_evidence("native.turn_evidence", request)
+            .await;
+        if matches!(&result, Err(error) if error.code.as_str() == "stand_codex_login_unsupported") {
+            refusals.lock_recover().insert(key);
+        }
+        Some(result.map(|evidence| evidence.outcome))
     }
 
     pub(super) async fn task_turn_evidence(
@@ -237,7 +247,6 @@ impl PluginHost {
                 harness,
                 &request.profile,
                 &request.target_environment,
-                None,
             )
             .await
         };
@@ -312,7 +321,7 @@ impl PluginHost {
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Native history reader was cancelled")),
         };
         let closure = reader
-            .close_until(self, None, metadata_reader_close_deadline(&stop))
+            .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
         MetadataRead {
             result: require_reader_cleanup(result, closure.closed, method),
@@ -330,8 +339,7 @@ impl PluginHost {
     }
 
     pub(crate) fn reader_count(&self) -> usize {
-        let discoveries = metadata_reader_count(&self.state.readers);
-        discoveries + self.observer_count()
+        metadata_reader_count(&self.state.readers)
     }
 
     pub(crate) async fn cancel_discoveries(&self) -> bool {
@@ -626,7 +634,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -654,7 +661,7 @@ impl PluginHost {
         };
         let secrets = reader.secrets.clone();
         let closure = reader
-            .close_until(self, None, metadata_reader_close_deadline(&stop))
+            .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
         let result = require_reader_cleanup(result, closure.closed, method)
             .map_err(|error| redact_native_error(error, &secrets));
@@ -763,7 +770,6 @@ impl PluginHost {
                     harness,
                     &profile,
                     &environment,
-                    None,
                 )
                 .await;
             let completion = match opened.result {
@@ -950,7 +956,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1044,7 +1049,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1230,7 +1234,6 @@ impl PluginHost {
                 &harness,
                 profile,
                 environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1280,7 +1283,7 @@ impl PluginHost {
     ) -> MetadataRead<T> {
         let secrets = reader.secrets.clone();
         let close_until = metadata_reader_close_deadline(stop);
-        let closure = reader.close_until(self, None, close_until).await;
+        let closure = reader.close_until(self, close_until).await;
         let result = require_reader_cleanup(result, closure.closed, operation);
         let result = result.map_err(|error| {
             let error = redact_native_error(
@@ -1432,7 +1435,6 @@ impl PluginHost {
                 harness,
                 &params.profile,
                 &params.target_environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1577,7 +1579,7 @@ impl PluginHost {
         let secrets = reader.secrets.clone();
         let metadata_secrets = reader.metadata_secrets.clone();
         let close_until = metadata_reader_close_deadline(&stop);
-        let closure = reader.close_until(self, None, close_until).await;
+        let closure = reader.close_until(self, close_until).await;
         let result = require_reader_cleanup(result, closure.closed, "discovery");
         let result = match result {
             Ok(mut value) => {

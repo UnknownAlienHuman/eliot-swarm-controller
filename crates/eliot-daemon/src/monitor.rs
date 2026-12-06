@@ -136,6 +136,8 @@ pub(crate) struct Monitoring {
     inner: Arc<State>,
 }
 
+mod patch_reads;
+
 struct State {
     store: crate::rpc_latency::StoreHandle,
     bus: Bus,
@@ -146,6 +148,7 @@ struct State {
     git_workspaces: Mutex<HashMap<String, Arc<GitWorkspace>>>,
     git_unavailable: Mutex<Option<String>>,
     project_readbacks: crate::workspace_git::ProjectReadCache,
+    patch_reads: patch_reads::PatchReadCache,
     git_base_notices: Mutex<GitBaseNoticeConfig>,
     heavy_thresholds: Mutex<eliot_core::HeavyThresholds>,
 }
@@ -322,7 +325,7 @@ struct GitGroup {
 }
 
 impl Monitoring {
-    pub(crate) fn git_watch_revision(
+    fn git_watch_revision(
         &self,
         workspace: &str,
     ) -> Option<crate::fs_invalidation::FilesystemRevision> {
@@ -355,6 +358,7 @@ impl Monitoring {
                 git_workspaces: Mutex::new(HashMap::new()),
                 git_unavailable: Mutex::new(None),
                 project_readbacks: Default::default(),
+                patch_reads: Default::default(),
                 git_base_notices: Mutex::new(GitBaseNoticeConfig::default()),
                 heavy_thresholds: Mutex::new(eliot_core::HeavyThresholds::default()),
             }),
@@ -413,15 +417,6 @@ impl Monitoring {
             .lock_recover()
             .session_usage
             .clone()
-    }
-
-    /// An owned observer reader has OS custody but no native control token or
-    /// admitted workspace. Do not install Git observation for its external subject.
-    pub(crate) async fn prepare_observer_generation(&self, agent: &Agent) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        let events = store.ensure_process_source(&agent.id, agent.generation, now_ms())?;
-        self.inner.bus.publish(&events);
-        Ok(())
     }
 
     pub(crate) async fn prepare_generation(&self, agent: &Agent) -> Result<()> {

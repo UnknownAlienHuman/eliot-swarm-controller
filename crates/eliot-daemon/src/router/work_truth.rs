@@ -7,13 +7,12 @@ use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
 use eliot_store::{AutomaticHandoff, BriefFacts, JournalTurn, TaskInputs, TaskInstruction};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use tokio::sync::broadcast;
 
 const JOURNAL_TEXT_BYTES: usize = 4 * 1024;
-const JOURNAL_BATCH: usize = 32;
 use eliot_core::api::MAX_TASK_SOURCES;
 const MAX_TASK_SOURCE_BYTES: u64 = 256 * 1024;
 /// A task text this short is a pointer: the file it names is the task.
@@ -25,59 +24,57 @@ pub(crate) async fn run_work_truth(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
-    let mut cursor = router.inner.store.lock().await.work_truth_cursor()?;
+    let mut deferred = BTreeSet::new();
+    let mut retry_at = Instant::now();
     router.note_worker_task_running("work_truth");
     loop {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let page = {
-            let mut store = router.inner.store.lock().await;
-            let bounds = store.event_bounds()?;
-            if cursor < bounds.pruned_through {
-                cursor = bounds.pruned_through;
-                store.advance_work_truth_cursor(cursor)?;
-            }
-            let page = store.read_events(cursor, 128, Some(bounds.hi))?;
-            if page.is_empty() && cursor < bounds.hi {
-                cursor = bounds.hi;
-                store.advance_work_truth_cursor(cursor)?;
-            }
-            page
-        };
+        if Instant::now() >= retry_at {
+            deferred.clear();
+            retry_at = Instant::now() + Duration::from_secs(2);
+        }
+        let page = router
+            .inner
+            .store
+            .lock()
+            .await
+            .work_truth_events(&deferred)?;
         if !page.is_empty() {
             for event in page {
                 if *shutdown.borrow() {
                     return Ok(());
                 }
-                if let Err(error) = router.record_work_fact(&event).await {
-                    if event.kind == "turn.completed" && event.source == "stream" {
-                        router
-                            .inner
-                            .store
-                            .lock()
-                            .await
-                            .advance_work_truth_cursor(cursor)?;
-                        return Err(error);
+                let skip = match router.record_work_fact(&event).await {
+                    Ok(skip) => skip,
+                    Err(error) => {
+                        let agent = event.agent.as_deref().unwrap_or_default();
+                        crate::logging::record(
+                            &router.secret_policy_snapshot(),
+                            "daemon.work_truth_failed",
+                            &[
+                                ("agent", agent),
+                                ("seq", &event.seq.to_string()),
+                                ("kind", &event.kind),
+                            ],
+                            Some(&error),
+                        );
+                        if matches!(event.kind.as_str(), "turn.completed" | "turn.resolved") {
+                            deferred.insert(agent.to_owned());
+                            continue;
+                        }
+                        None
                     }
-                    crate::logging::record(
-                        &router.secret_policy_snapshot(),
-                        "daemon.work_truth_failed",
-                        &[("seq", &event.seq.to_string()), ("kind", &event.kind)],
-                        Some(&error),
-                    );
-                }
-                cursor = event.seq;
+                };
+                let mut store = router.inner.store.lock().await;
+                let recorded = store.advance_work_truth_cursor(&event, skip, now_ms())?;
+                router.publish_locked(&recorded);
             }
-            router
-                .inner
-                .store
-                .lock()
-                .await
-                .advance_work_truth_cursor(cursor)?;
             continue;
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(retry_at), if !deferred.is_empty() => {},
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return Ok(()); }
             }
@@ -225,38 +222,42 @@ fn records_work(agent: &Agent) -> bool {
         && !agent.is_goal_auditor()
 }
 
-fn journal_entries(
-    agent: &Agent,
-    turns: &[JournalTurn],
+fn journal_binding_unavailable() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "Terminal Agent turn has no proven SEND journal binding",
+    )
+}
+
+fn journal_entry(
+    agent: &str,
+    generation: i64,
+    profile: &str,
+    turn_id: &str,
+    turn: &JournalTurn,
     policy: &eliot_core::SecretPolicy,
 ) -> String {
-    let mut text = String::new();
-    for turn in turns {
-        let at = jiff::civil::date(1970, 1, 1)
-            .at(0, 0, 0, 0)
-            .checked_add(jiff::SignedDuration::from_millis(turn.completed_at))
-            .map_or_else(
-                |_| turn.completed_at.to_string(),
-                |at| {
-                    let precision = if at.subsec_nanosecond() == 0 { 0 } else { 3 };
-                    format!("{at:.precision$}+00:00")
-                },
-            );
-        let report = turn.final_text.as_deref().map_or_else(
-            || "(no final report)".to_owned(),
-            |report| {
-                eliot_core::bound_chars(
-                    &work_truth::redact_record(report, policy),
-                    JOURNAL_TEXT_BYTES,
-                )
+    let at = jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_millis(turn.completed_at))
+        .map_or_else(
+            |_| turn.completed_at.to_string(),
+            |at| {
+                let precision = if at.subsec_nanosecond() == 0 { 0 } else { 3 };
+                format!("{at:.precision$}+00:00")
             },
         );
-        text.push_str(&format!(
-            "## {at} {} generation {} on {} turn {} ({})\n{report}\n\n",
-            agent.id, agent.generation, agent.profile, turn.turn_id, turn.outcome
-        ));
-    }
-    text
+    let report = eliot_core::bound_chars(
+        &work_truth::redact_record(
+            turn.final_text.as_deref().unwrap_or("(no final report)"),
+            policy,
+        ),
+        JOURNAL_TEXT_BYTES,
+    );
+    format!(
+        "## {at} {agent} generation {generation} on {profile} turn {turn_id} ({})\n{report}\n\n",
+        turn.outcome
+    )
 }
 
 /// Absolute text-file paths a task names.
@@ -344,12 +345,17 @@ fn source_name(path: &Path, taken: &[TaskSource]) -> Option<String> {
 }
 
 impl Router {
-    async fn record_work_fact(&self, event: &Event) -> Result<()> {
+    async fn record_work_fact(&self, event: &Event) -> Result<Option<&'static str>> {
         let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
-            return Ok(());
+            return Ok(
+                matches!(event.kind.as_str(), "turn.completed" | "turn.resolved")
+                    .then_some("terminal_turn_missing_generation"),
+            );
         };
         match (event.kind.as_str(), event.source.as_str()) {
-            ("session.ready", "stream") => self.ensure_work_task(agent, generation, None).await,
+            ("session.ready", "stream") => {
+                self.ensure_work_task(agent, generation, None, true).await?;
+            }
             ("turn.started", "stream") => {
                 let task_command = match event.data["turn_id"].as_str() {
                     Some(turn) => self
@@ -360,45 +366,145 @@ impl Router {
                         .turn_command_id(agent, generation, turn)?,
                     None => None,
                 };
-                self.ensure_work_task(agent, generation, task_command.as_deref())
-                    .await
+                self.ensure_work_task(agent, generation, task_command.as_deref(), true)
+                    .await?;
             }
-            ("turn.completed", "stream") => self.record_completed_turn(agent, generation).await,
-            _ => Ok(()),
+            ("turn.completed" | "turn.resolved", _) => {
+                return self.record_completed_turn(agent, generation, event).await;
+            }
+            _ => {}
         }
+        Ok(None)
     }
 
-    async fn record_completed_turn(&self, agent: &str, generation: i64) -> Result<()> {
-        let (row, task_ref, turns) = {
+    async fn record_completed_turn(
+        &self,
+        agent: &str,
+        generation: i64,
+        event: &Event,
+    ) -> Result<Option<&'static str>> {
+        let Some(turn_id) = event.data["turn_id"].as_str() else {
+            return Ok(Some("terminal_event_missing_turn_identity"));
+        };
+        let superseded = Some("superseded_generation_without_journal_binding");
+        let (row, turn, command, task_ref) = {
             let store = self.inner.store.lock().await;
-            let Some(row) = store
-                .get_agent(agent)?
-                .filter(|row| row.generation == generation && records_work(row))
-            else {
-                return Ok(());
+            let Some(row) = store.get_agent(agent)? else {
+                return Ok(Some("agent_removed_before_journaling"));
             };
-            let Some(task_ref) = store.work_task_ref(agent, generation)? else {
-                return Ok(());
+            let Some(turn) = store.journal_turn(agent, generation, turn_id)? else {
+                return if row.generation > generation {
+                    Ok(superseded)
+                } else if !records_work(&row) {
+                    Ok(Some("agent_without_work_journal"))
+                } else {
+                    Err(journal_binding_unavailable())
+                };
             };
-            let turns = store.journal_turns(agent, generation, JOURNAL_BATCH)?;
-            (row, task_ref, turns)
+            let send = turn.command.as_deref();
+            let own = if let Some(send) = send {
+                if let Some((reference, _)) = store.task_record_binding(agent, generation, send)? {
+                    Some((send.to_owned(), Some(reference)))
+                } else if let Some(command) =
+                    store.inherited_journal_command(agent, generation, send)?
+                {
+                    let reference = store
+                        .task_record_binding(agent, generation, &command)?
+                        .map(|(reference, _)| reference);
+                    Some((command, reference))
+                } else if store.get_command(send)?.is_some()
+                    && store.work_task_send(agent, send)?.is_none()
+                {
+                    None
+                } else {
+                    Some((send.to_owned(), None))
+                }
+            } else {
+                None
+            };
+            let (command, reference) = match own {
+                Some((command, reference)) => (Some(command), reference),
+                None => store
+                    .generation_journal_binding(agent, generation)?
+                    .map_or((None, None), |(command, reference)| {
+                        (command, Some(reference))
+                    }),
+            };
+            if reference.is_none() {
+                if row.generation > generation {
+                    return Ok(superseded);
+                }
+                if command.is_none() || !records_work(&row) {
+                    return Ok(Some("turn_without_generation_journal"));
+                }
+            }
+            (row, turn, command, reference)
         };
-        let Some(last) = turns.last() else {
-            return Ok(());
+        let policy = self.secret_policy_snapshot();
+        let legacy = self.inner.store.lock().await.legacy_journal_readback(
+            event,
+            turn_id,
+            task_ref.as_deref(),
+        )?;
+        if let Some(legacy) = legacy {
+            let profile = event
+                .subject
+                .as_ref()
+                .filter(|_| row.generation != generation)
+                .map_or(&row.profile, |subject| &subject.profile);
+            let entries = legacy
+                .turns
+                .iter()
+                .map(|(id, turn)| journal_entry(agent, generation, profile, id, turn, &policy))
+                .collect::<Vec<_>>();
+            if work_truth::legacy_journal_contains(
+                &self.inner.data_root,
+                &legacy.references,
+                &entries,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+        }
+        let task_ref = if let Some(task_ref) = task_ref {
+            task_ref
+        } else if let Some(command) = command.as_deref() {
+            self.ensure_work_task(agent, generation, Some(command), false)
+                .await?;
+            self.inner
+                .store
+                .lock()
+                .await
+                .task_record_binding(agent, generation, command)?
+                .map(|(reference, _)| reference)
+                .ok_or_else(journal_binding_unavailable)?
+        } else {
+            return Ok(Some("turn_without_generation_journal"));
         };
-        let entries = journal_entries(&row, &turns, &self.secret_policy_snapshot());
-        work_truth::append_journal(
+        let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
+        let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
+        let key = eliot_core::api::inference::sha256_hex(
+            format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
+        );
+        let publication = work_truth::append_journal(
             &self.inner.data_root,
-            row.workspace.as_deref().unwrap_or_default(),
             &task_ref,
-            &entries,
+            &entry,
+            &key,
+            turn.legacy_covered,
         )
-        .await?;
-        let advanced = self.inner.store.lock().await.advance_journaled_through(
+        .await;
+        if publication.is_err() && row.generation > generation {
+            return Ok(Some("superseded_generation_journal_unconfirmed"));
+        }
+        publication?;
+        let advanced = self.inner.store.lock().await.settle_journal_turn(
             agent,
             generation,
+            command.as_deref(),
             &task_ref,
-            last.completed_at,
+            turn.completed_at,
         )?;
         if !advanced {
             return Err(Error::new(
@@ -406,7 +512,7 @@ impl Router {
                 "Agent work-truth journal binding moved",
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Bind this generation to the exact original input's Git record.
@@ -415,8 +521,9 @@ impl Router {
         agent: &str,
         generation: i64,
         task_command: Option<&str>,
+        select: bool,
     ) -> Result<()> {
-        let (row, known, selected, command, goal) = {
+        let (row, command, goal) = {
             let mut store = self.inner.store.lock().await;
             let Some(row) = store
                 .get_agent(agent)?
@@ -424,15 +531,19 @@ impl Router {
             else {
                 return Ok(());
             };
-            let known = store.work_task_ref(agent, generation)?;
-            let selected = match task_command.filter(|id| !id.is_empty()) {
-                Some(id) => store.select_work_task(agent, generation, id, now_ms())?,
-                None => None,
-            };
             let command = match task_command.filter(|id| !id.is_empty()) {
-                Some(_) if selected.is_some() => None,
+                Some(id)
+                    if select
+                        && store
+                            .select_work_task(agent, generation, id, now_ms())?
+                            .is_some() =>
+                {
+                    return Ok(());
+                }
                 Some(id) => store.work_task_send(agent, id)?,
-                None if known.is_none() => store.first_work_task_send(agent)?,
+                None if store.work_task_ref(agent, generation)?.is_none() => {
+                    store.first_work_task_send(agent)?
+                }
                 None => None,
             };
             let goal = match store
@@ -442,18 +553,12 @@ impl Router {
                 Some(goal) => Some(goal.definition),
                 None => store.launch_goal_definition(agent, generation)?,
             };
-            (row, known, selected, command, goal)
+            (row, command, goal)
         };
-        if selected.is_some() {
-            return Ok(());
-        }
         let Some(command) = command else {
             return Ok(());
         };
         let task_ref = work_truth::task_ref(&command);
-        if known.as_deref() == Some(task_ref.as_str()) {
-            return Ok(());
-        }
         let workspace = row.workspace.clone().unwrap_or_default();
         let managed = self
             .inner
@@ -525,8 +630,8 @@ impl Router {
             agent,
             generation,
             &task_ref,
-            &command.id,
-            &command.principal,
+            &command,
+            select,
             now_ms(),
         )
     }
@@ -555,7 +660,7 @@ impl Router {
                 });
             }
         };
-        self.ensure_work_task(&source.id, source.generation, task_command)
+        self.ensure_work_task(&source.id, source.generation, task_command, true)
             .await?;
         let (reference, command) = {
             let store = self.inner.store.lock().await;

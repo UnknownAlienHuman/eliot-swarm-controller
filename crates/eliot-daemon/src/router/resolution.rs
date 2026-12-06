@@ -18,13 +18,9 @@ use eliot_core::{
         TurnResolveRequest,
     },
 };
-use eliot_plugin::sync::LockExt;
 use eliot_store::{HistoricalTurn, HistoricalTurnCursor, TurnInactiveProof};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-
-/// Historical refusal preserved for retained observations from older stands.
-const STAND_LOGIN_UNSUPPORTED: &str = "stand_codex_login_unsupported";
 
 /// Authorize, secret-scan, parse, and validate one resolution request: the
 /// single validation gate for both resolution RPCs.
@@ -124,7 +120,7 @@ impl Router {
         let status = if let Some((_, status)) = turn.retained_terminal {
             Some(status)
         } else if reader == Some(TurnHistoryReadback::HistoryFile) {
-            let result = self.cached_historical_turn_evidence(turn).await;
+            let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
             result.and_then(|result| {
                 self.historical_readback(turn, "native.turn_evidence", result)
                     .flatten()
@@ -176,33 +172,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    /// Read retained native history unless this agent generation was already
-    /// refused as unsupported. The stand refusal is stable for the
-    /// generation, so a retry would only repeat the refused plugin open;
-    /// the first refusal is still logged once through `historical_readback`.
-    async fn cached_historical_turn_evidence(
-        &self,
-        turn: &HistoricalTurn,
-    ) -> Option<Result<Option<eliot_core::api::TurnResolveStatus>>> {
-        let key = (turn.agent.id.clone(), turn.generation);
-        if self
-            .inner
-            .turn_history_unsupported
-            .lock_recover()
-            .contains_key(&key)
-        {
-            return None;
-        }
-        let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
-        if matches!(&result, Err(error) if error.code.as_str() == STAND_LOGIN_UNSUPPORTED) {
-            self.inner
-                .turn_history_unsupported
-                .lock_recover()
-                .insert(key);
-        }
-        Some(result)
     }
 
     fn historical_readback<T>(

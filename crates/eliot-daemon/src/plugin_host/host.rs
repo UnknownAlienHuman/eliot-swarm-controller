@@ -9,12 +9,12 @@ use crate::platform::windows::runtime as runtime_platform;
 use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
+mod active_turn_recovery;
 mod actor;
-mod discovery;
 mod mcp_sources;
 mod native_children;
-mod observation;
-mod reader;
+mod native_queries;
+mod native_reader;
 #[cfg(any(windows, target_os = "linux"))]
 mod runtime_retirement;
 mod source_handoff;
@@ -287,8 +287,6 @@ async fn settle_orphaned_source_reader(
 
 pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
-
-pub(crate) type UnknownCommands = Arc<Mutex<HashSet<String>>>;
 
 use crate::rpc_latency::StoreHandle;
 
@@ -772,7 +770,6 @@ struct HostState {
     agent_custodies: AgentCustodies,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    unknown_commands: UnknownCommands,
     progress: watch::Sender<u64>,
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
@@ -781,8 +778,8 @@ struct HostState {
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
-    observers: Mutex<HashMap<AgentKey, Arc<observation::ObserverEntry>>>,
-    readers: Mutex<HashMap<String, discovery::Reader>>,
+    readers: Mutex<HashMap<String, native_queries::Reader>>,
+    turn_history_unsupported: Mutex<active_turn_recovery::TurnHistoryUnsupported>,
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
@@ -912,7 +909,6 @@ struct EventSource {
     agent_id: String,
     generation: i64,
     expected_credential: String,
-    observation: Option<Agent>,
     command_guard_policy: CommandGuardPolicy,
     journal: Option<eliot_plugin::peer::journal::Journal>,
 }
@@ -1763,7 +1759,6 @@ impl PluginHost {
                 agent_id: key.id.clone(),
                 generation: key.generation,
                 expected_credential: credential.clone(),
-                observation: None,
                 command_guard_policy,
                 journal: Some(journal.clone()),
             },
@@ -1796,7 +1791,6 @@ impl PluginHost {
         bus: Bus,
         secrets: SecretSet,
         agent_credentials: AgentCredentials,
-        unknown_commands: UnknownCommands,
         progress: watch::Sender<u64>,
         monitoring: Monitoring,
         acl_notices: Arc<crate::acl_notice::AclNotices>,
@@ -1821,7 +1815,6 @@ impl PluginHost {
                 agent_custodies: AgentCustodies::default(),
                 secrets,
                 agent_credentials,
-                unknown_commands,
                 progress,
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
@@ -1830,11 +1823,11 @@ impl PluginHost {
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
-                observers: Mutex::new(HashMap::new()),
                 readers: Mutex::new(HashMap::new()),
+                turn_history_unsupported: Mutex::default(),
                 discovery_closed: AtomicBool::new(false),
-                reader_slots: Arc::new(Semaphore::new(discovery::MAX_READERS)),
-                launch_reader_slots: Arc::new(Semaphore::new(discovery::MAX_LAUNCH_READERS)),
+                reader_slots: Arc::new(Semaphore::new(native_queries::MAX_READERS)),
+                launch_reader_slots: Arc::new(Semaphore::new(native_queries::MAX_LAUNCH_READERS)),
             }),
         }
     }
@@ -2137,6 +2130,14 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
+        let runtime_temp =
+            crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+        if let Some(environment) = target_environment.as_object_mut() {
+            crate::update_backup::apply_runtime_temp_environment(
+                environment,
+                runtime_temp.as_deref(),
+            );
+        }
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
@@ -2183,7 +2184,9 @@ impl PluginHost {
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let spawned = self.spawn_plugin(&agent, binding).await;
+        let spawned = self
+            .spawn_plugin(&agent, binding, runtime_temp.as_deref())
+            .await;
         let starting = match spawned {
             Ok(child) => {
                 *may_have_spawned = true;
@@ -2314,7 +2317,6 @@ impl PluginHost {
                 agent_id: key.id.clone(),
                 generation: key.generation,
                 expected_credential: credential.clone(),
-                observation: None,
                 command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
                 journal: Some(journal.clone()),
             },
@@ -2909,7 +2911,6 @@ impl PluginHost {
                 None,
             );
         }
-        self.cancel_observers().await;
         for (key, sender) in entries {
             let (reply, response) = oneshot::channel();
             if sender
@@ -3574,6 +3575,7 @@ impl PluginHost {
         &self,
         agent: &Agent,
         binding: eliot_plugin::peer::journal::Binding,
+        runtime_temp: Option<&str>,
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
             AgentSpawnError::NotSpawned(Error::new(
@@ -3612,7 +3614,7 @@ impl PluginHost {
             .map_err(AgentSpawnError::NotSpawned)?;
         }
         let command = self
-            .plugin_command(&agent.harness, Path::new(workspace), true)
+            .plugin_command(&agent.harness, Path::new(workspace), true, runtime_temp)
             .map_err(AgentSpawnError::NotSpawned)?;
         self.start_plugin_process(
             command,
@@ -3632,23 +3634,9 @@ impl PluginHost {
         self.state.agent_custodies.authorize_owner(peer).await
     }
 
-    fn spawn_plugin_process(
-        &self,
-        harness: &str,
-        workspace: &Path,
-        observation: Option<&Agent>,
-    ) -> Result<OwnedChild> {
-        let command = self.plugin_command(harness, workspace, false)?;
-        if let Some(agent) = observation {
-            self.state
-                .agent_custodies
-                .spawn(&agent.id, || {
-                    OwnedChild::spawn(command).map_err(AgentSpawnError::NotSpawned)
-                })
-                .map_err(AgentSpawnError::into_error)
-        } else {
-            OwnedChild::spawn(command)
-        }
+    fn spawn_plugin_process(&self, harness: &str, workspace: &Path) -> Result<OwnedChild> {
+        let command = self.plugin_command(harness, workspace, false, None)?;
+        OwnedChild::spawn(command)
     }
 
     #[expect(
@@ -3660,6 +3648,7 @@ impl PluginHost {
         harness: &str,
         workspace: &Path,
         crash_nonce_stdin: bool,
+        runtime_temp: Option<&str>,
     ) -> Result<ProcessCommand> {
         let executable = std::env::current_exe().map_err(|error| {
             Error::new(
@@ -3688,6 +3677,9 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (name, value) in runtime_temp_entries(runtime_temp) {
+            command.env(name, value);
+        }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {
             command.env(
@@ -4469,7 +4461,6 @@ async fn record_source_gap(
     }
     // Redaction changes only reason; immutable binding validation stays above.
     redact_source_gap(&mut gap, credentials)?;
-    let subject = binding.expected_subject()?;
     let (result, write_faulted, can_continue) = {
         let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
             Error::new(
@@ -4477,15 +4468,11 @@ async fn record_source_gap(
                 "Store lock deadline elapsed for source.gap",
             )
         })?;
-        let can_continue = subject.is_none()
-            && match &boundary {
-                Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
-                None => false,
-            };
-        let result = match subject {
-            Some(subject) => store.record_observed_source_gap(gap, subject, now_ms()),
-            None => store.record_controlled_source_gap(gap, can_continue, now_ms()),
+        let can_continue = match &boundary {
+            Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
+            None => false,
         };
+        let result = store.record_controlled_source_gap(gap, can_continue, now_ms());
         if let Ok(change) = &result {
             bus.publish(&change.events);
         }
@@ -5826,6 +5813,12 @@ fn insert_environment(environment: &mut Map<String, Value>, name: &str, value: S
     environment.insert(name.to_owned(), Value::String(value));
 }
 
+fn runtime_temp_entries(temp: Option<&str>) -> impl Iterator<Item = (&'static str, &str)> {
+    crate::update_backup::RUNTIME_TEMP_VARIABLES
+        .into_iter()
+        .filter_map(move |name| temp.map(|value| (name, value)))
+}
+
 fn deadline() -> Instant {
     Instant::now() + RPC_DEADLINE
 }
@@ -6386,7 +6379,7 @@ async fn mark_lost_state_with_exit(
             store.mark_lost_with_exit(&key.id, key.generation, now_ms(), reason, &evidence)
         {
             state.bus.publish(&events);
-            note_unknown_commands(&state, &events);
+            state.bus.note_lost_commands(&events);
         }
     }
     forget_if_revoked(&state, key).await;
@@ -6410,18 +6403,6 @@ async fn forget_if_revoked(state: &HostState, key: &AgentKey) {
             &state.secrets,
             &(key.id.clone(), key.generation),
         );
-    }
-}
-
-fn note_unknown_commands(state: &HostState, events: &[eliot_core::Event]) {
-    let mut unknown = state.unknown_commands.lock_recover();
-    for event in events
-        .iter()
-        .filter(|event| event.kind == "command.unknown")
-    {
-        if let Some(command_id) = event.data.get("command_id").and_then(Value::as_str) {
-            unknown.insert(command_id.to_owned());
-        }
     }
 }
 
