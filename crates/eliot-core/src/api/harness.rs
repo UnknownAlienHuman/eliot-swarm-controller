@@ -659,8 +659,6 @@ pub struct HarnessCapabilities {
     pub reconcile_unfinished_tools: bool,
     /// A live commandless turn can accept and bind a newly dispatched SEND.
     pub accepts_send_during_native_turn: bool,
-    /// An idle owned session receives new turns only through Swarm dispatch.
-    pub idle_worktree_cache_reclaim: bool,
     /// Accepts a reasoning-effort setting.
     pub effort: bool,
     /// Reports the accepted model on a `configure` result.

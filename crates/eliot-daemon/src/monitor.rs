@@ -709,17 +709,6 @@ impl Monitoring {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn fresh_agent_job(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<ProcessSnapshot>> {
-        self.target(agent, generation)
-            .map(|target| target.observer.fresh_job_snapshot(&target.owner, now_ms()))
-            .transpose()
-    }
-
     /// Close the OS source even if the reader has retired and there is no
     /// final complete process sample. A drained reader and exited process
     /// records still need independent readback of the exact local Job.

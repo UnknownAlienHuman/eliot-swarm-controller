@@ -4,7 +4,7 @@ use super::discovery::{
 };
 use super::*;
 use crate::workspace_git::{CacheGitCheck, WorkspaceGit};
-use eliot_core::{AgentState, ExecutionScope, ProcessSnapshot, ProcessState, WorkspacePreparation};
+use eliot_core::{ExecutionScope, WorkspacePreparation};
 use eliot_store::{Store, TaskWorkspaceCustodyRow};
 use std::collections::BTreeSet;
 
@@ -51,11 +51,8 @@ impl Workspace {
         }
     }
 
-    fn quiescent(&self, store: &Store, disk_pressure: bool) -> Result<bool> {
+    fn quiescent(&self, store: &Store) -> Result<bool> {
         match self {
-            Self::Agent(workspace) if disk_pressure => {
-                store.agent_cache_ready_for_disk_pressure(workspace, &cache_child_is_quiescent)
-            }
             Self::Agent(workspace) => store.agent_cache_workspace_quiescent(workspace),
             Self::Task(row) => store.task_cache_workspace_quiescent(row),
         }
@@ -229,7 +226,7 @@ impl Router {
                     .store
                     .lock()
                     .await
-                    .agent_cache_ready_for_disk_pressure(&row, &cache_child_is_quiescent)?
+                    .agent_cache_workspace_quiescent(&row)?
                 {
                     continue;
                 }
@@ -447,7 +444,7 @@ impl Router {
             if !scan
                 .binding
                 .workspace
-                .quiescent(&*self.inner.store.lock().await, false)?
+                .quiescent(&*self.inner.store.lock().await)?
             {
                 continue;
             }
@@ -591,21 +588,14 @@ impl Router {
         ) {
             return Ok(None);
         }
-        let (reservation, live_agent) = {
+        let reservation = {
             let store = self.inner.store.lock().await;
             self.check_cleanup_worker_shutdown()?;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
-                || !scan.workspace.quiescent(&store, reserve.is_some())?
+                || !scan.workspace.quiescent(&store)?
             {
                 return Ok(None);
             }
-            let live_agent = match &scan.workspace {
-                Workspace::Agent(workspace) if reserve.is_some() => store
-                    .get_agent(&workspace.agent)?
-                    .filter(|agent| agent.state == AgentState::Idle)
-                    .map(|agent| (agent.id, agent.generation)),
-                _ => None,
-            };
             let Some(reservation) = store.reserve_worktree_cache(
                 path,
                 &scan.workspace.scope(),
@@ -614,28 +604,15 @@ impl Router {
             else {
                 return Ok(None);
             };
-            (reservation, live_agent)
+            reservation
         };
         let root = scan.root.clone();
         let identity = scan.identity.clone();
         let creation_identity = scan.creation_identity.clone();
         let router = self.clone();
         tokio::task::spawn_blocking(move || {
-            let family_is_idle = || -> Result<bool> {
-                let Some((agent, generation)) = &live_agent else {
-                    return Ok(true);
-                };
-                Ok(router
-                    .inner
-                    .monitoring
-                    .fresh_agent_job(agent, *generation)?
-                    .is_some_and(idle_cache_job))
-            };
             let result = (|| {
                 router.check_cleanup_worker_shutdown()?;
-                if !family_is_idle()? {
-                    return Ok(None);
-                }
                 git_check.require_creation_identity(&creation_identity)?;
                 let prepared = prepare_tagged_cache(&root, &identity, &cache, deadline)?;
                 let _git_locks = git_check.lock_for_removal()?;
@@ -643,9 +620,6 @@ impl Router {
                 if let Some(reserve) = reserve
                     && crate::platform::disk_space(&root)?.0 >= reserve
                 {
-                    return Ok(None);
-                }
-                if !family_is_idle()? {
                     return Ok(None);
                 }
                 Ok(Some(match prepared.remove() {
@@ -672,47 +646,4 @@ async fn advance_cache_scan(
     })
     .await
     .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache scan did not settle"))
-}
-
-fn cache_child_is_quiescent(pid: u32, birth: u64) -> bool {
-    matches!(
-        crate::platform::windows::recorded_process_alive_with_snapshot(pid, birth),
-        Ok(false)
-    ) || is_system_console(pid, birth)
-}
-
-fn idle_cache_job(snapshot: ProcessSnapshot) -> bool {
-    if !snapshot.complete {
-        return false;
-    }
-    let mut harness = false;
-    let mut supervisor = false;
-    for sample in snapshot.samples {
-        let record = sample.record;
-        if record.state != ProcessState::Running {
-            return false;
-        }
-        match record.role.as_str() {
-            "harness" if !harness => harness = true,
-            "plugin" if !supervisor => supervisor = true,
-            "child" if is_system_console(record.identity.pid, record.identity.start_time) => {}
-            _ => return false,
-        }
-    }
-    harness && supervisor
-}
-
-fn is_system_console(pid: u32, birth: u64) -> bool {
-    use crate::platform::windows::recorded_process_image;
-    // Windows' console broker persists while a native session is idle.
-    // Verify the process birth and exact system image before excluding it.
-    std::env::var_os("SystemRoot").is_some_and(|system_root| {
-        let console = PathBuf::from(system_root)
-            .join("System32")
-            .join("conhost.exe");
-        recorded_process_image(pid, birth).is_ok_and(|image| {
-            eliot_core::workspace_path_key(&image.to_string_lossy())
-                == eliot_core::workspace_path_key(&console.to_string_lossy())
-        })
-    })
 }

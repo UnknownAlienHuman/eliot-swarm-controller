@@ -96,15 +96,14 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
-The reserve-triggered pass can also reclaim a cache from an idle, controlled
-Codex Agent. It checks the exact current generation, turn and command outcomes,
-and tracked writer custody, then holds the workspace reservation across removal.
-Under that reservation it reads fresh Windows Job membership before opening the
-cache for removal and again before deleting it. An extra writer or incomplete
-Job evidence keeps the cache.
-Agent dispatch waits for that reservation before starting new native work.
-Live adapters with independent native work remain ineligible.
-The Job check has no visibility into processes launched outside that Job.
+The reserve-triggered pass uses the same terminal Agent and writer custody
+checks as maintenance. Live Agents keep their caches, including when idle.
+In Windows stand qualification with Codex 0.174.0, Windows activated Microsoft
+Store PowerShell outside the Agent Job even though the Job denied breakaway.
+The shell's build worker was outside Swarm's process custody, so Job membership
+alone could not establish that a live Agent's cache was free of writers.
+The worker also survived Stop. Terminal eligibility relies on the custody Swarm
+records and cannot establish the exit of a worker outside that custody.
 
 Linux skips tagged worktree cache cleanup.
 

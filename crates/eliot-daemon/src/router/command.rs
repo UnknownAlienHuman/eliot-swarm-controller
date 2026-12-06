@@ -1059,7 +1059,6 @@ impl Router {
             if !self.wait_for_disk_reserve(id, command).await {
                 return None;
             }
-            let mut cache_progress = self.inner.progress.subscribe();
             let change = {
                 let mut store = self.inner.store.lock().await;
                 if command.verb == "send" && self.lossless_quiescing() {
@@ -1224,15 +1223,6 @@ impl Router {
                 Ok((_, false)) => {
                     self.signal_progress();
                     return None;
-                }
-                Err(error)
-                    if !change.1
-                        && error.failure_where.as_deref()
-                            == Some(eliot_store::WORKTREE_CACHE_BUSY) =>
-                {
-                    if cache_progress.changed().await.is_err() {
-                        return None;
-                    }
                 }
                 Err(error) => {
                     self.settle_dispatch_error(id, &error, change.1).await;
