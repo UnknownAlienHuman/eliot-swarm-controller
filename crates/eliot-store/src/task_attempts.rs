@@ -2410,6 +2410,7 @@ pub(super) mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             text: Result<String>,
+            revised_card: Option<&str>,
             now: i64,
         ) -> Result<Option<(String, core::TaskAttemptInitialSendParams)>> {
             scope.validate()?;
@@ -2533,6 +2534,11 @@ pub(super) mod runtime {
                         let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(|| {
                             Error::new(ErrorCode::SourceIntegrity, "Task correction has no open Runtime")
                         })?;
+                        let card = revised_card.ok_or_else(|| {
+                            Error::new(ErrorCode::SourceIntegrity, "Task correction has no revised card")
+                        })?;
+                        // Keep the card digest readable by older Store readers.
+                        reason.reason = Some(core::task_revision_digest(card.as_bytes()));
                         reason.revision_input = true;
                         db!(tx.execute(
                             "UPDATE task_runtime_intents SET state='sending',source_runtime_id=?2,updated_at=?3
@@ -6181,6 +6187,8 @@ pub(crate) fn persist_task_execution_transition_tx(
         )?;
     }
     if let Some(attempt) = &transition.state.current_attempt {
+        // A replacement planned Start reuses this Attempt. Its original route
+        // and deadline stay here, and its prepared checkout stays in custody.
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,

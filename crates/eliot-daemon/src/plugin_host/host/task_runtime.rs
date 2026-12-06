@@ -1126,6 +1126,7 @@ impl PluginHost {
                 &request.scope,
                 &request.initial_turn_op_id,
                 text,
+                None,
                 now_ms(),
             )?
         };

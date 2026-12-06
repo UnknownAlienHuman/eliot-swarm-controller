@@ -1867,7 +1867,9 @@ impl EventProcessor {
             && let Some(turn_id) = self.status.active_turn_id.as_deref()
         {
             if let Some(source) = &self.task_source {
-                source.pulse_progress(turn_id);
+                if let Some((_, Some(scope))) = self.turn_scopes.get(turn_id) {
+                    source.pulse_progress(turn_id, scope);
+                }
             } else {
                 self.progress
                     .pulse(Some(self.host.clone()), turn_id, &self.credential, None);

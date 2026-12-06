@@ -691,9 +691,6 @@ impl OpenCodePlugin {
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.start_readback"
             | "task.initial_readback"
-            | "task.revision_readback"
-            | "task.revision_ready"
-            | "task.revision_changed"
             | "task.initial_send"
             | "task.turn_control" => self.task_dispatch(&request.method, &request.params).await,
             "shutdown" => self.shutdown().await,

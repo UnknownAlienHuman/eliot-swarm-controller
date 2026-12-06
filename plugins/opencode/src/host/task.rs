@@ -6,11 +6,9 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, NativeEvent, RuntimeDeadlines, TaskAttemptInitialSendParams,
-    TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
-    TaskSourceBatch,
+    TaskAttemptStartParams, TaskNativeSession, TaskSourceBatch,
 };
 use eliot_plugin::CommitSink;
-use std::io::Read as _;
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -29,8 +27,8 @@ pub(crate) struct TaskSource {
 }
 
 impl TaskSource {
-    pub(crate) fn pulse_progress(&self, turn_id: &str) {
-        let scope = serde_json::to_value(&self.scope).ok();
+    pub(crate) fn pulse_progress(&self, turn_id: &str, scope: &CommandScope) {
+        let scope = serde_json::to_value(scope).ok();
         self.progress
             .pulse(Some(self.peer.clone()), turn_id, &self.credential, scope);
     }
@@ -308,7 +306,6 @@ struct TurnReceipt {
 pub(super) struct TaskSession {
     scope: CommandScope,
     native: TaskNativeSession,
-    workspace: PathBuf,
     pub(super) server: OwnedServer,
     pub(super) events: EventHandle,
     source: TaskSource,
@@ -316,7 +313,6 @@ pub(super) struct TaskSession {
     watchdog: JoinHandle<Result<()>>,
     turn: Option<TurnReceipt>,
     prior_turns: std::collections::HashMap<String, TurnReceipt>,
-    revision: Option<TaskRevisionAck>,
 }
 
 impl Drop for TaskSession {
@@ -512,76 +508,11 @@ impl TaskSession {
         Ok(json!({"turn_id":turn_id}))
     }
 
-    async fn revision(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskRevisionChangedParams = decode(raw, "invalid OpenCode Task revision")?;
-        params.validate()?;
-        self.require_owner(&params.scope)?;
-        if let Some(ack) = &self.revision
-            && ack.scope.op_id == params.scope.op_id
-        {
-            if ack.scope != params.scope || ack.task_md_digest != params.task_md_digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "OpenCode Task revision differs from its retained ACK",
-                ));
-            }
-            return encode(ack);
-        }
-        if params.scope != self.scope {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "OpenCode Task in-place revision and credential rotation are unsupported",
-            ));
-        }
-        if !self.is_idle().await? {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "OpenCode Task has no proven terminal turn boundary",
-            ));
-        }
-        let path = self.workspace.join(".swarm").join("task.md");
-        let card = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path)?;
-            let mut card = Vec::new();
-            file.take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                .read_to_end(&mut card)?;
-            Ok::<_, std::io::Error>(card)
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "OpenCode Task card read did not finish",
-            )
-        })?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "OpenCode Task card could not be read",
-            )
-        })?;
-        if card.len() > eliot_core::limits::MAX_FRAME_BYTES
-            || eliot_core::task_revision_digest(&card) != params.task_md_digest
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "OpenCode Task card differs from its authorized revision",
-            ));
-        }
-        let ack = TaskRevisionAck {
-            scope: params.scope,
-            task_md_digest: params.task_md_digest,
-        };
-        let response = encode(&ack)?;
-        self.revision = Some(ack);
-        Ok(response)
-    }
-
     async fn control(&self, raw: &Value) -> Result<Value> {
         let command: TaskTurnCommand = decode(raw, "invalid OpenCode Task turn control")?;
         command.validate()?;
         self.require_owner(&command.scope)?;
-        if command.scope.rev != self.scope.rev || command.runtime_id != self.scope.op_id {
+        if command.scope.rev != self.scope.rev || command.runtime_id != self.source.scope.op_id {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "OpenCode Task turn control does not match its Runtime revision",
@@ -615,7 +546,12 @@ impl TaskSession {
         };
         if state != TaskTurnControlState::Unknown {
             self.source
-                .retain("turn.notice", receipt.native_id(), receipt.source_data()?)
+                .retain_for_scope(
+                    &self.scope,
+                    "turn.notice",
+                    receipt.native_id(),
+                    receipt.source_data()?,
+                )
                 .await?;
         }
         encode(&receipt)
@@ -674,43 +610,11 @@ impl OpenCodePlugin {
         match method {
             "task.start_readback" => {
                 let scope: CommandScope = decode(raw, "invalid OpenCode Task start readback")?;
-                if scope == task.scope {
+                if scope == task.source.scope {
                     encode(&task.native)
                 } else {
                     Ok(Value::Null)
                 }
-            }
-            "task.revision_ready" => {
-                let scope: CommandScope = decode(raw, "invalid OpenCode Task revision readiness")?;
-                task.require_owner(&scope)?;
-                if scope.rev == task.scope.rev {
-                    Ok(json!(task.is_idle().await?))
-                } else {
-                    Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "OpenCode Task in-place revision is unsupported",
-                    ))
-                }
-            }
-            "task.revision_readback" => {
-                let request: TaskRevisionChangedParams =
-                    decode(raw, "invalid OpenCode Task revision readback")?;
-                task.require_owner(&request.scope)?;
-                if let Some(receipt) = &task.revision
-                    && receipt.scope == request.scope
-                    && receipt.task_md_digest == request.task_md_digest
-                {
-                    return encode(receipt);
-                }
-                Ok(Value::Null)
-            }
-            "task.revision_changed" => {
-                // The daemon carries the optional credential beside the revision.
-                let mut params = raw.clone();
-                if let Some(fields) = params.as_object_mut() {
-                    fields.remove("task_credential");
-                }
-                task.revision(&params).await
             }
             "task.initial_send" => task.send(raw).await,
             "task.initial_readback" => Ok(Value::Null),
@@ -1028,7 +932,6 @@ impl OpenCodePlugin {
         let task = TaskSession {
             scope: params.scope,
             native,
-            workspace,
             server,
             events,
             source,
@@ -1036,7 +939,6 @@ impl OpenCodePlugin {
             watchdog,
             turn: None,
             prior_turns: std::collections::HashMap::new(),
-            revision: None,
         };
         if resumed {
             task.events

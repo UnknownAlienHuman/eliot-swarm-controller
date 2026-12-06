@@ -682,9 +682,6 @@ impl MusePlugin {
             "task.start_readback"
             | "task.initial_send"
             | "task.initial_readback"
-            | "task.revision_ready"
-            | "task.revision_changed"
-            | "task.revision_readback"
             | "task.turn_control" => {
                 self.task_dispatch(&request.method, &request.params, deadline)
                     .await
@@ -808,10 +805,7 @@ impl MusePlugin {
         start.profile = Some(params.profile.clone());
         start.workspace = Some(params.workspace.clone());
         start.target_environment = Some(params.target_environment.clone());
-        self.task = Some(task::TaskSession::new(
-            task_scope.clone(),
-            workspace.to_owned(),
-        ));
+        self.task = Some(task::TaskSession::new(task_scope.clone()));
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
         let result = self

@@ -473,9 +473,6 @@ impl Plugin {
             "task.start_readback"
             | "task.initial_send"
             | "task.initial_readback"
-            | "task.revision_ready"
-            | "task.revision_changed"
-            | "task.revision_readback"
             | "task.turn_control" => self
                 .task_dispatch(&request.method, &request.params)
                 .await
@@ -971,10 +968,8 @@ impl Plugin {
             source,
             publisher,
             initial_send: std::collections::HashMap::new(),
-            revision: None,
             current_turn: None,
             session,
-            workspace: workspace_path,
         };
         self.task = Some(task_runtime);
         let task = self.task.as_mut().expect("Task Runtime was installed");
@@ -1036,27 +1031,6 @@ impl Plugin {
             }
             "task.initial_send" => task.send(raw).await,
             "task.initial_readback" => task.initial_readback(raw).await,
-            "task.revision_ready" => {
-                let scope: CommandScope =
-                    decode(raw, "invalid Antigravity Task revision readiness")?;
-                task.revision_ready(&scope).await
-            }
-            "task.revision_changed" => {
-                let mut request = raw.clone();
-                if let Some(fields) = request.as_object_mut() {
-                    fields.remove("task_credential");
-                }
-                task.revision(&request).await
-            }
-            "task.revision_readback" => {
-                let mut raw = raw.clone();
-                if let Some(fields) = raw.as_object_mut() {
-                    fields.remove("task_credential");
-                }
-                let request: eliot_core::TaskRevisionChangedParams =
-                    decode(&raw, "invalid Antigravity Task revision readback")?;
-                task.revision_readback(&request)
-            }
             "task.turn_control" => task.control(raw).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,

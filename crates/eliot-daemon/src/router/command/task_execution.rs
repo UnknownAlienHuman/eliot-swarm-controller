@@ -1629,7 +1629,7 @@ impl Router {
                 .inner
                 .plugin_host
                 .prepare_task_input_context(&store, scope, &prompt, card);
-            store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
+            store.begin_task_initial_turn(scope, &turn_op_id, text, card, now_ms())?
         };
         let Some((turn_op_id, input)) = input else {
             return Ok(());

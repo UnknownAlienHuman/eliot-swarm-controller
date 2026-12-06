@@ -5,8 +5,7 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
-    TaskSourceBatch,
+    TaskAttemptInitialSendParams, TaskNativeSession, TaskSourceBatch,
 };
 use eliot_plugin::{
     CommitSink, PeerClient,
@@ -348,10 +347,8 @@ pub(crate) struct TaskRuntime {
     pub(crate) source: TaskSource,
     pub(crate) publisher: JoinHandle<Result<()>>,
     pub(crate) initial_send: HashMap<String, TaskSendReceipt>,
-    pub(crate) revision: Option<eliot_core::TaskRevisionAck>,
     pub(crate) current_turn: Option<String>,
     pub(crate) session: crate::session::Session,
-    pub(crate) workspace: std::path::PathBuf,
 }
 
 #[derive(Clone)]
@@ -606,104 +603,6 @@ impl TaskRuntime {
                 "Antigravity Task control receipt could not be encoded",
             )
         })
-    }
-
-    pub(crate) async fn revision_ready(&self, scope: &CommandScope) -> Result<Value> {
-        self.require_attempt(scope)?;
-        if scope.rev != self.scope.rev {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity Task revision update requires a new Attempt",
-            ));
-        }
-        self.source.require_settled().await?;
-        Ok(Value::Bool(self.session.task_is_idle().await))
-    }
-
-    pub(crate) async fn revision(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskRevisionChangedParams = serde_json::from_value(raw.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task revision"))?;
-        params.validate()?;
-        self.require_attempt(&params.scope)?;
-        if params.scope != self.scope {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity Task revision update requires a new Attempt",
-            ));
-        }
-        if !self.session.task_is_idle().await {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Antigravity Task has no terminal turn boundary",
-            ));
-        }
-        let path = self.workspace.join(".swarm").join("task.md");
-        let expected = params.task_md_digest.clone();
-        let matches = tokio::task::spawn_blocking(move || {
-            use std::io::Read as _;
-            let file = std::fs::File::open(path)?;
-            let mut bytes = Vec::new();
-            file.take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            Ok::<_, std::io::Error>(
-                bytes.len() <= eliot_core::limits::MAX_FRAME_BYTES
-                    && eliot_core::task_revision_digest(&bytes) == expected,
-            )
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task card read did not finish"))?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Antigravity Task card could not be read",
-            )
-        })?;
-        if !matches {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Antigravity Task card differs from its authorized revision",
-            ));
-        }
-        let ack = TaskRevisionAck {
-            scope: params.scope,
-            task_md_digest: params.task_md_digest,
-        };
-        self.revision = Some(ack.clone());
-        serde_json::to_value(ack).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task revision ACK could not be encoded",
-            )
-        })
-    }
-
-    pub(crate) fn revision_readback(&self, request: &TaskRevisionChangedParams) -> Result<Value> {
-        if self.revision.as_ref().is_some_and(|ack| {
-            ack.scope == request.scope && ack.task_md_digest == request.task_md_digest
-        }) {
-            serde_json::to_value(self.revision.as_ref()).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Task revision ACK could not be encoded",
-                )
-            })
-        } else {
-            Ok(Value::Null)
-        }
-    }
-
-    fn require_attempt(&self, scope: &CommandScope) -> Result<()> {
-        scope.validate()?;
-        if scope.task != self.scope.task
-            || scope.r#gen != self.scope.r#gen
-            || scope.attempt_id != self.scope.attempt_id
-        {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Antigravity Task command names another Attempt",
-            ));
-        }
-        Ok(())
     }
 
     pub(crate) async fn initial_readback(&self, raw: &Value) -> Result<Value> {

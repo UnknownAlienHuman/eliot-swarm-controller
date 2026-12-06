@@ -4,23 +4,18 @@ use super::*;
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
-use eliot_core::{
-    CommandScope, TaskAttemptInitialSendParams, TaskInputCorrections, TaskRevisionAck,
-    TaskRevisionChangedParams, task_revision_digest,
-};
-use std::{collections::HashMap, io::Read as _, path::PathBuf};
+use eliot_core::{CommandScope, TaskAttemptInitialSendParams, TaskInputCorrections};
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(super) struct TaskSession {
     pub(super) scope: CommandScope,
-    pub(super) workspace: PathBuf,
     pub(super) native_scope: Option<String>,
     pub(super) native_ref: Option<String>,
     pub(super) initial: Option<InitialTurn>,
     continuation: Option<InitialTurn>,
     inputs: HashMap<String, InitialTurn>,
     pub(super) control: Option<TaskTurnControlReceipt>,
-    pub(super) revision: Option<TaskRevisionAck>,
 }
 
 #[derive(Clone)]
@@ -40,17 +35,15 @@ pub(super) struct TaskInputSend<'a> {
 }
 
 impl TaskSession {
-    pub(super) fn new(scope: CommandScope, workspace: PathBuf) -> Self {
+    pub(super) fn new(scope: CommandScope) -> Self {
         Self {
             scope,
-            workspace,
             native_scope: None,
             native_ref: None,
             initial: None,
             continuation: None,
             inputs: HashMap::new(),
             control: None,
-            revision: None,
         }
     }
 
@@ -140,94 +133,6 @@ impl MusePlugin {
                     }
                     _ => Ok(Value::Null),
                 }
-            }
-            "task.revision_ready" => {
-                let scope: CommandScope = decode(raw, "invalid Muse Task revision readiness")?;
-                task.require_scope(&scope)?;
-                let Some(session) = self.session.as_mut() else {
-                    return Err(Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse Task native session is not retained",
-                    ));
-                };
-                if session.phase != SessionPhase::Ready {
-                    return Ok(json!(false));
-                }
-                let Some(native_ref) = session.session_id.clone() else {
-                    return Ok(json!(false));
-                };
-                let status = session.events.status();
-                if status.active_turn_id.is_some()
-                    || status.source_unknown
-                    || status.batch_unknown
-                    || status.view_unavailable
-                {
-                    return Ok(json!(false));
-                }
-                Ok(json!(
-                    session_read_proves_owned_idle(&session.native_client, &native_ref, deadline,)
-                        .await
-                ))
-            }
-            "task.revision_readback" => {
-                let request: TaskRevisionChangedParams =
-                    decode(raw, "invalid Muse Task revision readback")?;
-                request.validate()?;
-                task.require_scope(&request.scope)?;
-                match &task.revision {
-                    Some(ack)
-                        if ack.scope == request.scope
-                            && ack.task_md_digest == request.task_md_digest =>
-                    {
-                        serde_json::to_value(ack).map_err(|_| {
-                            Error::new(
-                                ErrorCode::Internal,
-                                "Muse Task revision receipt encoding failed",
-                            )
-                        })
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-            "task.revision_changed" => {
-                let request: TaskRevisionChangedParams = decode(raw, "invalid Muse Task revision")?;
-                request.validate()?;
-                task.require_scope(&request.scope)?;
-                let path = task.workspace.join(".swarm").join("task.md");
-                let digest = tokio::task::spawn_blocking(move || {
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(path)?
-                        .take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)?;
-                    Ok::<_, std::io::Error>(bytes)
-                })
-                .await
-                .map_err(|_| Error::new(ErrorCode::Internal, "Muse Task card read did not finish"))?
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse Task card could not be read",
-                    )
-                })?;
-                if digest.len() > eliot_core::limits::MAX_FRAME_BYTES
-                    || task_revision_digest(&digest) != request.task_md_digest
-                {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Muse Task card differs from its authorized revision",
-                    ));
-                }
-                let ack = TaskRevisionAck {
-                    scope: request.scope,
-                    task_md_digest: request.task_md_digest,
-                };
-                self.task.as_mut().expect("Task was checked").revision = Some(ack.clone());
-                serde_json::to_value(ack).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Muse Task revision receipt encoding failed",
-                    )
-                })
             }
             "task.initial_send" => self.send_task_initial(raw, deadline).await,
             "task.initial_readback" => self.read_task_initial(raw, deadline).await,
