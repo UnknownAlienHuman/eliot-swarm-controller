@@ -621,13 +621,13 @@ macro_rules! swarm_methods {
                 true, [Owner, RemoteManager], true, 40, direct task_interrupt(request, principal),
                 checked, "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
             TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
-                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request),
+                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request, principal),
                 checked, "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 checked, "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
-                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request),
+                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request, principal),
                 checked, "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),

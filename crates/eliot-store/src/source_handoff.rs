@@ -58,19 +58,7 @@ impl Store {
         now: i64,
     ) -> Result<Change<SourceHandoffAck>> {
         self.ensure_writer_healthy()?;
-        let result = self.record_source_handoff_inner(handoff, None, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn record_observed_source_handoff(
-        &mut self,
-        handoff: SourceHandoff,
-        expected_subject: (&str, &str),
-        now: i64,
-    ) -> Result<Change<SourceHandoffAck>> {
-        self.ensure_writer_healthy()?;
-        let result = self.record_source_handoff_inner(handoff, Some(expected_subject), now);
+        let result = self.record_source_handoff_inner(handoff, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -78,7 +66,6 @@ impl Store {
     fn record_source_handoff_inner(
         &mut self,
         mut handoff: SourceHandoff,
-        expected_subject: Option<(&str, &str)>,
         now: i64,
     ) -> Result<Change<SourceHandoffAck>> {
         if reserved_source(&handoff.source) || reserved_source(&handoff.successor) {
@@ -140,24 +127,7 @@ impl Store {
                 "handoff requires the current admitted generation",
             ));
         }
-        if let Some(subject) = expected_subject {
-            observer::require_live_subject(&tx, &agent, handoff.generation, subject)?;
-            if handoff.source != "observe"
-                || handoff.successor != "transcript"
-                || handoff.mechanism != "rollout_tail"
-                || handoff.families.iter().any(|family| {
-                    !observer::live_families(&agent.harness)
-                        .is_ok_and(|families| families.contains(&family.as_str()))
-                })
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "observer handoff is outside its live-fact grant",
-                ));
-            }
-        } else {
-            observer::require_controlled(&agent)?;
-        }
+        observer::require_controlled(&agent)?;
         if agent.is_terminal() {
             return Err(Error::new(
                 ErrorCode::BadState,

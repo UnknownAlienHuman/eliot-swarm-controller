@@ -350,42 +350,6 @@ pub(crate) struct NativeDiscoveryThread {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct NativeObservedThreadReadResponse {
-    pub thread: NativeObservedThread,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct NativeObservedThread {
-    #[serde(flatten)]
-    pub metadata: NativeDiscoveryThread,
-    pub path: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NativeHistoryItemsResponse {
-    pub data: Vec<NativeHistoryItemEntry>,
-    pub next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NativeHistoryItemEntry {
-    pub turn_id: String,
-    pub item: NativeHistoryItem,
-    pub started_at_ms: Option<i64>,
-    pub completed_at_ms: Option<i64>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct NativeHistoryItem {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub status: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum NativeDiscoveryStatus {
     NotLoaded,

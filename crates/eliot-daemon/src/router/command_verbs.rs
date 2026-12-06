@@ -2,10 +2,7 @@
 
 use super::{
     Router,
-    command::{
-        ObserverAction, classify_start_result, coordination_commit_error_state,
-        validate_observer_command_result,
-    },
+    command::{classify_start_result, coordination_commit_error_state},
     plugin_host::{OWNER_INTERRUPT_TIMEOUT, PendingCommand},
 };
 use crate::common::now_ms;
@@ -324,60 +321,6 @@ impl Router {
             }
         }
         self.signal_progress();
-    }
-
-    /// Attach an observer through the owned plugin and settle the validated
-    /// snapshot.
-    pub(super) async fn execute_attach_command(
-        &self,
-        id: &str,
-        agent: &Agent,
-        dispatched: Command,
-    ) {
-        match self
-            .inner
-            .plugin_host
-            .attach_observer(agent.clone(), dispatched.clone(), None)
-            .await
-        {
-            Ok(mut value) => {
-                self.redact_native_value(&mut value);
-                let failed = value["state"] == "failed";
-                let failed_closed = failed && value["reader_closed"].as_bool() == Some(true);
-                let expected_state = if failed { "failed" } else { "attached" };
-                match validate_observer_command_result(value, agent, &dispatched, expected_state) {
-                    Ok(snapshot) => {
-                        if failed {
-                            let reason = snapshot["reason"]
-                                .as_str()
-                                .unwrap_or("observer_start_failed");
-                            let _ = self
-                                .settle(id, CommandState::Failed, Some(json!({"reason": reason})))
-                                .await;
-                            self.inner
-                                .plugin_host
-                                .observer_unavailable(agent, "observer_start_failed", true)
-                                .await;
-                        } else {
-                            self.settle_observer(id, snapshot, ObserverAction::Attach)
-                                .await;
-                        }
-                    }
-                    Err(error) => {
-                        self.settle_plugin_error(id, &error).await;
-                        if failed_closed {
-                            self.inner
-                                .plugin_host
-                                .observer_unavailable(agent, "observer_start_failed", true)
-                                .await;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                self.settle_plugin_error(id, &error).await;
-            }
-        }
     }
 
     /// Remove a managed worktree and settle a removal failure.
@@ -1391,34 +1334,25 @@ impl Router {
         }))
     }
 
-    /// Detach an observer through the owned plugin and settle the validated
-    /// outcome.
-    pub(super) async fn execute_detach_command(
-        &self,
-        id: &str,
-        agent: &Agent,
-        dispatched: Command,
-    ) {
-        match self
-            .inner
-            .plugin_host
-            .detach_observer(agent, dispatched.clone())
-            .await
-        {
-            Ok(value) => {
-                match validate_observer_command_result(value, agent, &dispatched, "detached") {
-                    Ok(outcome) => {
-                        self.settle_observer(id, outcome, ObserverAction::Detach)
-                            .await;
-                    }
-                    Err(error) => {
-                        self.settle_plugin_error(id, &error).await;
-                    }
+    /// Retire the retained observation binding without signalling its subject.
+    pub(super) async fn execute_detach_command(&self, id: &str, agent: &Agent) {
+        self.settle_observer_detach(
+            id,
+            json!({
+                "state": "detached",
+                "agent_id": agent.id,
+                "generation": agent.generation,
+                "native_scope": agent.native_scope,
+                "native_ref": agent.native_ref,
+                "command_id": id,
+                "observation_state": "unknown",
+                "metadata": {
+                    "logical_only": true,
+                    "cleanup_capability": crate::workspaces::custody_capability(),
+                    "orphan_possible": !cfg!(windows),
                 }
-            }
-            Err(error) => {
-                self.settle_plugin_error(id, &error).await;
-            }
-        }
+            }),
+        )
+        .await;
     }
 }

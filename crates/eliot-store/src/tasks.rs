@@ -485,6 +485,8 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.gen')=t.gen
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
+pub(super) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
+
 pub(super) struct TaskAdmission<'a> {
     principal: &'a str,
     id: &'a str,
@@ -1680,33 +1682,40 @@ impl Store {
                 next_after: None,
             });
         }
-        let sql = if request.project_id.is_some() {
-            format!(
-                "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
-                 FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
-                 WHERE t.id>?1 AND t.project_id=?3 ORDER BY t.id LIMIT ?2"
+        let (sql, scope) = if let Some(allowed) = allowed_projects {
+            let selected = request
+                .project_id
+                .as_ref()
+                .map_or(allowed, std::slice::from_ref);
+            (
+                format!(
+                    "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
+                     FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+                     WHERE t.id>?1 AND t.project_id IN (
+                         SELECT r.id FROM project_registrations r JOIN json_each(?3) g ON r.id=g.value
+                     ) ORDER BY t.id LIMIT ?2"
+                ),
+                Some(encode_json(&selected)?),
             )
-        } else if allowed_projects.is_some() {
-            format!(
-                "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
-                 FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
-                 WHERE t.id>?1 AND t.project_id IN (SELECT value FROM json_each(?3))
-                 ORDER BY t.id LIMIT ?2"
+        } else if let Some(project) = &request.project_id {
+            (
+                format!(
+                    "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
+                     FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+                     WHERE t.id>?1 AND t.project_id=?3 ORDER BY t.id LIMIT ?2"
+                ),
+                Some(project.clone()),
             )
         } else {
-            format!(
-                "SELECT {TASK_SUMMARY_COLUMNS},NULL FROM tasks t
-                 WHERE t.id>?1 AND ?3 IS NULL ORDER BY t.id LIMIT ?2"
+            (
+                format!(
+                    "SELECT {TASK_SUMMARY_COLUMNS},NULL FROM tasks t
+                     WHERE t.id>?1 AND ?3 IS NULL ORDER BY t.id LIMIT ?2"
+                ),
+                None,
             )
         };
         let mut statement = db!(self.connection.prepare_cached(&sql));
-        let scope = if let Some(project) = request.project_id.as_ref() {
-            Some(project.clone())
-        } else if let Some(projects) = allowed_projects {
-            Some(encode_json(&projects)?)
-        } else {
-            None
-        };
         let mut rows = db!(statement.query(params![
             request.after.as_deref().unwrap_or_default(),
             request.limit as i64 + 1,

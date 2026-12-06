@@ -1,15 +1,13 @@
-//! Owned reader transport shared by no-Agent discovery and bound observation.
+//! Owned read-only native query transport for discovery and retained evidence.
 use super::{
-    AgentKey, EventSource, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE,
-    deadline, metadata_secret_snapshot, remove_empty_instance_dir, serve_plugin_requests,
-    source_secret_snapshot,
+    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE, deadline,
+    metadata_secret_snapshot, remove_empty_instance_dir, source_secret_snapshot,
 };
-use crate::{
-    monitor::Monitoring,
-    platform::{CustodyObserver, OwnedChild},
-};
+#[cfg(unix)]
+use crate::platform::CustodyObserver;
+use crate::platform::OwnedChild;
 use eliot_core::ErrorCode;
-use eliot_core::{Agent, Error, Result, SecretPolicy, StderrSnapshot};
+use eliot_core::{Error, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -34,6 +32,7 @@ pub(super) struct ReaderTransport {
     instance_dir: PathBuf,
     model_catalogue_dir: Option<PathBuf>,
     store_root: PathBuf,
+    #[cfg(unix)]
     observer: Option<CustodyObserver>,
     requests: JoinHandle<()>,
     stderr: StderrCapture,
@@ -52,7 +51,7 @@ pub(super) struct ReaderOpen {
 #[derive(Clone, Copy)]
 enum ReaderPurpose {
     Metadata,
-    Observation,
+    TaskTurn,
     ExternalDiscovery,
 }
 
@@ -66,43 +65,15 @@ impl ReaderOpen {
 }
 
 impl PluginHost {
-    pub(super) async fn open_observation_reader(
-        &self,
-        key: &AgentKey,
-        harness: &str,
-        profile: &Value,
-        environment: &Value,
-        observation: &Agent,
-    ) -> Result<ReaderTransport> {
-        self.open_reader_with_policy(
-            key,
-            harness,
-            profile,
-            environment,
-            Some(observation),
-            ReaderPurpose::Observation,
-        )
-        .await
-        .result
-    }
-
     pub(super) async fn open_reader_with_cleanup(
         &self,
         key: &AgentKey,
         harness: &str,
         profile: &Value,
         environment: &Value,
-        observation: Option<&Agent>,
     ) -> ReaderOpen {
-        self.open_reader_with_policy(
-            key,
-            harness,
-            profile,
-            environment,
-            observation,
-            ReaderPurpose::Metadata,
-        )
-        .await
+        self.open_reader_with_policy(key, harness, profile, environment, ReaderPurpose::Metadata)
+            .await
     }
 
     pub(super) async fn open_task_turn_reader(
@@ -113,15 +84,8 @@ impl PluginHost {
         environment: &Value,
     ) -> ReaderOpen {
         // Terminal readback uses the verified native store without an inference route.
-        self.open_reader_with_policy(
-            key,
-            harness,
-            profile,
-            environment,
-            None,
-            ReaderPurpose::Observation,
-        )
-        .await
+        self.open_reader_with_policy(key, harness, profile, environment, ReaderPurpose::TaskTurn)
+            .await
     }
 
     pub(super) async fn open_discovery_reader(
@@ -136,7 +100,6 @@ impl PluginHost {
             harness,
             profile,
             environment,
-            None,
             ReaderPurpose::ExternalDiscovery,
         )
         .await
@@ -148,7 +111,6 @@ impl PluginHost {
         harness: &str,
         profile: &Value,
         environment: &Value,
-        observation: Option<&Agent>,
         purpose: ReaderPurpose,
     ) -> ReaderOpen {
         if let Err(error) = crate::config::verify_stand_native_route(
@@ -185,13 +147,14 @@ impl PluginHost {
         }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
-        let mut child = match self.spawn_plugin_process(harness, &instance_dir, observation) {
+        let mut child = match self.spawn_plugin_process(harness, &instance_dir) {
             Ok(child) => child,
             Err(error) => {
                 remove_empty_instance_dir(&instance_dir);
                 return ReaderOpen::failed_spawn(error);
             }
         };
+        #[cfg(unix)]
         let observer = child.observer().ok();
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.take_stdin(), child.take_stdout(), child.take_stderr())
@@ -238,41 +201,21 @@ impl PluginHost {
         let stderr = spawn_stderr(stderr, Arc::new(SecretPolicy::new(secrets.iter())));
         let mut connection = PluginConnection::new(stdout, stdin);
         let client = connection.client();
-        let requests = if let (Some(agent), Some(credential)) = (observation, &credential) {
-            tokio::spawn(serve_plugin_requests(
-                connection,
-                EventSource {
-                    store: Arc::clone(&self.state.store),
-                    bus: self.state.bus.clone(),
-                    monitoring: self.state.monitoring.clone(),
-                    source_credentials: Arc::clone(&secrets),
-                    state: Arc::downgrade(&self.state),
-                    key: key.clone(),
-                    agent_id: agent.id.clone(),
-                    generation: agent.generation,
-                    expected_credential: credential.clone(),
-                    observation: Some(agent.clone()),
-                    command_guard_policy: crate::command_guard::CommandGuardPolicy::empty(),
-                    journal: None,
-                },
-            ))
-        } else {
-            let replies = client.clone();
-            tokio::spawn(async move {
-                while let Some(request) = connection.next_request().await {
-                    let _ = replies
-                        .respond(
-                            request.id,
-                            Err(Error::new(
-                                ErrorCode::Unsupported,
-                                "discovery cannot publish Agent facts",
-                            )),
-                            deadline(),
-                        )
-                        .await;
-                }
-            })
-        };
+        let replies = client.clone();
+        let requests = tokio::spawn(async move {
+            while let Some(request) = connection.next_request().await {
+                let _ = replies
+                    .respond(
+                        request.id,
+                        Err(Error::new(
+                            ErrorCode::Unsupported,
+                            "native query readers cannot publish Agent facts",
+                        )),
+                        deadline(),
+                    )
+                    .await;
+            }
+        });
         if let Some(credential) = &credential {
             self.state.secrets.lock_recover().insert(credential.clone());
         }
@@ -286,6 +229,7 @@ impl PluginHost {
                 instance_dir,
                 model_catalogue_dir: None,
                 store_root: self.state.data_root.join("plugins"),
+                #[cfg(unix)]
                 observer,
                 requests,
                 stderr,
@@ -324,9 +268,6 @@ impl ReaderTransport {
         Ok(())
     }
 
-    pub(super) fn diagnose(&self, error: Error) -> Error {
-        super::diagnose_error(error, &self.stderr.view(), &self.secrets)
-    }
     pub(super) async fn initialize(
         &mut self,
         harness: &str,
@@ -355,29 +296,9 @@ impl ReaderTransport {
         super::compatible_manifest(value, harness)
     }
 
-    pub(super) async fn observe_os(
-        &mut self,
-        monitoring: &Monitoring,
-        agent: &Agent,
-    ) -> Result<()> {
-        let observer = self.observer.clone().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessObservation,
-                "reader custody observation is unavailable",
-            )
-        })?;
-        monitoring.attach(agent, observer).await
-    }
-
-    pub(super) async fn close(self, host: &PluginHost, agent: Option<&Agent>) -> ReaderClose {
-        self.close_until(host, agent, Instant::now() + READER_CLOSE_BUDGET)
-            .await
-    }
-
     pub(super) async fn close_until(
         mut self,
         host: &PluginHost,
-        agent: Option<&Agent>,
         close_until: Instant,
     ) -> ReaderClose {
         let shutdown = bounded_deadline(close_until, RPC_GRACE);
@@ -437,9 +358,6 @@ impl ReaderTransport {
         };
         #[cfg(not(any(unix, windows)))]
         let empty = false;
-        if let Some(agent) = agent {
-            let _ = timeout_at(close_until, host.state.monitoring.sample_generation(agent)).await;
-        }
         let drained = matches!(
             timeout_at(bounded_deadline(close_until, RPC_GRACE), &mut self.requests).await,
             Ok(Ok(()))

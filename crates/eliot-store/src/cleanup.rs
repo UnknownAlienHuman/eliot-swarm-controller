@@ -154,10 +154,10 @@ pub struct CleanupInventoryItem {
     pub key: CleanupInventoryKey,
 }
 
-/// Store-local startup barrier. A reopened Store runs discovery again.
+/// Coverage of startup discovery for the current Store open.
 #[derive(Default)]
 pub(super) struct InitialCleanupDiscovery {
-    complete: bool,
+    complete_through: Option<i64>,
     unresolved: usize,
     timed_out: usize,
     issues: Vec<CleanupInventoryIssue>,
@@ -221,11 +221,14 @@ impl Store {
         &mut self,
         issues: Vec<CleanupInventoryIssue>,
         complete: bool,
-    ) {
-        let discovery = &mut self.initial_cleanup_discovery;
-        if discovery.complete {
-            return;
+    ) -> Result<()> {
+        if self.initial_cleanup_discovery.complete_through.is_some() {
+            return Ok(());
         }
+        let complete_through = complete
+            .then(|| self.cleanup_inventory_watermark())
+            .transpose()?;
+        let discovery = &mut self.initial_cleanup_discovery;
         for issue in issues.into_iter().filter(|issue| {
             !matches!(
                 issue.reason.as_str(),
@@ -239,27 +242,40 @@ impl Store {
                 discovery.issues.push(issue);
             }
         }
-        discovery.complete = complete;
+        discovery.complete_through = complete_through;
+        Ok(())
     }
 
-    /// Read the admission barrier and pin the listing under one Store lock.
-    pub fn start_cleanup_listing(
+    /// Read discovery coverage and pin a new listing under the same Store lock.
+    pub fn cleanup_listing_snapshot(
         &self,
+        saved_snapshot: Option<i64>,
         include_owner_issues: bool,
     ) -> Result<(i64, Vec<CleanupInventoryIssue>)> {
         self.ensure_committed_reads()?;
-        let snapshot = self.cleanup_inventory_watermark()?;
-        // Malformed rows can prevent discovery from completing.
-        self.ensure_cleanup_inventory_integrity(snapshot)?;
+        let snapshot = match saved_snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                let snapshot = self.cleanup_inventory_watermark()?;
+                self.ensure_cleanup_inventory_integrity(snapshot)?;
+                snapshot
+            }
+        };
         let discovery = &self.initial_cleanup_discovery;
-        if !discovery.complete {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "Cleanup inventory discovery is pending. Retry the same plan request.",
-            )
-            .with_where(CLEANUP_DISCOVERY_PENDING));
+        // A continuation still excludes discoveries newer than its snapshot.
+        if discovery
+            .complete_through
+            .is_none_or(|complete| snapshot < complete)
+        {
+            return Ok((snapshot, vec![CleanupInventoryIssue {
+                agent: "owner".to_owned(),
+                generation: 0,
+                path: None,
+                reason: CLEANUP_DISCOVERY_PENDING.to_owned(),
+                detail: "This preview may omit artifacts still being discovered. Start a new preview to see later discoveries.".to_owned(),
+            }]));
         }
-        if !include_owner_issues {
+        if !include_owner_issues || saved_snapshot.is_some() {
             return Ok((snapshot, Vec::new()));
         }
         let mut issues = discovery.issues.clone();
@@ -2530,24 +2546,35 @@ impl Store {
                         })
                     })
                     .transpose()?;
-                if !current.is_some_and(|a| {
+                let mut expected = item.artifact.clone();
+                if let Some(git) = expected.git.as_mut() {
+                    // Worktree preflight adds this tip to the preview only.
+                    git.planned_tip = None;
+                }
+                // A preview is only a proposal. Discovery can reclassify an
+                // exact registered path without changing its id or identity.
+                // Reserve only the classification and eligibility still in
+                // the ledger, in this transaction.
+                let Some(current) = current.filter(|a| {
                     (a.state == "registered"
                         || (principal == "owner"
                             && a.state == "ownership_root"
                             && item.artifact.state == "ownership_root"))
-                        && a.identity == item.artifact.identity
-                        && a.generation == item.artifact.generation
-                        && a.path == item.artifact.path
-                        && a.reconciliation.as_ref().map(|r| &r.id)
-                            == item.artifact.reconciliation.as_ref().map(|r| &r.id)
-                }) {
+                        && a == &expected
+                        && a.expires_at.is_none_or(|expiry| now >= expiry)
+                }) else {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("prior_cleanup_attempt".to_owned());
                     continue;
-                }
-                if (item.artifact.state == "ownership_root"
-                    || item.artifact.is_owned_cleanup_child())
-                    && cleanup_root_has_descendants(&tx, &item.artifact)?
+                };
+                if matches!(
+                    current.kind,
+                    ArtifactKind::Worktree
+                        | ArtifactKind::Build
+                        | ArtifactKind::DataDir
+                        | ArtifactKind::Temp
+                        | ArtifactKind::Other
+                ) && cleanup_root_has_descendants(&tx, &current)?
                 {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("registered_descendants".to_owned());

@@ -143,7 +143,7 @@ pub(crate) enum CliCommand {
     /// status and details when supported. Starts no model turn and performs
     /// no inference.
     Quota(QuotaArgs),
-    /// Attach to an exact native subject without taking control of it.
+    /// Replay a retained observer attach by its original ID. Use discover for inventory.
     Attach(AttachArgs),
     /// Start an Agent using the named profile.
     Launch(LaunchArgs),
@@ -199,9 +199,9 @@ pub(crate) enum CliCommand {
     Watch(WatchArgs),
     /// Read an Agent's retained turn results.
     Result(ResultArgs),
-    /// Read a bounded, private page of native or rollout history.
+    /// Read a retained observer subject. Use result for committed turns.
     History(HistoryArgs),
-    /// Detach Eliot's observer from an Agent generation.
+    /// Logically detach a retired observer binding from an Agent generation.
     Detach(DetachArgs),
     /// Stop an Agent.
     Stop(StopArgs),

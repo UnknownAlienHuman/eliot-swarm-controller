@@ -37,6 +37,7 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 
 - `agent.get` and `agent.result` let an Agent read the native children registered directly to its authenticated generation. `agent.result` binds that grant to the child's generation even when the caller omits it. The child-cohort notice names stalled children or children with an open turn and lost observation, and gives a result command for each. The Store rechecks both the grant and current activity before enqueuing the notice.
 - External session inventory uses the selected profile's bounded native discovery and is read-only. To recheck a selected row, run `swarm discover --profile PROFILE --scope NATIVE_SCOPE --check-adoption NATIVE_REF --project PROJECT --route ROUTE`. Supply the same `--after`, `--limit` and archive selection used for that page. The Owner preflight checks the exact row, Project checkout and qualified Task route. When discovery cannot establish writer release, the preflight reports a custody refusal. Task adoption requires that proof before committing the Task, Attempt and adoption receipt. Swarm never signals an external process.
+- Existing external observers keep their committed results and attach receipts. `agent.history` serves the retained subject for the current observer generation. Logical detach fences that binding and leaves native custody unknown. The daemon refuses fresh observer attachments and directs callers to inventory or Task adoption.
 - The initial adoption start binds the selected external session. Later starts on the same Attempt use its retained Runtime and session evidence. A Project registration change holds the adopted Task and reports the refusal to the Owner. After rollback, an unbound adoption start with no Runtime journal evidence settles as refused without sending again. Retained journal evidence keeps the start fenced when the matching process custody is missing.
 - `swarm task adopt REQUEST.json` admits an exact released Muse session for the selected Windows Task route. The request contains `id`, `definition`, `route_id` and `native` with `native_scope` and `native_ref`. Use a direct Task with no dependencies and the Project's registered checkout as the session's original workspace. Claim admission still applies the accepted workflow, capacity and scope checks. An admitted receipt records the Task, Attempt and original `start_id`. Repeat the same request and ID after a lost reply. Swarm checks for the original receipt before probing native custody again. If the Owner cancels while adoption is pending, that readback reports `cancelled` without an Attempt or `start_id`, and the native session reservation is released. Older CLI versions that reject the `cancelled` response can read the terminal Task status with `swarm task get`. The Runtime loads an admitted session into its managed Task Workspace and verifies its effective working directory before sending Task input. Replay from a backup preceding admission restores the original receipt and leaves any recorded start unresolved for readback.
 - Атрибуция (этап 12): подтверждённый stop сохраняет секрет-сканированный WIP-коммит Task с трейлерами Swarm-Task и Swarm-Gen; `swarm who --project PROJECT` сохраняет обычный обзор Agents и дополнительно показывает ограниченный список областей Task и точных WIP/merge OID только после проверки Git-трейлеров в checkout и common-dir зарегистрированного проекта. Это project selector, не фильтр по пути; отсутствующие или недоказанные коммиты остаются без атрибуции.
@@ -54,9 +55,13 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 - A daemon panic writes a private marker with the process identity and a bounded, redacted backtrace. On recovery the Store commits one informational Owner Envelope for that identity before Swarm removes the marker. An unavailable Store or interrupted removal leaves the original marker for replay. Status and relevant diagnosis show the previous crash and recovery action. Service-manager restart exhaustion retains its separate evidence and identity.
 
 The daemon checks the Store and destination volumes before new launches, turns,
-and build-capable checks. Below the accepted reserve, it holds new effects and
-records one Owner Envelope per affected volume. The queued work checks the
-reserve again on retry. Stop, cancel, and readback can still reconcile custody.
+and build-capable checks. On Windows, a volume below the accepted reserve first
+gets a bounded reclamation pass over measured tagged caches in eligible Agent
+worktrees on that volume, largest first. The daemon rechecks free space before
+each removal and before it decides whether to hold. If the volume remains below
+reserve, it holds new effects and records one Owner Envelope per affected volume.
+Queued work checks the reserve again on retry. Stop, cancel, and readback can
+still reconcile custody.
 
 `swarm status` and `swarm doctor` share the disk report. The managed total is
 the logical size of the daemon's artifact, worktree, and plugin directories.
@@ -86,9 +91,11 @@ custody evidence.
 Whole-worktree cleanup of a terminal Agent keeps tracked changes and any
 untracked or ignored files outside verified tagged caches.
 Cleanup pins the current HEAD and both commit IDs in every retained HEAD
-reflog record under `refs/eliot/retired/` before removing the checkout.
-Those refs preserve the commits across pruning of ordinary tracking refs.
-The recorded launch branch identifies the removal receipt.
+reflog record before removing the checkout. Worktrees in the same common Git
+directory share one immutable `refs/eliot/retired/commits/<oid>` pin per
+commit. The pins survive pruning of ordinary tracking refs. Older per-Agent
+retirement refs remain in place. The recorded launch branch identifies the
+removal receipt.
 
 Cleanup clears verified tagged caches with the guarded cache remover. It
 rechecks the checkout's content and pinned history under the repository write
@@ -122,6 +129,15 @@ preserves the checkout, its branch, and files outside the cache, including dirty
 source. An unresolved historical turn can keep a whole worktree while its cache
 remains eligible once writer custody is closed.
 
+The reserve-triggered pass uses the same terminal Agent and writer custody
+checks as maintenance. Live Agents keep their caches, including when idle.
+In Windows stand qualification with Codex 0.174.0, Windows activated Microsoft
+Store PowerShell outside the Agent Job even though the Job denied breakaway.
+The shell's build worker was outside Swarm's process custody, so Job membership
+alone could not establish that a live Agent's cache was free of writers.
+The worker also survived Stop. Terminal eligibility relies on the custody Swarm
+records and cannot establish the exit of a worker outside that custody.
+
 Linux skips tagged worktree cache cleanup.
 
 On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
@@ -137,7 +153,7 @@ event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
 worktree, reads the measured bytes, and checks that source and refs survive.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/workspaces/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 

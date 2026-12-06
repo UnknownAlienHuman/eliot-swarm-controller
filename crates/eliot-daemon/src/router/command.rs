@@ -6,8 +6,8 @@
 //! module; per-verb executors live in `command_verbs`. Native I/O still runs
 //! outside the Store lock exactly as before.
 use super::{MODE_FORCE, Router, validate_retained_resume_agent};
-use crate::common::now_ms;
 use crate::router::plugin_host::PendingCommand;
+use crate::{common::now_ms, rpc_latency::UserEventDispatchContext};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
@@ -19,20 +19,14 @@ use eliot_core::{
     classify_dispatched_error,
 };
 use eliot_core::{is_coordination_verb, is_start_verb, is_user_event_verb};
-use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
+use eliot_plugin::sync::LockExt;
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, atomic::Ordering};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use std::sync::{Arc, atomic::Ordering};
+use tokio::sync::broadcast;
 
 mod task_execution;
-
-pub(super) enum ObserverAction {
-    Attach,
-    Detach,
-}
 
 /// Bounded pre-dispatch re-reads of one admitted command: a transient Store
 /// blip must not strand accepted work, but an unreadable command must never
@@ -57,26 +51,6 @@ fn is_transient_dispatch_snapshot_error(error: &Error) -> bool {
         )
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObserverCommandResult {
-    agent_id: String,
-    generation: i64,
-    command_id: String,
-    native_scope: String,
-    native_ref: String,
-    state: String,
-    observation_state: String,
-    #[serde(default)]
-    metadata: Option<Value>,
-    #[serde(default)]
-    coverage: Option<Value>,
-    #[serde(default)]
-    reader_closed: Option<bool>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
 struct PreparedCommand {
     command: Command,
     git_fetch_registration: Option<ProjectRegistrationView>,
@@ -89,26 +63,6 @@ struct DispatchedCommand {
     plugin: Option<Result<(Agent, PendingCommand)>>,
     /// Already-known user-event effect, committed with the dispatch.
     user_effect: Option<Result<eliot_store::UserEventDispatch>>,
-}
-
-/// User-event commands waiting for one grouped dispatch. One live worker
-/// leads each group; no spawned task, so shutdown needs no join. The
-/// queue is unbounded because admissions bound dispatch arrivals through
-/// the same writer.
-#[derive(Default)]
-pub(super) struct DispatchQueue {
-    pending: Mutex<VecDeque<PendingDispatch>>,
-    flush: AsyncMutex<()>,
-}
-
-pub(super) struct PendingDispatch {
-    id: String,
-    reply: oneshot::Sender<DispatchReceipt>,
-}
-
-pub(super) struct DispatchReceipt {
-    outcome: eliot_store::GroupedUserEventOutcome,
-    write_faulted: bool,
 }
 
 /// Launch/resume start inputs captured before dispatch: the native Store
@@ -1051,7 +1005,7 @@ impl Router {
         // changes nothing for these commands.
         let user_event =
             is_user_event_verb(command.verb.as_str()) || command.verb == "attention.emit";
-        if user_event && !self.user_event_dispatch_idle() {
+        if user_event && !self.inner.store.user_event_dispatch_idle() {
             return self.queued_user_event_dispatch(id).await;
         }
         loop {
@@ -1244,118 +1198,31 @@ impl Router {
         }
     }
 
-    /// True when no user-event dispatch group is forming and the writer is
-    /// idle: nothing queued, no leader running, and no writer contention.
-    /// Mirror admission: the writer probe is what lets the first contended
-    /// caller enter the queue; without it the grouped path is unreachable.
-    /// Either race just picks the other valid path.
-    fn user_event_dispatch_idle(&self) -> bool {
-        let pending = self.inner.dispatch_queue.pending.lock_recover();
-        pending.is_empty()
-            && self.inner.dispatch_queue.flush.try_lock().is_ok()
-            && self.inner.store.try_lock().is_ok()
-    }
-
-    /// Dispatch one user-event command through the ready group. Each item
-    /// keeps its own dispatch and effect outcomes; dispatch failures settle
-    /// through the existing path and successful transitions execute
-    /// uniformly with the fast path.
     async fn queued_user_event_dispatch(&self, id: &str) -> Option<DispatchedCommand> {
-        let queue = &self.inner.dispatch_queue;
-        let (reply, mut received) = oneshot::channel();
-        {
-            let mut pending = queue.pending.lock_recover();
-            pending.retain(|write| !write.reply.is_closed());
-            pending.push_back(PendingDispatch {
-                id: id.to_owned(),
-                reply,
-            });
-        }
-        loop {
-            // One live worker leads. If it is cancelled while acquiring
-            // the writer, another waiter takes over with the same FIFO.
-            let _flush = tokio::select! {
-                biased;
-                receipt = &mut received => {
-                    let receipt = receipt.ok()?;
-                    let outcome = receipt.outcome;
-                    match outcome.dispatch {
-                        Ok(change) => {
-                            return Some(DispatchedCommand {
-                                command: change.value,
-                                // User-event verbs are never native-control,
-                                // so the enqueue check always yields None.
-                                plugin: None,
-                                user_effect: outcome.effect,
-                            });
-                        }
-                        Err(error) => {
-                            self.settle_dispatch_error(id, &error, receipt.write_faulted)
-                                .await;
-                            return None;
-                        }
-                    }
-                }
-                guard = queue.flush.lock() => guard,
-            };
-            self.flush_user_event_dispatch().await;
-        }
-    }
-
-    /// Drain one ready FIFO of user-event commands into a single COMMIT.
-    /// Call with the queue flush held; every outcome is delivered to its
-    /// own waiter only. A persistence failure aborts the group and every
-    /// item settles as its own dispatch failure, exactly like the
-    /// single-shot path; same-id readback resolves unknown outcomes.
-    async fn flush_user_event_dispatch(&self) {
-        use eliot_store::MAX_DISPATCH_GROUP;
-
-        let mut store = self.inner.store.lock_for_group().await;
-        let batch: Vec<PendingDispatch> = {
-            let mut pending = self.inner.dispatch_queue.pending.lock_recover();
-            let count = pending.len().min(MAX_DISPATCH_GROUP);
-            pending.drain(..count).collect()
+        let context = UserEventDispatchContext {
+            mode: Arc::clone(&self.inner.mode),
+            force_mode: MODE_FORCE,
+            secrets: Arc::clone(&self.inner.secrets),
+            bus: self.inner.bus.clone(),
+            unknown_commands: Arc::clone(&self.inner.unknown_commands),
+            unknown_causes: Arc::clone(&self.inner.unknown_causes),
         };
-        if batch.is_empty() {
-            return;
-        }
-        // MODE_FORCE refuses user-event dispatch authoritatively here (the
-        // fast path keeps the match's own force arm).
-        let outcomes = if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
-            batch
-                .iter()
-                .map(|_| eliot_store::GroupedUserEventOutcome {
-                    dispatch: Err(Error::new(
-                        ErrorCode::BadState,
-                        "force shutdown prevents local event dispatch",
-                    )),
-                    effect: None,
-                })
-                .collect()
-        } else {
-            let ids: Vec<String> = batch.iter().map(|item| item.id.clone()).collect();
-            store.dispatch_user_event_group(&ids, |data| self.redact_native_value(data), now_ms())
-        };
-        // Publish all committed rows in Store order before another writer
-        // can publish a later sequence. Each effect follows its own
-        // dispatch, matching the commit order.
-        for outcome in outcomes.iter() {
-            if let Ok(change) = &outcome.dispatch {
-                self.publish_locked(&change.events);
-                if let Some(Ok(eliot_store::UserEventDispatch::Applied(effect))) = &outcome.effect
-                    && !effect.is_empty()
-                {
-                    self.publish_locked(effect);
-                }
+        let receipt = self
+            .inner
+            .store
+            .dispatch_queued_user_event(id.to_owned(), context)
+            .await?;
+        match receipt.outcome.dispatch {
+            Ok(change) => Some(DispatchedCommand {
+                command: change.value,
+                plugin: None,
+                user_effect: receipt.outcome.effect,
+            }),
+            Err(error) => {
+                self.settle_dispatch_error(id, &error, receipt.write_faulted)
+                    .await;
+                None
             }
-        }
-        let write_faulted = store.is_write_faulted();
-        drop(store);
-        for (item, outcome) in batch.into_iter().zip(outcomes) {
-            let _ = item.reply.send(DispatchReceipt {
-                outcome,
-                write_faulted,
-            });
         }
     }
 
@@ -1715,10 +1582,6 @@ impl Router {
         };
         let verb = dispatched.verb.clone();
         let trailing_signal = match verb.as_str() {
-            "attach" => {
-                self.execute_attach_command(&id, &agent, dispatched).await;
-                true
-            }
             "worktree.remove" => {
                 self.execute_worktree_remove_command(&id, dispatched).await;
                 true
@@ -1734,7 +1597,7 @@ impl Router {
                 true
             }
             "detach" => {
-                self.execute_detach_command(&id, &agent, dispatched).await;
+                self.execute_detach_command(&id, &agent).await;
                 true
             }
             _ => {
@@ -2019,24 +1882,20 @@ impl Router {
             .await;
     }
 
-    pub(super) async fn settle_observer(&self, id: &str, outcome: Value, action: ObserverAction) {
+    pub(super) async fn settle_observer_detach(&self, id: &str, outcome: Value) {
         let (result, write_faulted) = {
             let mut store = self.inner.store.lock().await;
-            let result = match action {
-                ObserverAction::Attach => store.settle_observe_attach(id, outcome, now_ms()),
-                ObserverAction::Detach => store.settle_observe_detach(id, outcome, now_ms()),
-            };
+            let result = store.settle_observe_detach(id, outcome, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
             (result, store.is_write_faulted())
         };
         if result.is_err() {
-            let cause = match (action, write_faulted) {
-                (ObserverAction::Attach, true) => "observe_attach_store_faulted",
-                (ObserverAction::Attach, false) => "observe_attach_settlement_failed",
-                (ObserverAction::Detach, true) => "observe_detach_store_faulted",
-                (ObserverAction::Detach, false) => "observe_detach_settlement_failed",
+            let cause = if write_faulted {
+                "observe_detach_store_faulted"
+            } else {
+                "observe_detach_settlement_failed"
             };
             self.note_unknown_if_uncertain(id, cause).await;
         }
@@ -2247,97 +2106,6 @@ impl Router {
             Some(error),
         );
     }
-}
-
-pub(super) fn validate_observer_command_result(
-    mut value: Value,
-    agent: &Agent,
-    command: &Command,
-    expected_state: &str,
-) -> Result<Value> {
-    let result: ObserverCommandResult = serde_json::from_value(value.clone()).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "plugin returned an invalid observer command result",
-        )
-    })?;
-    let native_scope = agent.native_scope.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer Agent has no native scope",
-        )
-    })?;
-    let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer Agent has no native reference",
-        )
-    })?;
-    if result.agent_id != agent.id
-        || result.generation != agent.generation
-        || result.command_id != command.id
-        || command.target.as_deref() != Some(agent.id.as_str())
-        || command.generation != Some(agent.generation)
-        || result.native_scope != native_scope
-        || result.native_ref != native_ref
-        || result.state != expected_state
-        || result.observation_state != "unknown"
-        || result.reader_closed == Some(false)
-        || (expected_state == "failed" && result.reader_closed != Some(true))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer result does not match its committed subject, command, or state",
-        ));
-    }
-    if expected_state == "attached"
-        && (!result.metadata.as_ref().is_some_and(Value::is_object)
-            || !result.coverage.as_ref().is_some_and(Value::is_object))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer attach omitted bounded metadata or coverage",
-        ));
-    }
-    if expected_state == "failed"
-        && !matches!(
-            result.reason.as_deref(),
-            Some("observer_preparation_failed" | "native_start_failed")
-        )
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer failure omitted its safe startup reason",
-        ));
-    }
-    if result
-        .metadata
-        .as_ref()
-        .is_some_and(|metadata| !metadata.is_object())
-        || result
-            .coverage
-            .as_ref()
-            .is_some_and(|coverage| !coverage.is_object())
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "observer metadata and coverage must be objects",
-        ));
-    }
-    let encoded = serde_json::to_vec(&value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "observer result could not be encoded"))?;
-    if encoded.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "observer command result exceeds its byte bound",
-        ));
-    }
-    if let Some(object) = value.as_object_mut() {
-        // Reader custody is an implementation detail; the Store result wire is
-        // the exact subject/command binding plus observation metadata.
-        object.remove("reader_closed");
-    }
-    Ok(value)
 }
 
 /// Settlement for a validated plugin `agent.start` result.
