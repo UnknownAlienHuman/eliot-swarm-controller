@@ -11,7 +11,7 @@ use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
 use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
-use eliot_client::data_dir::{path_comparison_key, resolve_existing_prefix};
+use eliot_client::data_dir::path_comparison_key;
 use eliot_client::{daemon_alive, daemon_info};
 use eliot_core::ErrorCode;
 use eliot_core::api::{CleanupGitBinding, MAX_ARTIFACT_TTL_MS};
@@ -67,6 +67,52 @@ pub struct StandChatCleanupJournal {
     path: PathBuf,
     parent_identity: String,
     stage_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_root_identity: Option<String>,
+}
+
+const STAND_CHAT_OWNERSHIP_DIR: &str = "stand-chat-ownership";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandChatOwnership {
+    stand_identity: String,
+    path: PathBuf,
+    identity: String,
+    // A root record is written only when the stand exclusively creates it.
+    parent_identity: Option<String>,
+}
+
+pub(crate) fn record_stand_chat_ownership(
+    stand_root: &Path,
+    directory: &Directory,
+    parent_identity: Option<String>,
+) -> Result<()> {
+    let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
+    if !records.exists()
+        && let Err(error) = create_stand_root(&records)
+        && !records.is_dir()
+    {
+        return Err(error);
+    }
+    let record = StandChatOwnership {
+        stand_identity: directory_identity(stand_root)?,
+        path: directory.path.clone(),
+        identity: directory.identity()?,
+        parent_identity,
+    };
+    let name = format!(
+        "{}.json",
+        eliot_core::api::inference::sha256_hex(
+            path_comparison_key(&record.path)
+                .as_os_str()
+                .as_encoded_bytes()
+        )
+    );
+    let bytes = serde_json::to_vec(&record)
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode stand chat ownership"))?;
+    write_stand_record(&records, &name, &bytes)?;
+    crate::platform::data_dir::sync_directory(stand_root)
 }
 
 /// One stand-created managed worktree, recorded in the external registration
@@ -2177,17 +2223,21 @@ pub fn cleanup_stand_chats(
             write_stand_registration(registry, reg_name, registration)
         })?;
     }
-    cleanup_derived_stand_chats(stand_root, &mut |parent, name, stage| {
-        registration.pending_chat_cleanup = match stage {
-            Some(stage) => Some(StandChatCleanupJournal {
-                path: parent.path.join(name),
-                parent_identity: parent.identity()?,
-                stage_identity: stage.identity()?,
-            }),
-            None => None,
-        };
-        write_stand_registration(registry, reg_name, registration)
-    })
+    cleanup_derived_stand_chats(
+        stand_root,
+        &mut |parent, name, stage, empty_root_identity| {
+            registration.pending_chat_cleanup = match stage {
+                Some(stage) => Some(StandChatCleanupJournal {
+                    path: parent.path.join(name),
+                    parent_identity: parent.identity()?,
+                    stage_identity: stage.identity()?,
+                    empty_root_identity: empty_root_identity.map(str::to_owned),
+                }),
+                None => None,
+            };
+            write_stand_registration(registry, reg_name, registration)
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -2215,7 +2265,12 @@ fn restore_pending_chat_cleanup(
     // The public name may have been replaced just before it was captured.
     // Recovery restores whatever was moved, even when its identity means
     // cleanup would have refused to delete it.
-    parent.restore_staged_cleanup(name, &pending.stage_identity, settle)
+    parent.restore_staged_cleanup(
+        name,
+        &pending.stage_identity,
+        pending.empty_root_identity.as_deref(),
+        settle,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2232,136 +2287,134 @@ fn restore_pending_chat_cleanup(
 #[cfg(any(windows, target_os = "linux"))]
 fn cleanup_derived_stand_chats(
     stand_root: &Path,
-    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+    journal: &mut ChatCleanupJournal<'_>,
 ) -> Result<()> {
-    if !matches!(crate::config::load_daemon_config(stand_root), Ok(config) if config.chats_root.is_none())
-    {
-        return Ok(());
+    let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
+    match fs::symlink_metadata(&records) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(chat_cleanup_io(error)),
+        Ok(_) => {}
     }
-    let owner = crate::config::owner_chats_root()
-        .ok()
-        .and_then(|owner| resolve_existing_prefix(&owner).ok())
-        .map(|owner| path_comparison_key(&owner));
-    let candidates = [
-        crate::config::sibling_chats_root(stand_root),
-        crate::config::home_namespaced_chats_root(stand_root).ok(),
-    ];
+    let records = Directory::open(&records)?;
+    let stand_identity = directory_identity(stand_root)?;
     let mut roots = Vec::new();
-    for candidate in candidates.into_iter().flatten() {
-        let Ok(resolved) = eliot_client::data_dir::resolve_chat_directory(&candidate) else {
-            continue;
-        };
-        let key = path_comparison_key(&resolved);
-        if owner.as_ref() == Some(&key) {
+    for entry in records.entries().map_err(chat_cleanup_io)? {
+        let entry = entry.map_err(chat_cleanup_io)?;
+        let name = entry.file_name();
+        let path = records.path.join(&name);
+        if path.extension().and_then(|suffix| suffix.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(directory) = Directory::open(&resolved) {
-            roots.push((std::sync::Arc::new(directory), key));
-        }
-    }
-    if roots.is_empty() {
-        return Ok(());
-    }
-
-    let db_path = stand_root.join("eliot.db");
-    let mut after_id = String::new();
-    loop {
-        let page = Store::list_chat_directory_artifacts_readonly(&db_path, &after_id)?;
-        let Some((last_id, _, _)) = page.last() else {
-            break;
-        };
-        after_id.clone_from(last_id);
-        for (_, path, identity) in &page {
-            let path = Path::new(path);
-            let Some((parent, name)) = path.parent().zip(path.file_name()) else {
-                continue;
-            };
-            let parent_key = path_comparison_key(parent);
-            if let Some((root, _)) = roots.iter().find(|(_, key)| *key == parent_key) {
-                remove_recorded_stand_chat(root, name, identity, journal)?;
+        let record: StandChatOwnership = read_record(&path).map_err(|error| match error {
+            RecordFailure::Missing => {
+                Error::new(ErrorCode::NotFound, "stand chat ownership disappeared")
             }
+            RecordFailure::Unusable(detail) => {
+                unusable_record("stand chat ownership", &path, &detail)
+            }
+        })?;
+        if record.stand_identity != stand_identity {
+            continue;
+        }
+        let Some(parent_identity) = &record.parent_identity else {
+            roots.push(record);
+            continue;
+        };
+        let Some((parent, name)) = record.path.parent().zip(record.path.file_name()) else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid recorded stand chat path",
+            ));
+        };
+        if let Some(parent) = open_recorded_chat_root(parent, parent_identity)? {
+            remove_recorded_stand_chat(parent, name, &record.identity, journal)?;
         }
     }
-    for (root, _) in roots {
-        if let Some(root) = std::sync::Arc::into_inner(root) {
-            remove_empty_chats_root(root, journal)?;
+    for root in roots {
+        if let Some(directory) = open_recorded_chat_root(&root.path, &root.identity)? {
+            remove_empty_chats_root(directory, journal)?;
         }
     }
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn open_recorded_chat_root(path: &Path, expected: &str) -> Result<Option<Directory>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if !metadata.is_dir()
+                || is_reparse_point(&metadata)
+                || metadata.file_type().is_symlink() =>
+        {
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(chat_cleanup_io(error)),
+    }
+    let directory = Directory::open(path)?;
+    Ok((directory.identity()? == expected).then_some(directory))
+}
+
+type ChatCleanupJournal<'a> =
+    dyn FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>, Option<&str>) -> Result<()> + 'a;
+
 #[cfg(not(any(windows, target_os = "linux")))]
 fn cleanup_derived_stand_chats(
     _stand_root: &Path,
-    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+    _journal: &mut ChatCleanupJournal<'_>,
 ) -> Result<()> {
     Ok(())
 }
 
 #[cfg(windows)]
 fn remove_recorded_stand_chat(
-    root: &std::sync::Arc<Directory>,
+    root: Directory,
     name: &std::ffi::OsStr,
     identity: &str,
-    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+    _journal: &mut ChatCleanupJournal<'_>,
 ) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let path = root.path.join(name);
-    match CleanupTree::open(std::sync::Arc::clone(root), &path, deadline, false) {
-        Ok(tree) if tree.identity == identity => {
-            tree.remove(|| false).map_err(|error| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    format!(
-                        "remove stand chat directory; retry stand down: {}",
-                        error.message
-                    ),
-                )
-            })?;
+    match CleanupTree::open_recorded_chat(std::sync::Arc::new(root), &path, deadline, identity) {
+        Ok(tree) => {
+            tree.remove(|| false)?;
         }
-        Err(error) if error.code == ErrorCode::Busy => return Err(error),
-        _ => {}
+        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::IdentityChanged) => {}
+        Err(error) => return Err(error),
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn remove_recorded_stand_chat(
-    root: &Directory,
+    root: Directory,
     name: &std::ffi::OsStr,
     identity: &str,
-    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
+    journal: &mut ChatCleanupJournal<'_>,
 ) -> Result<()> {
-    root.cleanup_staged_directory(name, identity, journal, |stage, path| {
-        crate::router::remove_dir_all(stage, path)?;
-        Ok(true)
-    })
+    root.cleanup_staged_directory(
+        name,
+        identity,
+        |parent, name, stage| journal(parent, name, stage, None),
+        |stage, path| {
+            crate::router::remove_dir_all(stage, path)?;
+            Ok(true)
+        },
+    )
 }
 
 #[cfg(windows)]
-fn remove_empty_chats_root(
-    root: Directory,
-    _journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
-) -> Result<()> {
+fn remove_empty_chats_root(root: Directory, _journal: &mut ChatCleanupJournal<'_>) -> Result<()> {
     match root.try_remove_empty() {
         Ok(_) => Ok(()),
-        Err(error)
-            if matches!(
-                error.code,
-                ErrorCode::IdentityChanged | ErrorCode::NotAllowed
-            ) =>
-        {
-            Ok(())
-        }
+        Err(error) if error.code == ErrorCode::IdentityChanged => Ok(()),
         Err(error) => Err(error),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn remove_empty_chats_root(
-    root: Directory,
-    journal: &mut impl FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>) -> Result<()>,
-) -> Result<()> {
+fn remove_empty_chats_root(root: Directory, journal: &mut ChatCleanupJournal<'_>) -> Result<()> {
     if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
         return Ok(());
     }
@@ -2369,20 +2422,24 @@ fn remove_empty_chats_root(
         return Ok(());
     };
     let parent = Directory::open(parent)?;
-    parent.cleanup_staged_directory(name, &root.identity()?, journal, |stage, path| {
-        match fs::remove_dir(stage.direct_child_path(path)?) {
+    let identity = root.identity()?;
+    parent.cleanup_staged_directory(
+        name,
+        &identity,
+        |parent, name, stage| journal(parent, name, stage, Some(&identity)),
+        |stage, path| match fs::remove_dir(stage.direct_child_path(path)?) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
             Err(error) => Err(error),
-        }
-    })
+        },
+    )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn chat_cleanup_io(error: std::io::Error) -> Error {
     Error::new(
         ErrorCode::PlatformIo,
-        format!("inspect stand chats root: {error}"),
+        format!("inspect stand chat cleanup records: {error}"),
     )
 }
 

@@ -307,6 +307,7 @@ impl Directory {
         &self,
         name: &std::ffi::OsStr,
         expected_stage: &str,
+        empty_root_identity: Option<&str>,
         settle: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let stage_name = cleanup_stage_name(name);
@@ -326,6 +327,20 @@ impl Directory {
         match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(expected) = empty_root_identity
+                    && stage.cleanup_child_matches(entry, expected)?
+                {
+                    let staged = stage
+                        .direct_child_path(&stage.path.join(entry))
+                        .map_err(io)?;
+                    // The kernel checks emptiness at removal. The replacement at
+                    // the public name is outside this operation.
+                    std::fs::remove_dir(staged).map_err(io)?;
+                } else {
+                    return Err(io(error));
+                }
+            }
             Err(error) => return Err(io(error)),
         }
         native::sync(stage.handle()).map_err(io)?;
@@ -940,7 +955,16 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
     ) -> Result<Self> {
-        Self::open_tree(parent, path, deadline, cargo_links, None)
+        Self::open_tree(parent, path, deadline, cargo_links, None, None)
+    }
+
+    pub(crate) fn open_recorded_chat(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        deadline: std::time::Instant,
+        identity: &str,
+    ) -> Result<Self> {
+        Self::open_tree(parent, path, deadline, false, None, Some(identity))
     }
 
     pub(crate) fn open_stand(
@@ -966,6 +990,7 @@ impl CleanupTree {
             deadline,
             false,
             Some(&mut stand),
+            None,
         )
     }
 
@@ -975,6 +1000,7 @@ impl CleanupTree {
         deadline: std::time::Instant,
         cargo_links: bool,
         mut stand: Option<&mut StandTreeScan<'_>>,
+        chat_identity: Option<&str>,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -989,11 +1015,25 @@ impl CleanupTree {
             if stand.is_some() && error.kind() == std::io::ErrorKind::NotFound {
                 return stand_identity_changed();
             }
+            if chat_identity.is_some()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            {
+                return Error::new(ErrorCode::NotFound, "recorded chat directory is absent");
+            }
             cleanup_open_error(error)
         })?;
-        check(&root, true)?;
         let identity = serde_json::to_string(&eliot_plugin::file_identity(&root).map_err(io)?)
             .map_err(|_| refused())?;
+        if chat_identity.is_some_and(|expected| expected != identity) {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "recorded chat directory changed",
+            ));
+        }
+        check(&root, true)?;
         if stand
             .as_ref()
             .is_some_and(|stand| stand.identity != identity)

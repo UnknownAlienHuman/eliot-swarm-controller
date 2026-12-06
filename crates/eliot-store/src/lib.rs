@@ -138,6 +138,7 @@ pub struct LegacyAutomationBlocker {
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
 pub const SEND_SOURCE_BASE_BYTES_ARG: &str = "_owner_rules_base_bytes";
+pub const STAND_CHAT_PARENT_IDENTITY_ARG: &str = "_stand_chat_parent_identity";
 
 pub fn input_before_owner_rules(command: &Command) -> Option<&str> {
     let input = command.args.get("text")?.as_str()?;

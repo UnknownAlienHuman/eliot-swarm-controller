@@ -3509,7 +3509,7 @@ impl Router {
                             ));
                         }
                     };
-                    if chat {
+                    let stand_parent_identity = if chat {
                         require_owner(principal)?;
                         if ["workspace", "worktree", "base", "parent", "project"]
                             .iter()
@@ -3525,7 +3525,11 @@ impl Router {
                             &self.inner.data_root,
                             configured.chats_root.as_deref(),
                         )?;
-                        let root = cleanup::private_chat_root(&root)?;
+                        let (root, stand_parent_identity) = cleanup::prepare_chat_root(
+                            &self.inner.data_root,
+                            &root,
+                            configured.chats_root.is_none(),
+                        )?;
                         let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
                             Error::new(ErrorCode::Unavailable, "data root unavailable")
                         })?;
@@ -3536,8 +3540,14 @@ impl Router {
                             ));
                         }
                         request.args["workspace"] = json!(root.to_string_lossy());
-                    }
+                        stand_parent_identity
+                    } else {
+                        None
+                    };
                     normalize_launch(&mut request, principal)?;
+                    if let Some(identity) = stand_parent_identity {
+                        request.args[eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG] = json!(identity);
+                    }
                     let parent_workspace_shared = {
                         let store = self.inner.store.lock().await;
                         hierarchy::inherit_launch_project_scope(&store, &mut request)?
@@ -9343,6 +9353,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "instruction_sources",
         sources::RETAINED_SOURCE_SNAPSHOT,
         sources::LAUNCH_OWNER_RULES,
+        eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG,
         "source_plan",
         "target_environment",
         "workspace_preparation",

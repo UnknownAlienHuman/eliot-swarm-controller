@@ -32,9 +32,8 @@ pub(crate) use automation::{
 };
 use projects::{ProjectEntry, project_registrations_in};
 pub(crate) use projects::{
-    ProjectRegistrationConfig, ProjectWorkspaceMode, home_namespaced_chats_root,
-    load_project_display_name, load_project_registration_config, owner_chats_root,
-    sibling_chats_root, validate_chats_location,
+    ProjectRegistrationConfig, ProjectWorkspaceMode, load_project_display_name,
+    load_project_registration_config, owner_chats_root, validate_chats_location,
 };
 
 use eliot_core::api::{

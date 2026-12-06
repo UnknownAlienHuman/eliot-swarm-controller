@@ -315,7 +315,72 @@ fn check_worktree_artifact(
     Ok(())
 }
 
-pub(super) fn private_chat_root(path: &Path) -> Result<PathBuf> {
+pub(super) fn prepare_chat_root(
+    data_root: &Path,
+    path: &Path,
+    derived: bool,
+) -> Result<(PathBuf, Option<String>)> {
+    use eliot_client::data_dir::{path_comparison_key, resolve_existing_prefix};
+
+    if !derived || crate::config::stand_store_root(data_root)?.is_none() {
+        return Ok((private_chat_root(path)?, None));
+    }
+    let owner = resolve_existing_prefix(&crate::config::owner_chats_root()?)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Owner chat root unavailable"))?;
+    if path_comparison_key(path) == path_comparison_key(&owner) {
+        return Ok((private_chat_root(path)?, None));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand chat root parent absent"))?;
+    if !parent.exists() {
+        private_chat_root(parent)?;
+    }
+    let _parent = Directory::open(parent)?;
+    let created = create_chat_directory(path)?;
+    let path = private_chat_root(path)?;
+    let directory = Directory::open(&path)?;
+    if created {
+        let stand = resolve_existing_prefix(data_root)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "stand root unavailable"))?;
+        let stand = path_comparison_key(&stand);
+        let chat = path_comparison_key(&path);
+        if chat.starts_with(&stand) || stand.starts_with(&chat) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "stand chat root overlaps the daemon data directory",
+            ));
+        }
+        crate::stand_cleanup::record_stand_chat_ownership(data_root, &directory, None)?;
+    }
+    Ok((path, Some(directory.identity()?)))
+}
+
+fn create_chat_directory(path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::create_private_directory(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(Error::new(
+                ErrorCode::PlatformIo,
+                format!("create chat directory: {error}"),
+            )),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    Err(Error::new(
+        ErrorCode::Unsupported,
+        "private chat directories are unsupported",
+    ))
+}
+
+fn private_chat_root(path: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     crate::platform::windows::ensure_private_root(path)?;
     #[cfg(unix)]
@@ -700,27 +765,32 @@ impl Router {
             .parent()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat parent absent"))?;
         let parent = crate::platform::script_file::Directory::open(parent)?;
-        #[cfg(windows)]
-        if !crate::platform::windows::create_private_directory(path)? {
+        let stand_parent_identity = command
+            .args
+            .get(eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG)
+            .and_then(Value::as_str);
+        if let Some(expected) = stand_parent_identity
+            && parent.identity()? != expected
+        {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "stand chat parent changed after admission",
+            ));
+        }
+        if !create_chat_directory(path)? {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "chat directory already exists",
             ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Conflict,
-                        "chat directory could not be exclusively created",
-                    )
-                })?;
-        }
         let directory = crate::platform::script_file::Directory::open(&private_chat_root(path)?)?;
+        if let Some(expected) = stand_parent_identity {
+            crate::stand_cleanup::record_stand_chat_ownership(
+                &self.inner.data_root,
+                &directory,
+                Some(expected.to_owned()),
+            )?;
+        }
         drop(parent);
         self.inner
             .store
