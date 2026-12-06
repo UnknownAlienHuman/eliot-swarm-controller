@@ -109,7 +109,6 @@ callers = [
     "src/router/coordination.rs",
     "src/router/diagnose.rs",
     "src/router/discovery.rs",
-    "src/router/goal_audit.rs",
     "src/router/goal_scope.rs",
     "src/router/goals.rs",
     "src/router/handoff.rs",
@@ -285,7 +284,6 @@ callers = [
     "src/router/context_notes.rs",
     "src/router/coordination.rs",
     "src/router/diagnose.rs",
-    "src/router/goal_audit.rs",
     "src/router/harness_check.rs",
     "src/router/hierarchy.rs",
     "src/router/launch_refusal.rs",
@@ -442,14 +440,14 @@ callers = ["src/monitor.rs"]
 
 [[table]]
 name = "goal_check_history"
-owner = "src/goals.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/router/goals.rs"]
+callers = []
 
 [[table]]
 name = "goal_markers"
-owner = "src/goals.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/switch/automatic.rs"]
+owner = "src/agent_lifecycle.rs"
+legacy_writers = []
 callers = [
     "src/router/child_run.rs",
     "src/router/command.rs",
@@ -464,8 +462,8 @@ callers = [
 
 [[table]]
 name = "goals"
-owner = "src/goals.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/goals/audit.rs"]
+owner = "src/agent_lifecycle.rs"
+legacy_writers = []
 callers = [
     "src/router/child_run.rs",
     "src/router/command.rs",
@@ -929,7 +927,6 @@ name = "turns"
 owner = "src/lib.rs"
 legacy_writers = [
     "src/agent_lifecycle.rs",
-    "src/goals.rs",
     "src/lifecycle.rs",
     "src/native_children.rs",
     "src/native_events.rs",
@@ -1015,7 +1012,6 @@ owner = "src/lib.rs"
 legacy_writers = [
     "src/agent_lifecycle.rs",
     "src/cleanup.rs",
-    "src/goals.rs",
     "src/inference.rs",
     "src/inference/continuity.rs",
     "src/launch_queue.rs",

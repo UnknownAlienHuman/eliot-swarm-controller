@@ -169,7 +169,6 @@ impl Store {
                 saved_context: None,
                 transferred: &[],
                 facts: Some(facts),
-                audit_text: None,
                 directive: Some(&directive),
                 input_principal: None,
                 restart: true,
@@ -963,7 +962,6 @@ pub(super) fn handoff_tx(
     }
     project_transfer::require_no_intent(tx, &from.project)?;
     project_transfer::require_no_intent(tx, &to.project)?;
-    let continuation = matches!(input, HandoffInput::Switch(plan) if plan.resume_goal);
     if project_transfer && from.is_terminal() {
         require_settled_input(tx, &from, parse_agent_id(&from.id)?)?;
     } else if from_switch {
@@ -1018,7 +1016,6 @@ pub(super) fn handoff_tx(
                 saved_context: None,
                 transferred: &originals,
                 facts: Some(facts),
-                audit_text: None,
                 directive: None,
                 input_principal,
                 restart: false,
@@ -1043,7 +1040,6 @@ pub(super) fn handoff_tx(
                 saved_context,
                 transferred: &originals,
                 facts: None,
-                audit_text: None,
                 directive: None,
                 input_principal,
                 restart: false,
@@ -1055,37 +1051,12 @@ pub(super) fn handoff_tx(
     // Agent authority never widens: an Agent handoff transfers only task
     // inputs the caller issued itself. Claims, Goals and children stay put;
     // moving children stays Owner-only.
-    let (claims, claim_conflicts, conflicts_truncated, goal_revision, reparented) =
+    let (claims, claim_conflicts, conflicts_truncated, reparented) =
         if project_transfer || enters_assignment || manager_caller.is_some() {
-            (Vec::new(), Vec::new(), false, None, Vec::new())
+            (Vec::new(), Vec::new(), false, Vec::new())
         } else {
             let (claims, claim_conflicts, conflicts_truncated) =
                 attribution::transfer_claims_tx(tx, &from, &to, policy, now, &mut events)?;
-            let goal_revision = match input {
-                HandoffInput::Switch(plan) => match plan.audit_text.as_deref() {
-                    Some(audit_text) => goals::transfer_goal_audit_switch_tx(
-                        tx,
-                        &from,
-                        &to,
-                        policy,
-                        (&plan.switch_id, audit_text),
-                        now,
-                        &mut events,
-                    )?,
-                    None => goals::transfer_goal_tx(
-                        tx,
-                        &from,
-                        &to,
-                        policy,
-                        continuation,
-                        now,
-                        &mut events,
-                    )?,
-                },
-                _ => {
-                    goals::transfer_goal_tx(tx, &from, &to, policy, continuation, now, &mut events)?
-                }
-            };
             let moved = reparent::reparent_tx(
                 tx,
                 &ReparentRequest {
@@ -1105,7 +1076,6 @@ pub(super) fn handoff_tx(
                 claims,
                 claim_conflicts,
                 conflicts_truncated,
-                goal_revision,
                 moved.value.moved,
             )
         };
@@ -1132,7 +1102,7 @@ pub(super) fn handoff_tx(
         claims,
         claim_conflicts,
         conflicts_truncated,
-        goal_revision,
+        goal_revision: None,
         reparented,
         brief_truncated: built.truncated,
         brief_omitted_instructions: built.omitted_instructions,

@@ -74,19 +74,17 @@ admission. A queued plain launch stays plain if Project policy changes while
 it waits. Previously accepted launches and rounds keep their existing IDs,
 execution path and receipts.
 
-`goal.set` reads back accepted Agent Goal writes by their original ID and
-definition. New managed work uses Task admission. Existing Agent Goals can
-finish their retained rounds while the legacy driver drains.
-Provider quota governs admission. Goal usage is accounting only. Legacy cost
-caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
-blocked by old cost accounting while retaining its definition and usage history.
+`goal.get` reads historical Agent Goals. Goal mutations and checks read back
+their accepted receipts with the original ID and payload. New managed work
+uses Task admission and the Task controller.
 
-Before retiring the legacy driver, run `swarm goal retirement-status` on the
-drain release. It reads one committed Store snapshot of legacy launch intents,
-Goals, rounds and process custody, continuation commands, and audit cycles.
-The auditor's frozen profile identifies its pending Stops and custody even
-after Goal Clear removes the audit cycle. A nonzero count keeps the retirement
-gate closed.
+Before enabling dispatch, startup verifies that the settled Store has drained
+legacy launch intents, live Goals, Goal rounds and their process custody,
+continuation commands, and audit cycles. The auditor's frozen profile
+identifies its pending Stops and custody even after Goal Clear removes the
+audit cycle. `swarm goal retirement-status` reads the same Store counts.
+A blocked startup reports the outstanding categories and leaves the previous
+release available to settle them under their original IDs.
 
 The ProjectAssignment launch owns a manager lease for the project team. For
 managed planning, create an aggregate Task and call `task.manager.start`
@@ -95,15 +93,10 @@ returns `unsupported` before Workspace preparation. The Owner can
 choose a plain manager with an explicit policy opt-out. Exact retries of
 previously accepted manager launches return the original assignment receipt.
 
-Agent switch and Project transfer continue retained Agent work. A successor
-keeps a Goal already frozen in its admitted launch, and the same handoff or
-transfer Commit can move the retained source Goal. Preparing a successor
-does not create a Goal from current Project policy. An Agent switch into a
-different Project with a Goal check returns `unsupported` before dispatching
-the source Stop. Create a Task in the destination Project for checked work.
-The queue can still recover a launch intent accepted before the plain Agent
-decision was persisted. Its original admission and frozen successor launch
-remain under their existing IDs.
+Agent switch and Project transfer continue ordinary Agent work. An Agent
+switch into a different Project with a Goal check returns `unsupported`
+before dispatching the source Stop. Create a Task in the destination Project
+for checked work.
 
 Control journal compatibility version 2 accepts bound launch controls. The original Task
 admission owns the checkout, Git common directory, qualified executor route,

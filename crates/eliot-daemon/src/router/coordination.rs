@@ -664,26 +664,6 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn idle_event_can_reoffer_mail(
-        &self,
-        agent: &str,
-        generation: i64,
-        event: &eliot_core::Event,
-    ) -> bool {
-        let Some(cause) = event.cause.as_ref() else {
-            return true;
-        };
-        // A failed read leaves the re-offer to the periodic driver.
-        matches!(
-            self.inner
-                .store
-                .lock()
-                .await
-                .is_notice_cause(agent, generation, &cause.command_id,),
-            Ok(false)
-        )
-    }
-
     /// Re-offer a deferred wake through the authoritative Store claim.
     pub(super) async fn reoffer_mail_notice(&self, recipient: &str) {
         self.offer_notice(recipient).await;

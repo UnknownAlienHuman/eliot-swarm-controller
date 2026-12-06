@@ -103,12 +103,6 @@ pub use digests::{
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
-pub use goals::{
-    GOAL_AUDIT_HISTORY_LIMIT, GoalAuditEvidence, GoalAuditHistoryEntry, GoalAuditStep,
-    GoalCheckCustody, GoalCheckDeadlineTarget, GoalCheckHistoryEntry, GoalCheckResult,
-    GoalCommitOutcome, GoalContinuation, GoalRoundClaim, GoalRoundCommit, GoalRoundCommitResult,
-    GoalRoundDecision, GoalRoundKey, GoalRoundProbe,
-};
 pub use handoff::{
     AGENT_HANDED_OFF, BriefFacts, CompactedTaskOmissions, HandoffAdmission, MAX_HANDOFF_TASK_BYTES,
     TaskInputs, TaskInstruction, TaskOmissionObservation,
@@ -4121,7 +4115,6 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
-        goals::pause_terminal_active_goals_tx(&tx, now, &mut events)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
@@ -8799,7 +8792,6 @@ fn fail_unstarted_launch_tx(
             "initial launch Agent changed before failure settlement",
         ));
     }
-    goals::pause_for_failed_start_tx(tx, agent_num, 0, now, events)?;
     events.push(insert_daemon_event_for_command(
         tx,
         command_id,

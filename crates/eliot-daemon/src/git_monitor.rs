@@ -134,8 +134,6 @@ const SCOPE_STATUS_ARGS: &[&str] = &[
     "--no-ahead-behind",
     "--no-renames",
 ];
-/// Most bytes read to digest the paths one scope comparison names.
-const SCOPE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct GitProbe {
@@ -166,8 +164,7 @@ pub(crate) struct PatchRead {
     pub complete: bool,
 }
 
-/// HEAD and the paths that differ from it (index, worktree and untracked
-/// files; ignored files excluded), for a Goal's change scope.
+/// HEAD and the paths that differ from it in a Task checkout.
 pub(crate) struct ScopeState {
     pub root: PathBuf,
     pub head: Option<String>,
@@ -175,8 +172,6 @@ pub(crate) struct ScopeState {
 }
 
 pub(crate) struct WorkObservation {
-    pub(crate) head: Option<String>,
-    pub(crate) dirty: bool,
     pub(crate) fingerprint: Result<String>,
 }
 
@@ -1151,11 +1146,7 @@ impl GitProbe {
             .await?;
         let fingerprint = dirty_result
             .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
-        Ok(WorkObservation {
-            head: status.head,
-            dirty: !status.dirty.is_empty(),
-            fingerprint,
-        })
+        Ok(WorkObservation { fingerprint })
     }
 
     async fn bounded_status_dirty(
@@ -1190,7 +1181,7 @@ impl GitProbe {
         Ok((status, dirty_digest))
     }
 
-    /// HEAD and the changed paths of a Goal's workspace.
+    /// HEAD and the changed paths of a Task checkout.
     pub(crate) async fn scope_state(&self, workspace: &str) -> Result<ScopeState> {
         let root = canonical_root(workspace)?;
         let deadline = Instant::now() + PROBE_TIME;
@@ -2721,40 +2712,6 @@ pub(crate) fn read_path_content(
         return Ok(PathContent::File(bytes));
     }
     Err("unavailable")
-}
-
-/// Content digest of each path for a Goal's change scope: the file bytes,
-/// the link target, `other` or `missing`. Equal digests mean equal content.
-pub(crate) fn scope_digests<'a>(
-    root: &Path,
-    paths: impl IntoIterator<Item = &'a str>,
-) -> Result<BTreeMap<String, String>> {
-    let mut total_bytes = 0_u64;
-    let mut digests = BTreeMap::new();
-    for path in paths {
-        let path = git_path(path)?;
-        let digest = match read_path_content(
-            root,
-            &path,
-            SCOPE_READ_MAX_BYTES,
-            SCOPE_READ_MAX_BYTES,
-            &mut total_bytes,
-        )
-        .map_err(|reason| unavailable(&format!("scope content read failed: {reason}")))?
-        {
-            PathContent::Missing => "missing".to_owned(),
-            PathContent::Other => "other".to_owned(),
-            PathContent::Link(target) => format!(
-                "link:{}",
-                &hex_digest(&Sha256::digest(target.to_string_lossy().as_bytes()))[..32]
-            ),
-            PathContent::File(bytes) => {
-                format!("file:{}", &hex_digest(&Sha256::digest(&bytes))[..32])
-            }
-        };
-        digests.insert(path, digest);
-    }
-    Ok(digests)
 }
 
 fn count_text_lines(bytes: &[u8]) -> u64 {

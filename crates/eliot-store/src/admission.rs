@@ -1025,13 +1025,7 @@ fn admit_launch_tx(
     workspace::require_managed_path_ready(tx, &workspace)?;
     work_truth::require_no_checkpoint_restore(tx, &workspace)?;
     if !linked_switch_launch {
-        let audit_owner = goals::audit_launch_checkout_owner_tx(
-            tx,
-            &request.args,
-            &request.id,
-            Some(&workspace),
-        )?;
-        switch::require_checkout_owner_tx(tx, Some(&workspace), audit_owner)?;
+        switch::require_checkout_owner_tx(tx, Some(&workspace), None)?;
     }
     if request.args.get("prompt").is_some() {
         return Err(Error::new(
@@ -1160,38 +1154,7 @@ fn admit_launch_tx(
             params![encode_json(choice)?, agent_num]
         ));
     }
-    let project_check_default = request.args.get(core::PROJECT_CHECK_GOAL_ARG).is_some()
-        && request.args.get("no_policy").is_none()
-        && request.args.pointer("/goal/check").is_none()
-        && request.args.pointer("/assignment/goal/check").is_none();
-    if let Some((goal, cause)) = assignment::record_admission_tx(tx, principal, request, now)? {
-        // A first launch starts generation 1; its Goal binds to it now.
-        goals::install_assignment_goal_tx(
-            tx,
-            agent_num,
-            1,
-            &goal,
-            cause,
-            project_check_default,
-            now,
-        )?;
-    } else if let Some(goal) = assignment::launch_goal(request)? {
-        // Launch Goals without a folder assignment bind the same way.
-        goals::install_assignment_goal_tx(
-            tx,
-            agent_num,
-            1,
-            &goal,
-            core::EventCause {
-                command_id: request.id.clone(),
-                rule: None,
-                depth: 0,
-                remote_call: None,
-            },
-            project_check_default,
-            now,
-        )?;
-    }
+    let _ = assignment::record_admission_tx(tx, principal, request, now)?;
     let root_num = parent_link
         .as_ref()
         .map_or(agent_num, |parent| parent.root_num);

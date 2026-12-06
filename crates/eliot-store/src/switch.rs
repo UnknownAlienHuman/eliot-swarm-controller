@@ -35,7 +35,6 @@ pub type SwitchLiveCheckout = (String, i64, String, String);
 
 pub struct SwitchReservation<'a> {
     pub owner_process: Option<&'a OwnerProcess>,
-    pub audit_revision: Option<i64>,
     pub source_checkout: Option<(&'a str, &'a str)>,
     pub live_checkouts: &'a [SwitchLiveCheckout],
 }
@@ -129,7 +128,6 @@ pub(super) fn require_checkout_launch_tx(
     id: &str,
     agent: i64,
     workspace: Option<&str>,
-    audit_owner: Option<i64>,
 ) -> Result<()> {
     let parent = switch_launch_parent(tx, id)?;
     if let Some(parent) = &parent {
@@ -159,12 +157,8 @@ pub(super) fn require_checkout_launch_tx(
             ));
         }
     }
-    // An audited continuation may launch into the exact checkout still
-    // permanently owned by the Goal's original Agent. The Goal helper binds
-    // this ID; every other permanent owner remains a conflict. This exception
-    // never crosses an unsettled switch fence above.
-    if parent.is_none() || audit_owner.is_some() {
-        require_checkout_owner_tx(tx, Some(workspace), audit_owner.or(Some(agent)))?;
+    if parent.is_none() {
+        require_checkout_owner_tx(tx, Some(workspace), Some(agent))?;
     }
     Ok(())
 }
@@ -263,9 +257,7 @@ pub struct PreparedSwitchBrief {
     pub(super) switch_id: String,
     provider_boundary: Option<i64>,
     pub(super) binding: Option<(String, String)>,
-    pub(super) audit_text: Option<String>,
     pub(super) brief: handoff::brief::BuiltBrief,
-    pub(super) resume_goal: bool,
     pub(super) enters_assignment: bool,
 }
 
@@ -1421,8 +1413,7 @@ impl Store {
         // spelling, as well as the widest generation, before native effects.
         let handoff = request.handoff(&plan.handoff_command, "a9223372036854775807", i64::MAX);
         let provider = retained.provider_failure.is_some();
-        let resume_goal = !provider && request.launch.project.is_none();
-        let audit_text = goals::goal_audit_switch_text(&tx, &source, id)?;
+        let continue_work = !provider && request.launch.project.is_none();
         let binding = facts.task_command.clone().zip(facts.task_ref.clone());
         let brief = if provider && binding.is_none() && !facts.original_task_missing {
             let task = handoff::source_task(&tx, &source, &request.task_command, None)?
@@ -1452,7 +1443,7 @@ impl Store {
         } else {
             let directive = if provider {
                 Some("Handoff brief: the provider refused the prior turn before work began. Continue the saved task in this worktree using the Git and Store facts below.".to_owned())
-            } else if resume_goal {
+            } else if continue_work {
                 let source_num = parse_agent_id(&source.id)?;
                 let uncertain = handoff::last_turn_uncertain(&tx, source_num, source.generation)?
                     || has_unknown_gate(&tx, source_num)?;
@@ -1482,7 +1473,6 @@ impl Store {
                     saved_context: None,
                     transferred: &originals,
                     facts: Some(facts),
-                    audit_text: audit_text.as_deref(),
                     directive: directive.as_deref(),
                     input_principal: None,
                     restart: false,
@@ -1508,9 +1498,7 @@ impl Store {
             switch_id: id.to_owned(),
             provider_boundary,
             binding,
-            audit_text,
             brief,
-            resume_goal,
             enters_assignment,
         })
     }
@@ -1576,7 +1564,6 @@ impl Store {
     ) -> Result<Change<SwitchResponse>> {
         let SwitchReservation {
             owner_process,
-            audit_revision,
             source_checkout,
             live_checkouts,
         } = reservation;
@@ -1618,11 +1605,6 @@ impl Store {
                 ));
             }
             require_switch_caller(&tx, principal, request)?;
-            if let Some(revision) = audit_revision {
-                let source = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
-                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
-                goals::bind_goal_audit_switch_tx(&tx, &source, revision, &request.id, now)?;
-            }
             source_tx(&tx, request, self.hierarchy_limits, policy, false)?;
             let mut change = reserve_switch_tx(
                 &tx,
@@ -2478,13 +2460,6 @@ impl Store {
                     uncertain =
                         handoff::last_turn_uncertain(&tx, source_num, request.from_generation)?
                             || has_unknown_gate(&tx, source_num)?;
-                    let current_audit_text = goals::goal_audit_switch_text(&tx, &source, id)?;
-                    if current_audit_text != brief.audit_text {
-                        return Err(Error::new(
-                            ErrorCode::BadState,
-                            "Goal audit was paused, cleared, or changed before transfer",
-                        ));
-                    }
                     consume_switch_child_id(&tx, id, &plan.handoff_command, "handoff")?;
                     let change = handoff::handoff_tx(
                         &tx,
@@ -2732,11 +2707,6 @@ impl Store {
             let outcome = serde_json::to_value(&value)
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
             update_command_state(&tx, id, state, Some(&outcome), None, now)?;
-            if state != CommandState::Applied
-                && let Some(source) = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
-            {
-                goals::settle_goal_audit_switch_tx(&tx, &source, id, now)?;
-            }
             Store::settle_automatic_handoff_attempt_tx(&tx, id, state, now)?;
             events.push(insert_daemon_command_event(
                 &tx, now, &format!("command.{}",command_state_name(state)), None, None, id,
@@ -2909,9 +2879,6 @@ impl Store {
                 now,
                 false,
             )?;
-            if let Some(source) = load_agent_by_num(&tx, parse_agent_id(&retained.request.from)?)? {
-                goals::settle_goal_audit_switch_tx(&tx, &source, id, now)?;
-            }
             events.extend(change.events);
             Self::settle_automatic_handoff_attempt_tx(&tx, id, CommandState::Rejected, now)?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -3321,9 +3288,6 @@ fn source_tx(
             ErrorCode::BadState,
             "switch gained a transferable SEND after its reservation",
         ));
-    }
-    if goals::goal_audit_switch_text(tx, &source, &request.id)?.is_none() {
-        goals::require_handoff_source_goal(tx, &source, policy)?;
     }
     require_switch_children(tx, &source, limits)?;
     // Continue-in-project binds the target registration at reserve time, so

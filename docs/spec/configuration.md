@@ -1159,44 +1159,20 @@ project: `worktree` (the default for registered projects) prepares one standard
 worktree per top-level launch without any flag, while `shared` keeps sharing
 the registered checkout as before. Any other value is invalid.
 `format` remains an optional explicit argv array (1–32 nonempty arguments, at most
-4 KiB each); the daemon never parses it through a shell. The project's shared check
-and Goal defaults live in its canonical `[projects.ID.policy]` settings block:
-`policy.check.argv` is the explicit check argv. `policy.check.deadline_ms`
-sets the optional bounded deadline. Omission uses the
-[Goal check default](automation.md#goal-loop) for Goal rounds.
-`policy.check.at_turn_end` reserves that check for the idle Goal driver when
-true. The argv has the same 1–32 nonempty argument and 4 KiB per argument
-limits. After a Git-confirmed `file.changed` hint or dirty `git.changed`
-snapshot settles, the daemon runs `format` and then the Agent's resolved
-launch Goal check with the Goal's argv and working directory. The fast check
-uses 60 seconds when no deadline is set.
+4 KiB each); the daemon never parses it through a shell. The canonical Project policy lives in `[projects.ID.policy]`.
+`policy.check.argv` is the explicit check argv with 1–32 nonempty arguments
+and at most 4 KiB per argument. `policy.check.deadline_ms` sets the bounded
+deadline. Managed launches match the check and its deadline against the
+accepted workflow, then admit a Task. If the Task path cannot preserve a
+supplied route, checkout, or legacy Goal override, admission returns an
+explicit refusal.
 
-The Owner can enable `policy.check.check_timeout_retry_safe` for a pure
-check that is safe to repeat. It authorizes the [Goal timeout retry](automation.md#goal-loop)
-for the approved command.
-
-`policy.budget.max_rounds` supplies the legacy Agent Goal limit (accepted range
-1–16). The legacy Agent Goal driver uses three rounds for a project check when
-the limit is omitted. Managed launches admitted as Tasks resolve `policy.check.argv`
-against the accepted workflow and use the Task lifecycle. `policy.budget.max_audits` bounds the
-[audit and continuation](automation.md#goal-audit-and-continuation) cycles of a blocked
-Goal (2 when omitted; accepted range 0–8; 0 leaves every block for the Owner).
-`policy.budget.max_cost` is retained for legacy definitions in their verbatim
-native session cost unit. Cost is accounting only. Provider quota governs
-admission. The policy's `scope` and `check_inputs` supply the corresponding Goal defaults. A policy
-that sets a budget, scope, or check inputs requires a check. The Owner can override
-each Goal field independently, including clearing nullable limits or scope lists.
-Agent and project-rule launches that inherit policy can lower budgets and the check
-deadline, add protected check inputs, and narrow scope. When the policy omits
-its deadline, an Agent or project rule can set at most 60 seconds. A path must match both the
-project scope and an explicit launch scope. Null limits, empty scope or check-input
-lists, and a cadence that replaces idle checks require an explicit opt-out.
-Executable check overrides and escalation require Owner authority.
-
-Only the Owner can grant `no_policy` with a nonblank reason. An exception skips
-both the policy-installed Goal and the Agent's fast project check. The caller can still supply a separate Goal within
-their existing authority. `swarm show` and the project's opt-out list show the
-retained reason. An ordinary switch within the same project carries it forward.
+The independent edit-debounced Project worker can run the registered formatter
+and fast check after a Git-confirmed change. The fast check uses 60 seconds
+when no deadline is configured. `policy.check.at_turn_end` reserves the
+check for managed work instead of this edit-debounced path. An Owner may give
+a nonblank `no_policy` reason to launch with a Project policy exception.
+Its reason remains visible in Agent and Project readback.
 
 The settings API reads and saves this same canonical policy with the other project
 settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` values are accepted

@@ -192,7 +192,6 @@ impl Router {
                     .native_paths
                     .iter()
                     .any(|path| normalize_hint(root, path).is_ok()))
-            && !self.goal_auto_round_will_check(agent_id, generation).await
         {
             facts.push(InsertionFact::NoCheckBeforeEnd);
         }

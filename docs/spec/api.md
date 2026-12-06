@@ -494,16 +494,12 @@ receipt defined by the [Store migrations](../../crates/eliot-store/src/schema.rs
 The writer checks both command/write namespaces. Later linked inputs, selectors and
 rule actions have bounded derived ids. No general receipt/floor framework.
 
-`goal.round` reserves its id in this same write namespace with the durable round
-marker before running its check. Its original response or sanitized error is
-retained; exact retries resolve it before current Goal state, without repeating
-external work. A live duplicate is `busy`; an abandoned holder reads `unknown`.
-See [Goal loop](automation.md#goal-loop) and the canonical
-[Goal request/response DTOs](../../crates/eliot-core/src/api/goals.rs). The round
-response binds the original mutation id separately from the distinct continuation
-command id frozen at claim. The settled event's persisted `kind` is exactly
-`goal.round`. Stored Goal responses/round records use Core
-[`MAX_FRAME_BYTES`](../../crates/eliot-core/src/limits.rs), not the event budget.
+Legacy Agent Goal writes retain their original binding in `writes`. Exact
+retries read the original response or sanitized error. A Goal round reply
+retains both its original mutation ID and any distinct continuation command
+ID. The Task controller admits new managed work. See [Goal
+readback](automation.md#goal-loop) and the
+[Goal request and response types](../../crates/eliot-core/src/api/goals.rs).
 
 ## Methods
 
@@ -882,15 +878,10 @@ snake_case kind, subject, subject revision,
 age in milliseconds, one-line reason, optional recommended action and offered
 choices. An action names the existing method and JSON arguments that implement
 the choice. The projection includes harness requests, unknown command/turn
-outcomes, owner-required holds, blocked Goals (with their
-[audit history](automation.md#goal-audit-and-continuation): each cycle's audit and
-successor Agents and the auditor's text, bounded), launch items waiting for the owner, #871 stuck objects, handoffs after a turn with
+outcomes, owner-required holds, launch items waiting for the owner, stuck
+objects, handoffs after a turn with
 uncertain effects (`handoff`) and [work not recorded in Git](monitoring.md#work-recorded-in-git)
-(`work_not_in_git`). For a stuck Goal
-(`active_goal_without_round_or_timer`, #871, #904), the item offers a ready
-`goal.round` action (`round`) as the recommended choice alongside `goal.get`
-(`inspect`) when the Agent is cleanly idle with an unconsumed key or due cadence
-slot. Recommendations
+(`work_not_in_git`). Recommendations
 are derived from retained facts. Every item carries either a recommended action or instructions with the
 exact Owner command: owner-required holds name
 `swarm provider clear-hold <scope> --corrective-evidence <evidence>`,
@@ -2535,15 +2526,14 @@ names one retained original-task SEND on A's generation, and at most 64 distinct
 accepted/queued SEND IDs in successor order (also subject to the configured
 selector-target bound). An Agent handoff transfers only SENDs the caller issued
 itself (each successor keeps the original issuer's principal and rights) and
-never moves children, claims or Goals; an Owner handoff transfers all
-current live claims, the transferable Eliot Goal (paused on B), and all children
-together. Active/unknown turns, pending requests, dispatched/unknown commands,
-transitions or unresolved Goal rounds refuse; B must have no open work. When a Goal
-transfers, B may have only a cleared Goal. Same-project and shared re-parent
-invariants apply. No partial Store transfer commits.
+never moves children or claims. An Owner handoff transfers live claims and
+children together. Active or unknown turns, pending requests, dispatched or
+unknown commands, and in-progress transitions refuse the handoff. B must have
+no open work. Same-project and shared re-parent invariants apply. No partial
+Store transfer commits.
 
 The result names the applied Store-only parent, brief/ordered child ULIDs,
-original/successor pairs, claims/conflicts, paused Goal revision, moved children,
+original/successor pairs, claims/conflicts, moved children,
 truncation, and current `brief_state`/`successor_gate`. The parent being applied
 means admission, not task success. `command.children` and exact command/turn reads
 retain native outcomes. The gate is `queued_until_brief_applied`,
@@ -2578,8 +2568,8 @@ workspace/worktree/base overrides still use normal launch validation. The route
 preserves A's project authorization scope for handoff. The new Agent records the
 registration resolved from its workspace. No launch prompt or parent override is accepted.
 
-The handoff can carry the source's retained Goal. Switching into a different
-Project with a Goal check returns `unsupported` before the source Stop.
+Switching into a different Project with a Goal check returns `unsupported`
+before the source Stop.
 Create a Task in that Project for checked work.
 
 A switch reusing its source's preset carries each frozen launch override into
@@ -3629,7 +3619,7 @@ the existing Store recovery facts for the next boot. Startup and rollback
 both honor `on_restart` and continue eligible Agents with interrupted work,
 undelivered input, or a retained idle session whose owned exit and reader drain
 are proven at restart. Store fences continuation while commands, turns,
-requests, Goal rounds, Owner Stops, or restart-affected ancestors remain
+requests, Owner Stops, or restart-affected ancestors remain
 unresolved.
 An independent watchdog bounds exit after restart commit at 110 seconds.
 It closes Windows Job custody through process exit and signals the captured
@@ -3954,6 +3944,7 @@ swarm goal set A --text TEXT [--check CMD [ARGS...]] [--mode eliot|native] [--ch
 swarm goal show|pause|clear|resume A [--mode eliot|native] [--reason R]
 swarm goal round [A] (--idle-seq SEQ | --slot N) [--mode eliot|native]
 swarm goal round close A --round KEY [--generation N] [--revision N]
+swarm goal retirement-status
 swarm discover --profile P [--harness H] [--scope S] [--after C] [--archived] [--limit N]
 swarm attach --profile P --harness H --scope S --ref R [--project LABEL]
 swarm history A [--generation N] --view subject|turns|items [--source native|rollout] [--turn-id ID] [--after C] [--limit N]

@@ -16,10 +16,7 @@ use crate::{
     workspace_git::WorkspaceGit,
 };
 use eliot_core::ErrorCode;
-use eliot_core::{
-    Error, Event, Result, SecretPolicy,
-    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalStatus},
-};
+use eliot_core::{Error, Event, Result, SecretPolicy, api::DEFAULT_GOAL_CHECK_TIMEOUT_MS};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -626,8 +623,7 @@ async fn check_after_edit(
             ..edit
         };
     }
-    let work = match load_project_work(router, key, &expected_workspace, edit.review.first()).await
-    {
+    let work = match load_project_work(router, key, &expected_workspace).await {
         Ok(Some(work)) => work,
         Ok(None) => {
             settle_project_check_obligations(router, &edit.review, "refused").await;
@@ -1099,9 +1095,8 @@ async fn load_project_work(
     router: &Router,
     key: &WorkKey,
     expected_workspace: &str,
-    review: Option<&Event>,
 ) -> Result<Option<ProjectWork>> {
-    let (agent, registration, opted_out, launch_goal, artifact_root) = {
+    let (agent, registration, opted_out, artifact_root) = {
         let store = router.inner.store.lock().await;
         let Some(agent) = store.get_agent(&key.agent)? else {
             return Ok(None);
@@ -1119,11 +1114,10 @@ async fn load_project_work(
             return Ok(None);
         };
         let opted_out = agent.policy_opt_out_reason.is_some();
-        let launch_goal = store.launch_goal_definition(&agent.id, key.generation)?;
         let artifact_root = store
             .agent_artifact_root(&agent.id, key.generation)?
             .map(|root| root.path);
-        (agent, registration, opted_out, launch_goal, artifact_root)
+        (agent, registration, opted_out, artifact_root)
     };
     let config = crate::config::load_project_registration_config(&router.inner.data_root)?
         .into_iter()
@@ -1139,33 +1133,12 @@ async fn load_project_work(
         .policy
         .as_ref()
         .and_then(|policy| policy.check.as_ref());
-    let review_after_goal = if let Some(event) = review
-        && project_check.is_some_and(|check| check.at_turn_end == Some(true))
-    {
-        let store = router.inner.store.lock().await;
-        store.goal_get(&key.agent, "eliot")?.is_some_and(|goal| {
-            goal.generation == key.generation
-                && goal.status == GoalStatus::Completed
-                && goal.round_marker.is_none()
-        }) && !store.has_project_worktree_check_outcome(event)?
-    } else {
-        false
-    };
     let check = project_check
-        .filter(|check| !opted_out && (review_after_goal || check.at_turn_end != Some(true)))
-        .map(|check| match launch_goal {
-            Some(goal) => ProjectWorkCheck {
-                argv: goal.check,
-                cwd: goal.check_cwd,
-                deadline_ms: goal
-                    .check_timeout_ms
-                    .unwrap_or(eliot_core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS),
-            },
-            None => ProjectWorkCheck {
-                argv: check.argv.clone(),
-                cwd: None,
-                deadline_ms: check.fixed_deadline_ms(),
-            },
+        .filter(|check| !opted_out && check.at_turn_end != Some(true))
+        .map(|check| ProjectWorkCheck {
+            argv: check.argv.clone(),
+            cwd: None,
+            deadline_ms: check.fixed_deadline_ms(),
         });
     let configured_argv = json!([
         &config.format,
