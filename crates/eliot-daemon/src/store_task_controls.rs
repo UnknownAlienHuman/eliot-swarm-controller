@@ -63,8 +63,7 @@ impl StoreLock {
         context: TaskControlContext,
     ) -> Result<TaskControlResponse> {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
-        let admission = self.task_control_journal.admission.lock().await;
-        let mut store = self.lock().await;
+        let (mut store, admission) = self.lock_task_control_admission().await;
         context.check_decision(&store)?;
         // Admit the pause behind earlier pending records. The dispatcher
         // must see the committed fact even if the journal append fails.
@@ -91,8 +90,7 @@ impl StoreLock {
         context: TaskControlContext,
     ) -> Result<TaskControlResponse> {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
-        let admission = self.task_control_journal.admission.lock().await;
-        let mut store = self.lock().await;
+        let (mut store, admission) = self.lock_task_control_admission().await;
         if self.task_control_journal.failed.load(Ordering::Relaxed) {
             // Preserve the pre-admission fence after a known journal failure.
             let (next, durability) = self
@@ -117,6 +115,18 @@ impl StoreLock {
         record_owner_ack();
         context.bus.publish(&change.events);
         Ok(change.value)
+    }
+
+    async fn lock_task_control_admission(&self) -> (StoreGuard<'_>, MutexGuard<'_, ()>) {
+        let store = self.lock().await;
+        if let Ok(admission) = self.task_control_journal.admission.try_lock() {
+            return (store, admission);
+        }
+        // A preflush owns admission and may need the writer to settle its
+        // predecessors. Wait outside Store, then keep our place at admission.
+        drop(store);
+        let admission = self.task_control_journal.admission.lock().await;
+        (self.lock().await, admission)
     }
 
     pub(crate) async fn lock_after_task_controls<'a>(
