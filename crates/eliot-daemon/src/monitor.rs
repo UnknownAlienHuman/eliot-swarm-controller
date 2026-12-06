@@ -704,17 +704,13 @@ impl Monitoring {
         }
     }
 
-    /// Close the OS source even if the reader has retired and there is no
-    /// final complete process sample. A drained reader and exited process
-    /// records still need independent readback of the exact local Job.
+    /// Close the OS source after independent readback of the exact local
+    /// Job and its exited process records. The reader may still be draining.
     #[cfg(windows)]
-    pub(crate) async fn close_drained_generation_job(&self, agent: &Agent) -> Result<bool> {
+    pub(crate) async fn close_exited_generation_job(&self, agent: &Agent) -> Result<bool> {
         let namespace = {
             let store = self.inner.store.lock().await;
             let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
-            if !proof.native_source_drained {
-                return Ok(false);
-            }
             if proof.process_custody_exited {
                 return Ok(true);
             }
@@ -740,9 +736,6 @@ impl Monitoring {
             .exited_agent_job_namespace(&agent.id, agent.generation)?
             .as_deref()
             != Some(namespace.as_str())
-            || !store
-                .owned_exit_proof(&agent.id, agent.generation)?
-                .native_source_drained
         {
             return Ok(false);
         }

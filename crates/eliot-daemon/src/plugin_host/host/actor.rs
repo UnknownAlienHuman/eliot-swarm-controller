@@ -859,8 +859,10 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     settle_observed_root_exit(state, key, child, monitoring, agent, event_task, Some(event_result), stderr).await;
                     break;
                 }
-                let control_gone = child.terminate().is_ok()
-                    && wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
+                // A Runtime can exit between the EOF check and termination.
+                // Read back the family even when the signal reports an error.
+                let _ = child.terminate();
+                let control_gone = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
                 let source_settled = settle_drained_source_exit(
                     state, key, true, control_gone, gap_reason,
                 ).await.is_ok();
@@ -897,8 +899,8 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
             }
             message = messages.recv() => {
                 let Some(message) = message else {
-                    let exited = child.terminate().is_ok()
-                        && wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
+                    let _ = child.terminate();
+                    let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
                     if settle_owned_source_exit(
                         state, key, Some(&mut *event_task), exited,
                         "plugin_owner_closed_without_session_terminal",
