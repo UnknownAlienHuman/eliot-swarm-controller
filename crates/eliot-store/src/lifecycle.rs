@@ -230,7 +230,7 @@ impl Store {
                 && Some(agent.generation) == record.command.generation
                 && context::next_input_available(&agent)
             {
-                let outcome = context::move_context_to_next_input(tx, id, now)?;
+                let outcome = context::move_context_to_next_input(tx, id, now, outcome.as_ref())?;
                 let event = insert_daemon_command_event(
                     tx,
                     now,
