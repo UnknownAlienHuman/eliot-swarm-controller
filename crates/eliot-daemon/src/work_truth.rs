@@ -22,6 +22,7 @@ pub(crate) use task_inputs::{
 const GIT_TIME: Duration = Duration::from_secs(30);
 const MAX_JOURNAL_BYTES: usize = 128 * 1024;
 const JOURNAL_LEDGER_HEADER: &str = "eliot agent journal v1";
+const LEGACY_JOURNAL_BYTES: &str = "legacy-bytes ";
 const MAX_FACT_BYTES: usize = 6 * 1024;
 const MAX_PATCH_BYTES: usize = 8 * 1024;
 const IDENTITY: [&str; 6] = [
@@ -985,6 +986,7 @@ pub(crate) async fn append_journal(
     key: &str,
     legacy_covered: bool,
 ) -> Result<()> {
+    const TRUNCATED: &str = "[older journal entries removed]\n";
     let git = GitProbe::new()?;
     let root = crate::work_truth_repo::existing(data_root).await?;
     let _write_lane = crate::work_truth_repo::write_lane().await;
@@ -998,21 +1000,30 @@ pub(crate) async fn append_journal(
     let mut journal = task_inputs::task_blob(&git, &root, &parent, "journal.md", deadline).await?;
     let previous_message = task_message(&git, &root, &parent, deadline).await?;
     let mut lines = previous_message.trim_end().lines();
-    let mut keys: Vec<_> = match lines.next() {
-        Some(JOURNAL_LEDGER_HEADER) => lines.collect(),
-        Some("eliot task record") => {
-            if legacy_covered
-                && legacy_heading_identity(entry).is_some_and(|identity| {
-                    journal
-                        .lines()
-                        .filter_map(legacy_heading_identity)
-                        .any(|old| old == identity)
-                })
-            {
-                return Ok(());
-            }
-            Vec::new()
+    let (mut keys, mut legacy_bytes): (Vec<_>, _) = match lines.next() {
+        Some(JOURNAL_LEDGER_HEADER) => {
+            let legacy = lines
+                .clone()
+                .next()
+                .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES));
+            let n = if let Some(legacy) = legacy {
+                lines.next();
+                legacy
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| journal.get(..*n).is_some())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "legacy journal boundary is invalid",
+                        )
+                    })?
+            } else {
+                0
+            };
+            (lines.collect(), n)
         }
+        Some("eliot task record") => (Vec::new(), journal.len()),
         _ => {
             return Err(Error::new(
                 ErrorCode::Unavailable,
@@ -1023,10 +1034,31 @@ pub(crate) async fn append_journal(
     if keys.contains(&key) {
         return Ok(());
     }
-    journal.push_str(entry);
-    if journal.len() > MAX_JOURNAL_BYTES {
+    // The old writer appended batches. Compare a complete entry inside its retained
+    // tail so any member of an acknowledged or unacknowledged batch can be adopted.
+    let legacy = &journal[..legacy_bytes];
+    let in_legacy = legacy.match_indices(entry).any(|(offset, _)| {
+        offset == 0
+            || offset == TRUNCATED.len() && legacy.starts_with(TRUNCATED)
+            || legacy[..offset].ends_with("\n\n")
+    }) || (legacy_covered
+        && legacy_heading_identity(entry).is_some_and(|identity| {
+            legacy
+                .lines()
+                .filter_map(legacy_heading_identity)
+                .any(|old| old == identity)
+        }));
+    if !in_legacy {
+        journal.push_str(entry);
+    }
+    if !in_legacy && journal.len() > MAX_JOURNAL_BYTES {
         let start = journal.ceil_char_boundary(journal.len() - MAX_JOURNAL_BYTES);
-        journal = format!("[older journal entries removed]\n{}", &journal[start..]);
+        legacy_bytes = if legacy_bytes > start {
+            TRUNCATED.len() + legacy_bytes - start
+        } else {
+            0
+        };
+        journal = format!("{TRUNCATED}{}", &journal[start..]);
     }
     keys.push(key);
     // Every rendered record is over 32 bytes. Keep enough keys for the bounded journal.
@@ -1040,7 +1072,7 @@ pub(crate) async fn append_journal(
     journal.2 = blob;
     let tree = write_tree(&git, &root, &tree_entries, deadline).await?;
     let message = format!(
-        "{JOURNAL_LEDGER_HEADER}\n{}\n",
+        "{JOURNAL_LEDGER_HEADER}\n{LEGACY_JOURNAL_BYTES}{legacy_bytes}\n{}\n",
         keys[first_key..].join("\n")
     );
     publish_task(

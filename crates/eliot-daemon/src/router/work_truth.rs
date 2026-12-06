@@ -216,6 +216,13 @@ fn records_work(agent: &Agent) -> bool {
         && !agent.is_goal_auditor()
 }
 
+fn journal_binding_unavailable() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "Terminal Agent turn has no proven SEND journal binding",
+    )
+}
+
 fn journal_entry(
     agent: &str,
     generation: i64,
@@ -337,7 +344,9 @@ impl Router {
             return Ok(());
         };
         match (event.kind.as_str(), event.source.as_str()) {
-            ("session.ready", "stream") => self.ensure_work_task(agent, generation, None).await,
+            ("session.ready", "stream") => {
+                self.ensure_work_task(agent, generation, None, true).await
+            }
             ("turn.started", "stream") => {
                 let task_command = match event.data["turn_id"].as_str() {
                     Some(turn) => self
@@ -348,7 +357,7 @@ impl Router {
                         .turn_command_id(agent, generation, turn)?,
                     None => None,
                 };
-                self.ensure_work_task(agent, generation, task_command.as_deref())
+                self.ensure_work_task(agent, generation, task_command.as_deref(), true)
                     .await
             }
             ("turn.completed" | "turn.resolved", _) => {
@@ -367,16 +376,47 @@ impl Router {
         let Some(turn_id) = event.data["turn_id"].as_str() else {
             return Ok(());
         };
-        let (row, task_ref, turn) = {
+        let (row, turn, task_ref) = {
             let store = self.inner.store.lock().await;
-            let (Some(row), Some(task_ref), Some(turn)) = (
-                store.get_agent(agent)?.filter(records_work),
-                store.work_task_ref(agent, generation)?,
-                store.journal_turn(agent, generation, turn_id)?,
-            ) else {
+            let Some(row) = store.get_agent(agent)?.filter(records_work) else {
                 return Ok(());
             };
-            (row, task_ref, turn)
+            let turn = store
+                .journal_turn(agent, generation, turn_id)?
+                .ok_or_else(journal_binding_unavailable)?;
+            if turn.native_unbound {
+                return Ok(());
+            }
+            let command = turn
+                .command
+                .as_deref()
+                .ok_or_else(journal_binding_unavailable)?;
+            let binding = store.task_record_binding(agent, generation, command)?;
+            if binding.is_none()
+                && store.get_command(command)?.is_some()
+                && store.work_task_send(agent, command)?.is_none()
+            {
+                // Notes and generated continuation inputs have no work record of their own.
+                return Ok(());
+            }
+            (row, turn, binding.map(|(reference, _)| reference))
+        };
+        let command = turn
+            .command
+            .as_deref()
+            .ok_or_else(journal_binding_unavailable)?;
+        let task_ref = if let Some(task_ref) = task_ref {
+            task_ref
+        } else {
+            self.ensure_work_task(agent, generation, Some(command), false)
+                .await?;
+            self.inner
+                .store
+                .lock()
+                .await
+                .task_record_binding(agent, generation, command)?
+                .map(|(reference, _)| reference)
+                .ok_or_else(journal_binding_unavailable)?
         };
         let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
         let entry = journal_entry(
@@ -401,6 +441,7 @@ impl Router {
         let advanced = self.inner.store.lock().await.settle_journal_turn(
             agent,
             generation,
+            command,
             &task_ref,
             turn.completed_at,
             event.seq,
@@ -420,8 +461,9 @@ impl Router {
         agent: &str,
         generation: i64,
         task_command: Option<&str>,
+        select: bool,
     ) -> Result<()> {
-        let (row, known, selected, command, goal) = {
+        let (row, command, goal) = {
             let mut store = self.inner.store.lock().await;
             let Some(row) = store
                 .get_agent(agent)?
@@ -429,15 +471,19 @@ impl Router {
             else {
                 return Ok(());
             };
-            let known = store.work_task_ref(agent, generation)?;
-            let selected = match task_command.filter(|id| !id.is_empty()) {
-                Some(id) => store.select_work_task(agent, generation, id, now_ms())?,
-                None => None,
-            };
             let command = match task_command.filter(|id| !id.is_empty()) {
-                Some(_) if selected.is_some() => None,
+                Some(id)
+                    if select
+                        && store
+                            .select_work_task(agent, generation, id, now_ms())?
+                            .is_some() =>
+                {
+                    return Ok(());
+                }
                 Some(id) => store.work_task_send(agent, id)?,
-                None if known.is_none() => store.first_work_task_send(agent)?,
+                None if store.work_task_ref(agent, generation)?.is_none() => {
+                    store.first_work_task_send(agent)?
+                }
                 None => None,
             };
             let goal = match store
@@ -447,18 +493,12 @@ impl Router {
                 Some(goal) => Some(goal.definition),
                 None => store.launch_goal_definition(agent, generation)?,
             };
-            (row, known, selected, command, goal)
+            (row, command, goal)
         };
-        if selected.is_some() {
-            return Ok(());
-        }
         let Some(command) = command else {
             return Ok(());
         };
         let task_ref = work_truth::task_ref(&command);
-        if known.as_deref() == Some(task_ref.as_str()) {
-            return Ok(());
-        }
         let workspace = row.workspace.clone().unwrap_or_default();
         let managed = self
             .inner
@@ -530,8 +570,8 @@ impl Router {
             agent,
             generation,
             &task_ref,
-            &command.id,
-            &command.principal,
+            &command,
+            select,
             now_ms(),
         )
     }
@@ -560,7 +600,7 @@ impl Router {
                 });
             }
         };
-        self.ensure_work_task(&source.id, source.generation, task_command)
+        self.ensure_work_task(&source.id, source.generation, task_command, true)
             .await?;
         let (reference, command) = {
             let store = self.inner.store.lock().await;

@@ -117,6 +117,8 @@ fn interrupted_restore() -> Error {
 
 #[derive(Clone, Debug)]
 pub struct JournalTurn {
+    pub command: Option<String>,
+    pub native_unbound: bool,
     pub outcome: String,
     pub completed_at: i64,
     pub final_text: Option<String>,
@@ -691,8 +693,8 @@ impl Store {
         agent: &str,
         generation: i64,
         task_ref: &str,
-        command: &str,
-        principal: &str,
+        command: &Command,
+        select: bool,
         now: i64,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
@@ -710,7 +712,14 @@ impl Store {
                      task_ref = excluded.task_ref,
                      principal = COALESCE(excluded.principal, git_work_tasks.principal),
                      updated_at = excluded.updated_at",
-                params![agent, generation, command, task_ref, principal, now],
+                params![
+                    agent,
+                    generation,
+                    command.id,
+                    task_ref,
+                    command.principal,
+                    now
+                ],
             )
             .map_err(sql_error!())?;
             tx.execute(
@@ -718,8 +727,9 @@ impl Store {
                          task_command, updated_at)
                  VALUES (?1, ?2, 'none', ?3, ?4, ?5)
                  ON CONFLICT(agent, generation) DO UPDATE SET
-                     task_ref = excluded.task_ref, task_command = excluded.task_command",
-                params![agent, generation, task_ref, command, now],
+                     task_ref = excluded.task_ref, task_command = excluded.task_command
+                 WHERE ?6 OR git_checkpoints.task_ref IS NULL",
+                params![agent, generation, task_ref, command.id, now, select],
             )
             .map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -783,10 +793,13 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT COALESCE(t.outcome, t.state), t.completed_at, t.final_text,
-                        COALESCE(t.completed_at <= c.journaled_through, 0)
+                        t.start_command_id,
+                        COALESCE(t.completed_at <= c.journaled_through, 0),
+                        t.start_command_id IS NULL AND t.native_trigger IS NOT NULL
                  FROM turns AS t
                  LEFT JOIN git_checkpoints AS c
                    ON c.agent = t.agent AND c.generation = t.generation
+                  AND c.task_command = t.start_command_id
                  WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
                    AND t.state <> 'running' AND t.completed_at IS NOT NULL",
                 params![parse_agent_id(agent)?, generation, turn_id],
@@ -795,7 +808,9 @@ impl Store {
                         outcome: row.get(0)?,
                         completed_at: row.get(1)?,
                         final_text: row.get(2)?,
-                        legacy_covered: row.get(3)?,
+                        command: row.get(3)?,
+                        legacy_covered: row.get(4)?,
+                        native_unbound: row.get(5)?,
                     })
                 },
             )
@@ -808,28 +823,33 @@ impl Store {
         &mut self,
         agent: &str,
         generation: i64,
+        command: &str,
         expected_task_ref: &str,
         completed_at: i64,
         seq: i64,
     ) -> Result<bool> {
         self.task_write(|tx| {
-            let matched = db!(tx.execute(
+            if !Self::work_task_binding(tx, agent, generation, command)?
+                .is_some_and(|(reference, _)| reference == expected_task_ref)
+            {
+                return Ok(false);
+            }
+            db!(tx.execute(
                 "UPDATE git_checkpoints SET journaled_through = MAX(journaled_through, ?1)
-                 WHERE agent = ?2 AND generation = ?3 AND task_ref = ?4",
+                 WHERE agent = ?2 AND generation = ?3 AND task_ref = ?4 AND task_command = ?5",
                 params![
                     completed_at,
                     parse_agent_id(agent)?,
                     generation,
-                    expected_task_ref
+                    expected_task_ref,
+                    command
                 ],
-            )) == 1;
-            if matched {
-                db!(tx.execute(
-                    "UPDATE work_truth_cursor SET seq = MAX(seq, ?1) WHERE id = 1",
-                    [seq],
-                ));
-            }
-            Ok(matched)
+            ));
+            db!(tx.execute(
+                "UPDATE work_truth_cursor SET seq = MAX(seq, ?1) WHERE id = 1",
+                [seq],
+            ));
+            Ok(true)
         })
     }
 
