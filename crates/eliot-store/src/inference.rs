@@ -53,6 +53,7 @@ fn write(
     now: i64,
 ) -> Result<()> {
     crate::ensure_no_digest_id(tx, id, "id is already used by a completion digest")?;
+    validate_mutation_admission(tx, id)?;
     let sequence = if let Some(client) = principal.strip_prefix("memory_inference:") {
         let last: i64 = tx
             .query_row(

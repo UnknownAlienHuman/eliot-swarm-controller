@@ -16,9 +16,10 @@ use super::{
     Change, DaemonEventInput, Error, MAX_EVENT_BYTES, OwnerProcess, Result, Store, canonical,
     command_binding, commit_transaction, decode_json, digest_id_bound, encode_json,
     enforce_page_bytes, has_pending_send_input, has_unknown_gate, history_expired,
-    insert_daemon_event_for_command, insert_daemon_event_input, insert_write_tx, load_agent_by_num,
-    load_command_record, owner_submission_event_tx, provider_holds, validate_external_call_id,
-    validate_limit, validate_ulid, write_binding,
+    insert_daemon_event_for_command, insert_daemon_event_input, insert_write_receipt_tx,
+    load_agent_by_num, load_command_record, owner_submission_event_tx, provider_holds,
+    validate_external_call_id, validate_limit, validate_mutation_admission, validate_ulid,
+    write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
@@ -3142,6 +3143,7 @@ pub(super) fn retain_write_tx(
     now: i64,
 ) -> Result<()> {
     crate::ensure_no_digest_id(tx, id, "write id is already used by a completion digest")?;
+    validate_mutation_admission(tx, id)?;
     retain_write_tx_allow_digest(tx, id, principal, method, payload_digest, result, now)
 }
 
@@ -3165,6 +3167,5 @@ pub(super) fn retain_write_tx_allow_digest(
             "coordination write result exceeds 64 KiB",
         ));
     }
-    insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now)
-        .map_err(sql_error!())
+    insert_write_receipt_tx(tx, id, principal, method, payload_digest, &result_json, now)
 }

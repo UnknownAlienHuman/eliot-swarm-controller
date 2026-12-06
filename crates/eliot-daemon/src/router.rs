@@ -1183,19 +1183,6 @@ impl Router {
         }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
-        if let Some(id) = auth::canonical_mutation_ulid(method, &params)?
-            && self
-                .inner
-                .store
-                .lock()
-                .await
-                .has_noncanonical_mutation_id(id)?
-        {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mutation ULID conflicts with a retained noncanonical spelling; read the original receipt by its stored ID",
-            ));
-        }
         let _write = if method != "daemon.shutdown" && operation.mutates {
             let guard = self.inner.restart_writes.read().await;
             if self.is_restart_requested() {

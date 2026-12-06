@@ -257,8 +257,7 @@ impl Store {
             payload_digest,
             &result,
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(response)
     }

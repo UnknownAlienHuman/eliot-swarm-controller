@@ -2291,8 +2291,7 @@ impl Store {
             &payload_digest,
             &result_json,
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change { value, events })
     }

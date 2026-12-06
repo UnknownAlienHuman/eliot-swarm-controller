@@ -1388,8 +1388,7 @@ impl Store {
             &payload_digest,
             &marker_json,
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {
             value: selected,

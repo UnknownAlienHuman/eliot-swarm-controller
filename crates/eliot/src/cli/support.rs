@@ -354,9 +354,8 @@ pub(crate) use read_and_print_or_human;
 pub(crate) fn mutation_id(supplied_id: Option<String>) -> Result<String, Failure> {
     let id = match supplied_id {
         Some(id) => {
-            if !Ulid::from_string(&id).is_ok_and(|ulid| ulid.to_string() == id) {
-                return Err(Failure::for_mutation(CoreError::invalid_mutation_id()));
-            }
+            Ulid::from_string(&id)
+                .map_err(|_| Failure::for_mutation(CoreError::invalid_mutation_id()))?;
             id
         }
         None => Ulid::generate().to_string(),

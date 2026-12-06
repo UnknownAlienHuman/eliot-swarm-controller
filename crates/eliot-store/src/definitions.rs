@@ -130,8 +130,7 @@ impl Store {
             &digest,
             "null",
             now,
-        )
-        .map_err(sql_error!())?;
+        )?;
         tx.execute(
             "INSERT INTO route_qualifications(request_id, route_id, task_id, target) VALUES (?1, ?2, ?3, ?4)",
             params![request.id, request.route_id, task_id, qualification_json(target)?],
@@ -433,8 +432,7 @@ impl Store {
         let next = next_revision(current)?;
         validate(&tx, next, definition)?;
         insert_definition(&tx, kind, next, definition)?;
-        insert_write_tx(&tx, id, "owner", &method, &digest, &next.to_string(), now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, id, "owner", &method, &digest, &next.to_string(), now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(next)
     }
