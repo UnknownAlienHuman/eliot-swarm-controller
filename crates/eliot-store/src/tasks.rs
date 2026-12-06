@@ -391,6 +391,7 @@ pub(super) const PENDING_TASK_DONE: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN events e ON json_extract(e.data,'$.task_id')=t.id AND e.seq>t.done_seq
     WHERE e.kind='task.done_submitted' AND e.source='daemon'
+      AND t.status='running' AND a.status='running'
       AND a.role='executor' AND a.authorized_rev=t.rev
       AND json_extract(e.data,'$.scope.rev')=t.rev
       AND json_extract(e.data,'$.scope.gen')=t.gen

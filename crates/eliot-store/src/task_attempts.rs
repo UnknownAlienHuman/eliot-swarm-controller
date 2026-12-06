@@ -4309,15 +4309,14 @@ pub(super) mod runtime {
                            WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                         UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
                            AND t.id NOT IN (SELECT key FROM json_each(?2))
-                        UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
-                           FROM task_detector_steers WHERE ?6 AND state IN ('planned','sending','unknown')
+                        UNION ALL SELECT task_id,deadline FROM ({}) WHERE ?6
                              AND task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
                            AND task_id NOT IN (SELECT key FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
-                    ORDER BY deadline,task_id LIMIT 1")
+                    ORDER BY deadline,task_id LIMIT 1", detector::task_detector_steer_dispatch_sql())
             ).map_err(sql_error!())?.query_row(
                  params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
                      work_capacity, encode_runtime_json(queued_or_deferred)?, control_capacity],

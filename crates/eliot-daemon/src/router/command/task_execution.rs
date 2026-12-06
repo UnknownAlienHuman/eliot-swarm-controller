@@ -330,9 +330,6 @@ impl Router {
         if let Some(runtime) = store.next_remote_task_runtime(task_id, now_ms())? {
             return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
         }
-        if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
-            return Ok(Some(TaskDispatch::Steer(steer)));
-        }
         if admit {
             if let Some((scope, false)) = intent {
                 return Ok(Some(TaskDispatch::Runtime(scope, false)));
@@ -343,6 +340,11 @@ impl Router {
             if store.task_analysis_subject(task_id)?.is_some() {
                 return Ok(Some(TaskDispatch::Analysis));
             }
+        }
+        if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
+            return Ok(Some(TaskDispatch::Steer(steer)));
+        }
+        if admit {
             if store.has_due_task_cleanup(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Cleanup));
             }
@@ -549,7 +551,8 @@ impl Router {
                 .lock()
                 .await
                 .task_definition(&steer.scope.task)?;
-            self.ensure_disk_reserve_for_new_claim(&definition.project_id)
+            let disk_blocker = self
+                .project_disk_reserve_blocker(&definition.project_id)
                 .await?;
             let input = {
                 let mut store = self.inner.store.lock().await;
@@ -559,7 +562,8 @@ impl Router {
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
                 );
                 // Store can still supersede a stale steer if no context was renderable.
-                let change = store.begin_task_detector_steer(steer, text, now_ms())?;
+                let change =
+                    store.begin_task_detector_steer(steer, text, disk_blocker, now_ms())?;
                 self.publish_locked(&change.events);
                 change.value
             };
