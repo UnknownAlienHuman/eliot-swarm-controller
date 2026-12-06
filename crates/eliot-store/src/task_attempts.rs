@@ -6771,7 +6771,11 @@ fn enter_task_cyber_policy_tx(
     let mut events = vec![insert_daemon_event(
         tx,
         now,
-        TASK_CYBER_POLICY_REFUSED,
+        if auxiliary_route.is_some() {
+            "task.auxiliary_cyber_policy_refused"
+        } else {
+            TASK_CYBER_POLICY_REFUSED
+        },
         "task",
         None,
         None,
@@ -6786,7 +6790,6 @@ fn enter_task_cyber_policy_tx(
             "code": core::CYBER_POLICY_REFUSAL,
             "message": message,
             "final": rerouted,
-            "auxiliary": auxiliary_route.is_some(),
         }),
     )?];
     if auxiliary_route.is_some() {
