@@ -79,6 +79,7 @@ pub(crate) struct TaskRuntimeError {
 }
 
 struct TaskPluginAttachment {
+    live_edits: bool,
     command: crate::platform::OwnedChild,
     connection: super::PluginConnection,
     capture: eliot_plugin::StderrCapture,
@@ -185,6 +186,14 @@ impl PluginHost {
             .lock_recover()
             .task(&scope.execution_scope())
             .is_some()
+    }
+
+    pub(crate) fn task_runtime_lacks_live_edits(&self, scope: &CommandScope) -> bool {
+        self.state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .is_some_and(|entry| !entry.live_edits)
     }
 
     fn task_plugin(&self, scope: &CommandScope) -> Option<PluginEndpoint> {
@@ -939,6 +948,7 @@ impl PluginHost {
         let client = self.install_task_plugin(
             &request.scope,
             TaskPluginAttachment {
+                live_edits: false,
                 command,
                 connection,
                 capture,
@@ -963,7 +973,16 @@ impl PluginHost {
                 Instant::now() + Duration::from_secs(30),
             )
             .await?;
-        super::compatible_manifest(manifest, harness)?;
+        let manifest = super::compatible_manifest(manifest, harness)?;
+        if let Some(RunningPlugin::Task(entry)) = self
+            .state
+            .running
+            .lock_recover()
+            .0
+            .get_mut(&request.scope.execution_scope())
+        {
+            entry.live_edits = manifest.features.task_live_edits;
+        }
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
             deadlines: request.deadlines,
@@ -1379,6 +1398,7 @@ impl PluginHost {
         attachment: TaskPluginAttachment,
     ) -> Result<super::PluginClient> {
         let TaskPluginAttachment {
+            live_edits,
             command,
             connection,
             capture,
@@ -1412,6 +1432,7 @@ impl PluginHost {
                 Entry::Vacant(slot) => {
                     slot.insert(RunningPlugin::Task(TaskPluginEntry {
                         endpoint: endpoint.clone(),
+                        live_edits,
                         process: Arc::clone(&process),
                         identity: identity.clone(),
                         instance_dir: instance_dir.clone(),
@@ -1601,6 +1622,7 @@ impl PluginHost {
         self.install_task_plugin(
             scope,
             TaskPluginAttachment {
+                live_edits: value["manifest"]["features"]["task_live_edits"] == true,
                 command,
                 connection,
                 capture,

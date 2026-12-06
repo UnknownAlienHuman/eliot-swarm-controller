@@ -5293,6 +5293,7 @@ fn opencode_manifest() -> PluginManifest {
             observe: false,
             start_requires_input: false,
             native_children: false,
+            task_live_edits: true,
         },
         BTreeMap::from([(
             "controlled".to_owned(),

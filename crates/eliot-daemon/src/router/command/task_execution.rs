@@ -1467,6 +1467,19 @@ impl Router {
         use eliot_store::TaskDispatchState;
         let scope = &intent.scope;
         if intent.dispatch_state == TaskDispatchState::Planned {
+            if self.inner.plugin_host.task_runtime_lacks_live_edits(scope) {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Dispatch,
+                        "task.revision_runtime_unsupported",
+                        &Error::new(
+                            ErrorCode::Unsupported,
+                            "This Runtime predates live correction edits. Stop and resume the Task to use the revised definition.",
+                        ),
+                    )
+                    .await;
+            }
             let ready = self
                 .inner
                 .store

@@ -52,6 +52,7 @@ fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
             native_children: false,
             discover: false,
             observe: false,
+            task_live_edits: true,
         },
         BTreeMap::from([("controlled".into(), stream_sources(FAMILIES))]),
         "none",

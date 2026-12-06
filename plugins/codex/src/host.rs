@@ -7745,6 +7745,7 @@ fn codex_manifest() -> PluginManifest {
             observe: true,
             start_requires_input: false,
             native_children: true,
+            task_live_edits: true,
         },
         BTreeMap::from([
             (
