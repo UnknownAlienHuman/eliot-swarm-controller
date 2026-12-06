@@ -534,7 +534,7 @@ fn unlink_parts(
     marker: &Path,
     receipt: &RetirementReceipt,
 ) -> Result<()> {
-    for part in (0..receipt.part_hashes.len() as u64).rev() {
+    for part in 0..receipt.part_hashes.len() as u64 {
         let path = part_path(plugins, name, part);
         let staged = staged_path(plugins, name, part);
         if existing_store_file(&path)? {
@@ -542,6 +542,11 @@ fn unlink_parts(
             // Use the platform's durable replacement before removing the
             // payload, so the journal namespace stays retired after a crash.
             replace_file(&path, &staged)?;
+        }
+        if part == 0 {
+            // Startup opens the chain by its base. Persist its removal from
+            // that name, including on retry, before unlinking any later part.
+            sync_directory(plugins)?;
         }
         if existing_store_file(&staged)? {
             fs::remove_file(staged)
