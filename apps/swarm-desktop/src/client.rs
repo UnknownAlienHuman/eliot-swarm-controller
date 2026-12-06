@@ -45,6 +45,7 @@ use eliot_core::api::{
         AuthLoginRequest, AuthLoginResponse,
     },
 };
+use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{Command, Error, Result};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -52,7 +53,6 @@ use serde_json::Value;
 use crate::chat::{CHAT_KINDS, InputText, bound_text};
 use crate::live::WAKE_WAIT_MS;
 
-const MAX_TEXT_BYTES: usize = 512 * 1024;
 /// Concurrent ordinary reads issued by one worker (the issue's initial cap).
 pub const MAX_CONCURRENT_READS: usize = 4;
 /// Server-side scan bound per `events.read` call.
@@ -230,17 +230,17 @@ pub fn invalid_reply(method: &str, what: &str) -> Error {
     )
 }
 
-fn check_text(text: &str) -> Result<()> {
+fn check_text(text: &str, max_bytes: usize) -> Result<()> {
     if text.trim().is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "input text must not be blank",
         ));
     }
-    if text.len() > MAX_TEXT_BYTES {
+    if text.len() > max_bytes {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "input text exceeds the 512 KiB limit",
+            format!("input text exceeds the {} KiB limit", max_bytes / 1024),
         ));
     }
     Ok(())
@@ -1184,7 +1184,7 @@ pub async fn submit_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<CommandSubmitResponse> {
-    let mut args = launch_args(target, place, text, goal)?;
+    let mut args = launch_args(target, place, text, goal, MAX_EVENT_BYTES)?;
     if !matches!(place, LaunchPlace::Chat) {
         args["task_intake"] = Value::Bool(true);
     }
@@ -1207,7 +1207,7 @@ pub async fn enqueue_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<LaunchIntentView> {
-    let mut args = launch_args(target, place, text, goal)?;
+    let mut args = launch_args(target, place, text, goal, MAX_TEXT_BYTES)?;
     if !matches!(place, LaunchPlace::Chat) {
         args["task_intake"] = Value::Bool(true);
     }
@@ -1421,9 +1421,10 @@ fn launch_args(
     place: &LaunchPlace,
     text: Option<String>,
     goal: Option<LaunchGoal>,
+    max_text_bytes: usize,
 ) -> Result<Value> {
     if let Some(text) = text.as_deref() {
-        check_text(text)?;
+        check_text(text, max_text_bytes)?;
     }
     let nonblank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let mut args = eliot_core::api::LaunchCommandArgs {
@@ -1624,7 +1625,7 @@ pub async fn submit_send(
     agent: &str,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_EVENT_BYTES)?;
     submit(
         data_dir,
         &submit_request(
@@ -1648,7 +1649,7 @@ pub async fn submit_steer(
     turn_id: String,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_TEXT_BYTES)?;
     let mut request = submit_request(
         mutation_id,
         Some(agent.to_owned()),
@@ -1672,7 +1673,7 @@ pub async fn submit_resume(
 ) -> Result<CommandSubmitResponse> {
     let mut args = serde_json::Map::new();
     if let Some(text) = text {
-        check_text(text)?;
+        check_text(text, MAX_EVENT_BYTES)?;
         args.insert("text".to_owned(), Value::String(text.to_owned()));
     }
     let mut request = submit_request(
@@ -1820,7 +1821,7 @@ pub async fn submit_inject(
     generation: i64,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_TEXT_BYTES)?;
     let mut request = submit_request(
         mutation_id,
         Some(agent.to_owned()),
