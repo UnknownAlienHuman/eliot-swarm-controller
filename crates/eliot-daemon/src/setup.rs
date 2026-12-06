@@ -168,6 +168,16 @@ pub(crate) fn verify_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    if let Some((name, path)) = environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+    {
+        command.env(
+            name,
+            eliot_plugin::install::windows_command_path(path, false)?,
+        );
+    }
     Ok(command)
 }
 
