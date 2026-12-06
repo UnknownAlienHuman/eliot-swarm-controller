@@ -2440,7 +2440,35 @@ fn cleanup_derived_stand_chats(
         if let Some(directory) = open_chat_directory(&root.path)?
             && directory.stand_chat_identity()?.as_deref() == Some(root.identity.as_str())
         {
+            discard_unrecorded_chat_stages(&directory)?;
             remove_empty_chats_root(directory, &root.identity, journal)?;
+        }
+    }
+    Ok(())
+}
+
+/// Every stand chat is staged inside its recorded chats root. A crash after a
+/// stage was created but before its ownership record leaves it unrecorded;
+/// the root is the stand's proven creation, so discard its empty stages too.
+/// A stage with contents fails the discard and keeps the root, visibly.
+#[cfg(any(windows, target_os = "linux"))]
+fn discard_unrecorded_chat_stages(root: &Directory) -> Result<()> {
+    let mut stages = Vec::new();
+    for entry in root.entries().map_err(chat_cleanup_io)? {
+        let Ok(name) = entry.map_err(chat_cleanup_io)?.file_name().into_string() else {
+            continue;
+        };
+        if name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".chat-stage"))
+            .is_some_and(|id| id.parse::<ulid::Ulid>().is_ok())
+        {
+            stages.push(name);
+        }
+    }
+    for name in stages {
+        if let Some(stage) = root.chat_stage(&name, false)? {
+            stage.discard(root)?;
         }
     }
     Ok(())
