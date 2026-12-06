@@ -918,9 +918,13 @@ pub(crate) fn terminate_named_task_job(
         if members.is_empty() {
             return Ok(false);
         }
-        if !members.contains(&expected.pid)
-            || !recorded_process_alive(expected.pid, expected.start_time)?
-        {
+        let member = if members.contains(&expected.pid) {
+            let process = verified_process(expected.pid, expected.start_time, 0)?;
+            process_in_job(&process, handle)?
+        } else {
+            false
+        };
+        if !member {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Task Job does not contain the exact recorded plugin root; no process was terminated",
@@ -961,26 +965,6 @@ pub(crate) fn terminate_named_task_job(
         return Err(Error::new(
             ErrorCode::Unknown,
             "terminated Task Job did not confirm empty before its deadline",
-        ));
-    }
-    // Job membership may become empty just before the recorded root's
-    // process object finishes exiting. Require exact PID birth readback to
-    // close too; an empty Job alone does not prove the root is gone.
-    let mut root_closed = false;
-    for _ in 0..20 {
-        match recorded_process_alive(expected.pid, expected.start_time) {
-            Ok(false) => {
-                root_closed = true;
-                break;
-            }
-            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(error) => return Err(error),
-        }
-    }
-    if !root_closed {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Task Job closed but its exact plugin root exit is not yet confirmed",
         ));
     }
     Ok(true)
@@ -1037,9 +1021,8 @@ fn terminate_named_job(name: &str) -> Result<bool> {
 }
 
 /// Whether a named kill-on-close custody Job has been closed. The name leaves
-/// the namespace when the last handle closes; for this Job that close has
-/// already told the kernel to terminate every member (no breakaway), but a
-/// member can still be exiting, so callers also check recorded identities.
+/// the namespace when the last handle closes, which tells the kernel to
+/// terminate every member. These Jobs do not allow breakaway.
 /// An open Job counts only when it has no member.
 pub(crate) fn named_job_closed(name: &str) -> Result<bool> {
     let Some(handle) = open_named_job_for_query(name)? else {
@@ -1066,6 +1049,28 @@ fn open_named_job_for_query(name: &str) -> Result<Option<HANDLE>> {
         };
     }
     Ok(Some(handle))
+}
+
+fn process_in_named_job(name: &str, process: &ProcessHandle) -> Result<bool> {
+    let Some(handle) = open_named_job_for_query(name)? else {
+        return Ok(false);
+    };
+    let member = process_in_job(process, handle);
+    // SAFETY: this query owns the handle and does not share it.
+    unsafe { CloseHandle(handle) };
+    member
+}
+
+fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {
+    let mut member = 0;
+    // SAFETY: both handles are live and member is a writable BOOL.
+    if unsafe { IsProcessInJob(process.raw(), job, &mut member) } == 0 {
+        return Err(io_error(
+            "verify exact process membership in the named Job",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(member != 0)
 }
 
 /// A fixed-size query for late members after the outside-lock PID readback.

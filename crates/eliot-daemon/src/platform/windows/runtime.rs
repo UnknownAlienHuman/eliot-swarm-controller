@@ -95,9 +95,15 @@ impl DetachedProcess {
         }
     }
 
-    pub(crate) fn terminate(&self) -> Result<()> {
+    pub(crate) fn terminate(&self, job_name: &str) -> Result<()> {
+        if !super::process_in_named_job(job_name, &self.handle)? {
+            return Err(custody_error(
+                ErrorCode::ProcessCustodyUnproven,
+                "The exact Windows Runtime is outside its named Job",
+            ));
+        }
         // SAFETY: the exact identity was verified when this handle was opened;
-        // TerminateProcess acts only on this owned kernel handle.
+        // the named Job check proved membership on this same pinned handle.
         if unsafe { TerminateProcess(self.handle.raw(), 1) } == 0 {
             return Err(io_error(
                 "terminate detached process",
@@ -388,15 +394,25 @@ pub(crate) async fn terminate_retained(
     job_name: &str,
     until: Instant,
 ) -> Result<()> {
+    if super::named_job_closed(job_name)? {
+        return Ok(());
+    }
     match DetachedProcess::open(identity.clone()) {
         Ok(mut root) => {
             if root.try_wait()?.is_none() {
-                if !process_outside_all_jobs(&root.handle)? {
-                    return Err(retained_exit_unproven());
-                }
                 // TerminateProcess can fail while another caller is ending the
                 // process. Observe the pinned handle before deciding custody.
-                let termination = root.terminate();
+                let termination = root.terminate(job_name);
+                if termination
+                    .as_ref()
+                    .is_err_and(|error| error.code == ErrorCode::ProcessCustodyUnproven)
+                {
+                    return if super::named_job_closed(job_name)? {
+                        Ok(())
+                    } else {
+                        termination
+                    };
+                }
                 timeout_at(until, root.wait())
                     .await
                     .map_err(|_| termination.err().unwrap_or_else(retained_exit_unproven))??;

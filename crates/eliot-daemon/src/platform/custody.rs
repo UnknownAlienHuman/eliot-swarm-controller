@@ -868,7 +868,7 @@ impl OwnedChild {
         {
             match &self.windows {
                 WindowsChild::Owned { job, .. } => job.terminate(),
-                WindowsChild::Runtime { process, .. } => process.terminate(),
+                WindowsChild::Runtime { process, job_name } => process.terminate(job_name),
             }
         }
         #[cfg(unix)]
@@ -1202,15 +1202,16 @@ pub(crate) fn check_failed_exit_assertion(
         ));
     }
     #[cfg(windows)]
-    let live = windows_recorded_process_live(generation)?
-        || match generation.custody_namespace.as_deref() {
-            Some(namespace) => !super::windows::named_job_closed(&agent_custody_name(
-                namespace,
-                &generation.agent,
-                generation.generation,
-            ))?,
-            None => false,
-        };
+    let live = {
+        let namespace = generation.custody_namespace.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::ProcessCustodyUnproven, "No recorded Windows Job")
+        })?;
+        !super::windows::named_job_closed(&agent_custody_name(
+            namespace,
+            &generation.agent,
+            generation.generation,
+        ))?
+    };
     #[cfg(target_os = "linux")]
     let live = linux_failed_exit_live(snapshot)?;
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1275,24 +1276,6 @@ fn linux_failed_exit_live(snapshot: &eliot_store::FailedGenerationExitSnapshot) 
     Ok(false)
 }
 
-#[cfg(windows)]
-fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
-    // The caller still checks the named Job for family exit.
-    for process in generation
-        .processes
-        .iter()
-        .filter(|process| !process.exited)
-    {
-        if super::windows::recorded_process_alive_with_snapshot(
-            process.identity.pid,
-            process.identity.start_time,
-        )? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Check the custody of a generation that an earlier daemon started.
 pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<RestartCustody> {
     if generation.processes_truncated {
@@ -1311,12 +1294,6 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
         if !super::windows::named_job_closed(&name)? {
             return Ok(RestartCustody::Retained {
                 missing: "windows_job_live",
-            });
-        }
-        // Closing the Job only started member termination.
-        if windows_recorded_process_live(generation)? {
-            return Ok(RestartCustody::Retained {
-                missing: "windows_process_live",
             });
         }
         Ok(RestartCustody::Closed {
