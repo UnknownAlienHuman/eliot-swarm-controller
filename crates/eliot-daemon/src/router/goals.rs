@@ -35,10 +35,10 @@ use eliot_core::{
     api::{
         CHECK_SPAWN_RETRYABLE, GoalCheckDeadlineStatus, GoalClearRequest, GoalContinuationStage,
         GoalDefinition, GoalGetRequest, GoalMode, GoalPauseRequest, GoalResumeRequest,
-        GoalRoundCloseRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest, GoalStatus,
-        GoalView, MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS,
-        MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms, goal_check_digest,
-        inference::sha256_hex, truncate_bytes,
+        GoalRetirementStatusRequest, GoalRoundCloseRequest, GoalRoundRequest, GoalRoundResponse,
+        GoalSetRequest, GoalStatus, GoalView, MAX_GOAL_CHECK_DEADLINE_STATUS,
+        MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms,
+        goal_check_digest, inference::sha256_hex, truncate_bytes,
     },
     limits::MAX_FRAME_BYTES,
 };
@@ -338,6 +338,31 @@ impl Router {
         request.validate_response(&view)?;
         RpcReply::encode(view)
             .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+    }
+
+    pub(super) async fn goal_retirement_status(
+        &self,
+        params: RpcParams<'_, GoalRetirementStatusRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::GoalRetirementStatus>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.retirement_status",
+                GoalRetirementStatusRequest::validate,
+            )
+        })?;
+        request.validate()?;
+        let status = self.inner.store.lock().await.goal_retirement_status()?;
+        request.validate_response(&status)?;
+        RpcReply::encode(status).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Goal retirement status could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn goal_get(
