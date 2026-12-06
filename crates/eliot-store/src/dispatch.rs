@@ -283,6 +283,11 @@ fn dispatch_launch_tx(
     Ok(())
 }
 
+/// The Owner-rules snapshot a Resume freezes for its new generation; `None`
+/// carries no rules.
+#[derive(Clone, Copy)]
+pub(crate) struct ResumeOwnerRules<'a>(pub(crate) Option<&'a core::api::OwnerRulesDeliveryView>);
+
 /// Dispatch one `resume`: close the old generation, carry the native
 /// subject forward, and cancel superseded commands.
 #[allow(
@@ -297,6 +302,7 @@ fn dispatch_resume_tx(
     agent_num: i64,
     command_generation: i64,
     refreshed_profile_snapshot: Option<&Value>,
+    owner_rules: ResumeOwnerRules<'_>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -458,6 +464,7 @@ fn dispatch_resume_tx(
             "resume target changed before its new generation was committed",
         ));
     }
+    super::freeze_generation_owner_rules_tx(tx, agent_num, next_generation, owner_rules.0)?;
     if agent.chat
         && let Some(workspace) = agent.workspace.as_deref()
     {
@@ -1494,6 +1501,7 @@ impl Store {
         native_store: Option<(&Agent, &core::ProfileStoreResult)>,
         resume_executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
         input: Option<&mut SendInput>,
+        resume_owner_rules: Option<ResumeOwnerRules<'_>>,
     ) -> Result<Change<Command>> {
         let tx = self
             .connection
@@ -1595,6 +1603,14 @@ impl Store {
                 None
             }
             "resume" => {
+                // A Resume commits its generation only with the Owner-rules
+                // snapshot current at dispatch; `dispatch_resume` supplies it.
+                let owner_rules = resume_owner_rules.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::BadState,
+                        "a Resume dispatches only through dispatch_resume with its owner-rules snapshot",
+                    )
+                })?;
                 dispatch_resume_tx(
                     &tx,
                     id,
@@ -1603,6 +1619,7 @@ impl Store {
                     agent_num,
                     command_generation,
                     refreshed_profile_snapshot.as_ref(),
+                    owner_rules,
                     now,
                     &mut events,
                 )?;
