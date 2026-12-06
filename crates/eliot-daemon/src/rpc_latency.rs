@@ -291,6 +291,8 @@ impl StoreLock {
     }
 }
 
+pub(crate) mod command_submissions;
+
 struct StoreWait(Instant);
 
 impl Drop for StoreWait {
