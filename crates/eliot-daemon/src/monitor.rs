@@ -415,15 +415,6 @@ impl Monitoring {
             .clone()
     }
 
-    /// An owned observer reader has OS custody but no native control token or
-    /// admitted workspace. Do not install Git observation for its external subject.
-    pub(crate) async fn prepare_observer_generation(&self, agent: &Agent) -> Result<()> {
-        let mut store = self.inner.store.lock().await;
-        let events = store.ensure_process_source(&agent.id, agent.generation, now_ms())?;
-        self.inner.bus.publish(&events);
-        Ok(())
-    }
-
     pub(crate) async fn prepare_generation(&self, agent: &Agent) -> Result<()> {
         // Router admission already binds the canonical workspace, including on resume.
         let workspace = agent.workspace.as_deref().ok_or_else(|| {

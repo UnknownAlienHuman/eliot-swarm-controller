@@ -748,22 +748,11 @@ successful initialization response or failed `initialized` notification never qu
 for retry or this exhausted-start verdict. Later configuration, store verification and
 history failures are never retried by this mechanism.
 
-An exhausted eligible retry or a pre-spawn refusal returns a bound failed attachment
-result with a short safe reason, settling the attach command definitely failed rather
-than unknown. Generic transport loss and uncertain effects retain unknown outcomes.
-The second startup and its exact home/root and `sessionFlags` proof remain required.
-
-The subsequent eight-worker release Swarm sample applied 400/400 warm-home attaches,
-with all native subject/turn/item history reads and detaches succeeding. A private
-cold home copied only authentication and configuration, so its 400 attaches to refs
-from the warm store retained 400 `unknown/history_gap` outcomes and 400 applied detaches;
-these are absent-subject results, not successful attachment. Neither sample surfaced a
-SQLite-init failure. Successful internal retries are not exposed by the settled readback,
-so these observations do not prove that the retry branch ran or identify the SQLite cause.
-Compare releases by settled attach, exact native history and detach results for
-the same verified subjects and reader concurrency. Count absent subjects,
-unknown outcomes and startup failures separately. A failure-free warm-home
-sample leaves the rare initialization trigger unproven.
+The retired observer attach was previously measured on Codex 0.167.1. The
+warm-home sample applied 400/400 attaches and completed the corresponding
+native history reads and detaches. The cold-home sample returned 400
+unknown/history-gap attach outcomes and 400 applied detaches for subjects
+absent from that store. Neither sample surfaced a SQLite-init failure.
 
 The installed stable and experimental schemas expose no passive subscription operation.
 `thread/read`, `thread/turns/list` and `thread/items/list` are separate bounded historical
@@ -773,58 +762,12 @@ The stdio stream has no assumed replay cursor. If it breaks, mark a gap and use 
 thread/turn/request readback; do not republish old history as live completions. Owned
 process loss ends that controlled generation after buffered output is drained.
 
-Observe-only live reading is separate from private `agent.history` pages. It opens only
-the exact rollout path returned for the attached `native_ref`, verifies its held-file
-identity and `session_meta` header under the selected Codex home's `sessions` or
-`archived_sessions` root. The reported CLI version is metadata; rollout records are
-selected by their data shape, and an unverified version does not gate observation. It
-captures a bounded live-edge baseline. Only after private `source.state` proves
-settled `observer_ready` does it commit a gap-backed `observe` to `transcript` handoff
-(`rollout_tail`). Store
-rechecks readiness, subject and ownership before accepting each observed batch. History
-pages never publish events or settle commands.
-
-The live cursor binds the exact Agent generation, native scope/ref and held file identity
-to an exclusive byte offset. It advances only past complete newline-terminated records;
-a partial tail does not advance and is not a complete/EOF page. Replacement, truncation,
-native-ref mismatch, broken framing or a known record with an invalid binding yields an
-explicit gap/unavailable result, not an empty-complete page or a newly selected path.
-Unknown record and event tags emit `session.native_unclassified` with a bounded
-discriminator and continue without changing turn or tool binding. Each page requests at
-most one normalized record, with bounded byte scanning and the observation page/cursor
-limits; it does not scan the whole file in one call.
-
-For the Codex rollout writer at upstream commit
-`979011409de0a60b52f179721948e65531d26144`, task/turn lifecycle uses canonical
-`task_started`/`turn_started`, `task_complete`/`turn_complete` and
-`task_aborted`/`turn_aborted` records. Persisted usage/thread metadata
-(`token_count`, `thread_settings_applied`, `thread_goal_updated`,
-`thread_rolled_back`, `item_completed`) and the upstream 0.167.1 persisted
-dynamic-tool catalog (`dynamic_tools_updated`, rollout `policy.rs`), legacy
-message/tool echoes and legacy-mode records are ignorable without clearing binding; only
-lifecycle records mutate binding. A new event or item type emits an unclassified
-diagnostic and leaves binding unchanged. The live tail and historical reconciliation
-settle an exactly bound abort as interrupted for `interrupted`, `replaced`
-(replacement by another native task), `review_ended` (review ended), or
-`budget_limited` (the native goal budget stopped the turn). Codex 0.167.1 projects
-these abort records to an interrupted turn in [thread history](https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/app-server-protocol/src/protocol/thread_history.rs).
-An unfamiliar abort reason produces a diagnostic and an unknown outcome. An abort
-without a `turn_id` is unclassified in the live tail and supplies no turn fact in
-history. A subsequent exact start binds its own turn without settling the older
-one. An exactly bound abort releases its turn binding. The app-server stream
-closes any still-open tools as `unknown` before settling their turn, ending the
-session or reporting drained stream loss. A new turn cannot inherit open tools
-from the previous binding.
-Only legacy message/tool echoes are otherwise suppressed; `FinalAnswer` and EOF are not terminal evidence.
-The outer JSONL record timestamp is retained as epoch milliseconds in `NativeEvent.ts`.
-Optional lifecycle `data.started_at` and `data.completed_at` are integer epoch seconds
-from the native payload, converted with checked multiplication to epoch milliseconds;
-`data.duration_ms` is already milliseconds. Missing values remain absent, never filled
-from row time or ingestion time. `TaskComplete.last_agent_message` supplies canonical
-turn `final_text`; a present error or explicit abort is nonsuccess. Only a
-`message.completed` with phase `final_answer` may fill turn `final_text`; commentary or
-missing phase leaves it unknown. Observation never calls resume, fork, Goal or send to
-obtain visibility. Parent idle does not prove children completed.
+External sessions are listed through read-only inventory. Retained observer
+subjects and committed turn records remain available through the daemon.
+Native child model evidence uses a bounded read of the exact turn's rollout.
+The reader checks the projected path and the opened file under the selected
+Codex home's session roots, validates the header against the native session
+ID and returns no model evidence when it cannot verify the match.
 
 For native JSON-RPC, unknown notification methods publish a compact
 `session.native_unclassified` fact and the stream continues. The known high-volume
