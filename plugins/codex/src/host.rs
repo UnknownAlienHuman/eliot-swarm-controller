@@ -4027,7 +4027,7 @@ impl CodexPlugin {
         if params.next_turn_op_id.is_some() {
             return self.task_detector_steer(params, peer, restart_by).await;
         }
-        let session = self.task_session.as_mut().ok_or_else(|| {
+        let session = self.task_session.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::BadState,
                 "Codex TaskAttempt session has not started",
@@ -4063,16 +4063,30 @@ impl CodexPlugin {
             ));
         }
         if session.authorized_scope != params.scope {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Codex TaskAttempt initial-send scope does not match its authorized revision",
-            ));
+            validate_task_owner_scope(&session.start_scope, &params.scope)?;
+            if params.scope.rev <= session.authorized_scope.rev || params.corrections.is_none() {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Codex Task input does not name the authorized scope or a newer correction",
+                ));
+            }
+            if !matches!(
+                Self::task_turn_is_terminal(session).await,
+                Ok(None | Some(true))
+            ) {
+                return Err(Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Codex Task correction is waiting for the prior native turn to settle",
+                ));
+            }
         }
         session.require_deadline_turn_authority()?;
         let session = if session.restart_required() {
             self.restart_task_for_input(peer, restart_by).await?
         } else {
-            session
+            self.task_session
+                .as_mut()
+                .expect("Task session was checked")
         };
         let encoded = serde_json::to_value(NativeTurnStartParams {
             thread_id: session.native_ref.clone(),
@@ -4139,6 +4153,7 @@ impl CodexPlugin {
             ));
         }
         let turn_id = turn.turn.id;
+        session.authorized_scope = params.scope.clone();
         session
             .last_turn
             .as_mut()

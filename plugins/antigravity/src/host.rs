@@ -970,8 +970,9 @@ impl Plugin {
             start_digest: digest,
             source,
             publisher,
-            initial_send: None,
+            initial_send: std::collections::HashMap::new(),
             revision: None,
+            current_turn: None,
             session,
             workspace: workspace_path,
         };

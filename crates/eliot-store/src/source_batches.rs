@@ -1060,7 +1060,9 @@ impl Store {
                 && event.data["code"] == "task_correction_receipt"
                 && refused.binary_search(&index).is_err()
             {
-                task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
+                observation_events.extend(task_attempts::settle_task_input_corrections(
+                    &tx, runtime, &scope, event, now,
+                )?);
             }
             if event.kind == "turn.usage" && refused.binary_search(&index).is_err() {
                 let (turn_id, _) = late_turn_usage(event)?;

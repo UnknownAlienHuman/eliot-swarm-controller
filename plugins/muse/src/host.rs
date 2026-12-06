@@ -2264,13 +2264,14 @@ impl MusePlugin {
         // fresh turn this derives the turn id, and the ack authoritatively
         // confirms it. A lost reply leaves the outcome unknown; the input is
         // never written a second time under another id.
-        let (native_command_id, corrections, correction_texts) = match task_send {
+        let (native_command_id, corrections, correction_texts, input_scope) = match task_send {
             Some(send) => (
                 send.input.native_command_id.clone(),
                 send.input.corrections.clone(),
                 send.correction_texts,
+                Some(send.input.scope.clone()),
             ),
-            None => (new_command_id(), None, Vec::new()),
+            None => (new_command_id(), None, Vec::new(), None),
         };
         // A retained `configure` effort overlay rides the per-turn field
         // the installed schema accepts; without one the frozen session
@@ -2421,6 +2422,7 @@ impl MusePlugin {
                             context: params.context,
                             effort: sent_effort,
                             corrections,
+                            input_scope,
                         },
                         false,
                         params.config_revision,
@@ -2492,6 +2494,7 @@ impl MusePlugin {
                 context: params.context,
                 effort: sent_effort,
                 corrections,
+                input_scope,
             },
             started.disposition == "queued",
             params.config_revision,

@@ -291,6 +291,7 @@ async fn run_command(
 ) -> Result<u8, Failure> {
     match args.command {
         TaskCommand::Done(TaskDoneArgs {
+            rev,
             text,
             text_file,
             no_change,
@@ -298,24 +299,35 @@ async fn run_command(
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: fact_text(text, text_file)?,
+                rev,
                 no_change,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Done, request).await
         }
-        TaskCommand::Note(TaskFactArgs { text, text_file }) => {
+        TaskCommand::Note(TaskFactArgs {
+            rev,
+            text,
+            text_file,
+        }) => {
             let text = super::support::required_text(fact_text(text, text_file)?)?;
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: Some(text),
+                rev,
                 no_change: false,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Note, request).await
         }
-        TaskCommand::Blocked(TaskFactArgs { text, text_file }) => {
+        TaskCommand::Blocked(TaskFactArgs {
+            rev,
+            text,
+            text_file,
+        }) => {
             let text = super::support::required_text(fact_text(text, text_file)?)?;
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: Some(text),
+                rev,
                 no_change: false,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Blocked, request).await

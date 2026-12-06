@@ -993,6 +993,9 @@ pub(crate) struct TaskArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskDoneArgs {
+    /// Revision of the Task definition used for this executor result.
+    #[arg(long)]
+    pub(crate) rev: Option<i64>,
     /// Declare that the task requires no code changes.
     #[arg(long)]
     pub(crate) no_change: bool,
@@ -1006,6 +1009,9 @@ pub(crate) struct TaskDoneArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskFactArgs {
+    /// Revision of the Task definition used for this executor result.
+    #[arg(long)]
+    pub(crate) rev: Option<i64>,
     /// Fact text.
     #[arg(
         value_name = "TEXT",

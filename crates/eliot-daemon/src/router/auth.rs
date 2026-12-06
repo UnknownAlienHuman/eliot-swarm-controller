@@ -86,7 +86,7 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
-                let verdict_replay = if method == "task.verdict" {
+                let replay = if method == "task.verdict" {
                     let store = self.inner.store.lock().await;
                     payload
                         .get("id")
@@ -94,10 +94,22 @@ impl Router {
                         .map(|id| store.task_verdict_replay_scope(&digest, id))
                         .transpose()?
                         .flatten()
+                } else if matches!(method, "task.done" | "task.note" | "task.blocked") {
+                    if let Ok(request) =
+                        serde_json::from_value::<eliot_core::TaskFactRequest>(payload.clone())
+                    {
+                        self.inner
+                            .store
+                            .lock()
+                            .await
+                            .task_fact_replay_scope(&digest, method, &request)?
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                let scope = match verdict_replay {
+                let scope = match replay {
                     Some(scope) => scope,
                     None => {
                         let current = {

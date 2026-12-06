@@ -37,7 +37,6 @@ pub(crate) struct TaskAttemptRuntime {
     /// The process profile accepted by route qualification.
     pub profile: Value,
     pub workspace: PathBuf,
-    pub card_digest: String,
     /// Caller-prepared explicit process environment from the approved profile.
     pub target_environment: Value,
     /// First business input, kept separate until native session custody commits.
@@ -134,6 +133,7 @@ fn current_task_input_context(
     store: &Store,
     scope: &CommandScope,
     runtime: &ProcessIdentity,
+    preparing: bool,
 ) -> Result<(CommandScope, TaskDefinition, AttemptRole)> {
     let unauthorized = || {
         Error::new(
@@ -158,14 +158,20 @@ fn current_task_input_context(
             attempt.status,
             AttemptStatus::Starting | AttemptStatus::Running
         )
-        || !matches!(
-            (intent.intent_kind, intent.dispatch_state),
-            (
-                TaskIntentKind::Start,
-                TaskDispatchState::Sending | TaskDispatchState::Applied
-            ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
-        )
-        || !store.task_input_uses_current_source(&intent.scope)?
+        || !match (intent.intent_kind, intent.dispatch_state) {
+            (TaskIntentKind::Start, TaskDispatchState::Sending | TaskDispatchState::Applied)
+            | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied) => {
+                store.task_input_uses_current_source(&intent.scope)?
+            }
+            (TaskIntentKind::RevisionChanged, TaskDispatchState::Sending) => {
+                intent.revision_input_operation.is_some()
+                    && store.task_input_uses_current_source(&intent.scope)?
+            }
+            (TaskIntentKind::RevisionChanged, TaskDispatchState::Planned) if preparing => {
+                store.task_source_runtime(&intent.scope)?.is_some()
+            }
+            _ => false,
+        }
     {
         return Err(unauthorized());
     }
@@ -348,79 +354,6 @@ impl PluginHost {
         Ok(change.value)
     }
 
-    /// Read whether the retained native runtime has drained the old turn.
-    /// This is a read-only Task-scoped call and never changes Store state.
-    pub(crate) async fn task_revision_ready(
-        &self,
-        scope: &CommandScope,
-        budget: Option<Duration>,
-    ) -> Result<bool> {
-        let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call(
-                "task.revision_ready",
-                serde_json::to_value(scope).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task revision-ready scope could not be encoded",
-                    )
-                })?,
-                Instant::now()
-                    + budget
-                        .unwrap_or(super::START_TIMEOUT)
-                        .min(super::START_TIMEOUT),
-            )
-            .await?;
-        value.as_bool().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Task revision readiness omitted its drained result",
-            )
-        })
-    }
-
-    /// Apply one Store-authorized revision at the native safe boundary.
-    pub(crate) async fn apply_task_revision(
-        &self,
-        request: &TaskRevisionChangedParams,
-    ) -> Result<TaskRevisionAck> {
-        request.validate()?;
-        let client = self.retained_task_plugin(&request.scope)?;
-        let mut params = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task revision params could not be encoded",
-            )
-        })?;
-        let rotate = self
-            .state
-            .store
-            .lock()
-            .await
-            .task_runtime_intent(&request.scope)?
-            .is_some_and(|intent| {
-                intent.intent_kind == eliot_store::TaskIntentKind::RevisionChanged
-            });
-        if rotate {
-            self.state
-                .store
-                .lock()
-                .await
-                .bind_task_source_revision(&request.scope)?;
-            params["task_credential"] =
-                Value::String(self.issue_task_credential(&request.scope).await?);
-        }
-        let value = client
-            .call_task_effect(
-                &request.scope,
-                &request.scope.op_id,
-                "task.revision_changed",
-                params,
-            )
-            .await?;
-        Self::decode_task_revision_ack(request, value)
-    }
-
     async fn issue_task_credential(&self, scope: &CommandScope) -> Result<String> {
         let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
@@ -502,7 +435,7 @@ impl PluginHost {
             // An edit or revoke can win while the effect journal is being synced.
             {
                 let store = self.state.store.lock().await;
-                current_task_input_context(&store, scope, &runtime)?;
+                current_task_input_context(&store, scope, &runtime, false)?;
             }
             client.call(METHOD, params, deadline).await
         })
@@ -513,7 +446,7 @@ impl PluginHost {
             .is_err_and(eliot_core::api::harness::is_codex_account_fence)
         {
             let mut store = self.state.store.lock().await;
-            current_task_input_context(&store, scope, &runtime)?;
+            current_task_input_context(&store, scope, &runtime, false)?;
             let events = store.hold_task_provider_auth(scope, now_ms())?;
             self.state.bus.publish(&events);
         }
@@ -537,9 +470,10 @@ impl PluginHost {
         store: &Store,
         scope: &CommandScope,
         text: &str,
+        revised_card: Option<&str>,
     ) -> Result<String> {
         let (client, runtime) = self.task_input_runtime(scope)?;
-        let (scope, definition, role) = current_task_input_context(store, scope, &runtime)?;
+        let (scope, definition, role) = current_task_input_context(store, scope, &runtime, true)?;
         let policy = SecretPolicy::new(
             self.state
                 .secrets
@@ -547,17 +481,22 @@ impl PluginHost {
                 .iter()
                 .chain(client.source_credentials.iter()),
         );
-        let evidence = store.task_result(&scope.task)?;
         let mut text = text.to_owned();
         if role == AttemptRole::Executor && definition.kind == TaskKind::Report {
             text.push_str(REPORT_SUBMISSION_GUIDANCE);
         }
-        text.push_str(&crate::work_truth::render_task_input_context(
-            &scope,
-            &definition,
-            evidence.as_ref(),
-            &policy,
-        )?);
+        if let Some(card) = revised_card {
+            text.push_str("\n\n");
+            text.push_str(&policy.redact_text(card));
+        } else {
+            let evidence = store.task_result(&scope.task)?;
+            text.push_str(&crate::work_truth::render_task_input_context(
+                &scope,
+                &definition,
+                evidence.as_ref(),
+                &policy,
+            )?);
+        }
         Ok(text)
     }
 
@@ -1101,16 +1040,6 @@ impl PluginHost {
             return Ok(());
         }
 
-        if request.resume_session.is_some() {
-            // A replacement endpoint starts with the current fence. Verify its
-            // card at the native boundary before reusing or starting a turn.
-            self.apply_task_revision(&TaskRevisionChangedParams {
-                scope: request.scope.clone(),
-                task_md_digest: request.card_digest.clone(),
-            })
-            .await?;
-        }
-
         match (intent.initial_turn_state, intent.turn_id.as_deref()) {
             (Some(eliot_store::TaskDispatchState::Applied), Some(turn_id))
                 if !turn_id.trim().is_empty() =>
@@ -1174,7 +1103,12 @@ impl PluginHost {
         let send = {
             let mut store = self.state.store.lock().await;
             let text = if request.resume_session.is_some() {
-                self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
+                self.prepare_task_input_context(
+                    &store,
+                    &request.scope,
+                    &request.initial_input,
+                    None,
+                )
             } else if intent.attempt.role == AttemptRole::Executor {
                 store
                     .task_definition(&request.scope.task)

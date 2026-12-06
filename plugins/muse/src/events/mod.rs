@@ -5,8 +5,8 @@ mod workflow_child;
 
 use eliot_core::ErrorCode;
 use eliot_core::{
-    ContextItem, Error, PendingRequest, ProviderRestriction, Result, SecretPolicy, SessionUsage,
-    SourceHealthUpdate,
+    CommandScope, ContextItem, Error, PendingRequest, ProviderRestriction, Result, SecretPolicy,
+    SessionUsage, SourceHealthUpdate,
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
@@ -569,6 +569,7 @@ pub(crate) struct SendAssociation {
     pub context: Vec<ContextItem>,
     pub effort: Option<String>,
     pub corrections: Option<eliot_core::TaskInputCorrections>,
+    pub input_scope: Option<CommandScope>,
 }
 
 struct EventProcessor {
@@ -726,6 +727,19 @@ pub(crate) fn spawn(
 }
 
 impl EventHandle {
+    pub(crate) async fn require_task_source_settled(&self) -> Result<()> {
+        self.task
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Muse events do not belong to a Task Attempt",
+                )
+            })?
+            .require_settled()
+            .await
+    }
+
     pub(crate) fn start_task_turn_clock(&self) -> Result<()> {
         self.task
             .as_ref()
@@ -740,6 +754,7 @@ impl EventHandle {
 
     pub(crate) async fn retain_task_turn_correction(
         &self,
+        scope: &CommandScope,
         session_id: &str,
         command_id: &str,
         turn_id: &str,
@@ -754,6 +769,7 @@ impl EventHandle {
         let native_id = event_id(session_id, turn_id, turn_id, "turn.started")?;
         source
             .retain_turn_correction(
+                scope,
                 native_id,
                 json!({"command_id":command_id, "turn_id":turn_id}),
                 input,
@@ -1763,6 +1779,7 @@ impl EventProcessor {
             context,
             effort,
             corrections,
+            input_scope,
         } = send;
         if !self.status.ready
             || self.status.session_id.is_none()
@@ -1821,7 +1838,17 @@ impl EventProcessor {
                 )
             })?;
             source
-                .retain_turn_correction(native_id, data, &input)
+                .retain_turn_correction(
+                    input_scope.as_ref().ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Muse correction input has no exact Attempt scope",
+                        )
+                    })?,
+                    native_id,
+                    data,
+                    &input,
+                )
                 .await?;
         } else {
             self.commit_event("turn.started", native_id, data).await?;
