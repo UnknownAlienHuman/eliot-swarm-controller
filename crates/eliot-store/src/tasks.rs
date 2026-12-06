@@ -19,6 +19,7 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
+pub(super) const TASK_REPLACEMENT_DISK_WAIT: &str = "replacement_disk_reserve";
 pub(super) const LAUNCH_TASK_CREATE_METHOD: &str = "task.create_from_launch";
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1426,21 +1427,16 @@ impl Store {
 
     /// Store's last acknowledged journal frame. The empty digest denotes genesis.
     pub fn task_control_watermark(&self) -> Result<(i64, String)> {
-        self.ensure_committed_reads()?;
-        control_position(&self.connection, true)
+        self.task_control_reader()?.watermark()
     }
 
     pub fn next_task_control(&self, after: i64) -> Result<Option<(i64, String, String)>> {
+        self.task_control_reader()?.next_pending(after)
+    }
+
+    pub fn task_control_reader(&self) -> Result<TaskControlReader<'_>> {
         self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT control_seq,control_hash,control_record FROM task_admissions
-             WHERE control_record IS NOT NULL AND control_seq>?1 ORDER BY control_seq LIMIT 1",
-                [after],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())
+        Ok(TaskControlReader(&self.connection))
     }
 
     pub fn ensure_task_control_durable(&self) -> Result<()> {
@@ -2041,6 +2037,43 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
 fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord) -> Result<T> {
     serde_json::from_value(record.payload.clone())
         .map_err(|_| control_error("invalid owner control payload"))
+}
+
+/// The Store evidence used to recover an owner control journal.
+pub struct TaskControlReader<'a>(&'a Connection);
+
+impl TaskControlReader<'_> {
+    pub fn watermark(&self) -> Result<(i64, String)> {
+        control_position(self.0, true)
+    }
+
+    pub fn high_water(&self) -> Result<i64> {
+        super::event_high_water(self.0)
+    }
+
+    pub fn next_pending(&self, after: i64) -> Result<Option<(i64, String, String)>> {
+        self.0
+            .query_row(
+                "SELECT control_seq,control_hash,control_record FROM task_admissions
+             WHERE control_record IS NOT NULL AND control_seq>?1 ORDER BY control_seq LIMIT 1",
+                [after],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+}
+
+/// Read one consistent snapshot of the recovery evidence without migrating the Store.
+pub fn read_task_control_store<T>(
+    store_path: &std::path::Path,
+    read: impl FnOnce(TaskControlReader<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut connection =
+        Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error!())?;
+    let snapshot = connection.transaction().map_err(sql_error!())?;
+    read(TaskControlReader(&snapshot))
 }
 
 pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, String)> {

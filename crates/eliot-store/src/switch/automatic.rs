@@ -544,7 +544,9 @@ pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -
             hold.held_since == held_since
                 && matches!(
                     hold.kind,
-                    core::ProviderRestrictionKind::Quota | core::ProviderRestrictionKind::RateLimit
+                    core::ProviderRestrictionKind::Quota
+                        | core::ProviderRestrictionKind::RateLimit
+                        | core::ProviderRestrictionKind::Outage
                 )
         }))
 }
@@ -1178,7 +1180,7 @@ impl Store {
             .prepare_cached(
                 "SELECT a.id, h.kind, h.held_since
                  FROM provider_holds h CROSS JOIN agents a
-                 WHERE h.kind IN ('quota','rate_limit')
+                 WHERE h.kind IN ('quota','rate_limit','outage')
                    AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
                    AND h.scope = CASE WHEN json_type(a.profile_snapshot, '$.account') = 'text'

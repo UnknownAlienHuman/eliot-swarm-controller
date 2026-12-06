@@ -3,9 +3,10 @@
 use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
-    TASK_GATE_DECIDE, TaskAdmissionOutcome, admission_response, dependency_task_gate_on,
-    open_task_gate_on, require_open_task_gate, set_executor_replacement_authority_tx,
-    set_task_gate_wait_tx, stale_task_gate, task_gate_event, task_gate_policy_revision,
+    TASK_GATE_DECIDE, TASK_REPLACEMENT_DISK_WAIT, TaskAdmissionOutcome, admission_response,
+    dependency_task_gate_on, open_task_gate_on, require_open_task_gate,
+    set_executor_replacement_authority_tx, set_task_gate_wait_tx, stale_task_gate, task_gate_event,
+    task_gate_policy_revision,
 };
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest,
@@ -13,6 +14,65 @@ use eliot_core::api::{
 };
 
 impl Store {
+    pub(crate) fn project_task_replacement_wait_on(
+        conn: &Connection,
+        task: &str,
+        wait: &mut core::api::OwnerWait,
+    ) -> Result<()> {
+        let summary = task_summary(conn, task)?;
+        wait.owner_action = None;
+        let inspect = format!("Read swarm task get --task-id {task} --section detail for custody.");
+        let Some(proposal) = replacement_context_on(conn, task)? else {
+            wait.next_step = format!(
+                "Swarm is waiting for a current replacement proposal and a drained analyst Attempt. {inspect}"
+            );
+            return Ok(());
+        };
+        let attempt = &proposal.prior_attempt_id;
+        if prior_executor_on(conn, task, attempt)?.is_none() {
+            let blocker = match prior_executor_row_on(conn, task, attempt)? {
+                Some(row) => match row.pending_operation {
+                    Some(operation) => format!(
+                        "Executor Attempt {attempt} has {operation}. Swarm will reconcile that operation."
+                    ),
+                    None => format!(
+                        "Executor Attempt {attempt} is {} and lacks settled stop proof or confirmed absence. Swarm will recheck its custody.",
+                        row.status
+                    ),
+                },
+                None => format!(
+                    "Executor Attempt {attempt} has no retained custody record for replacement."
+                ),
+            };
+            wait.next_step = format!("{blocker} {inspect}");
+            return Ok(());
+        }
+        let routes = selected_routes_for_task_on(conn, task, &summary.project_id)?;
+        let Some((_, route)) = routes.first() else {
+            wait.next_step = "Swarm is waiting for an eligible replacement route.".to_owned();
+            wait.owner_action = Some("Use swarm routes edit to configure an eligible executor route, then qualify it with swarm routes qualify.".to_owned());
+            return Ok(());
+        };
+        if task_route_on_hold(conn, route)? {
+            wait.next_step = format!(
+                "Replacement route {} has a provider hold. Swarm will recheck it when the hold clears.",
+                route.id
+            );
+        } else if !replacement_route_qualified_on(conn, route)? {
+            wait.next_step = format!(
+                "Replacement route {} needs a current Task qualification.",
+                route.id
+            );
+            wait.owner_action = Some(format!("Run swarm routes qualify {}.", route.id));
+        } else {
+            wait.next_step = format!(
+                "Swarm will reconcile the replacement on route {}. Read swarm task gate --task-id {task} once the gate opens.",
+                route.id
+            );
+        }
+        Ok(())
+    }
+
     pub fn task_gate(&self, request: &TaskGateGetRequest) -> Result<TaskGateGetResponse> {
         self.ensure_committed_reads()?;
         let task = &request.task_id;
@@ -209,7 +269,7 @@ struct PriorExecutorRow {
     native_work: String,
     workspace: String,
     stop: Option<String>,
-    unresolved: bool,
+    pending_operation: Option<String>,
     workspace_identity: Option<String>,
 }
 
@@ -453,11 +513,11 @@ impl Store {
                 workflow.gate.claim == "owner" && gate_current_on(conn, &summary, rev, &gate)?
             }
             TaskGateSubject::ReplaceExecutor { .. } => {
-                summary.status == TaskStatus::Held
-                    && workflow.gate.replace_executor == "owner"
+                workflow.gate.replace_executor == "owner"
                     && gate
                         .replacement
                         .as_ref()
+                        .filter(|replacement| replacement_has_decision_wait(&summary, replacement))
                         .map(|replacement| replacement_current_on(conn, &summary, rev, replacement))
                         .transpose()?
                         .unwrap_or(false)
@@ -465,6 +525,19 @@ impl Store {
             _ => false,
         };
         Ok(current.then_some(gate.view))
+    }
+
+    pub(crate) fn replacement_gate_can_approve_on(
+        conn: &Connection,
+        view: &TaskGateView,
+    ) -> Result<bool> {
+        let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &view.subject else {
+            return Ok(true);
+        };
+        let Some(gate) = read_executor_gate_on(conn, &view.task_id)? else {
+            return Ok(false);
+        };
+        replacement_route_can_approve_on(conn, route_binding, &gate.qualification)
     }
 
     pub(crate) fn decide_claim_task_gate_tx(
@@ -614,6 +687,16 @@ fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool
     Ok(provider_holds::task_route_hold_on(conn, &binding, None)?.is_some())
 }
 
+fn replacement_route_qualified_on(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
+    let Some(qualification) = definitions::latest_qualification(conn, &route.id)? else {
+        return Ok(false);
+    };
+    Ok(
+        definitions::check_task_route_qualification(conn, &qualification.binding)?
+            == RouteQualificationStatus::Qualified,
+    )
+}
+
 fn replacement_context_on(conn: &Connection, task: &str) -> Result<Option<ReplacementProposal>> {
     if let Some(gate) = read_executor_gate_on(conn, task)?
         && let Some(replacement) = gate.replacement
@@ -680,35 +763,45 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
     }
 }
 
-fn prior_executor_on(
+fn prior_executor_row_on(
     conn: &Connection,
     task: &str,
     attempt: &str,
-) -> Result<Option<PriorExecutor>> {
-    let row = db!(conn.query_row(
+) -> Result<Option<PriorExecutorRow>> {
+    Ok(db!(conn.query_row(
         "SELECT a.route_binding_json,a.status,a.native_work,c.workspace_state,c.stop_proof_json,
-                EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
-                  AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))),
+                (SELECT i.kind || ' operation ' || i.op_id || ' in state ' || i.state
+                 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
+                   AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
+                 ORDER BY i.updated_at DESC,i.op_id LIMIT 1),
                 c.workspace_json
          FROM task_attempts a JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
          WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role='executor'",
         params![task,attempt], |r| Ok(PriorExecutorRow {
             route:r.get(0)?,status:r.get(1)?,native_work:r.get(2)?,workspace:r.get(3)?,
-            stop:r.get(4)?,unresolved:r.get(5)?,workspace_identity:r.get(6)?,
+            stop:r.get(4)?,pending_operation:r.get(5)?,workspace_identity:r.get(6)?,
         }),
-    ).optional());
+    ).optional()))
+}
+
+fn prior_executor_on(
+    conn: &Connection,
+    task: &str,
+    attempt: &str,
+) -> Result<Option<PriorExecutor>> {
     let Some(PriorExecutorRow {
         route,
         status,
         native_work,
         workspace,
         stop,
-        unresolved,
+        pending_operation,
         workspace_identity,
-    }) = row
+    }) = prior_executor_row_on(conn, task, attempt)?
     else {
         return Ok(None);
     };
+    let unresolved = pending_operation.is_some();
     let settled = !unresolved
         && (matches!(status.as_str(), "stopped" | "parked") && stop.is_some()
             || status == "lost" && native_work == "confirmed_absent");
@@ -1000,15 +1093,11 @@ fn decide_replacement_gate_tx(
     let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &gate.view.subject else {
         return Err(missing_route());
     };
-    let provider_wait = replacement.proposal.reason.uses_fallback()
-        && task.held_reason.as_deref() == Some("provider");
-    if task.status != TaskStatus::Held
-        || (task.held_reason.as_deref() != Some(REPLACE_WAIT) && !provider_wait)
+    if !replacement_has_decision_wait(task, replacement)
         || workflow.gate.replace_executor != "owner"
         || !replacement_current_on(tx, task, workflow_rev, replacement)?
         || (request.reject.is_none()
-            && (!qualified_binding_matches(tx, route_binding, &gate.qualification)?
-                || provider_holds::task_route_hold_on(tx, route_binding, None)?.is_some()))
+            && !replacement_route_can_approve_on(tx, route_binding, &gate.qualification)?)
     {
         return Err(Error::new(
             ErrorCode::StaleSubject,
@@ -1050,6 +1139,25 @@ fn decide_replacement_gate_tx(
         events
     };
     Ok(events)
+}
+
+fn replacement_has_decision_wait(
+    task: &core::api::TaskSummary,
+    replacement: &ReplacementAuthority,
+) -> bool {
+    task.status == TaskStatus::Held
+        && (task.held_reason.as_deref() == Some(REPLACE_WAIT)
+            || (replacement.proposal.reason.uses_fallback()
+                && task.held_reason.as_deref() == Some("provider")))
+}
+
+fn replacement_route_can_approve_on(
+    conn: &Connection,
+    route: &AcceptedRouteBinding,
+    qualification: &RouteQualificationBinding,
+) -> Result<bool> {
+    Ok(qualified_binding_matches(conn, route, qualification)?
+        && provider_holds::task_route_hold_on(conn, route, None)?.is_none())
 }
 
 fn authorize_replacement_tx(
@@ -1136,6 +1244,20 @@ pub(super) fn supersede_provider_gate_tx(
 }
 
 impl Store {
+    pub fn task_replacement_disk_wait_keys(&self) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(
+            "SELECT t.id FROM tasks t JOIN messages m ON m.thread='task:' || t.id
+             WHERE t.status='held' AND t.held_reason=?1
+               AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+               AND json_extract(m.text,'$.reason')=?2 ORDER BY t.id"
+        ));
+        let rows = db!(statement
+            .query_map(params![REPLACE_WAIT, TASK_REPLACEMENT_DISK_WAIT], |row| row
+                .get(0)));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
+    }
+
     pub fn task_replacement_candidate(&self, task: &str) -> Result<Option<TaskClaimCandidate>> {
         self.ensure_committed_reads()?;
         let summary = super::super::tasks::task_summary(&self.connection, task)?;
@@ -1150,7 +1272,14 @@ impl Store {
         let Some(proposal) = replacement_context_on(&self.connection, task)? else {
             return Ok(None);
         };
-        if read_executor_gate_on(&self.connection, task)?.is_none()
+        let retrying_disk = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE thread=?1 AND recipient=0
+               AND owner_wait_closed_at IS NULL AND json_extract(text,'$.reason')=?2)",
+            params![format!("task:{task}"), TASK_REPLACEMENT_DISK_WAIT],
+            |row| row.get::<_, bool>(0),
+        ));
+        if !retrying_disk
+            && read_executor_gate_on(&self.connection, task)?.is_none()
             && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
                 || (!proposal.reason.uses_fallback()
                     && selected_executor_route_on(&self.connection, &summary.project_id)?
@@ -1185,6 +1314,35 @@ impl Store {
             let Some(proposal) = replacement_context_on(tx, &task.task_id)? else {
                 return Ok(Vec::new());
             };
+            // The daemon supplies external QueuePressure for disk reserve.
+            if task.held_reason.as_deref() == Some(REPLACE_WAIT)
+                && let Some(blocker) = input
+                    .external_blockers
+                    .iter()
+                    .find(|blocker| blocker.reason == ClaimBlockerReason::QueuePressure)
+            {
+                let wait = core::api::OwnerWait {
+                    reason: TASK_REPLACEMENT_DISK_WAIT.into(),
+                    next_step: format!(
+                        "{} Swarm will recheck disk space before opening a replacement Gate.",
+                        blocker
+                            .detail
+                            .as_deref()
+                            .unwrap_or("The workspace or Store is below its disk reserve.")
+                    ),
+                    next_at_ms: None,
+                    owner_action: Some(
+                        "Free disk space or revise the accepted workflow disk reserve.".into(),
+                    ),
+                };
+                super::super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task:{}", task.task_id),
+                    Some(&wait),
+                    now,
+                )?;
+                return Ok(Vec::new());
+            }
             let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
             let prior = read_executor_gate_on(tx, &task.task_id)?;
             if let Some(gate) = &prior
@@ -1203,6 +1361,14 @@ impl Store {
                     .as_ref()
                     .is_none_or(|qual| qual == &gate.qualification)
             {
+                if task.held_reason.as_deref() == Some(REPLACE_WAIT) {
+                    super::super::tasks::sync_task_wait_tx(
+                        tx,
+                        &task.task_id,
+                        Some(REPLACE_WAIT),
+                        now,
+                    )?;
+                }
                 return Ok(Vec::new());
             }
             let mut events = Vec::new();
@@ -1244,9 +1410,7 @@ impl Store {
                 }
                 return Ok(events);
             };
-            if !qualified_binding_matches(tx, route, qualification)?
-                || provider_holds::task_route_hold_on(tx, route, None)?.is_some()
-            {
+            if !replacement_route_can_approve_on(tx, route, qualification)? {
                 if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,

@@ -732,6 +732,32 @@ fn project_supervisor_waits(
                     ],
                 )
             }
+            ["runtime-adoption", "agent", agent_id, generation] => {
+                let agent_num = crate::parse_agent_id(agent_id)?;
+                let generation = generation.parse::<i64>().map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "Runtime adoption generation is invalid")
+                })?;
+                let retained_capacity = db
+                    .query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=?1 AND a.generation=?2 AND {})",
+                            super::capacity::RESTART_RETAINED_RESERVATION,
+                        ),
+                        rusqlite::params![agent_num, generation],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error!())?;
+                if retained_capacity {
+                    // The retained-capacity projection is immediately reportable
+                    // and carries the adoption evidence as detail. Keep one
+                    // blocking Inbox row for this Agent generation.
+                    continue;
+                }
+                (
+                    false,
+                    vec![action("inspect", "agent.get", json!({"id": agent_id}))],
+                )
+            }
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -747,10 +773,31 @@ fn project_supervisor_waits(
                 (true, Vec::new())
             }
             ["disk-reserve", volume] if volume.parse::<u64>().is_ok() => (false, Vec::new()),
-            ["update-stop", id] if !id.is_empty() => (
-                false,
-                vec![action("inspect", "command.get", json!({"id": id}))],
-            ),
+            ["update-stop", id] if !id.is_empty() => {
+                let restored = db
+                    .query_row(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM commands stopped
+                           JOIN agents a ON a.id=stopped.target
+                           JOIN commands resumed ON resumed.target=stopped.target
+                           WHERE stopped.id=?1 AND stopped.verb='stop'
+                             AND stopped.generation IS NOT NULL
+                             AND resumed.verb='resume' AND resumed.state='applied'
+                             AND resumed.generation>stopped.generation
+                             AND a.generation>=resumed.generation
+                         )",
+                        [id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error!())?;
+                if restored {
+                    continue;
+                }
+                (
+                    false,
+                    vec![action("inspect", "command.get", json!({"id": id}))],
+                )
+            }
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
@@ -795,6 +842,8 @@ fn apply_owner_wait(
     Ok(())
 }
 
+pub(super) const PROJECT_CHECK_MARK_REVIEWED: &str = "mark_reviewed";
+
 fn project_unknown_project_checks(
     db: &Connection,
     now: i64,
@@ -831,11 +880,14 @@ fn project_unknown_project_checks(
             settled_at,
             "project_check_outcome_unknown",
             None,
-            Vec::new(),
+            vec![
+                action("inspect", "agent.get", json!({"id":format!("a{agent}")})),
+                action(PROJECT_CHECK_MARK_REVIEWED, "owner.decide", json!({})),
+            ],
         );
         projected.outcome_unknown = true;
         projected.detail = Some(format!(
-            "Check for turn {turn} on Agent a{agent} generation {generation} ended without verified completion. Its captured worktree was {fingerprint}; do not replay it. Inspect event sequence {seq}."
+            "Check for turn {turn} on Agent a{agent} generation {generation} ended without verified completion. Its captured worktree was {fingerprint}. Review event {seq} and any retained evidence, then choose Mark reviewed to remove this Inbox item. The check receipt remains unknown and the original check will not be replayed."
         ));
         items.push(projected);
     }
@@ -945,7 +997,7 @@ fn project_requests(
         let result = liveness::mover(&LivenessObject::HarnessRequest { since }, now);
         tally(stats, &result);
         let choices = request_choices(agent, generation, &request, &turn, &kind, &details);
-        items.push(item(
+        let mut projected = item(
             OwnerInboxKind::HarnessRequest,
             subject,
             format!("event:{event_seq}"),
@@ -954,9 +1006,53 @@ fn project_requests(
             "harness_request_needs_owner_reply",
             None,
             choices,
-        ));
+        );
+        if matches!(kind.as_str(), "approval" | "permission") {
+            projected.detail = offered_scopes_detail(&details);
+        }
+        items.push(projected);
     }
     Ok(())
+}
+
+/// Owner-facing offered choices with scopes for an approval request, so a
+/// bare-verb refusal ("name choice_id") is actionable: the owner sees each
+/// choice id with its scope. Bounded to a short list with truncated fields.
+fn offered_scopes_detail(details: &Value) -> Option<String> {
+    const LISTED: usize = 8;
+    let choices = details.get("choices")?.as_array()?;
+    if choices.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for choice in choices.iter().take(LISTED) {
+        let decision = choice
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let label = choice.get("label").and_then(Value::as_str).unwrap_or("?");
+        let id = choice.get("id").and_then(Value::as_str).unwrap_or("?");
+        let scope = choice
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("unspecified");
+        parts.push(format!(
+            "{} {} [{}] ({})",
+            truncate_chars(decision, 12),
+            truncate_chars(label, 60),
+            truncate_chars(id, 64),
+            truncate_chars(scope, 16)
+        ));
+    }
+    let mut detail = format!("Offered: {}", parts.join("; "));
+    if choices.len() > LISTED {
+        detail.push_str(&format!("; and {} more", choices.len() - LISTED));
+    }
+    Some(detail)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
 }
 
 fn request_choices(
@@ -1572,10 +1668,18 @@ fn project_restart_capacity(
         let since: i64 = row.get(2).map_err(sql_error!())?;
         let seq: i64 = row.get(3).map_err(sql_error!())?;
         let missing: Option<String> = row.get(4).map_err(sql_error!())?;
+        let adoption_thread = format!("runtime-adoption:agent:{agent}:{generation}");
+        let adoption_envelope = super::coordination::owner_wait_delivery_on(db, &adoption_thread)?
+            .map(|delivery| super::coordination::owner_wait_envelope_on(db, delivery))
+            .transpose()?;
+        let revision = adoption_envelope.as_ref().map_or_else(
+            || format!("event:{seq}"),
+            |envelope| format!("event:{seq}:adoption:{}", envelope.id),
+        );
         let mut entry = item(
             OwnerInboxKind::Stuck,
             format!("restart-capacity:{agent}:g{generation}"),
-            format!("event:{seq}"),
+            revision,
             now,
             since,
             RESTART_CAPACITY_NEEDS_OWNER,
@@ -1589,6 +1693,14 @@ fn project_restart_capacity(
             Some(missing) => format!("Inspect the Agent and its custody evidence. The last probe reported {}. Swarm will release capacity after proving process exit and source drain.", eliot_core::reason_words(&missing)),
             None => "Inspect the Agent and its custody evidence. Swarm will release capacity after proving process exit and source drain.".to_owned(),
         });
+        if let Some(envelope) = adoption_envelope {
+            entry.detail = Some(format!(
+                "{} Runtime adoption also remains unresolved: {}",
+                entry.detail.as_deref().unwrap_or_default(),
+                envelope.wait.reason
+            ));
+            entry.envelope = Some(envelope);
+        }
         entry.blocks_work = true;
         items.push(entry);
     }
@@ -3225,8 +3337,16 @@ fn project_task_owner_wait(
 
     let kind = row.intent_kind.as_ref().and_then(task_wait_label);
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
-    let outcome_unknown = state.as_deref() == Some("unknown");
-    let (mut wait, delivery, since) = if let Some(ref current) = row.state_wait {
+    let outcome_unknown =
+        state.as_deref() == Some("unknown") || row.cloud_orphan_delivery_id.is_some();
+    let (mut wait, delivery, since) = if let Some(id) = &row.cloud_orphan_delivery_id {
+        let wait = owner_wait_envelope_on(db, id.clone())?.wait;
+        (
+            wait,
+            Some(id.clone()),
+            row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
+        )
+    } else if let Some(ref current) = row.state_wait {
         let mut wait = if row.status == TaskStatus::Held || current.hold_probe_active {
             let mut wait = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
             wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
@@ -3239,6 +3359,15 @@ fn project_task_owner_wait(
         if current.hold_probe_active {
             wait.next_step = "Read the result of the current provider probe.".to_owned();
             wait.owner_action = None;
+        }
+        // The retained queued notice is written once on entry; its blocker
+        // changes without a new notice, so read the current queue fence.
+        if row.status == TaskStatus::Queued
+            && wait.reason == "queued"
+            && let Some(blocker) =
+                super::task_integration::queued_publication_blocker_on(db, &row.task_id)?
+        {
+            wait.next_step = blocker;
         }
         (wait, current.delivery_id.clone(), current.since_ms)
     } else if let Some(kind) = kind.as_deref() {
@@ -3326,9 +3455,13 @@ fn project_task_owner_wait(
     {
         append_task_gate_choices(&mut choices, &gate);
     }
+    if wait.reason == "gate:replace_executor" {
+        inspect_args["section"] = json!("detail");
+    }
     choices.push(action("inspect", "task.get", inspect_args));
     let mut detail = row.detail;
     let mut executor_gate_id = None;
+    let mut executor_can_approve = false;
     if row.status == TaskStatus::Held
         && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
         && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
@@ -3354,11 +3487,14 @@ fn project_task_owner_wait(
             }
         };
         detail = Some(format!("{evidence} on route {route}."));
-        choices.push(action(
-            "approve_executor",
-            "task.gate.decide",
-            json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
-        ));
+        executor_can_approve = crate::Store::replacement_gate_can_approve_on(db, &gate)?;
+        if executor_can_approve {
+            choices.push(action(
+                "approve_executor",
+                "task.gate.decide",
+                json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+            ));
+        }
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
     }
@@ -3366,7 +3502,11 @@ fn project_task_owner_wait(
         && row.status == TaskStatus::Held
     {
         let recorded = owner_wait_envelope_on(db, id.clone())?.wait;
-        if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
+        if wait.reason == "gate:replace_executor"
+            && recorded.reason == super::tasks::TASK_REPLACEMENT_DISK_WAIT
+        {
+            wait = recorded;
+        } else if recorded.reason == wait.reason && wait.next_at_ms.is_none() {
             wait.next_at_ms = recorded.next_at_ms;
         } else if recorded.reason != wait.reason {
             detail = Some(match detail {
@@ -3374,6 +3514,9 @@ fn project_task_owner_wait(
                 None => recorded.reason,
             });
         }
+    }
+    if !executor_can_approve && wait.reason == "gate:replace_executor" {
+        crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if !row.blocking_ids.is_empty() {
         let evidence = format!("Blocking IDs: {}.", row.blocking_ids.join(", "));
@@ -3400,6 +3543,9 @@ fn project_task_owner_wait(
         && let Some(values) = binding.as_array_mut()
     {
         values.push(json!(gate_id));
+        if !executor_can_approve {
+            values.push(json!(false));
+        }
     }
     let mut projected = item(
         OwnerInboxKind::TaskWait,
@@ -3613,8 +3759,11 @@ fn project_folder_timer_waits(
             admitted,
             &wait.reason,
             None,
-            vec![action("inspect", "timer.get", json!({"id":rule}))],
+            Vec::new(),
         );
+        entry.instructions = Some(format!(
+            "Review the configured folder timer rule {rule} and its recorded wait."
+        ));
         apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
         items.push(entry);
     }
@@ -3665,12 +3814,7 @@ fn project_timers(
         tally(stats, &result);
         if let Mover::Stuck { reason } = result {
             let subject = format!("{principal}:{rule}");
-            let mut inspect_args = json!({"id":rule});
-            if let Some(project) = principal.strip_prefix("project:") {
-                inspect_args["project"] = json!(project);
-            }
-            let inspect = action("inspect", "timer.get", inspect_args);
-            items.push(item(
+            let mut overdue = item(
                 OwnerInboxKind::Stuck,
                 format!("timer:{subject}"),
                 format!("timer:{revision}:due:{due}:event:{event_seq}"),
@@ -3678,8 +3822,15 @@ fn project_timers(
                 due,
                 reason,
                 None,
-                vec![inspect],
+                Vec::new(),
+            );
+            overdue.detail = Some(format!(
+                "Timer rule {rule} for {principal} is overdue since {due}."
             ));
+            overdue.instructions = Some(format!(
+                "Review the configured timer rule {rule} and its firing history."
+            ));
+            items.push(overdue);
         }
     }
     Ok(())

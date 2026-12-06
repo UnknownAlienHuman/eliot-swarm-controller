@@ -958,9 +958,13 @@ impl Router {
             .get_mut("_auth")
             .and_then(Value::as_object_mut)
             .and_then(|auth| auth.remove("swarm_mcp_call_id"));
+        let intent = wire_params
+            .as_object_mut()
+            .and_then(|envelope| envelope.remove(eliot_core::rpc::DAEMON_RPC_INTENT_FIELD));
         let (principal, params, owner_peer) = self.authenticate(method, wire_params, peer).await?;
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
+        validate_rpc_intent(method, intent)?;
         let owner_process = (matches!(principal, Principal::Owner)
             && registered_method(method).is_some_and(|method| method.mutates))
         .then(|| self.owner_process(owner_peer.as_ref()));
@@ -9447,6 +9451,30 @@ fn require_owner(principal: &Principal) -> Result<()> {
             "method requires the owner principal",
         ))
     }
+}
+
+fn validate_rpc_intent(method: &str, intent: Option<Value>) -> Result<()> {
+    use eliot_core::rpc::{RpcIntent, requires_explicit_write_intent};
+
+    let intent = intent
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid daemon RPC intent"))?;
+    let operation = registered_method(method);
+    if intent == Some(RpcIntent::Read) && operation.is_none_or(|method| method.mutates) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "method is not a read-only Swarm operation",
+        ));
+    }
+    if intent.is_none() && operation.is_some() && requires_explicit_write_intent(method) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "method requires explicit write intent. Update the Swarm CLI or restart MCP with the current Swarm binary",
+        )
+        .with_where("daemon.rpc.intent"));
+    }
+    Ok(())
 }
 
 fn diagnostic_principal(principal: &Principal) -> String {

@@ -3762,10 +3762,11 @@ an optional alternate Swarm binary and
 `--ttl DURATION` (default `DEFAULT_STAND_TTL_MS` = 24 hours, max `MAX_ARTIFACT_TTL_MS` = 30 days in [`api/cleanup.rs`](../../crates/eliot-core/src/api/cleanup.rs)). It prints the new
 data directory as the only line of stdout after the daemon is ready. `--json`
 returns the structured creation result. Operate on the printed directory
-through explicit `--data-dir`. `--read-only-copy DATA_DIR` instead takes a
-consistent SQLite snapshot into an offline stand and prints its directory.
-`status` and `ls` read the copied Store without a daemon. Launches, mutation,
-and daemon startup are rejected against this directory.
+through explicit `--data-dir`. The local Owner can use `--read-only-copy DATA_DIR`
+to take a consistent SQLite snapshot into an offline stand and print its
+directory. The local Owner can read it with `status`, `ls`, and
+`store retention-preview` without a daemon. Launches, mutation, and daemon
+startup are rejected against this directory.
 
 The stand creates `<stand>/codex-home` on first use and pins the effective
 `CODEX_SQLITE_HOME` to this directory for

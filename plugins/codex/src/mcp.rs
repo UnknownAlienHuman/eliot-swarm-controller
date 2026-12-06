@@ -19,11 +19,10 @@
 //! installed `mcpServerStatus/list` app-server method (v2 schema:
 //! `{data: [{name, runtimeStatus, ...}], nextCursor}`); inherit disables
 //! every entry that carries the owner Swarm identity by transport
-//! (`eliot_core::is_owner_swarm_server`: a swarm executable selecting
-//! `mcp` without `--require-agent`, or a URL on the configured cloud
-//! hostname), regardless of entry name or allow list, so a renamed owner
-//! server never survives. An allow-listed name that matches the identity
-//! is rejected at launch instead of re-admitted.
+//! (`eliot_core::is_owner_swarm_server`: a native Swarm executable path
+//! with separate argv selecting `mcp` without Agent or Attempt scope, or
+//! a URL on the configured cloud hostname), regardless of entry name.
+//! An allow-listed name that matches the identity is rejected at launch.
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, McpPolicy, Result, SecretPolicy};

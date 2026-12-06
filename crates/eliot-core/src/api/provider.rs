@@ -3,7 +3,7 @@
 use super::{DEFAULT_LIMIT, MAX_LIMIT, mutations::nullable, reads::validate_identifier};
 use crate::ErrorCode;
 use crate::limits::MAX_COMMAND_ID_BYTES;
-use crate::{Error, ProviderHold, Result, validate_provider_scope};
+use crate::{Error, ProviderHold, Result, validate_retained_provider_scope};
 use serde::{Deserialize, Serialize};
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,9 +21,11 @@ impl ProviderHoldsRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.after.as_deref().is_some_and(|scope| {
-            validate_provider_scope(scope, super::is_supported_harness).is_err()
-        }) || !(1..=MAX_LIMIT).contains(&self.effective_limit())
+        if self
+            .after
+            .as_deref()
+            .is_some_and(|scope| validate_retained_provider_scope(scope).is_err())
+            || !(1..=MAX_LIMIT).contains(&self.effective_limit())
         {
             return Err(Error::new(ErrorCode::Invalid, "invalid provider hold page"));
         }
@@ -37,7 +39,7 @@ impl ProviderHoldsRequest {
 
         let mut previous = self.after.as_deref();
         for hold in &response.holds {
-            hold.validate().map_err(|_| unproven())?;
+            hold.validate_retained().map_err(|_| unproven())?;
             if previous.is_some_and(|scope| scope >= hold.scope.as_str()) {
                 return Err(unproven());
             }
@@ -92,7 +94,7 @@ pub struct ProviderClearHoldRequest {
 impl ProviderClearHoldRequest {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "invalid provider hold write id")?;
-        validate_provider_scope(&self.scope, super::is_supported_harness)?;
+        validate_retained_provider_scope(&self.scope)?;
         if self
             .expected_probe_command
             .as_deref()
@@ -107,7 +109,11 @@ impl ProviderClearHoldRequest {
     }
 
     pub fn validate_response(&self, response: &ProviderClearHoldResponse) -> Result<()> {
-        if self.validate().is_err() || response.id != self.id || response.scope != self.scope {
+        if self.validate().is_err()
+            || validate_retained_provider_scope(&response.scope).is_err()
+            || response.id != self.id
+            || response.scope != self.scope
+        {
             return Err(unproven());
         }
         Ok(())

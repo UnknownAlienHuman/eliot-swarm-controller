@@ -436,18 +436,127 @@ async fn route_notice(
             .mail_send_from(&params, eliot_core::api::SWARM_MAIL_SENDER)
             .await?;
     } else {
-        router
-            .submit(
-                &json!({"id": owner_id, "verb": "notify", "args": {
-                    "title": title, "message": format!("{text} ({incident_id})")
-                }}),
-                &Principal::Owner,
-                "daemon.attention",
-            )
-            .await?;
-        wait_for_applied(router, owner_id).await?;
+        resume_owner_notify(
+            router,
+            owner_id,
+            json!({"title": title, "message": format!("{text} ({incident_id})")}),
+        )
+        .await?;
     }
     Ok(())
+}
+
+pub(super) async fn resume_owner_notify(
+    router: &Router,
+    original_id: &str,
+    args: Value,
+) -> Result<()> {
+    let id = owner_notice_operation_id(router, original_id).await?;
+    let existing = router.inner.store.lock().await.get_command(&id)?;
+    if let Some(command) = existing {
+        if router
+            .inner
+            .store
+            .lock()
+            .await
+            .owner_notify_committed(&id)?
+        {
+            return Ok(());
+        }
+        if command.state == CommandState::Applied {
+            if command
+                .outcome
+                .as_ref()
+                .and_then(|outcome| outcome.get("kind"))
+                .and_then(Value::as_str)
+                == Some("x.user.notify")
+            {
+                // The event may have aged out; this command outcome was
+                // committed atomically with that exact event.
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "applied attention notice has no exact committed notify event",
+            ));
+        }
+        // Admission already retained the exact operation. Read it back and
+        // wait for its settlement; do not submit it again.
+        return wait_for_applied(router, &id).await;
+    }
+    router
+        .submit(
+            &json!({"id": id, "verb": "notify", "args": args}),
+            &Principal::Owner,
+            "daemon.attention",
+        )
+        .await?;
+    wait_for_applied(router, &id).await
+}
+
+/// Reuse an admitted notify while it is active. Once its atomic event commit
+/// has returned `unknown` and exact command-bound readback finds no notify
+/// event, advance to a deterministic retry id derived from the original id.
+/// The bounded chain survives daemon replacement without changing general
+/// command semantics.
+async fn owner_notice_operation_id(router: &Router, original_id: &str) -> Result<String> {
+    const MAX_RETRIES: u8 = 3;
+    let store = router.inner.store.lock().await;
+    let mut id = original_id.to_owned();
+    for retry in 0..=MAX_RETRIES {
+        if store.owner_notify_committed(&id)? {
+            return Ok(id);
+        }
+        let Some(command) = store.get_command(&id)? else {
+            return Ok(id);
+        };
+        if command.principal != "owner" || command.verb != "notify" || command.target.is_some() {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "attention notice id is bound to another command",
+            ));
+        }
+        let commit_failed = command.state == CommandState::Unknown
+            && command
+                .outcome
+                .as_ref()
+                .and_then(|outcome| outcome.get("cause"))
+                .and_then(Value::as_str)
+                == Some("user_event_commit_failed");
+        if !commit_failed {
+            if command.state == CommandState::Applied {
+                if command
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("x.user.notify")
+                {
+                    return Ok(id);
+                }
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "applied attention notice has no exact notify receipt",
+                ));
+            }
+            // Accepted, queued, dispatched, and other unresolved commands
+            // stay bound to the original id and settle by readback.
+            return Ok(id);
+        }
+        if retry == MAX_RETRIES {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "attention owner notice retry limit reached without a committed event",
+            ));
+        }
+        id = super::incidents::attention_ulid(
+            original_id,
+            "owner-notice",
+            &format!("retry-{}", retry + 1),
+            command.updated_at,
+        );
+    }
+    unreachable!("bounded owner notice retry loop returns or fails")
 }
 
 /// A retained loss has a single manager or Owner notice, even on retries.
@@ -455,8 +564,7 @@ async fn loss_notice_exists(router: &Router, delivery: &FrozenReport) -> Result<
     let report = &delivery.report;
     let store = router.inner.store.lock().await;
     let thread = attention_thread(&report.incident_id);
-    Ok(store.get_command(&delivery.owner_notify_id)?.is_some()
-        || store.attention_owner_notice_exists(&report.incident_id)?
+    Ok(store.attention_owner_notice_exists(&report.incident_id)?
         || store.swarm_mail_receipt_matches_thread(&delivery.supervisor_mail_id, &thread)?
         || report.parent_agent.as_deref().map_or(Ok(false), |parent| {
             store.swarm_mail_thread_exists(&thread, parent)

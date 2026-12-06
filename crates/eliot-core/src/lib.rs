@@ -180,6 +180,19 @@ fn invalid_provider_scope() -> Error {
     Error::new(ErrorCode::Invalid, "frozen provider scope is invalid")
 }
 
+/// An existing Hold key is opaque for Owner readback and correction.
+pub(crate) fn validate_retained_provider_scope(scope: &str) -> Result<()> {
+    if scope.is_empty()
+        || scope.len() > 256
+        || scope
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid_provider_scope());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapacityScope {
@@ -1869,6 +1882,13 @@ pub enum Effect {
         turn_id: String,
         trigger: String,
     },
+    /// Native reclaimed a queued submit: its pre-minted turn never runs and
+    /// no turn.started or turn.completed will follow for it. Settles the
+    /// stranded send instead of leaving it dispatched forever.
+    CommandTurnUnqueued {
+        command_id: String,
+        turn_id: String,
+    },
     RequestPending {
         request_id: String,
         turn_id: String,
@@ -3198,6 +3218,16 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 command_id: required_text(event, "command_id")?,
                 turn_id: required_text(event, "turn_id")?,
                 effort: None,
+            });
+        }
+        "turn.unqueued" => {
+            // Native reclaimed a queued submit before launch. No agent state
+            // moves: the pre-minted turn never ran, and the agent may be
+            // busy with another turn by now. Store settles the stranded
+            // send from its dispatched state.
+            effects.push(Effect::CommandTurnUnqueued {
+                command_id: required_text(event, "command_id")?,
+                turn_id: required_text(event, "turn_id")?,
             });
         }
         "turn.model_observed" => {
