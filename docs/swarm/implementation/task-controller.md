@@ -13,6 +13,7 @@
 **Инварианты.**
 - Агенту не верим: «готово» принимается только от аутентифицированной команды текущего Attempt и только вместе с проверками, которые запускает демон.
 - Правка задачи (rev+1) снимает допуски кандидата прежней ревизии. Running executor получает её через существующий correction input после доказанного terminal boundary. Если точный Runtime journal не содержит записи dispatch, controller восстанавливает предыдущий terminal turn и возвращает актуальную правку в `planned`; после доказанного exit такая отправка снимается до проверки terminal custody. При наличии записи dispatch исход разрешается по исходной квитанции. Edit во время интеграции ждёт publication reconcile и существующего follow-up/cancel решения.
+- The reader release settles retained correction receipts before checking terminal custody. Fresh live-edit sends stay planned until a release has that reader as its rollback baseline. Stop and Resume can apply the revised definition during this rollout.
 - Качество и повторное ложное «готово» требуют вердикта разбора перед заменой. Проверенный отказ маршрута допускает явно настроенный fallback через тот же gate replace_executor; смерть процесса сначала восстанавливает то же исполнение.
 - Разбор всегда через held(analysis): во время разбора в worktree нет второго писателя.
 - done ставят интегратор по доказательству опубликованного дерева/OID либо приёмка report/no_change по gate accept_review. Завершение всех дочерних запускает проверку исходной цели по report, а не подменяет её.

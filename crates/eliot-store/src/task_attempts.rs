@@ -1169,7 +1169,18 @@ fn task_terminal_outcome(
         .optional()))
 }
 
+// Enable writes in a release whose previous deployable daemon can replay a
+// correction receipt before checking terminal custody. Until then the durable
+// edit remains planned and can still be applied through Stop and Resume.
+const TASK_LIVE_EDIT_WRITES_ENABLED: bool = false;
+
 fn task_revision_input_ready_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
+    if !TASK_LIVE_EDIT_WRITES_ENABLED {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Live edit delivery awaits a rollback-compatible daemon. Stop and resume the Task to use the revised definition.",
+        ));
+    }
     match require_task_terminal_turn(conn, scope) {
         Ok(()) => Ok(true),
         Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
