@@ -278,7 +278,6 @@ fn retain_goal_result<T: Serialize>(
         ));
     }
     insert_write_tx(tx, id, principal, method, payload_digest, &result_json, now)
-        .map_err(sql_error!())
 }
 
 #[derive(Clone, Debug)]

@@ -127,7 +127,7 @@ impl PluginHost {
         let Some(mut retirement) = Retirement::read(&self.state.data_root, &key)? else {
             return Ok(false);
         };
-        if now_ms() < retirement.next_at_ms {
+        if !exit_proven && now_ms() < retirement.next_at_ms {
             return Ok(true);
         }
         let result = if generation.custody_namespace.as_deref()
@@ -200,17 +200,17 @@ impl PluginHost {
         error: &Error,
     ) -> Result<()> {
         retirement.next_at_ms = now_ms().saturating_add(RETRY_INTERVAL_MS);
+        logging::record(
+            &SecretPolicy::default(),
+            "daemon.runtime_retirement_failed",
+            &[
+                ("agent", &key.id),
+                ("generation", &key.generation.to_string()),
+            ],
+            Some(error),
+        );
         if retirement.failed_attempts < ATTEMPT_LIMIT {
             retirement.failed_attempts += 1;
-            logging::record(
-                &SecretPolicy::default(),
-                "daemon.refused_runtime_stop_unconfirmed",
-                &[
-                    ("agent", &key.id),
-                    ("generation", &key.generation.to_string()),
-                ],
-                Some(error),
-            );
         }
         retirement.save(&self.state.data_root, key)?;
         if retirement.failed_attempts == ATTEMPT_LIMIT && !retirement.escalated {

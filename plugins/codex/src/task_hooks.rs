@@ -1,18 +1,21 @@
-//! Observations from the bounded, continue-only Task hooks on Codex app-server.
+//! Managed Task hooks on Codex app-server and their lifecycle observations.
 //!
-//! App-server owns the command deadline and the native reply. Its authenticated
-//! child transport carries completed-hook metadata to the Task Runtime.
+//! App-server owns the command deadline and applies each command's reply to
+//! that one execution. The Stop command is the Swarm hook command, which asks
+//! the Store for a bounded decision; PostCompact stays a continue-only command.
+//! The authenticated child transport carries completed-hook metadata to the
+//! Task Runtime.
 
 use std::time::Duration;
 
-use eliot_core::canonical_json_sha256;
+use eliot_core::{api::TaskHookSurface, canonical_json_sha256};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::native::NativeClient;
 
 const SOURCE: &str = r"C:\<session-flags>\config.toml";
-const COMMAND: &str = "exit 0";
+const CONTINUE_COMMAND: &str = "exit 0";
 const TIMEOUT_SECS: u64 = 2;
 const MAX_OBSERVATIONS: usize = 16;
 
@@ -21,27 +24,84 @@ struct Hook {
     event_name: &'static str,
     key_event: &'static str,
     run_event: &'static str,
-    hash: &'static str,
 }
 
-// hashes and keys come from native hooks/list on the tagged Windows build.
-// Trust only these fixed declarations. See the tag's hook_hash and hook_key.
+// Keys come from native hooks/list on the tagged Windows build. Trust only
+// these declarations; their hashes follow the tag's hook_hash.
 const HOOKS: [Hook; 2] = [
     Hook {
         config_name: "Stop",
         event_name: "stop",
         key_event: "stop",
         run_event: "stop",
-        hash: "sha256:e4c87bd00ce738f9ad5438a1fe6b3311e72dd1c86bd81d786cb6b01ef0f7a91d",
     },
     Hook {
         config_name: "PostCompact",
         event_name: "postCompact",
         key_event: "post_compact",
         run_event: "post-compact",
-        hash: "sha256:5e1a294627ded5dc5934e72355a7ded953597c0e4abf2b2435f049a80ac3dd98",
     },
 ];
+
+/// One managed command declaration and the trust hash Codex computes for it.
+struct Declaration {
+    command: String,
+    hash: String,
+}
+
+pub(crate) struct HookConfig {
+    declarations: [Declaration; HOOKS.len()],
+    digest: Option<[u8; 32]>,
+}
+
+/// Codex finds these PowerShell executables without PATH. Either one makes
+/// its Windows turn shell PowerShell; without both it may fall back to cmd.exe.
+/// [detection](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L264-L292),
+/// [fallback](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L328-L338)
+const POWERSHELL_PATHS: [&str; 2] = [
+    r"C:\Program Files\PowerShell\7\pwsh.exe",
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+];
+
+/// The Stop command runs this Swarm executable's hook entry point. Codex runs
+/// a command hook through the turn shell, which on Windows is PowerShell
+/// `-NoProfile -Command` when its detection finds one, so the path is a
+/// literal behind the call operator: `& '<swarm>' plugin codex-stop-hook`.
+/// Any other shell, or a path PowerShell cannot quote as a literal, leaves
+/// the declaration continue-only.
+/// [shell](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/session/mod.rs#L6574-L6582),
+/// [PowerShell on Windows](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L363-L366)
+fn stop_command() -> String {
+    let powershell = cfg!(windows)
+        && POWERSHELL_PATHS
+            .iter()
+            .any(|path| std::path::Path::new(path).is_file());
+    std::env::current_exe()
+        .ok()
+        .filter(|_| powershell)
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .filter(|path| !path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']))
+        .map_or_else(
+            || CONTINUE_COMMAND.to_owned(),
+            |path| format!("& '{path}' plugin codex-stop-hook"),
+        )
+}
+
+/// Codex 0.174.0 hashes the normalized group, keys sorted and compact:
+/// `{"event_name":..,"hooks":[{"async":false,"command":..,"timeout":..,"type":"command"}]}`.
+/// [hook_hash](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/engine/discovery.rs#L1053-L1070)
+fn hook_hash(key_event: &str, command: &str) -> String {
+    use std::fmt::Write as _;
+    let group = json!({
+        "event_name": key_event,
+        "hooks": [{"async": false, "command": command, "timeout": TIMEOUT_SECS, "type": "command"}],
+    });
+    let mut hash = String::from("sha256:");
+    for byte in canonical_json_sha256(&group).unwrap_or_default() {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
+}
 
 impl Hook {
     fn key(&self) -> String {
@@ -53,23 +113,71 @@ impl Hook {
     }
 }
 
-pub(crate) fn configure(request: &mut Value) {
-    let mut hooks = Map::new();
-    let mut state = Map::new();
-    for hook in &HOOKS {
-        hooks.insert(
-            hook.config_name.to_owned(),
-            json!([{"hooks": [{"type": "command", "command": COMMAND, "timeout": TIMEOUT_SECS}]}]),
-        );
-        state.insert(hook.key(), json!({"trusted_hash": hook.hash}));
+impl HookConfig {
+    fn new(stop: String) -> Self {
+        let declare = |hook: &Hook, command: String| Declaration {
+            hash: hook_hash(hook.key_event, &command),
+            command,
+        };
+        let declarations = [
+            declare(&HOOKS[0], stop),
+            declare(&HOOKS[1], CONTINUE_COMMAND.to_owned()),
+        ];
+        Self {
+            digest: effective_configuration_digest(&declarations),
+            declarations,
+        }
     }
-    hooks.insert("state".to_owned(), Value::Object(state));
-    request["config"]["hooks"] = Value::Object(hooks);
+
+    pub(crate) fn candidate() -> Self {
+        Self::new(stop_command())
+    }
+
+    pub(crate) fn for_route(
+        surface: Option<TaskHookSurface>,
+        expected: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        let continue_only = || Self::new(CONTINUE_COMMAND.to_owned());
+        match surface? {
+            TaskHookSurface::CodexAppServer0172 | TaskHookSurface::CodexAppServer0173 => {
+                Some(continue_only())
+            }
+            TaskHookSurface::CodexAppServer0174 => {
+                let expected = Some(expected?);
+                let candidate = Self::candidate();
+                if candidate.digest == expected {
+                    Some(candidate)
+                } else {
+                    let legacy = continue_only();
+                    (legacy.digest == expected).then_some(legacy)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn can_block(&self) -> bool {
+        self.declarations[0].command != CONTINUE_COMMAND
+    }
+
+    pub(crate) fn configure(&self, request: &mut Value) {
+        let mut hooks = Map::new();
+        let mut state = Map::new();
+        for (hook, declared) in HOOKS.iter().zip(&self.declarations) {
+            hooks.insert(
+                hook.config_name.to_owned(),
+                json!([{"hooks": [{"type": "command", "command": declared.command, "timeout": TIMEOUT_SECS}]}]),
+            );
+            state.insert(hook.key(), json!({"trusted_hash": declared.hash}));
+        }
+        hooks.insert("state".to_owned(), Value::Object(state));
+        request["config"]["hooks"] = Value::Object(hooks);
+    }
 }
 
 pub(crate) struct TaskHooks {
     handlers: [Option<HandlerBinding>; HOOKS.len()],
     config_digest: Option<[u8; 32]>,
+    blocking: bool,
     observation_enabled: bool,
     observations: Vec<Observation>,
     compacted: bool,
@@ -89,10 +197,11 @@ struct Observation {
 }
 
 impl TaskHooks {
-    pub(crate) async fn read(client: &NativeClient, thread_id: &str) -> Self {
+    pub(crate) async fn read(client: &NativeClient, thread_id: &str, config: &HookConfig) -> Self {
         let mut result = Self {
             handlers: [const { None }; HOOKS.len()],
             config_digest: None,
+            blocking: config.can_block(),
             observation_enabled: true,
             observations: Vec::new(),
             compacted: false,
@@ -111,6 +220,7 @@ impl TaskHooks {
         let Some(data) = response["data"].as_array() else {
             return result;
         };
+        let declared = &config.declarations;
         for (index, expected) in HOOKS.iter().enumerate() {
             let key = expected.key();
             let mut entries = data
@@ -124,12 +234,12 @@ impl TaskHooks {
                 && hook["source"] == "sessionFlags"
                 && hook["sourcePath"] == SOURCE
                 && hook["handlerType"] == "command"
-                && hook["command"] == COMMAND
+                && hook["command"] == declared[index].command.as_str()
                 && hook["enabled"] == true
                 && hook["async"] == false
                 && hook["matcher"].is_null()
                 && hook["trustStatus"] == "trusted"
-                && hook["currentHash"] == expected.hash
+                && hook["currentHash"] == declared[index].hash.as_str()
                 && hook["timeoutSec"].as_u64() == Some(TIMEOUT_SECS)
                 && let Some(display_order) = hook["displayOrder"].as_i64()
             {
@@ -140,7 +250,7 @@ impl TaskHooks {
             }
         }
         if result.handlers.iter().all(Option::is_some) {
-            result.config_digest = effective_configuration_digest();
+            result.config_digest = config.digest;
         }
         result
     }
@@ -261,12 +371,12 @@ impl TaskHooks {
             .collect();
         self.observations.clear();
         self.compacted = false;
-        // App-server lifecycle notifications carry a handler ID. The native
-        // command continues without asking Store for a per-invocation decision.
+        // Lifecycle notifications carry only a handler ID. The Stop command
+        // asks Store for its decision under an invocation ID it mints itself.
         json!({
             "events": results,
             "configuration_digest": self.config_digest.filter(|_| self.observation_enabled),
-            "stop_decision": "unqualified_invocation_identity",
+            "stop_decision": if self.blocking { "swarm_hook_command" } else { "unqualified_invocation_identity" },
             "incomplete": std::mem::take(&mut self.incomplete)
         })
     }
@@ -281,10 +391,11 @@ fn timed_out(run: &Value) -> bool {
     })
 }
 
-fn effective_configuration_digest() -> Option<[u8; 32]> {
+fn effective_configuration_digest(declarations: &[Declaration; HOOKS.len()]) -> Option<[u8; 32]> {
     let declarations: Vec<_> = HOOKS
         .iter()
-        .map(|hook| {
+        .zip(declarations)
+        .map(|(hook, declared)| {
             json!({
                 "config_name": hook.config_name,
                 "event_name": hook.event_name,
@@ -292,12 +403,12 @@ fn effective_configuration_digest() -> Option<[u8; 32]> {
                 "source": "sessionFlags",
                 "source_path": SOURCE,
                 "handler_type": "command",
-                "command": COMMAND,
+                "command": declared.command,
                 "enabled": true,
                 "async": false,
                 "matcher": Value::Null,
                 "timeout_sec": TIMEOUT_SECS,
-                "trusted_hash": hook.hash,
+                "trusted_hash": declared.hash,
             })
         })
         .collect();

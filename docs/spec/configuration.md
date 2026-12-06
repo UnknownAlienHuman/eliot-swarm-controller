@@ -1750,8 +1750,10 @@ launch in a project freezes the configured `handoff_fallback` names. The daemon 
 the original launch input after a structured quota, rate-limit or access refusal
 when the adapter proves that no native work began for that exact turn. A stream
 gap, uncertain delivery, tool or output activity, an explicit profile or a later
-SEND leaves the ordinary outcome in place. An automatic successor must match the original frozen launch authority, including
-the harness, access, permissions, approval, account and credential selectors.
+SEND leaves the ordinary outcome in place. An automatic successor must match the original frozen launch posture exactly:
+same harness, access, permissions, approval, sandbox, environment and setup. A route named in the frozen fallback list
+carries its own account: the successor may differ only in account and credential selectors (account, proxy, route
+binding, auth integration, native route identity, API key and passed environment values).
 An original launch with explicit overrides does not enter automatic failover.
 The Codex adapter supplies this evidence for structured upstream refusals.
 The daemon reuses the [switch and handoff](coordination.md#agent-switch-implemented)

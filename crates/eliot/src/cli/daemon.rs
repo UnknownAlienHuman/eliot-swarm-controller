@@ -65,6 +65,14 @@ pub(crate) async fn run_daemon(
             "--foreground is only valid when starting the daemon",
         ));
     }
+    if args.action.is_none()
+        && !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)?
+    {
+        return Err(Failure::for_read(eliot_core::Error::new(
+            ErrorCode::NotAllowed,
+            "daemon startup requires the local Owner",
+        )));
+    }
     match args.action {
         Some(DaemonAction::Update {
             health_decision: Some(restart_id),
@@ -284,13 +292,23 @@ pub(crate) async fn run_maintenance(
             let request = MaintenancePurgeLegacyAttentionRequest {
                 expected_message_count: if apply { expected_count } else { None },
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "maintenance.purge_legacy_attention_advisories",
-                request,
-                MaintenancePurgeLegacyAttentionResponse
-            )
+            if apply {
+                mutate_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            } else {
+                read_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            }
         }
     }
 }

@@ -233,6 +233,7 @@ impl Router {
                         verdict: "safe".to_owned(),
                         reason: "clean_worktree".to_owned(),
                     }],
+                    worktree_caches: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,

@@ -8,6 +8,16 @@ use super::tasks::{
 };
 use super::*;
 
+pub(crate) const REMOTE_IMPORT_WORK: &str = "
+    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+    JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+    WHERE (t.status='running' OR (t.status='held' AND t.held_reason='infra:cloud_import'))
+      AND t.result IS NULL
+      AND rr.terminal_id IS NOT NULL AND rr.state_class='terminal_ok' AND rr.orphan=0
+      AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
+      AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
+      AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
+
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
@@ -1268,7 +1278,8 @@ pub(super) mod runtime {
         WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
             OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
-            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst' AND a.status='starting'))
+            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst'
+                AND a.status IN ('starting','running')))
           AND i.state IN ('planned','sending','unknown','applied','refused')
           AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id)";
@@ -2718,6 +2729,11 @@ pub(super) mod runtime {
                     events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
                         json!({"scope":scope,"turn_id":turn_id}))?);
                 }
+                if accepted {
+                    events.extend(detector::settle_projected_missing_submission_tx(
+                        tx, scope, turn_id, now,
+                    )?);
+                }
                 Ok(Change {
                     value: accepted,
                     events,
@@ -3043,29 +3059,53 @@ pub(super) mod runtime {
             if let TaskStopProof::ProcessExited { identity, .. } = proof {
                 validate_process_identity(identity)?;
             }
-            self.task_write(|tx| {
+            self.task_write(|tx| Self::record_task_stop_proof_on(tx, scope, proof, wip, now))
+        }
+
+        fn record_task_stop_proof_on(
+            tx: &Transaction<'_>,
+            scope: &CommandScope,
+            proof: &TaskStopProof,
+            wip: Option<&TaskWip>,
+            now: i64,
+        ) -> Result<Change<bool>> {
             require_stop_receipt_state(tx, scope, &["sending"])?;
-            let (process, existing): (Option<String>, Option<String>) = tx.query_row(
-                "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
+            let (process, existing): (Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error!())?;
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(sql_error!())?;
             let encoded = encode_runtime_json(proof)?;
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
                 require_task_terminal_turn(tx, scope, None, [])?;
             }
-            let stop_reason = TaskIntentReason::read(tx.query_row(
-                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id], |row| row.get(0),
-            ).map_err(sql_error!())?)?;
-            if stop_reason.recovery_exit.as_ref().is_some_and(|retained| retained != proof) {
-                return Err(Error::new(ErrorCode::IdConflict,
-                    "Task stop proof does not match its retained process exit"));
+            let stop_reason = TaskIntentReason::read(
+                tx.query_row(
+                    "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                    [&scope.op_id],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?,
+            )?;
+            if stop_reason
+                .recovery_exit
+                .as_ref()
+                .is_some_and(|retained| retained != proof)
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task stop proof does not match its retained process exit",
+                ));
             }
             if let Some(existing) = &existing {
                 if *existing != encoded {
-                    return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task Attempt already has different stop proof",
+                    ));
                 }
                 let start_open: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
@@ -3073,9 +3113,13 @@ pub(super) mod runtime {
                     params![scope.task, scope.r#gen, scope.attempt_id],
                     |row| row.get(0),
                 ).map_err(sql_error!())?;
-                if start_open || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some()) {
-                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
-                        "Task stop proof cannot settle custody while a start is unresolved"));
+                if start_open
+                    || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some())
+                {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Task stop proof cannot settle custody while a start is unresolved",
+                    ));
                 }
             } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
                 // An unspawned replacement has no turn to settle. Recovery
@@ -3111,9 +3155,13 @@ pub(super) mod runtime {
                 }
             }
             if let TaskStopProof::ProcessExited { identity, .. } = proof {
-                let stored: Option<ProcessIdentity> = process.as_deref().map(decode_runtime_json).transpose()?;
+                let stored: Option<ProcessIdentity> =
+                    process.as_deref().map(decode_runtime_json).transpose()?;
                 if stored.as_ref() != Some(identity) {
-                    return Err(Error::new(ErrorCode::Conflict, "Task stop proof does not match recorded process"));
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task stop proof does not match recorded process",
+                    ));
                 }
             }
             if existing.is_none() {
@@ -3121,32 +3169,68 @@ pub(super) mod runtime {
                     "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
-                ).map_err(sql_error!())?;
+                )
+                .map_err(sql_error!())?;
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
+            let attempt = state.current_attempt.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task stop has no current Attempt",
+                )
+            })?;
+            scope.validate_owner(attempt)?;
+            // The receipt still belongs to the original Stop. A continuation
+            // must use the revision the Attempt is now authorized to execute.
+            let current_scope = CommandScope {
+                rev: attempt.authorized_rev,
+                ..scope.clone()
+            };
             let native_session: bool = tx.query_row(
                 "SELECT native_scope IS NOT NULL AND native_ref IS NOT NULL FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error!())?;
-            let result_stop = matches!(stop_reason.reason.as_deref(), Some("task_result" | "false_done"));
+            let result_stop = matches!(
+                stop_reason.reason.as_deref(),
+                Some("task_result" | "false_done")
+            );
             let park = native_session
-                && result_stop && !matches!(state.status, TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done)
-                && state.current_attempt.as_ref().is_some_and(|attempt|
+                && result_stop
+                && !matches!(
+                    state.status,
+                    TaskStatus::Ready | TaskStatus::Cancelled | TaskStatus::Done
+                )
+                && state.current_attempt.as_ref().is_some_and(|attempt| {
                     attempt.native_work == core::NativeWorkEvidence::Observed
                         && (attempt.status == AttemptStatus::Stopping
-                            || result_stop && attempt.status == AttemptStatus::Lost));
-            let event = if park && result_stop { TaskExecutionEvent::ResultParked { scope: scope.clone() } }
-                else { TaskExecutionEvent::StopConfirmed {
-                scope: scope.clone(),
-                native_work: if native_session { NativeWorkEvidence::Observed }
-                    else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) { NativeWorkEvidence::ConfirmedAbsent }
-                    else { NativeWorkEvidence::Unknown },
-                now_ms: now,
-                retry_start_op_id: None,
-            }};
+                            || result_stop && attempt.status == AttemptStatus::Lost)
+                });
+            let event = if park && result_stop {
+                TaskExecutionEvent::ResultParked {
+                    scope: current_scope.clone(),
+                }
+            } else {
+                TaskExecutionEvent::StopConfirmed {
+                    scope: current_scope.clone(),
+                    native_work: if native_session {
+                        NativeWorkEvidence::Observed
+                    } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+                        NativeWorkEvidence::ConfirmedAbsent
+                    } else {
+                        NativeWorkEvidence::Unknown
+                    },
+                    now_ms: now,
+                    retry_start_op_id: None,
+                }
+            };
             let mut transition = reduce_task_execution(&state, &event)?;
+            for fact in &mut transition.facts {
+                if let TaskExecutionFact::StopConfirmed { scope: confirmed } = fact {
+                    *confirmed = scope.clone();
+                }
+            }
             if let Some(attempt) = transition.state.current_attempt.as_mut()
                 && attempt.role == AttemptRole::Executor
                 && attempt.status == AttemptStatus::Parked
@@ -3160,36 +3244,60 @@ pub(super) mod runtime {
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2,wip_json=?3
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now, stop_wip_json(tx, scope, proof, wip)?],
-            ).map_err(sql_error!())?;
+            )
+            .map_err(sql_error!())?;
             // The confirmed Stop proves this Attempt's process family exited;
             // any surviving readback for it is moot, as in start recovery.
             settle_task_readback_on(tx, scope, now)?;
             retire_unknown_task_starts(tx, scope, now)?;
             events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
-            super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx,
+                &task_custody_wait_thread(scope),
+                None,
+                now,
+            )?;
             if stop_reason.reason.as_deref() == Some("analysis_verdict") {
-                events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
+                events.extend(super::analysis::resolve_analysis_stop_tx(tx, scope, now)?);
             }
             if stop_reason.reason.as_deref() == Some("review_verdict") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
-            if stop_reason.reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
+            if stop_reason.reason.as_deref() == Some("false_done")
+                && transition.state.status == TaskStatus::Running
+            {
                 let continuation = park.then(|| {
-                    let detail = if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
+                    let detail = if scope.op_id.starts_with(detector::MISSING_SUBMISSION_STOP) {
+                        "Your last turn ended without a Task result. Continue the Task and submit task.done when the result is ready, or report the blocker."
+                    } else if task_summary(tx, &scope.task)?.kind == core::api::TaskKind::Report {
                         super::super::check_runs::MISSING_REPORT_DETAIL
                     } else {
                         "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again."
                     };
                     task_check_continuation_on(tx, &scope.task, format!("continue-{}",scope.op_id), detail.to_owned())
                 }).transpose()?;
-                let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
-                    scope: scope.clone(), continuation,
-                })?;
+                let next = reduce_task_execution(
+                    &transition.state,
+                    &TaskExecutionEvent::ContinueFalseDone {
+                        scope: current_scope,
+                        continuation,
+                    },
+                )?;
                 events.extend(persist_task_result_transition_tx(tx, &next, now)?);
-                events.push(insert_daemon_event(tx, now, "task.false_done_continuation", "task", None, None, json!({"scope":scope}))?);
+                events.push(insert_daemon_event(
+                    tx,
+                    now,
+                    "task.false_done_continuation",
+                    "task",
+                    None,
+                    None,
+                    json!({"scope":scope}),
+                )?);
             }
-            Ok(Change { value: true, events })
-        })
+            Ok(Change {
+                value: true,
+                events,
+            })
         }
 
         /// Select the original writer start after terminal source proof. Both
@@ -3262,25 +3370,31 @@ pub(super) mod runtime {
         /// reads back and reaps only the originally recorded process family.
         pub fn begin_task_stop(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
             scope.validate()?;
-            self.task_write(|tx| {
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents SET state='sending',updated_at=?2
+            self.task_write(|tx| Self::begin_task_stop_on(tx, scope, now))
+        }
+
+        fn begin_task_stop_on(
+            tx: &Transaction<'_>,
+            scope: &CommandScope,
+            now: i64,
+        ) -> Result<bool> {
+            let changed = tx
+                .execute(
+                    "UPDATE task_runtime_intents SET state='sending',updated_at=?2
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7 AND state IN ('planned','sending','unknown')",
-                        params![
-                            scope.op_id,
-                            now,
-                            scope.task,
-                            scope.rev,
-                            scope.r#gen,
-                            scope.attempt_id,
-                            encode_runtime_json(scope)?
-                        ],
-                    )
-                    .map_err(sql_error!())?;
-                Ok(changed == 1)
-            })
+                    params![
+                        scope.op_id,
+                        now,
+                        scope.task,
+                        scope.rev,
+                        scope.r#gen,
+                        scope.attempt_id,
+                        encode_runtime_json(scope)?
+                    ],
+                )
+                .map_err(sql_error!())?;
+            Ok(changed == 1)
         }
 
         /// Preserve the custody fence and report an unresolved exact operation once.
@@ -3607,12 +3721,24 @@ pub(super) mod runtime {
                 return Ok(change);
             }
             let (mut stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
-                let raw: String = tx.query_row(
-                    "SELECT scope_json FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                let (raw, reason): (String, Option<String>) = tx.query_row(
+                    "SELECT scope_json,reason FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                      AND kind='stop' AND state IN ('planned','sending','unknown') ORDER BY created_at DESC,op_id DESC LIMIT 1",
-                    params![start.task, start.r#gen, start.attempt_id], |row| row.get(0),
+                    params![start.task, start.r#gen, start.attempt_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).map_err(sql_error!())?;
-                (state, decode_runtime_json(&raw)?, Vec::new())
+                let scope = decode_runtime_json(&raw)?;
+                // The committed false-done Stop owns the continuation even
+                // when start recovery is what proved the process exited.
+                if TaskIntentReason::read(reason)?.reason.as_deref() == Some("false_done") {
+                    if !Self::begin_task_stop_on(tx, &scope, now)? {
+                        return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
+                    }
+                    let mut change = Self::record_task_stop_proof_on(tx, &scope, &proof, wip, now)?;
+                    change.events.push(insert_daemon_event(tx, now, "task.custody_reaped", "task", None, None,
+                        json!({"start":start,"stop":scope,"proof":proof}))?);
+                    return Ok(change);
+                }
+                (state, scope, Vec::new())
             } else {
                 let event = if state.status == TaskStatus::Running && state.rev == start.rev
                     && intent.attempt.role == AttemptRole::Executor
@@ -3834,9 +3960,11 @@ pub(super) mod runtime {
                         exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                         runtime_exited: false,
                     },
-                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
-                        if state.held_reason.as_deref() == Some("analysis") =>
-                    {
+                    (
+                        TaskStatus::Held,
+                        AttemptRole::Analyst,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) if state.held_reason.as_deref() == Some("analysis") => {
                         TaskExecutionEvent::AnalystExpired {
                             scope: scope.clone(),
                             stop_op_id: stop_op_id.to_owned(),
@@ -4014,6 +4142,8 @@ pub(super) mod runtime {
                           AND task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
                           WHERE task_id NOT IN (SELECT value FROM json_each(?2))
+                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
+                          AND t.id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
@@ -4327,6 +4457,13 @@ pub(super) mod runtime {
                 "Task route qualification does not match the retained Attempt",
             ));
         }
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(tx, &preparation.worktree_path)?;
+        }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
@@ -4384,10 +4521,143 @@ pub(super) mod runtime {
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
-    use super::runtime::load_task_runtime_intent_on;
+    use super::runtime::{load_task_runtime_intent_on, scope_matches_attempt};
     use super::*;
 
     impl Store {
+        /// Page retained Task workspaces in stable Task/generation/Attempt order.
+        /// The cursor is a custody identity so callers can resume across Tasks.
+        pub fn task_cache_workspace_page(
+            &self,
+            after: Option<(&str, i64, &str)>,
+            project: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
+            self.ensure_committed_reads()?;
+            task_workspace_custody_page_on(&self.connection, after, project, limit)
+        }
+
+        pub(crate) fn task_workspace_cache_identity(
+            &self,
+            task: &str,
+            generation: i64,
+            attempt: &str,
+            path: &str,
+        ) -> Result<Option<String>> {
+            let encoded: Option<String> = db!(
+                self.connection.query_row(
+                    "SELECT workspace_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
+                    params![task, generation, attempt],
+                    |row| row.get(0),
+                ).optional()
+            );
+            let Some(encoded) = encoded else {
+                return Ok(None);
+            };
+            let workspace: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            Ok(workspace
+                .worktree_identity
+                .filter(|_| workspace.preparation.worktree_path == path))
+        }
+
+        /// Revalidate current Store custody before a cache reclamation may act.
+        /// Git cleanliness, branch state and archived/gate state are deliberately
+        /// irrelevant: only exact stopped-process and workspace ownership matter.
+        pub fn task_cache_workspace_quiescent(
+            &self,
+            row: &TaskWorkspaceCustodyRow,
+        ) -> Result<bool> {
+            self.ensure_committed_reads()?;
+            let scope = &row.scope;
+            if scope.validate().is_err()
+                || row.custody.scope != *scope
+                || row.custody.project_id != row.project_id
+                || !scope_matches_attempt(scope, &row.custody.attempt)
+                || !matches!(
+                    row.attempt_status,
+                    AttemptStatus::Stopped | AttemptStatus::Parked
+                )
+            {
+                return Ok(false);
+            }
+
+            // Ready custody is committed after the workspace mutator has drained.
+            // Its retained process identity is part of creation readback.
+            let (custody, _, cleanup_quiescent) =
+                task_cleanup_workspace_on(&self.connection, scope)?;
+            if !cleanup_quiescent
+                || custody != row.custody
+                || !(matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) if identity == recorded
+                ) || matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ConfirmedAbsent { .. }), None)
+                ))
+            {
+                return Ok(false);
+            }
+
+            let (project_id, ended): (String, bool) = db!(self.connection.query_row(
+                "SELECT project_id, status IN ('done','cancelled') OR EXISTS (
+                   SELECT 1 FROM task_attempts a WHERE a.task_id=tasks.id AND a.gen>?2)
+                 FROM tasks WHERE id=?1",
+                params![scope.task, scope.r#gen],
+                |record| Ok((record.get(0)?, record.get(1)?)),
+            ));
+            if project_id != row.project_id
+                || (!ended && row.attempt_status != AttemptStatus::Stopped)
+            {
+                return Ok(false);
+            }
+
+            let unresolved: bool = db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                   AND kind IN ('start','resume','stop','readback','revision_changed')
+                   AND state IN ('planned','sending','unknown'))
+                 OR EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
+                   AND kind='cleanup' AND state IN ('sending','unknown'))",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get(0),
+            ));
+            if unresolved {
+                return Ok(false);
+            }
+
+            let Some(preparation) = custody.preparation.as_ref() else {
+                return Ok(false);
+            };
+            let path = &preparation.worktree_path;
+            if workspace::assignment_overlaps_workspace(&self.connection, path)?
+                || workspace::workspace_has_writers(
+                    &self.connection,
+                    None,
+                    path,
+                    workspace::workspace_paths_overlap,
+                )?
+            {
+                return Ok(false);
+            }
+            let mut statement = db!(self.connection.prepare(
+                "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
+                 WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
+                   AND (task_id,gen,attempt_id)<>(?1,?2,?3)"
+            ));
+            let paths = db!(statement.query_map(
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get::<_, String>(0),
+            ));
+            for other in paths {
+                if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
         pub fn task_workspace_predecessor(
             &self,
             scope: &CommandScope,
@@ -4415,6 +4685,7 @@ mod workspaces {
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
+            crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
             if input.project != intent.project_id
                 || input.requested_branch != scope.workspace_branch(intent.attempt.role)
                 || !core::api::is_git_oid(&input.base_oid)
@@ -4456,7 +4727,11 @@ mod workspaces {
                 _ => return Err(Error::new(ErrorCode::SourceIntegrity,
                     "Task Workspace handoff does not match verified predecessor custody")),
             }
-            let stored = StoredTaskWorkspace { preparation: input.clone(), handoff: handoff.cloned() };
+            let stored = StoredTaskWorkspace {
+                preparation: input.clone(),
+                handoff: handoff.cloned(),
+                worktree_identity: None,
+            };
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
@@ -4533,11 +4808,51 @@ mod workspaces {
             })
         }
 
-        pub fn confirm_task_workspace(&mut self, scope: &CommandScope, now: i64) -> Result<()> {
+        pub fn confirm_task_workspace(
+            &mut self,
+            scope: &CommandScope,
+            worktree_identity: Option<&str>,
+            now: i64,
+        ) -> Result<()> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
-            if intent.workspace.is_some_and(|workspace| workspace.ready) {
+            let workspace = intent.workspace.ok_or_else(stale_workspace)?;
+            let encoded: String = db!(tx.query_row(
+                "SELECT workspace_json FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NOT NULL",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            ));
+            let mut stored: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            if workspace.ready {
+                if worktree_identity.is_some_and(|identity| {
+                    stored.worktree_identity.as_deref() != Some(identity)
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity cannot be replaced after confirmation",
+                    ));
+                }
                 return Ok(());
+            }
+            if let Some(identity) = worktree_identity {
+                if identity.trim().is_empty()
+                    || stored
+                        .worktree_identity
+                        .as_deref()
+                        .is_some_and(|prior| prior != identity)
+                {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity changed before confirmation",
+                    ));
+                }
+                stored.worktree_identity = Some(identity.to_owned());
+                require_workspace_change(tx.execute(
+                    "UPDATE task_attempt_custody SET workspace_json=?4,updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'",
+                    params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
+                ))?;
             }
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_state='ready',workspace_ready=1,updated_at=?4
@@ -4593,10 +4908,11 @@ mod workspaces {
         }
         let (archive, unresolved): (Option<String>, bool) = db!(conn.query_row(
             "SELECT c.workspace_archive_oid, EXISTS (
-                 SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=c.attempt_id
+                 SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id
                    AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
-             FROM task_attempt_custody c WHERE c.attempt_id=?1",
-            [&scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
+             FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
         let quiescent = custody.ready
             && custody.state == "ready"
@@ -4629,6 +4945,7 @@ mod workspaces {
     pub(crate) fn task_workspace_custody_page_on(
         conn: &Connection,
         after: Option<(&str, i64, &str)>,
+        project: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
         let (task, generation, attempt) = after.unwrap_or(("", 0, ""));
@@ -4636,10 +4953,13 @@ mod workspaces {
         "SELECT (SELECT i.scope_json FROM task_runtime_intents i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
                  ORDER BY i.created_at,i.op_id LIMIT 1)
-         FROM task_attempt_custody c
+         FROM task_attempt_custody c JOIN tasks t ON t.id=c.task_id
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
-         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
+           AND (?4 IS NULL OR t.project_id=?4)
+           AND EXISTS (SELECT 1 FROM task_runtime_intents i
+                 WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start')
+         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?5",
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, project, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
@@ -4757,6 +5077,13 @@ mod workspaces {
     ) -> Result<TaskRuntimeIntent> {
         scope.validate()?;
         let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(conn, &preparation.worktree_path)?;
+        }
         let state = conn
         .query_row(
                 "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
@@ -4882,6 +5209,8 @@ pub(crate) struct StoredTaskWorkspace {
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree_identity: Option<String>,
 }
 
 /// The rejected Candidate and the main commit its next executor must integrate.
@@ -6444,6 +6773,7 @@ fn task_account_capacity_blocker_on(
         requested.as_ref(),
         std::iter::empty(),
         false,
+        None,
     ) {
         if error.code == ErrorCode::CapacityUnavailable {
             return Ok(Some(ClaimBlocker {
@@ -6501,8 +6831,13 @@ impl Store {
                             events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
                         }
                     }
-                    Some(provider_holds::TaskProviderTransition::CyberRefused { scope }) => {
-                        events.extend(enter_task_cyber_policy_tx(tx, &scope, turn, *seq, now)?);
+                    Some(provider_holds::TaskProviderTransition::CyberRefused {
+                        scope,
+                        auxiliary_route,
+                    }) => {
+                        events.extend(enter_task_cyber_policy_tx(
+                            tx, &scope, turn, *seq, auxiliary_route.as_deref(), now,
+                        )?);
                     }
                     Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
                         let state = load_task_execution_state_on(tx, &scope.task)?;
@@ -6546,6 +6881,7 @@ impl Store {
                     }
                     None => {}
                 }
+                events.extend(detector::settle_missing_submission_tx(tx, *seq, turn, now)?);
                 provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
             }
             provider_holds::refresh_unknown_task_probes_tx(tx)?;
@@ -6770,17 +7106,25 @@ fn enter_task_cyber_policy_tx(
     scope: &CommandScope,
     turn: &provider_holds::TaskTurnOutcome,
     turn_seq: i64,
+    auxiliary_route: Option<&str>,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let state = load_task_execution_state_on(tx, &scope.task)?;
-    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-        state.status == TaskStatus::Running
-            && attempt.status == AttemptStatus::Running
-            && scope.validate_for(attempt).is_ok()
-    }) else {
-        return Ok(Vec::new());
+    let (route_id, rerouted) = if let Some(route) = auxiliary_route {
+        (route.to_owned(), false)
+    } else {
+        let state = load_task_execution_state_on(tx, &scope.task)?;
+        let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+            state.status == TaskStatus::Running
+                && attempt.status == AttemptStatus::Running
+                && scope.validate_for(attempt).is_ok()
+        }) else {
+            return Ok(Vec::new());
+        };
+        (
+            attempt.route_binding.route_id.clone(),
+            latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some(),
+        )
     };
-    let rerouted = latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
     let message = turn
         .cyber_policy_refusal()
         .and_then(|error| error.message.as_deref())
@@ -6788,7 +7132,11 @@ fn enter_task_cyber_policy_tx(
     let mut events = vec![insert_daemon_event(
         tx,
         now,
-        TASK_CYBER_POLICY_REFUSED,
+        if auxiliary_route.is_some() {
+            "task.auxiliary_cyber_policy_refused"
+        } else {
+            TASK_CYBER_POLICY_REFUSED
+        },
         "task",
         None,
         None,
@@ -6799,12 +7147,15 @@ fn enter_task_cyber_policy_tx(
             "attempt_id": scope.attempt_id,
             "turn_id": turn.turn_id(),
             "turn_seq": turn_seq,
-            "route_id": attempt.route_binding.route_id,
+            "route_id": route_id,
             "code": core::CYBER_POLICY_REFUSAL,
             "message": message,
             "final": rerouted,
         }),
     )?];
+    if auxiliary_route.is_some() {
+        return Ok(events);
+    }
     events.extend(enter_task_provider_hold_tx(
         tx,
         scope,
@@ -7836,6 +8187,7 @@ impl Store {
                     &value,
                     std::slice::from_ref(&event),
                     now,
+                    None,
                 )?;
                 let events = std::iter::once(event)
                     .chain(audit(&value, true)?)
@@ -7893,6 +8245,7 @@ impl Store {
                 &value,
                 &events,
                 now,
+                None,
             )?;
             events.extend(audit(&value, false)?);
             Ok(Change { value, events })
@@ -8146,7 +8499,8 @@ impl Store {
         }
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
-        if let Some(receipt) = admission.replay_on(&self.connection)? {
+        if let Some(mut receipt) = admission.replay_on(&self.connection)? {
+            Self::resolve_adoption_cancellation(&self.connection, &mut receipt)?;
             return Ok(Some(receipt));
         }
         Self::require_external_session_unmanaged(
@@ -8189,7 +8543,7 @@ impl Store {
             scope_admission,
             secrets,
             now,
-            false,
+            None,
         )
     }
 
@@ -8206,7 +8560,7 @@ impl Store {
         scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
-        restoring: bool,
+        replay_adopt_outcome: Option<&str>,
     ) -> Result<Change<TaskAdoptResponse>> {
         if principal != "owner" {
             return Err(Error::new(
@@ -8234,10 +8588,14 @@ impl Store {
         self.ensure_committed_reads()?;
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
+        let admission = match replay_adopt_outcome {
+            Some(outcome) => admission.with_replay_adopt_outcome(outcome),
+            None => admission,
+        };
         let request_digest = canonical::digest_serializable(request)?;
         let claim_digest = canonical::digest_serializable(claim)?;
         self.task_write(|tx| {
-            let change = if let Some(receipt) =
+            let mut change = if let Some(receipt) =
                 Self::external_adoption_receipt_on(tx, &request.id, &request_digest)?
             {
                 Change {
@@ -8398,7 +8756,7 @@ impl Store {
                 })
                 })?
             };
-            if restoring && change.value.state != TaskAdoptionState::Pending {
+            if replay_adopt_outcome.is_some() && change.value.state != TaskAdoptionState::Pending {
                 let (Some(start_id), Some(attempt_id)) =
                     (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
                 else {
@@ -8422,8 +8780,29 @@ impl Store {
                     ));
                 }
             }
+            if replay_adopt_outcome.is_none() {
+                Self::resolve_adoption_cancellation(tx, &mut change.value)?;
+            }
             Ok(change)
         })
+    }
+
+    /// Resolve the live outcome of a cancelled pre-claim adoption after its
+    /// reservation was released. The historical admission stays as recorded.
+    fn resolve_adoption_cancellation(
+        connection: &Connection,
+        receipt: &mut TaskAdoptResponse,
+    ) -> Result<()> {
+        if receipt.state == TaskAdoptionState::Pending
+            && db!(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')",
+                [&receipt.task_id],
+                |row| row.get::<_, bool>(0),
+            ))
+        {
+            receipt.state = TaskAdoptionState::Cancelled;
+        }
+        Ok(())
     }
 
     /// Reapply a Task adoption control frame without starting another process.
@@ -8435,6 +8814,7 @@ impl Store {
         claim: &TaskClaimInput,
         secrets: &core::SecretPolicy,
         now: i64,
+        replay_adopt_outcome: &str,
     ) -> Result<()> {
         request.validate()?;
         self.ensure_committed_reads()?;
@@ -8451,7 +8831,7 @@ impl Store {
             Ok(()),
             secrets,
             now,
-            true,
+            Some(replay_adopt_outcome),
         )?;
         Ok(())
     }
@@ -8669,7 +9049,24 @@ impl Store {
                 "stored Task definition is invalid",
             )
         })?;
-        let mut blockers = input.external_blockers.clone();
+        let mismatched_adoption_route = if let Some(binding) = input.route_binding.as_ref() {
+            Self::pending_adoption_claim_on(tx, &input.task_id)?
+                .filter(|retained| Self::adoption_route_mismatch(retained, binding))
+                .map(|_| &binding.route_id)
+        } else {
+            None
+        };
+        let mut blockers = Vec::new();
+        if let Some(route) = mismatched_adoption_route {
+            push_blocker(
+                &mut blockers,
+                ClaimBlockerReason::RouteQualification,
+                vec![route.clone()],
+                "The adopted session belongs to a different harness or account than the selected route.",
+                None,
+            );
+        }
+        blockers.extend_from_slice(&input.external_blockers);
         let adoption_not_owned: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -8975,7 +9372,7 @@ impl Store {
             TaskExecutionFact::ClaimRefused { blockers } => blockers.first().cloned(),
             _ => None,
         });
-        let prior = latest_claim_blocker(tx, &input.task_id)?;
+        let prior = latest_claim_blocker(tx, &transition.state)?;
         let changed_blocker = primary
             .as_ref()
             .is_some_and(|blocker| !same_blocker(prior.as_ref(), blocker));
@@ -9000,8 +9397,17 @@ impl Store {
                 } else {
                     prior.as_ref().map(|v| v.changed_at_ms).unwrap_or(now)
                 },
-                next_step: blocker_next_step(blocker),
-                owner_action: blocker_owner_action(blocker.reason),
+                next_step: if mismatched_adoption_route.is_some() {
+                    "Swarm needs a route that can resume the adopted session before claiming."
+                        .into()
+                } else {
+                    blocker_next_step(blocker)
+                },
+                owner_action: if mismatched_adoption_route.is_some() {
+                    Some("Restore a route for the original harness and account, or cancel the Task and adopt again.".into())
+                } else {
+                    blocker_owner_action(blocker.reason)
+                },
             })
         } else {
             None
@@ -9068,7 +9474,15 @@ impl Store {
         )?;
         if let Some(blocker) = value.claim_blocker.as_ref() {
             events.clear();
-            let key = format!("task-claim:{}", input.task_id);
+            // The refusal replaces the automatic-claim wait after Gate approval.
+            let key = if gate
+                .as_ref()
+                .is_some_and(|gate| gate.view.state == core::api::TaskGateState::Approved)
+            {
+                format!("task:{}", input.task_id)
+            } else {
+                format!("task-claim:{}", input.task_id)
+            };
             if changed_blocker {
                 events.push(insert_daemon_event(
                     tx,
@@ -9099,9 +9513,49 @@ impl Store {
         Ok(Change { value, events })
     }
 
+    /// Retained adoption claim for a gate-waiting Task, if any.
+    fn pending_adoption_claim_on(
+        tx: &Transaction<'_>,
+        task: &str,
+    ) -> Result<Option<TaskClaimInput>> {
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT claim_input_json FROM task_adoption_pending WHERE task_id=?1",
+                [task],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        raw.map(|raw| {
+            serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task adoption claim input is invalid",
+                )
+            })
+        })
+        .transpose()
+    }
+
+    /// True when a retained adoption claim names a session owned by a
+    /// different harness or account than the given binding. Routine route
+    /// drift (model, verified version, profile revision, route id) keeps the
+    /// same session owner and still binds. Missing bindings never match:
+    /// binding a session adopted for one harness to another is refused, and
+    /// cancel plus re-adopt is the only way out of a true cross-harness
+    /// mismatch. No re-bind exists because the session itself cannot move.
+    fn adoption_route_mismatch(claim: &TaskClaimInput, binding: &AcceptedRouteBinding) -> bool {
+        let Some(retained) = claim.route_binding.as_ref() else {
+            return true;
+        };
+        !retained.same_session_owner(binding)
+    }
+
     /// Bind a gate-waiting adoption when its approval-time claim admits an
     /// Attempt: move the pending row into the admitted receipts with the
     /// real Attempt and start ids. No pending row means no adoption waits.
+    /// Claim admission has already checked the retained session owner in
+    /// this transaction.
     fn admit_pending_task_adoption_tx(
         tx: &Transaction<'_>,
         input: &TaskClaimInput,
@@ -9998,13 +10452,13 @@ fn push_blocker(
 
 fn latest_claim_blocker(
     conn: &Connection,
-    task_id: &str,
+    state: &TaskExecutionState,
 ) -> Result<Option<TaskClaimBlockerTransition>> {
     let receipt: Option<String> = conn
         .query_row(
             "SELECT receipt FROM task_admissions WHERE task_id=?1 AND method='task.claim'
          ORDER BY created_at DESC,id DESC LIMIT 1",
-            [task_id],
+            [&state.task_id],
             |row| row.get(0),
         )
         .optional()
@@ -10018,17 +10472,10 @@ fn latest_claim_blocker(
             "stored Task claim receipt is invalid",
         )
     })?;
-    let current: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT rev,status FROM tasks WHERE id=?1",
-            [task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if current.as_ref().is_none_or(|(rev, status)| {
-        *rev != outcome.task.rev || *status != "ready" || outcome.task.status != TaskStatus::Ready
-    }) {
+    if state.rev != outcome.task.rev
+        || state.status != outcome.task.status
+        || state.held_reason != outcome.task.held_reason
+    {
         return Ok(None);
     }
     Ok(outcome.blocker_transition)

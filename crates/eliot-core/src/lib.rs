@@ -277,8 +277,8 @@ pub use routing::{
     RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
     UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope, frozen_provider_scope_for,
     growth_switch_authority_matches, handoff_authority_refusal, is_unattributed_provider_hold,
-    model_hold_scope, provider_profile_refusal_marker, provider_response_route_key,
-    provider_switch_authority, withheld_fresh_session_matches,
+    model_hold_scope, provider_failover_authority_matches, provider_profile_refusal_marker,
+    provider_response_route_key, provider_switch_authority, withheld_fresh_session_matches,
 };
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
@@ -289,8 +289,9 @@ pub use task_execution::{
     TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
     TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
-    TaskRouteWait, TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution,
-    task_execution_transition_table, task_source_pending_name,
+    TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest, TaskStopCallbackResponse,
+    TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution, task_execution_transition_table,
+    task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
@@ -402,6 +403,8 @@ pub enum WorkspaceCreationOutcome {
         worktree_path: String,
         branch: String,
         head: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_identity: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_drift: Option<Box<WorkspaceBranchDrift>>,
     },
@@ -2779,10 +2782,12 @@ impl Error {
     /// the MCP omission rule, so a fresh agent learns the retry contract
     /// instead of hand-minting ids.
     pub fn invalid_mutation_id() -> Self {
-        Self::new(ErrorCode::Invalid, "mutation id must be a ULID").with_field(
+        let mut error = Self::invalid_field(
             "params.id",
             "ULID (26 uppercase Crockford base32 characters); omit id on MCP and the server mints one, or mint a fresh ULID for a new write",
-        )
+        );
+        *error.message = "params.id must be a canonical uppercase Crockford ULID".to_owned();
+        error
     }
 
     pub fn with_field(self, field: impl Into<String>, expected: impl Into<String>) -> Self {

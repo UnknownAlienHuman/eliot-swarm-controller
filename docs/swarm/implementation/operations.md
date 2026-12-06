@@ -38,7 +38,7 @@ dedupe. [Trigger configuration and migration](config.md#триггеры-рас�
 - `agent.get` and `agent.result` let an Agent read the native children registered directly to its authenticated generation. `agent.result` binds that grant to the child's generation even when the caller omits it. The child-cohort notice names stalled children or children with an open turn and lost observation, and gives a result command for each. The Store rechecks both the grant and current activity before enqueuing the notice.
 - External session inventory uses the selected profile's bounded native discovery and is read-only. To recheck a selected row, run `swarm discover --profile PROFILE --scope NATIVE_SCOPE --check-adoption NATIVE_REF --project PROJECT --route ROUTE`. Supply the same `--after`, `--limit` and archive selection used for that page. The Owner preflight checks the exact row, Project checkout and qualified Task route. When discovery cannot establish writer release, the preflight reports a custody refusal. Task adoption requires that proof before committing the Task, Attempt and adoption receipt. Swarm never signals an external process.
 - The initial adoption start binds the selected external session. Later starts on the same Attempt use its retained Runtime and session evidence. A Project registration change holds the adopted Task and reports the refusal to the Owner. After rollback, an unbound adoption start with no Runtime journal evidence settles as refused without sending again. Retained journal evidence keeps the start fenced when the matching process custody is missing.
-- `swarm task adopt REQUEST.json` admits an exact released Muse session for the selected Windows Task route. The request contains `id`, `definition`, `route_id` and `native` with `native_scope` and `native_ref`. Use a direct Task with no dependencies and the Project's registered checkout as the session's original workspace. Claim admission still applies the accepted workflow, capacity and scope checks. The receipt records the Task, Attempt and original `start_id`. Repeat the same request and ID after a lost reply. Swarm checks for the original receipt before probing native custody again. The Runtime loads the session into its managed Task Workspace and verifies its effective working directory before sending Task input. Replay from a backup preceding admission restores the original receipt and leaves the original start unresolved for readback.
+- `swarm task adopt REQUEST.json` admits an exact released Muse session for the selected Windows Task route. The request contains `id`, `definition`, `route_id` and `native` with `native_scope` and `native_ref`. Use a direct Task with no dependencies and the Project's registered checkout as the session's original workspace. Claim admission still applies the accepted workflow, capacity and scope checks. An admitted receipt records the Task, Attempt and original `start_id`. Repeat the same request and ID after a lost reply. Swarm checks for the original receipt before probing native custody again. If the Owner cancels while adoption is pending, that readback reports `cancelled` without an Attempt or `start_id`, and the native session reservation is released. Older CLI versions that reject the `cancelled` response can read the terminal Task status with `swarm task get`. The Runtime loads an admitted session into its managed Task Workspace and verifies its effective working directory before sending Task input. Replay from a backup preceding admission restores the original receipt and leaves any recorded start unresolved for readback.
 - Атрибуция (этап 12): подтверждённый stop сохраняет секрет-сканированный WIP-коммит Task с трейлерами Swarm-Task и Swarm-Gen; `swarm who --project PROJECT` сохраняет обычный обзор Agents и дополнительно показывает ограниченный список областей Task и точных WIP/merge OID только после проверки Git-трейлеров в checkout и common-dir зарегистрированного проекта. Это project selector, не фильтр по пути; отсутствующие или недоказанные коммиты остаются без атрибуции.
 
 ### Учёт, хранение и диск
@@ -60,12 +60,52 @@ reserve again on retry. Stop, cancel, and readback can still reconcile custody.
 
 On Windows, a bounded sweep reclaims frozen-profile scratch in a managed
 worktree after the Agent generation is terminal and its custody is closed.
-The sweep also runs when automatic whole-worktree cleanup is disabled. The
+The sweep also runs when automatic whole-worktree cleanup is disabled. A
+change in the checkout can trigger a recheck. During a daemon boot, the sweep
+logs a persistent refusal for an Agent generation when it first sees that
+refusal or when the diagnosis changes. The
 worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths.
+On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
+A child directory with a regular `CACHEDIR.TAG` bearing the
+[Cache Directory Tagging Specification](https://bford.info/cachedir/)
+signature is eligible after its
+Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
+a done or cancelled Task. Committed workspace and writer custody must still
+permit removal. Cache previews and removal exclude any directory that overlaps
+a tracked path in the worktree's Git index or HEAD. If that check is unavailable
+or its evidence changes, removal is refused. The final check runs while
+the worktree's index, HEAD, and any branch referenced by HEAD are locked.
+The locks stay held through removal. Configured Windows scratch directories
+use the same Git proof as tagged caches.
+The bounded maintenance pass rechecks custody and the worktree identity
+recorded at creation, then reserves the worktree before opening exclusive
+handles. A checkout with missing creation evidence or a different directory
+identity is ineligible.
+The worker holds that reservation through cleanup while the Store remains available.
+An overlapping writer can retry after the reservation clears. Previews use
+read-only handles. The remover checks Git evidence and directory identity,
+refuses links, mount crossings, nested Git repositories and stand markers, and
+preserves the checkout, its branch, and files outside the cache, including dirty
+source. An unresolved historical turn can keep a whole worktree while its cache
+remains eligible once writer custody is closed.
+
+Linux skips tagged worktree cache cleanup.
+
+On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
+`worktree_caches`. The CLI checks the daemon's `api.help` schema and the
+process identity in `daemon.json` before opting in. Legacy requests retain
+their existing page format. A daemon restart starts an enhanced preview again
+from its first page. An unmeasured
+present item has unknown bytes. Hard-linked
+files contribute once when the last link is reclaimed. The automatic cleanup
+event includes bytes already reclaimed if removal stops partway. Qualification
+builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
+worktree, reads the measured bytes, and checks that source and refs survive.
+
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 

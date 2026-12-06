@@ -941,6 +941,7 @@ impl DesktopApp {
                         project: None,
                         older_than: None,
                         retire_native_store: None,
+                        worktree_cache_boot: None,
                         continuation,
                     };
                     let result = client::block_on(async {

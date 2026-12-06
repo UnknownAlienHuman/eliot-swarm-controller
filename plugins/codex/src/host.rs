@@ -21,13 +21,11 @@ use crate::{
     },
     observe::{self, ObserverSession},
     route::CodexRoute,
-    task_hooks::{self, TaskHooks},
+    task_hooks::{HookConfig, TaskHooks},
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::{
-    CodexAppServer0172, CodexAppServer0173, CodexAppServer0174,
-};
+use eliot_core::api::TaskHookSurface::CodexAppServer0174;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -2336,7 +2334,8 @@ impl CodexPlugin {
             if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
                 params["model"] = json!(model);
             }
-            task_hooks::configure(&mut params);
+            let config = HookConfig::candidate();
+            config.configure(&mut params);
             let response = client
                 .call("thread/start", params, deadline)
                 .await
@@ -2351,7 +2350,7 @@ impl CodexPlugin {
                         "Codex Task hook qualification omitted its native thread identity",
                     )
                 })?;
-            let hooks = TaskHooks::read(&client, thread_id).await;
+            let hooks = TaskHooks::read(&client, thread_id, &config).await;
             Ok::<_, Error>(json!({
                 "configuration_digest": hooks.configuration_digest()
             }))
@@ -2947,6 +2946,10 @@ impl CodexPlugin {
         secrets.push(params.task_credential.clone());
         metadata_secrets.push(initialized.credential.clone());
         metadata_secrets.push(params.task_credential.clone());
+        if !params.task_stop_secret.is_empty() {
+            secrets.push(params.task_stop_secret.clone());
+            metadata_secrets.push(params.task_stop_secret.clone());
+        }
         let base_args = route.args_with_native_subagents(fields.native_subagents.as_deref())?;
         let launch = NativeLaunch {
             program: program.clone(),
@@ -3027,30 +3030,45 @@ impl CodexPlugin {
                 "Task Attempt MCP identity is invalid",
             ));
         }
-        let mut mcp = Vec::new();
+        let mut overrides = Vec::new();
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.command"),
             toml_string(executable_text.ok_or_else(|| {
                 local_start_plan_profile_error("Task Attempt MCP executable path is not UTF-8")
             })?)?,
         );
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.args"),
             "[\"mcp\", \"--require-attempt\"]".to_owned(),
         );
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.env_vars"),
             "[\"ELIOT_TASK_CREDENTIAL\", \"ELIOT_TASK_DATA_SCOPE\", \"ELIOT_HOME\"]".to_owned(),
         );
         // Codex can require approval for write tools even when the server is
         // connected. This tool's daemon authority is limited to the Attempt.
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.tools.swarm_run.approval_mode"),
             "\"approve\"".to_owned(),
+        );
+        // Legacy notify inherits the app-server environment outside the tool
+        // policy. A Task process must not run it with the Stop hook secret.
+        push_task_override(&mut overrides, "notify", "[]".to_owned());
+        // Hook processes inherit the app-server environment unfiltered, while
+        // agent tools get the shell policy's environment. Setting this one
+        // key masks the Stop hook secret from every agent tool and keeps the
+        // user's own exclude, set and include_only entries. The MCP server's
+        // env_vars allowlist above never names it.
+        // [hook env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/registry.rs#L84-L86),
+        // [tool env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/shell_environment.rs#L157-L162)
+        push_task_override(
+            &mut overrides,
+            "shell_environment_policy.set.ELIOT_TASK_STOP_SECRET",
+            "\"\"".to_owned(),
         );
         let app_server = args
             .iter()
@@ -3058,11 +3076,20 @@ impl CodexPlugin {
             .ok_or_else(|| {
                 local_start_plan_profile_error("Codex app-server route is unavailable")
             })?;
-        args.splice(app_server..app_server, mcp);
+        args.splice(app_server..app_server, overrides);
+        let hook_config = HookConfig::for_route(params.task_hook_surface, params.task_hook_config);
+        // An unqualified or observation-only thread must not be able to use
+        // a callback even if a resumed or user-supplied hook invokes it.
+        let stop_secret = if hook_config.as_ref().is_some_and(HookConfig::can_block) {
+            params.task_stop_secret.as_str()
+        } else {
+            ""
+        };
         for (name, value) in [
-            ("ELIOT_TASK_CREDENTIAL", &params.task_credential),
-            ("ELIOT_TASK_DATA_SCOPE", &params.task_data_scope),
-            ("ELIOT_HOME", &params.task_data_root),
+            ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
+            ("ELIOT_TASK_STOP_SECRET", stop_secret),
+            ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
+            ("ELIOT_HOME", params.task_data_root.as_str()),
         ] {
             target
                 .variables
@@ -3082,18 +3109,13 @@ impl CodexPlugin {
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
         let client = native.client();
-        let task_hooks_enabled = matches!(
-            params.task_hook_surface,
-            Some(CodexAppServer0172 | CodexAppServer0173)
-        ) || (params.task_hook_surface == Some(CodexAppServer0174)
-            && params.task_hook_config.is_some());
         let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
             daemon_model.as_deref(),
             requested_effort.as_deref(),
-            task_hooks_enabled,
+            hook_config.is_some(),
             NativeStartContext {
                 route: &route,
                 store: &frozen_store,
@@ -3194,8 +3216,8 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread params could not be encoded",
             )
         })?;
-        if task_hooks_enabled {
-            task_hooks::configure(&mut thread_params);
+        if let Some(config) = &hook_config {
+            config.configure(&mut thread_params);
         }
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
@@ -3228,11 +3250,17 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread identity did not match its exact binding",
             ));
         }
-        let hooks = if task_hooks_enabled {
-            let mut hooks = TaskHooks::read(&client, &native_ref).await;
+        let hooks = if let Some(config) = &hook_config {
+            let mut hooks = TaskHooks::read(&client, &native_ref, config).await;
             if params.task_hook_surface == Some(CodexAppServer0174)
                 && let Some(expected) = params.task_hook_config
             {
+                if config.can_block() && hooks.configuration_digest() != Some(expected) {
+                    return Err(Error::new(
+                        ErrorCode::ProfileError,
+                        "Codex Task Stop hook did not match its qualified thread configuration",
+                    ));
+                }
                 hooks.restrict_to_config(expected);
             }
             Some(hooks)
@@ -5970,8 +5998,9 @@ impl CodexPlugin {
                 "Codex replacement is outside the retained native scope",
             ));
         }
-        session.events.begin_restart().await?;
+        let retire = session.events.begin_restart(client.clone()).await?;
         session.phase = SessionPhase::Unknown;
+        retire.send_replace(true);
         let until = Instant::now() + RPC_TIMEOUT;
         session
             .native
@@ -6111,6 +6140,17 @@ impl CodexPlugin {
                     crate::capabilities::SEND_SOURCE_GATE_EVIDENCE,
                 ));
         }
+        if event_status.pending_late_item_readbacks != 0 {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex is verifying the turn binding of a late item",
+            )
+            .with_where("plugin.codex.command.send")
+            .with_origin(
+                eliot_core::FailureOrigin::Swarm,
+                "send gate refused: late-item turn binding is pending",
+            ));
+        }
         if event_status.active_turn_id.is_some() {
             return Err(
                 Error::new(
@@ -6136,7 +6176,9 @@ impl CodexPlugin {
                     result.map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?
                 }
                 Err(_) => {
-                    session.phase = SessionPhase::Unknown;
+                    // restart_agent marks the session unknown when it starts
+                    // retiring the old transport. A timeout in preparation
+                    // leaves that transport available for another SEND.
                     return Err(restart_deadline_error());
                 }
             }

@@ -585,6 +585,7 @@ pub(super) fn bind_manager_workspace(
     path: &str,
     adopted: bool,
 ) -> Result<()> {
+    cleanup::require_cache_workspace_unreserved(tx, path)?;
     let mut rows = tx.prepare(
         "SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL AND project <> ?1
          UNION ALL SELECT worktree_path FROM workspaces WHERE phase <> 'removed'

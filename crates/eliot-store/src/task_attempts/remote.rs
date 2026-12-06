@@ -271,19 +271,24 @@ impl Store {
         load_remote_runtime_on(&self.connection, &scope)
     }
 
-    pub fn next_task_remote_import(&self, task_id: &str) -> Result<Option<TaskRemoteRuntime>> {
+    pub fn next_task_remote_import(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> Result<Option<TaskRemoteRuntime>> {
         self.ensure_committed_reads()?;
         let scope = self
             .connection
             .query_row(
                 "SELECT rr.scope_json FROM task_remote_runtimes rr
              JOIN tasks t ON t.id=rr.swarm_task_id
-             WHERE t.id=?1 AND t.status='running' AND t.result IS NULL
+             WHERE t.id=?1 AND t.result IS NULL AND rr.next_poll_at_ms<=?2
+               AND (t.status='running' OR (t.status='held' AND t.held_reason='infra:cloud_import'))
                AND rr.terminal_id IS NOT NULL AND rr.state_class='terminal_ok'
                AND rr.orphan=0 AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
                AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
              ORDER BY rr.rev DESC,rr.op_id DESC LIMIT 1",
-                [task_id],
+                params![task_id, now],
                 |row| row.get::<_, String>(0),
             )
             .optional()
@@ -606,14 +611,13 @@ impl Store {
             ));
         }
         let state = load_task_execution_state_on(&self.connection, &scope.task)?;
-        if state.status != TaskStatus::Running
-            || state.rev != scope.rev
+        if state.rev != scope.rev
             || state.r#gen != scope.r#gen
-            || !state.current_attempt.as_ref().is_some_and(|attempt| {
-                remote_scope_matches_attempt(scope, attempt)
-                    && attempt.role == AttemptRole::Executor
-                    && attempt.status == AttemptStatus::Stopped
-            })
+            || !state.accepts_remote_result()
+            || !state
+                .current_attempt
+                .as_ref()
+                .is_some_and(|attempt| remote_scope_matches_attempt(scope, attempt))
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
@@ -794,4 +798,98 @@ fn remote_stop_op_id(scope: &CommandScope) -> String {
 
 fn remote_scope_matches_attempt(scope: &CommandScope, attempt: &TaskAttempt) -> bool {
     scope.rev <= attempt.authorized_rev && scope.validate_owner(attempt).is_ok()
+}
+
+impl Store {
+    /// Persist an import retry or secret finding for the exact terminal receipt.
+    /// A stale receipt loses admission and becomes a harmless no-op.
+    pub fn defer_remote_task_import(
+        &mut self,
+        binding: &TaskRemoteImportBinding,
+        error: Option<ErrorCode>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        let scope = &binding.runtime.scope;
+        scope.validate()?;
+        self.task_write(|tx| {
+            let Some(runtime) = load_remote_runtime_on(tx, scope)? else {
+                return Ok(Vec::new());
+            };
+            if runtime.vendor != binding.runtime.vendor
+                || runtime.repository_id != binding.runtime.repository_id
+                || runtime.task_id != binding.runtime.task_id
+                || runtime.session_id != binding.runtime.session_id
+                || runtime.terminal_id != binding.runtime.terminal_id
+                || runtime.result_branch.as_deref() != Some(binding.branch.as_str())
+                || runtime.result_oid.as_deref() != Some(binding.oid.as_str())
+                || runtime.state_class != RemoteProviderStateClass::TerminalOk
+                || runtime.orphan
+            {
+                return Ok(Vec::new());
+            }
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if state.rev != scope.rev
+                || state.r#gen != scope.r#gen
+                || !state.accepts_remote_result()
+                || !state.current_attempt.as_ref().is_some_and(|attempt| {
+                    remote_scope_matches_attempt(scope, attempt)
+                })
+            {
+                return Ok(Vec::new());
+            }
+            let next_poll_at_ms = error.as_ref().map(|_| {
+                let interval = runtime
+                    .next_poll_at_ms
+                    .saturating_sub(runtime.updated_at_ms)
+                    .saturating_mul(2)
+                    .clamp(5_000, 15 * 60 * 1_000);
+                now.saturating_add(interval)
+            });
+            if let Some(next_poll_at_ms) = next_poll_at_ms {
+                let changed = db!(tx.execute(
+                    "UPDATE task_remote_runtimes SET next_poll_at_ms=?6,updated_at_ms=?7
+                     WHERE op_id=?1 AND scope_json=?2 AND terminal_id=?3 AND result_branch=?4 AND result_oid=?5",
+                    params![scope.op_id, encode_json(scope)?, runtime.terminal_id, binding.branch,
+                        binding.oid, next_poll_at_ms, now],
+                ));
+                if changed != 1 {
+                    return Ok(Vec::new());
+                }
+            }
+            let secret_found = error.is_none();
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::RemoteResultUnavailable {
+                    scope: scope.clone(),
+                    secret_found,
+                },
+            )?;
+            let mut events =
+                persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                if secret_found {
+                    "task.secret_scan_finding"
+                } else {
+                    "task.remote_result_unavailable"
+                },
+                "task",
+                None,
+                None,
+                json!({
+                    "scope":scope,
+                    "session_id":runtime.session_id,
+                    "terminal_id":runtime.terminal_id,
+                    "branch":binding.branch,
+                    "oid":binding.oid,
+                    "error":error.as_ref().map(ErrorCode::as_str),
+                    "secret_found":secret_found,
+                    "next_poll_at_ms":next_poll_at_ms,
+                }),
+            )?);
+            events.sort_unstable_by_key(|event| event.seq);
+            Ok(events)
+        })
+    }
 }

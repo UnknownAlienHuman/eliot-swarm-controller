@@ -56,6 +56,7 @@ pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) ->
 }
 
 pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
+    cleanup::require_cache_workspace_unreserved(tx, workspace)?;
     let mut statement = tx
         .prepare("SELECT id, workspace, state FROM agents WHERE workspace IS NOT NULL")
         .map_err(sql_error!())?;

@@ -107,9 +107,27 @@ native queue before the selector changed.
 
 The installed `turn/steer` result must echo the submitted `commandId`, the exact
 `expectedTurnId` as `turnId`, and `status="accepted"` (1.4.0-R4161.1 exported
-MSP schema). A malformed result or contradictory echo is a diagnostic
-`harness_contract_mismatch` at this section; the effect remains unknown. A
-native refusal alone does not prove a contract mismatch or an upstream failure.
+MSP schema; the 1.4.25 export keeps `accepted` as the only documented status
+with an open enum). A malformed result or contradictory echo is a diagnostic
+`harness_contract_mismatch` at this section; the effect is then read back
+instead of guessed. A native refusal alone does not prove a contract mismatch
+or an upstream failure.
+
+An `accepted` response with matching command and turn IDs settles applied.
+Muse 1.4.25 was observed to record the command as a turn item and queue it for
+model delivery. A refusal that proves non-admission, such as `commandRejected`
+for a dead turn on 1.4.25, settles rejected. With `_fallback_to_next_input`, a
+rejected steer moves to the next input at settlement.
+
+Other responses, including an undocumented `queued` status, a mismatched echo,
+a malformed body, or a timeout, trigger one bounded `session/read` with items.
+Readback matches the submitted native ID against item `commandId` or queue
+entry `sourceCommandId`. A match settles applied. Readback that is unreadable
+or has no exact ID match leaves the steer unknown, including when queued
+entries lack source IDs or Muse has yet to publish the input. The `absent`
+diagnostic means the readable snapshot contained no exact match. The
+next-input fallback requires proven non-delivery, such as a native
+non-admission refusal or proof that no input was written.
 
 | Eliot verb | Installed MSP mechanism to verify |
 | --- | --- |

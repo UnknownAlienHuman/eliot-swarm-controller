@@ -1,6 +1,6 @@
 //! Authenticated client transport and command-result readback.
 use crate::data_dir::{DaemonInfo, DataDir};
-use crate::diagnostics::with_connect_hint;
+use crate::diagnostics::{decode_reply_diagnostics, with_connect_hint};
 use crate::identity::{ClientIdentity, caller_identity_for_target};
 use eliot_core::ErrorCode;
 use eliot_core::api::discovery::is_mutation_id_method;
@@ -457,8 +457,11 @@ pub async fn client_call_with_remote_context(
     let result = raw_client_call(&info, method, params, auth, &policy, read_only)
         .await
         .map_err(|error| with_connect_hint(path, error))?;
-    let echoed: eliot_core::RemoteCallContext =
-        serde_json::from_value(result["remote_call"].clone()).map_err(|_| {
+    let echoed: eliot_core::RemoteCallContext = result
+        .get("remote_call")
+        .cloned()
+        .and_then(|mut echo| eliot_core::api::discovery::decode_reply_payload(&mut echo).ok())
+        .ok_or_else(|| {
             Error::new(
                 ErrorCode::Unknown,
                 "daemon omitted verified remote call binding",
@@ -876,11 +879,12 @@ pub async fn wait_command(
 }
 
 fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
-    let result = result?;
+    let mut result = result?;
     if !result.is_object() && !result.is_null() {
         return Err(unreadable_daemon_result(method));
     }
-    serde_json::from_value(result).map_err(|_| unreadable_daemon_result(method))
+    eliot_core::api::discovery::decode_reply(method, &mut result)
+        .map_err(|_| unreadable_daemon_result(method))
 }
 
 /// A reply arrived, but its shape cannot confirm the result for this client.
@@ -914,20 +918,22 @@ fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
             *value = policy.redact_text(value);
         }
     }
-    if let Some(values) = data.get_mut("diagnostics").and_then(Value::as_array_mut) {
-        for diagnostic in values.iter_mut().take(2) {
-            if let Some(Value::String(text)) = diagnostic.pointer_mut("/snapshot/text") {
-                *text = policy.redact_text(text);
-            }
-        }
-    }
     let Some(object) = data.as_object_mut() else {
         return Error::new(code, message).with_received_rpc_code(error.code);
     };
+    let diagnostics = object
+        .remove("diagnostics")
+        .and_then(|mut value| {
+            value
+                .as_array_mut()
+                .map(|entries| decode_reply_diagnostics(entries, policy))
+        })
+        .unwrap_or_default();
     object.insert("code".to_owned(), json!(code));
     object.insert("message".to_owned(), json!(message));
-    let mut result =
-        serde_json::from_value::<Error>(data).unwrap_or_else(|_| Error::new(code, message));
+    let mut result: Error = eliot_core::api::discovery::decode_reply_payload(&mut data)
+        .unwrap_or_else(|_| Error::new(code, message));
+    *result.diagnostics = diagnostics;
     bound_stderr_diagnostics(&mut result.diagnostics, MAX_STDERR_DIAGNOSTIC_BYTES);
     result.with_received_rpc_code(error.code)
 }

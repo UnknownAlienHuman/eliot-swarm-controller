@@ -1263,22 +1263,14 @@ fn linux_failed_exit_live(snapshot: &eliot_store::FailedGenerationExitSnapshot) 
 
 #[cfg(windows)]
 fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
-    // The boot marker is an estimate. Check PID and exact creation time even
-    // for a legacy generation without a recorded Job name.
+    // Compare exact process births independently of the wall-clock boot
+    // estimate. The caller still checks the named Job for family exit.
     for process in generation
         .processes
         .iter()
         .filter(|process| !process.exited)
     {
-        if process.role == "plugin"
-            && super::windows::runtime::is_retained_runtime(&process.identity)
-        {
-            if super::windows::runtime::retained_root_alive(&process.identity)? {
-                return Ok(true);
-            }
-            continue;
-        }
-        if eliot_client::platform::windows::recorded_process_alive(
+        if super::windows::recorded_process_alive_with_snapshot(
             process.identity.pid,
             process.identity.start_time,
         )? {

@@ -361,7 +361,8 @@ fn print_former(former: Option<&(String, String)>) {
 }
 
 pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure> {
-    let outcome = tokio::spawn(async move { Box::pin(down_inner(&path, None)).await })
+    let agent = stand_removal_agent().await?;
+    let outcome = tokio::spawn(async move { Box::pin(down_inner(&path, agent.as_ref())).await })
         .await
         .map_err(|error| Failure::new(1, format!("stand teardown task failed: {error}")))??;
     let payload = json!({
@@ -420,7 +421,10 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
     Ok(if outcome.state == "removed" { 0 } else { 4 })
 }
 
-async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<DownOutcome, Failure> {
+async fn down_inner(
+    path: &Path,
+    agent: Option<&StandRemovalAgent>,
+) -> Result<DownOutcome, Failure> {
     let path =
         std::path::absolute(path).map_err(|error| io_failure("resolve stand path", error))?;
     let parent = path
@@ -439,7 +443,7 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     ensure_registry_is_external(&root, &located.registry).map_err(Failure::for_read)?;
     let removal = lock_stand_removal(&root).map_err(Failure::for_read)?;
     let mut record = located.record.clone();
-    require_prune_registrant(pruner, &record)?;
+    require_stand_registrant(agent, &record)?;
     let finish_removed = |record: &StandRegistration| -> Result<DownOutcome, Failure> {
         record
             .require_chat_cleanup_settled()
@@ -470,13 +474,13 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     }
     check_directory_chain(&root).map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
+    verify_stand_cleanup_target(&root, &record, agent.is_none())?;
     let _transition = lock_transition(&root).map_err(Failure::for_read)?;
     record =
         read_stand_registration(&located.registry, &reg_name, &root).map_err(Failure::for_read)?;
-    require_prune_registrant(pruner, &record)?;
+    require_stand_registrant(agent, &record)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    let unpublished = verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
+    let unpublished = verify_stand_cleanup_target(&root, &record, agent.is_none())?;
     #[cfg(windows)]
     if eliot_daemon::operator::resume_empty_stand_removal(&root, &record)
         .map_err(Failure::for_read)?
@@ -502,7 +506,7 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
     };
     let offline = removal.lock_offline().map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
-    verify_stand_cleanup_target(&root, &record, pruner.is_none())?;
+    verify_stand_cleanup_target(&root, &record, agent.is_none())?;
     let current_daemon = daemon_info(&root).map_err(Failure::for_read)?;
     if read_only_copy || unpublished {
         if current_daemon.is_some() {
@@ -828,14 +832,14 @@ pub(crate) async fn list(json_output: bool) -> Result<u8, Failure> {
 }
 
 #[derive(Clone)]
-struct StandPruneAgent {
+struct StandRemovalAgent {
     parent: PathBuf,
     id: String,
     generation: i64,
 }
 
-async fn stand_prune_agent() -> Result<Option<StandPruneAgent>, Failure> {
-    let Some(parent) = eliot_daemon::operator::stand_prune_parent().map_err(Failure::for_read)?
+async fn stand_removal_agent() -> Result<Option<StandRemovalAgent>, Failure> {
+    let Some(parent) = eliot_daemon::operator::stand_removal_parent().map_err(Failure::for_read)?
     else {
         return Ok(None);
     };
@@ -848,23 +852,23 @@ async fn stand_prune_agent() -> Result<Option<StandPruneAgent>, Failure> {
         identity.agent_id,
         identity.generation,
     ) {
-        ("agent", Some(id), Some(generation)) => Ok(Some(StandPruneAgent {
+        ("agent", Some(id), Some(generation)) => Ok(Some(StandRemovalAgent {
             parent,
             id,
             generation,
         })),
         _ => Err(Failure::new(
             3,
-            "stand prune requires a bound Agent principal",
+            "stand removal requires a bound Agent principal",
         )),
     }
 }
 
-fn require_prune_registrant(
-    pruner: Option<&StandPruneAgent>,
+fn require_stand_registrant(
+    agent: Option<&StandRemovalAgent>,
     registration: &StandRegistration,
 ) -> Result<(), Failure> {
-    if let Some(agent) = pruner {
+    if let Some(agent) = agent {
         eliot_daemon::operator::verify_stand_registrant(
             registration,
             &agent.parent,
@@ -877,7 +881,7 @@ fn require_prune_registrant(
 }
 
 pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
-    let pruner = stand_prune_agent().await?;
+    let pruner = stand_removal_agent().await?;
     let StandRegistryScan { entries, unusable } = scan_registry()?;
     let now = stand_now_ms();
     let mut results: Vec<Value> = Vec::with_capacity(entries.len());
@@ -940,7 +944,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
             }
             continue;
         }
-        if let Err(error) = require_prune_registrant(pruner.as_ref(), &entry.registration) {
+        if let Err(error) = require_stand_registrant(pruner.as_ref(), &entry.registration) {
             let skipped = matches!(
                 error.code.as_deref(),
                 Some("stand_owner_unknown" | "stand_not_owned")

@@ -1,7 +1,8 @@
 //! Bounded, redacted startup diagnostics for local callers.
 use crate::DataDir;
 use eliot_core::{
-    Error, FailureOrigin, MAX_STDERR_DIAGNOSTIC_BYTES, StderrDiagnostic, bound_stderr_diagnostics,
+    Error, FailureOrigin, MAX_STDERR_DIAGNOSTIC_BYTES, SecretPolicy, StderrDiagnostic,
+    bound_stderr_diagnostics,
 };
 use serde_json::Value;
 use std::{
@@ -29,6 +30,23 @@ const CONFIG_STARTUP_ISSUES: &[&str] = &[
     "unsupported configuration field",
     "daemon configuration could not be loaded",
 ];
+
+/// The RPC frame bounds the input. Redact each tail before decoding it so the
+/// caller can select the newest usable tail per source and cap the output.
+pub(crate) fn decode_reply_diagnostics(
+    entries: &mut [Value],
+    policy: &SecretPolicy,
+) -> Vec<StderrDiagnostic> {
+    entries
+        .iter_mut()
+        .filter_map(|entry| {
+            if let Some(Value::String(text)) = entry.pointer_mut("/snapshot/text") {
+                *text = policy.redact_text(text);
+            }
+            eliot_core::api::discovery::decode_reply_payload(entry).ok()
+        })
+        .collect()
+}
 
 /// Reduce the config parser's message to fixed issue vocabulary and a line
 /// number. Never persist its field text, source line or caret excerpt.
