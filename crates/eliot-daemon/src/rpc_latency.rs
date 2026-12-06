@@ -12,10 +12,10 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError, watch};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -143,6 +143,17 @@ pub(crate) struct StoreLock {
     owner_gate_waiters: Semaphore,
     holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
     user_events: user_events::UserEventQueue,
+    pub(crate) task_control_journal: TaskControlJournal,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskControlJournal {
+    pub(crate) admission: AsyncMutex<()>,
+    /// Separate from the Store writer. Held across the file witness and its
+    /// matching acknowledgement, so only one frame can be ahead of Store.
+    pub(crate) append: Arc<AsyncMutex<()>>,
+    pub(crate) failed: AtomicBool,
+    pub(crate) progress: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -194,6 +205,7 @@ impl StoreLock {
                 .filter(|value| value == "1")
                 .map(|_| Mutex::default()),
             user_events: user_events::UserEventQueue::default(),
+            task_control_journal: TaskControlJournal::default(),
         }
     }
 

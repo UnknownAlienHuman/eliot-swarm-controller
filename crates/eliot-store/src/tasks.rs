@@ -1466,6 +1466,7 @@ impl Store {
         if principal == "owner" && method == LAUNCH_TASK_CREATE_METHOD {
             let receipt: LaunchTaskReceipt = decode(&raw)?;
             if receipt.launch_digest == canonical::digest_serializable(launch)? {
+                self.ensure_task_control_receipt_durable(&launch.id)?;
                 return Ok(Some(receipt.response));
             }
         }
@@ -1743,6 +1744,32 @@ impl Store {
 
     pub fn next_task_control(&self, after: i64) -> Result<Option<(i64, String, String)>> {
         self.task_control_reader()?.next_pending(after)
+    }
+
+    /// The pending frame for an admitted ID, or the current tail for a drain.
+    pub fn pending_task_control(&self, id: Option<&str>) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        let sql = if id.is_some() {
+            "SELECT control_seq FROM task_admissions WHERE control_record IS NOT NULL AND id=?1"
+        } else {
+            "SELECT control_seq FROM task_admissions WHERE control_record IS NOT NULL AND ?1 IS NULL
+             ORDER BY control_seq DESC LIMIT 1"
+        };
+        self.connection
+            .query_row(sql, [id], |row| row.get(0))
+            .optional()
+            .map_err(sql_error!())
+    }
+
+    /// A readback can see committed admission while its journal append is in progress.
+    pub fn ensure_task_control_receipt_durable(&self, id: &str) -> Result<()> {
+        if self.pending_task_control(Some(id))?.is_some() {
+            return Err(Error::new(
+                ErrorCode::AdmissionUnknown,
+                "Task control journal acknowledgement is pending; read back the original ID",
+            ));
+        }
+        Ok(())
     }
 
     pub fn task_control_reader(&self) -> Result<TaskControlReader<'_>> {

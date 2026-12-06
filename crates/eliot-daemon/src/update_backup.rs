@@ -354,55 +354,58 @@ fn validate_control_journal(
     Ok(replay_from)
 }
 
-/// Called while holding the one Store writer guard. Repeating an interrupted
-/// append either completes the exact Store frame or settles an already synced head.
-pub(crate) fn drain_task_controls(root: &Path, store: &mut Store) -> Result<()> {
-    while let Some((seq, hash, raw)) = store.next_task_control(0)? {
-        let watermark = store.task_control_watermark()?;
-        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
-        if Some(seq) != watermark.0.checked_add(1)
-            || frame_seq != seq
-            || previous != watermark.1
-            || eliot_core::task_revision_digest(raw.as_bytes()) != hash
-        {
-            return Err(control_gap(format!(
-                "pending record {seq} is out of Store order"
-            )));
+/// The live drainer serializes the witness and its Store acknowledgement.
+/// Boot has exclusive custody. A retry can witness the same pending frame.
+pub(crate) fn witness_task_control(
+    root: &Path,
+    watermark: &(i64, String),
+    seq: i64,
+    hash: &str,
+    raw: String,
+) -> Result<()> {
+    let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
+    if Some(seq) != watermark.0.checked_add(1)
+        || frame_seq != seq
+        || previous != watermark.1
+        || eliot_core::task_revision_digest(raw.as_bytes()) != hash
+    {
+        return Err(control_gap(format!(
+            "pending record {seq} is out of Store order"
+        )));
+    }
+    let head = read_control_head(root)?
+        .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
+    let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
+    let mut frame = raw.into_bytes();
+    frame.push(b'\n');
+    if head.identifies(watermark) {
+        let written = check_control_suffix(&mut file, head.end, &frame)?;
+        file.write_all(&frame[written..]).map_err(journal_io)?;
+        file.sync_all().map_err(journal_io)?;
+        let end = file.stream_position().map_err(journal_io)?;
+        write_control_head(
+            root,
+            &ControlHead {
+                version: 1,
+                seq,
+                hash: hash.to_owned(),
+                end,
+            },
+        )?;
+    } else if head.seq == seq && head.hash == hash {
+        let start = head
+            .end
+            .checked_sub(frame.len() as u64)
+            .ok_or_else(|| control_gap(format!("invalid witnessed boundary at record {seq}")))?;
+        if check_control_suffix(&mut file, start, &frame)? != frame.len() {
+            return Err(control_gap(format!("witnessed record {seq} is incomplete")));
         }
-        let head = read_control_head(root)?
-            .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
-        let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
-        let mut frame = raw.into_bytes();
-        frame.push(b'\n');
-        if head.identifies(&watermark) {
-            let written = check_control_suffix(&mut file, head.end, &frame)?;
-            file.write_all(&frame[written..]).map_err(journal_io)?;
-            file.sync_all().map_err(journal_io)?;
-            let end = file.stream_position().map_err(journal_io)?;
-            write_control_head(
-                root,
-                &ControlHead {
-                    version: 1,
-                    seq,
-                    hash: hash.clone(),
-                    end,
-                },
-            )?;
-        } else if head.seq == seq && head.hash == hash {
-            let start = head.end.checked_sub(frame.len() as u64).ok_or_else(|| {
-                control_gap(format!("invalid witnessed boundary at record {seq}"))
-            })?;
-            if check_control_suffix(&mut file, start, &frame)? != frame.len() {
-                return Err(control_gap(format!("witnessed record {seq} is incomplete")));
-            }
-            file.sync_all().map_err(journal_io)?;
-            sync_directory(root)?;
-        } else {
-            return Err(control_gap(format!(
-                "control.head and the Store disagree before record {seq}"
-            )));
-        }
-        store.acknowledge_task_control(seq, &hash)?;
+        file.sync_all().map_err(journal_io)?;
+        sync_directory(root)?;
+    } else {
+        return Err(control_gap(format!(
+            "control.head and the Store disagree before record {seq}"
+        )));
     }
     Ok(())
 }
@@ -475,7 +478,11 @@ pub(crate) fn recover_task_controls(
                 .acknowledge_task_control(seq, &eliot_core::task_revision_digest(raw.as_bytes()))?;
         }
     }
-    drain_task_controls(root, store)
+    while let Some((seq, hash, raw)) = store.next_task_control(0)? {
+        witness_task_control(root, &store.task_control_watermark()?, seq, &hash, raw)?;
+        store.acknowledge_task_control(seq, &hash)?;
+    }
+    Ok(())
 }
 
 pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
