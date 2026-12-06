@@ -6,8 +6,8 @@
 //! module; per-verb executors live in `command_verbs`. Native I/O still runs
 //! outside the Store lock exactly as before.
 use super::{MODE_FORCE, Router, validate_retained_resume_agent};
-use crate::common::now_ms;
 use crate::router::plugin_host::PendingCommand;
+use crate::{common::now_ms, rpc_latency::UserEventDispatchContext};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
@@ -23,9 +23,8 @@ use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, atomic::Ordering};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use std::sync::{Arc, atomic::Ordering};
+use tokio::sync::broadcast;
 
 mod task_execution;
 
@@ -89,26 +88,6 @@ struct DispatchedCommand {
     plugin: Option<Result<(Agent, PendingCommand)>>,
     /// Already-known user-event effect, committed with the dispatch.
     user_effect: Option<Result<eliot_store::UserEventDispatch>>,
-}
-
-/// User-event commands waiting for one grouped dispatch. One live worker
-/// leads each group; no spawned task, so shutdown needs no join. The
-/// queue is unbounded because admissions bound dispatch arrivals through
-/// the same writer.
-#[derive(Default)]
-pub(super) struct DispatchQueue {
-    pending: Mutex<VecDeque<PendingDispatch>>,
-    flush: AsyncMutex<()>,
-}
-
-pub(super) struct PendingDispatch {
-    id: String,
-    reply: oneshot::Sender<DispatchReceipt>,
-}
-
-pub(super) struct DispatchReceipt {
-    outcome: eliot_store::GroupedUserEventOutcome,
-    write_faulted: bool,
 }
 
 /// Launch/resume start inputs captured before dispatch: the native Store
@@ -1051,7 +1030,7 @@ impl Router {
         // changes nothing for these commands.
         let user_event =
             is_user_event_verb(command.verb.as_str()) || command.verb == "attention.emit";
-        if user_event && !self.user_event_dispatch_idle() {
+        if user_event && !self.inner.store.user_event_dispatch_idle() {
             return self.queued_user_event_dispatch(id).await;
         }
         loop {
@@ -1244,118 +1223,31 @@ impl Router {
         }
     }
 
-    /// True when no user-event dispatch group is forming and the writer is
-    /// idle: nothing queued, no leader running, and no writer contention.
-    /// Mirror admission: the writer probe is what lets the first contended
-    /// caller enter the queue; without it the grouped path is unreachable.
-    /// Either race just picks the other valid path.
-    fn user_event_dispatch_idle(&self) -> bool {
-        let pending = self.inner.dispatch_queue.pending.lock_recover();
-        pending.is_empty()
-            && self.inner.dispatch_queue.flush.try_lock().is_ok()
-            && self.inner.store.try_lock().is_ok()
-    }
-
-    /// Dispatch one user-event command through the ready group. Each item
-    /// keeps its own dispatch and effect outcomes; dispatch failures settle
-    /// through the existing path and successful transitions execute
-    /// uniformly with the fast path.
     async fn queued_user_event_dispatch(&self, id: &str) -> Option<DispatchedCommand> {
-        let queue = &self.inner.dispatch_queue;
-        let (reply, mut received) = oneshot::channel();
-        {
-            let mut pending = queue.pending.lock_recover();
-            pending.retain(|write| !write.reply.is_closed());
-            pending.push_back(PendingDispatch {
-                id: id.to_owned(),
-                reply,
-            });
-        }
-        loop {
-            // One live worker leads. If it is cancelled while acquiring
-            // the writer, another waiter takes over with the same FIFO.
-            let _flush = tokio::select! {
-                biased;
-                receipt = &mut received => {
-                    let receipt = receipt.ok()?;
-                    let outcome = receipt.outcome;
-                    match outcome.dispatch {
-                        Ok(change) => {
-                            return Some(DispatchedCommand {
-                                command: change.value,
-                                // User-event verbs are never native-control,
-                                // so the enqueue check always yields None.
-                                plugin: None,
-                                user_effect: outcome.effect,
-                            });
-                        }
-                        Err(error) => {
-                            self.settle_dispatch_error(id, &error, receipt.write_faulted)
-                                .await;
-                            return None;
-                        }
-                    }
-                }
-                guard = queue.flush.lock() => guard,
-            };
-            self.flush_user_event_dispatch().await;
-        }
-    }
-
-    /// Drain one ready FIFO of user-event commands into a single COMMIT.
-    /// Call with the queue flush held; every outcome is delivered to its
-    /// own waiter only. A persistence failure aborts the group and every
-    /// item settles as its own dispatch failure, exactly like the
-    /// single-shot path; same-id readback resolves unknown outcomes.
-    async fn flush_user_event_dispatch(&self) {
-        use eliot_store::MAX_DISPATCH_GROUP;
-
-        let mut store = self.inner.store.lock_for_group().await;
-        let batch: Vec<PendingDispatch> = {
-            let mut pending = self.inner.dispatch_queue.pending.lock_recover();
-            let count = pending.len().min(MAX_DISPATCH_GROUP);
-            pending.drain(..count).collect()
+        let context = UserEventDispatchContext {
+            mode: Arc::clone(&self.inner.mode),
+            force_mode: MODE_FORCE,
+            secrets: Arc::clone(&self.inner.secrets),
+            bus: self.inner.bus.clone(),
+            unknown_commands: Arc::clone(&self.inner.unknown_commands),
+            unknown_causes: Arc::clone(&self.inner.unknown_causes),
         };
-        if batch.is_empty() {
-            return;
-        }
-        // MODE_FORCE refuses user-event dispatch authoritatively here (the
-        // fast path keeps the match's own force arm).
-        let outcomes = if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
-            batch
-                .iter()
-                .map(|_| eliot_store::GroupedUserEventOutcome {
-                    dispatch: Err(Error::new(
-                        ErrorCode::BadState,
-                        "force shutdown prevents local event dispatch",
-                    )),
-                    effect: None,
-                })
-                .collect()
-        } else {
-            let ids: Vec<String> = batch.iter().map(|item| item.id.clone()).collect();
-            store.dispatch_user_event_group(&ids, |data| self.redact_native_value(data), now_ms())
-        };
-        // Publish all committed rows in Store order before another writer
-        // can publish a later sequence. Each effect follows its own
-        // dispatch, matching the commit order.
-        for outcome in outcomes.iter() {
-            if let Ok(change) = &outcome.dispatch {
-                self.publish_locked(&change.events);
-                if let Some(Ok(eliot_store::UserEventDispatch::Applied(effect))) = &outcome.effect
-                    && !effect.is_empty()
-                {
-                    self.publish_locked(effect);
-                }
+        let receipt = self
+            .inner
+            .store
+            .dispatch_queued_user_event(id.to_owned(), context)
+            .await?;
+        match receipt.outcome.dispatch {
+            Ok(change) => Some(DispatchedCommand {
+                command: change.value,
+                plugin: None,
+                user_effect: receipt.outcome.effect,
+            }),
+            Err(error) => {
+                self.settle_dispatch_error(id, &error, receipt.write_faulted)
+                    .await;
+                None
             }
-        }
-        let write_faulted = store.is_write_faulted();
-        drop(store);
-        for (item, outcome) in batch.into_iter().zip(outcomes) {
-            let _ = item.reply.send(DispatchReceipt {
-                outcome,
-                write_faulted,
-            });
         }
     }
 

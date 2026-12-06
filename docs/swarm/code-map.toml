@@ -3286,6 +3286,15 @@ src = "checked"
 edits = [{ stage = 12, what = "retain bounded in-memory RPC timing diagnostics; never use latency samples as Task usage or billing", refs = ["crates/eliot-daemon/src/rpc_latency.rs:13-46", "crates/eliot-daemon/src/rpc_latency.rs:55-122"], symbols = ["measure_store_wait", "StoreLock", "RpcLatencies::record", "RpcLatencies::report"] }, { stage = 9, what = "Use the existing lock timing for the single Store owner. Measure through successful COMMIT separately from handler time, with full-run p50 and p99 by operation.", refs = ["crates/eliot-daemon/src/rpc_latency.rs:23", "crates/eliot-daemon/src/rpc_latency.rs:32", "crates/eliot-daemon/src/rpc_latency.rs:41", "crates/eliot-daemon/src/rpc_latency.rs:74", "crates/eliot-daemon/src/rpc_latency.rs:111", "crates/eliot-daemon/src/rpc_latency.rs:148"], symbols = ["measure_store_wait", "StoreHandle", "StoreLock", "StoreWait", "RpcLatencies::record", "percentiles"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/rpc_latency/user_events.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Store-owned grouped user-event dispatch and ordered post-commit publication"
+why = "the FIFO batch, writer lifetime, and per-command receipts belong to one operation"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/scripts.rs"
 fate = "rewrite"
 stage = 12
