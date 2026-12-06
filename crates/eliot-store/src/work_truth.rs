@@ -2,6 +2,7 @@
 //! Store keeps the latest fact per generation and the event history.
 use super::*;
 use eliot_core::ErrorCode;
+use std::collections::BTreeSet;
 mod task_records;
 
 pub enum HandoffTaskBinding {
@@ -205,11 +206,14 @@ pub(super) fn inherit_work_task_generation_tx(
         .map_err(sql_error!())?;
     }
     tx.execute(
-        "INSERT INTO git_checkpoints(agent, generation, state, task_ref, task_command, updated_at)
-         SELECT ?3, ?4, 'none', task_ref, task_command, ?5
+        "INSERT INTO git_checkpoints(agent, generation, state, task_ref, task_command,
+                    inherited_task_command, updated_at)
+         SELECT ?3, ?4, 'none', task_ref, task_command, task_command, ?5
          FROM git_checkpoints WHERE agent = ?1 AND generation = ?2 AND task_ref IS NOT NULL
          ON CONFLICT(agent, generation) DO UPDATE SET task_ref = excluded.task_ref,
-             task_command = excluded.task_command",
+             task_command = excluded.task_command,
+             inherited_task_command = COALESCE(git_checkpoints.inherited_task_command,
+                                               excluded.inherited_task_command)",
         params![from.0, from.1, to.0, to.1, now],
     )
     .map_err(sql_error!())?;
@@ -398,26 +402,53 @@ impl Store {
         result
     }
 
-    pub fn work_truth_cursor(&self) -> Result<i64> {
-        self.connection
-            .query_row("SELECT seq FROM work_truth_cursor WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .map_err(sql_error!())
+    /// Read at most one outstanding event per Agent, in sequence order.
+    pub fn work_truth_events(&self, deferred: &BTreeSet<String>) -> Result<Vec<Event>> {
+        let floor = self.event_bounds()?.pruned_through;
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT e.seq,e.ts,e.kind,e.agent,e.generation,e.source,e.native_id,e.data,e.subject,e.cause
+             FROM agents a
+             JOIN work_truth_cursor floor ON floor.id=1
+             LEFT JOIN work_truth_cursor cursor ON cursor.agent=a.id
+             JOIN events e ON e.seq=(
+                 SELECT seq FROM events WHERE agent=a.id
+                   AND seq>MAX(?1,floor.seq,COALESCE(cursor.seq,0))
+                   AND (kind IN ('turn.completed','turn.resolved')
+                       OR source='stream' AND kind IN ('session.ready','turn.started'))
+                 ORDER BY seq LIMIT 1)
+             WHERE 'a'||a.id NOT IN (SELECT value FROM json_each(?2))
+             ORDER BY e.seq LIMIT 128",
+        ));
+        let rows = db!(query.query_map(
+            params![floor, encode_json(deferred)?],
+            event_record_from_row
+        ));
+        let mut events = rows
+            .map(|row| event_from_record(row.map_err(sql_error!())?))
+            .collect::<Result<Vec<_>>>()?;
+        enforce_page_bytes(&mut events)?;
+        Ok(events)
     }
 
-    pub fn advance_work_truth_cursor(&mut self, seq: i64) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute(
-                "UPDATE work_truth_cursor SET seq=MAX(seq, ?1) WHERE id=1",
-                [seq],
-            )
-            .map(|_| ())
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result
+    /// Record an Agent's next durable boundary, with an explicit skip fact when required.
+    pub fn advance_work_truth_cursor(
+        &mut self,
+        event: &Event,
+        skip: Option<&str>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        let agent = parse_agent_id(event.agent.as_deref().unwrap_or_default())?;
+        self.task_write(|tx| {
+            let advanced = db!(tx.execute(
+                "INSERT INTO work_truth_cursor(id,agent,seq)
+                 SELECT -id,id,?2 FROM agents WHERE id=?1
+                 ON CONFLICT(id) DO UPDATE SET seq=excluded.seq WHERE excluded.seq>work_truth_cursor.seq",
+                params![agent, event.seq],
+            ));
+            let Some(reason) = skip.filter(|_| advanced == 1) else { return Ok(Vec::new()) };
+            Ok(vec![insert_daemon_event(tx, now, "git.journal_skipped", "git", Some(agent), event.generation,
+                json!({"source_seq":event.seq,"turn_id":event.data["turn_id"],"reason":reason}))?])
+        })
     }
 
     pub fn work_task_ref(&self, agent: &str, generation: i64) -> Result<Option<String>> {
@@ -446,6 +477,40 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         Ok(value.flatten())
+    }
+
+    pub fn inherited_journal_command(
+        &self,
+        agent: &str,
+        generation: i64,
+        send: &str,
+    ) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        let binding = db!(self
+            .connection
+            .query_row(
+                "SELECT inherited_task_command, task_command FROM git_checkpoints
+             WHERE agent=?1 AND generation=?2",
+                params![parse_agent_id(agent)?, generation],
+                |row| Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?
+                )),
+            )
+            .optional());
+        let Some((inherited, legacy_selected)) = binding else {
+            return Ok(None);
+        };
+        if inherited.is_some() {
+            return Ok(inherited);
+        }
+        // Pre-206 checkpoints cannot distinguish inherited and selected bindings.
+        if result_page::is_restart_continuation_send(&self.connection, send)?
+            || handoff::is_brief_tx(&self.connection, send)?
+        {
+            return Ok(legacy_selected);
+        }
+        Ok(None)
     }
 
     /// Recover the preceding task when an older daemon recorded its generated
@@ -826,7 +891,6 @@ impl Store {
         command: &str,
         expected_task_ref: &str,
         completed_at: i64,
-        seq: i64,
     ) -> Result<bool> {
         self.task_write(|tx| {
             if !Self::work_task_binding(tx, agent, generation, command)?
@@ -844,10 +908,6 @@ impl Store {
                     expected_task_ref,
                     command
                 ],
-            ));
-            db!(tx.execute(
-                "UPDATE work_truth_cursor SET seq = MAX(seq, ?1) WHERE id = 1",
-                [seq],
             ));
             Ok(true)
         })
