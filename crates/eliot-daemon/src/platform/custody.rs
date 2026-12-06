@@ -1078,6 +1078,20 @@ pub(crate) enum TaskCustodyTermination {
     TerminatedAndClosed,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn require_local_namespace(
+    store: &eliot_store::Store,
+    recorded: Option<&str>,
+) -> Result<()> {
+    if recorded != Some(store.custody_namespace()?.as_str()) {
+        return Err(Error::new(
+            ErrorCode::ProcessCustodyForeign,
+            "Process custody belongs to another data-directory binding",
+        ));
+    }
+    Ok(())
+}
+
 /// Prove or terminate a recorded TaskAttempt process family. Linux signals
 /// only the birth-checked group whose recorded plugin leader is still present;
 /// Windows validates the exact root identity in the named Job before killing

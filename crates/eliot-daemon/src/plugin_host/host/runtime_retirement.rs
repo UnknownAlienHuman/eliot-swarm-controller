@@ -72,6 +72,15 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
+        let namespace = {
+            let store = self.state.store.lock().await;
+            let namespace = store.generation_custody_namespace(&key.id, key.generation)?;
+            #[cfg(windows)]
+            if namespace.as_deref() != Some(store.custody_namespace()?.as_str()) {
+                return Ok(());
+            }
+            namespace.unwrap_or_default()
+        };
         let identity = match self.agent_plugin_identity(agent).await {
             Ok(Some(identity)) if !matches!(is_retained_runtime(&identity), Ok(false)) => identity,
             Ok(_) => return Ok(()),
@@ -85,13 +94,6 @@ impl PluginHost {
                 return Ok(());
             }
         };
-        let namespace = self
-            .state
-            .store
-            .lock()
-            .await
-            .generation_custody_namespace(&key.id, key.generation)?
-            .unwrap_or_default();
         let mut retirement = Retirement {
             identity,
             namespace,

@@ -1290,6 +1290,9 @@ impl PluginHost {
                 store.task_runtime_intent(&scope)?
             }
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task stop intent was not found"))?;
+            #[cfg(windows)]
+            self.require_local_task_custody(&intent.custody_namespace)
+                .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
             receipt.process = intent.process_identity;
             let proof = if let Some(proof) = intent.workspace.and_then(|work| work.stop_proof) {
@@ -1517,6 +1520,9 @@ impl PluginHost {
         if !self.detached_runtime_enabled(harness) {
             return Ok(None);
         }
+        #[cfg(windows)]
+        self.require_local_task_custody(&intent.custody_namespace)
+            .await?;
         let identity = intent.process_identity.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::ProcessCustodyUnrecorded,
@@ -1664,6 +1670,7 @@ impl PluginHost {
         .await;
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
+            && error.code != ErrorCode::ProcessCustodyForeign
             && !matches!(super::is_retained_runtime(identity), Ok(false))
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
@@ -1824,6 +1831,8 @@ impl PluginHost {
         namespace: &str,
         identity: &ProcessIdentity,
     ) -> Result<Option<i32>> {
+        #[cfg(windows)]
+        self.require_local_task_custody(namespace).await?;
         let owner = scope.execution_scope();
         #[cfg(any(windows, target_os = "linux"))]
         let detached = super::is_retained_runtime(identity)?;
@@ -1919,6 +1928,12 @@ impl PluginHost {
     }
 
     #[cfg(windows)]
+    async fn require_local_task_custody(&self, namespace: &str) -> Result<()> {
+        let store = self.state.store.lock().await;
+        platform::custody::require_local_namespace(&store, Some(namespace))
+    }
+
+    #[cfg(windows)]
     pub(crate) async fn force_task_runtime_root(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
@@ -1926,6 +1941,8 @@ impl PluginHost {
         let Some(identity) = &intent.process_identity else {
             return Ok(false);
         };
+        self.require_local_task_custody(&intent.custody_namespace)
+            .await?;
         if !super::is_retained_runtime(identity)? {
             return Ok(false);
         }

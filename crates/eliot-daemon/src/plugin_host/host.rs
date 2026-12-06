@@ -1174,12 +1174,9 @@ impl PluginHost {
         generation: i64,
         identity: &ProcessIdentity,
     ) -> Result<()> {
-        let local_namespace = self.state.store.lock().await.custody_namespace()?;
-        if namespace != local_namespace {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyForeign,
-                "Retained Runtime custody belongs to another data-directory binding",
-            ));
+        {
+            let store = self.state.store.lock().await;
+            crate::platform::custody::require_local_namespace(&store, Some(namespace))?;
         }
         #[cfg(windows)]
         {
@@ -1414,6 +1411,16 @@ impl PluginHost {
 
     #[cfg(windows)]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
+        let namespace = {
+            let store = self.state.store.lock().await;
+            let Some(namespace) =
+                store.generation_custody_namespace(&agent.id, agent.generation)?
+            else {
+                return Ok(None);
+            };
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
+            namespace
+        };
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
         };
@@ -1424,13 +1431,6 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let namespace = self
-            .state
-            .store
-            .lock()
-            .await
-            .generation_custody_namespace(&key.id, key.generation)?
-            .unwrap_or_default();
         self.terminate_detached_runtime(
             &key.execution_scope(),
             &namespace,
@@ -1503,6 +1503,8 @@ impl PluginHost {
             let namespace = store
                 .generation_custody_namespace(&agent.id, generation)?
                 .ok_or_else(missing)?;
+            #[cfg(windows)]
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
             let token = store
                 .get_agent_token(&agent.id, generation)?
                 .ok_or_else(missing)?;
@@ -2899,12 +2901,18 @@ impl PluginHost {
                         "the daemon still controls this generation; stop it first",
                     ));
                 }
-                store.failed_generation_exit_snapshot(
+                let snapshot = store.failed_generation_exit_snapshot(
                     &request.agent,
                     request.generation,
                     #[cfg(target_os = "linux")]
                     &boot_id,
-                )?
+                )?;
+                #[cfg(windows)]
+                crate::platform::custody::require_local_namespace(
+                    &store,
+                    snapshot.retained.custody_namespace.as_deref(),
+                )?;
+                snapshot
             };
             let snapshot = tokio::task::spawn_blocking(move || {
                 crate::platform::custody::check_failed_exit_assertion(&snapshot)?;
@@ -2948,14 +2956,10 @@ impl PluginHost {
         let snapshot = {
             let store = self.state.store.lock().await;
             let snapshot = store.failed_generation_exit_snapshot(&agent.id, agent.generation)?;
-            if snapshot.retained.custody_namespace.as_deref()
-                != Some(store.custody_namespace()?.as_str())
-            {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyForeign,
-                    "no local named Job binding for failed generation",
-                ));
-            }
+            crate::platform::custody::require_local_namespace(
+                &store,
+                snapshot.retained.custody_namespace.as_deref(),
+            )?;
             snapshot
         };
         if let Some(identity) = self.agent_plugin_identity(agent).await?
@@ -3704,12 +3708,7 @@ impl PluginHost {
                         "generation custody namespace was not recorded",
                     )
                 })?;
-            if namespace != store.custody_namespace()? {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyForeign,
-                    "generation custody belongs to another data-directory binding; its Job was left untouched",
-                ));
-            }
+            crate::platform::custody::require_local_namespace(&store, Some(&namespace))?;
             let guard = ForceStopGuard::new(
                 &self.state,
                 key,
