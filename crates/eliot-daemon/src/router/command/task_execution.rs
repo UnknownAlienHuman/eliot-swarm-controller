@@ -1477,7 +1477,7 @@ impl Router {
                 return self
                     .defer_task_intent(
                         scope,
-                        TaskIntentWork::RevisionBoundary,
+                        TaskIntentWork::Dispatch,
                         "task.revision_boundary_pending",
                         &Error::new(
                             ErrorCode::Busy,

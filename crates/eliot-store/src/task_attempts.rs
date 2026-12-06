@@ -1321,8 +1321,6 @@ pub(super) mod runtime {
     };
     use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-    const REVISION_BOUNDARY_WAIT_MS: i64 = 30_000;
-
     const TASK_CLAIM_EXPIRATIONS: &str = "
         SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role IN ('reviewer','analyst') THEN a.deadline_ms
             ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
@@ -1465,8 +1463,6 @@ pub(super) mod runtime {
                                       ELSE i.reason END = 'owner_stop'
                                  AND si.state IN ('sending','unknown')))
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
-                    CASE WHEN i.kind='revision_changed' AND i.state='planned'
-                         AND t.status='running' AND a.status='running' THEN i.created_at END,
                     a.independence,
                     (i.kind='start' AND i.state IN ('planned','sending','refused')
                      AND c.process_identity_json IS NULL
@@ -1530,12 +1526,11 @@ pub(super) mod runtime {
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, Option<String>>(28)?,
                     row.get::<_, Option<String>>(29)?,
-                    row.get::<_, Option<i64>>(30)?,
-                    row.get::<_, Option<String>>(31)?,
-                    row.get::<_, bool>(32)?,
+                    row.get::<_, Option<String>>(30)?,
+                    row.get::<_, bool>(31)?,
+                    row.get::<_, Option<String>>(32)?,
                     row.get::<_, Option<String>>(33)?,
-                    row.get::<_, Option<String>>(34)?,
-                    row.get::<_, bool>(35)?,
+                    row.get::<_, bool>(34)?,
                 ))
             },
         )
@@ -1572,7 +1567,6 @@ pub(super) mod runtime {
             turn_start_state,
             original_start_scope_json,
             recovery_start_scope_json,
-            running_revision_created_at,
             independence,
             retained_resume,
             wip_json,
@@ -1718,8 +1712,6 @@ pub(super) mod runtime {
                 .map(decode_runtime_json)
                 .transpose()?,
             recovery_exit: reason.recovery_exit,
-            revision_boundary_deadline_ms: running_revision_created_at
-                .map(|created_at| created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS)),
         }))
     }
 
@@ -1952,16 +1944,16 @@ pub(super) mod runtime {
             scope.validate()?;
             self.task_write(|tx| {
                 let scope_json = encode_runtime_json(scope)?;
-                let row: Option<(String, String, Option<String>, i64)> = tx
+                let row: Option<(String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT kind,state,reason,created_at FROM task_runtime_intents
+                        "SELECT kind,state,reason FROM task_runtime_intents
                          WHERE op_id=?1 AND scope_json=?2",
                         params![scope.op_id, scope_json],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
                     .map_err(sql_error!())?;
-                let Some((kind, state, reason, created_at)) = row else {
+                let Some((kind, state, reason)) = row else {
                     return Ok(Vec::new());
                 };
                 if matches!(state.as_str(), "superseded" | "confirmed_absent" | "refused")
@@ -1981,36 +1973,10 @@ pub(super) mod runtime {
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
-                let mut boundary_deadline = None;
-                if work == TaskIntentWork::RevisionBoundary && kind == "revision_changed"
-                    && state == "planned"
-                {
-                    let current = load_task_execution_state_on(tx, &scope.task)?;
-                    if current.status == TaskStatus::Running && current.rev == scope.rev
-                        && current.current_attempt.as_ref().is_some_and(|attempt|
-                            attempt.status == AttemptStatus::Running && scope.validate_for(attempt).is_ok())
-                    {
-                        let deadline = created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS);
-                        boundary_deadline = Some(deadline);
-                        if now >= deadline {
-                            let stop_op_id = Ulid::generate().to_string();
-                            let mut recovery = reduce_task_execution(&current, &TaskExecutionEvent::Recover {
-                                scope: scope.clone(), now_ms: now, evidence: RecoveryEvidence::Found, stop_op_id,
-                            })?;
-                            for intent in &mut recovery.intents {
-                                if let TaskExecutionIntent::Stop { reason, .. } = intent {
-                                    *reason = "revision_boundary_timeout".to_owned();
-                                }
-                            }
-                            events.extend(persist_task_execution_transition_tx(tx, &recovery, None, now)?);
-                        }
-                    }
-                }
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
                 let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
-                let retry_at_ms = boundary_deadline.map_or(retry_at_ms, |deadline| retry_at_ms.min(deadline));
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
                     failures: failures.saturating_add(1),
@@ -2060,11 +2026,7 @@ pub(super) mod runtime {
                 if failures != 0 {
                     return Ok(events);
                 }
-                let message = if boundary_deadline.is_some() {
-                    format!("{detail}. If the prior turn does not drain within 30 seconds of the edit, Swarm will stop its Runtime and resume this Attempt with the latest revision after confirming exit. No owner action is needed.")
-                } else {
-                    format!("{detail}. Swarm will recheck eligible operations and keep the Workspace reserved while custody is uncertain.")
-                };
+                let message = format!("{detail}. Swarm will recheck eligible operations and keep the Workspace reserved while custody is uncertain.");
                 events.push(insert_daemon_event(
                     tx,
                     now,
@@ -5596,7 +5558,6 @@ pub struct TaskRuntimeIntent {
     pub recovery_start: Option<CommandScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_exit: Option<TaskStopProof>,
-    pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
 }
 
@@ -5664,7 +5625,6 @@ pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 pub enum TaskIntentWork {
     Dispatch,
     WorkspaceBase,
-    RevisionBoundary,
     Readback,
     RecoverStart,
     ExpireClaim,
