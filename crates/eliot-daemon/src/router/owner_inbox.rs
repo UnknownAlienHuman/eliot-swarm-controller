@@ -360,7 +360,7 @@ impl Router {
                 .await
                 .map(RpcReply::into_value),
             "task.gate.get" => self
-                .task_gate_get(RpcParams::new(params))
+                .task_gate_get(RpcParams::new(params), principal)
                 .await
                 .map(RpcReply::into_value),
             "provider.holds" => self

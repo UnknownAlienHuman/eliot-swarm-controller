@@ -10,11 +10,10 @@ use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 mod actor;
-mod discovery;
 mod mcp_sources;
 mod native_children;
-mod observation;
-mod reader;
+mod native_queries;
+mod native_reader;
 #[cfg(any(windows, target_os = "linux"))]
 mod runtime_retirement;
 mod source_handoff;
@@ -784,8 +783,7 @@ struct HostState {
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
-    observers: Mutex<HashMap<AgentKey, Arc<observation::ObserverEntry>>>,
-    readers: Mutex<HashMap<String, discovery::Reader>>,
+    readers: Mutex<HashMap<String, native_queries::Reader>>,
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
@@ -915,7 +913,6 @@ struct EventSource {
     agent_id: String,
     generation: i64,
     expected_credential: String,
-    observation: Option<Agent>,
     command_guard_policy: CommandGuardPolicy,
     journal: Option<eliot_plugin::peer::journal::Journal>,
 }
@@ -1766,7 +1763,6 @@ impl PluginHost {
                 agent_id: key.id.clone(),
                 generation: key.generation,
                 expected_credential: credential.clone(),
-                observation: None,
                 command_guard_policy,
                 journal: Some(journal.clone()),
             },
@@ -1831,11 +1827,10 @@ impl PluginHost {
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
-                observers: Mutex::new(HashMap::new()),
                 readers: Mutex::new(HashMap::new()),
                 discovery_closed: AtomicBool::new(false),
-                reader_slots: Arc::new(Semaphore::new(discovery::MAX_READERS)),
-                launch_reader_slots: Arc::new(Semaphore::new(discovery::MAX_LAUNCH_READERS)),
+                reader_slots: Arc::new(Semaphore::new(native_queries::MAX_READERS)),
+                launch_reader_slots: Arc::new(Semaphore::new(native_queries::MAX_LAUNCH_READERS)),
             }),
         }
     }
@@ -2315,7 +2310,6 @@ impl PluginHost {
                 agent_id: key.id.clone(),
                 generation: key.generation,
                 expected_credential: credential.clone(),
-                observation: None,
                 command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
                 journal: Some(journal.clone()),
             },
@@ -2906,7 +2900,6 @@ impl PluginHost {
                 None,
             );
         }
-        self.cancel_observers().await;
         for (key, sender) in entries {
             let (reply, response) = oneshot::channel();
             if sender
@@ -3629,23 +3622,9 @@ impl PluginHost {
         self.state.agent_custodies.authorize_owner(peer).await
     }
 
-    fn spawn_plugin_process(
-        &self,
-        harness: &str,
-        workspace: &Path,
-        observation: Option<&Agent>,
-    ) -> Result<OwnedChild> {
+    fn spawn_plugin_process(&self, harness: &str, workspace: &Path) -> Result<OwnedChild> {
         let command = self.plugin_command(harness, workspace, false)?;
-        if let Some(agent) = observation {
-            self.state
-                .agent_custodies
-                .spawn(&agent.id, || {
-                    OwnedChild::spawn(command).map_err(AgentSpawnError::NotSpawned)
-                })
-                .map_err(AgentSpawnError::into_error)
-        } else {
-            OwnedChild::spawn(command)
-        }
+        OwnedChild::spawn(command)
     }
 
     #[expect(
@@ -4464,7 +4443,6 @@ async fn record_source_gap(
     }
     // Redaction changes only reason; immutable binding validation stays above.
     redact_source_gap(&mut gap, credentials)?;
-    let subject = binding.expected_subject()?;
     let (result, write_faulted, can_continue) = {
         let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
             Error::new(
@@ -4472,15 +4450,11 @@ async fn record_source_gap(
                 "Store lock deadline elapsed for source.gap",
             )
         })?;
-        let can_continue = subject.is_none()
-            && match &boundary {
-                Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
-                None => false,
-            };
-        let result = match subject {
-            Some(subject) => store.record_observed_source_gap(gap, subject, now_ms()),
-            None => store.record_controlled_source_gap(gap, can_continue, now_ms()),
+        let can_continue = match &boundary {
+            Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
+            None => false,
         };
+        let result = store.record_controlled_source_gap(gap, can_continue, now_ms());
         if let Ok(change) = &result {
             bus.publish(&change.events);
         }

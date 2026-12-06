@@ -636,10 +636,11 @@ async fn initialize_runtime(
     };
 
     router.set_previous_crash(previous_crash);
-    let recovered = router.recover_agent_runtime_sources().await?;
+    let mut recovered = router.recover_agent_runtime_sources().await?;
     {
         let mut store = store.lock().await;
         store.inference_recover()?;
+        recovered.extend(store.retire_observer_sources(now_ms())?);
     }
     bus.publish(&recovered);
     router.note_events(&recovered);

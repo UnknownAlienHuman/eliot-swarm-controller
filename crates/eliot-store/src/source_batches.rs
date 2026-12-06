@@ -1470,13 +1470,9 @@ impl Store {
             .ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
-        let (observer_ready, diagnostic_counts) = match self.load_snapshot_agent(agent_num)? {
-            Some(agent) => (
-                agent.generation == generation
-                    && observer::live_ready(&self.connection, &agent, generation)?,
-                load_native_diagnostic_counts(&self.connection, &agent)?,
-            ),
-            None => (false, None),
+        let diagnostic_counts = match self.load_snapshot_agent(agent_num)? {
+            Some(agent) => load_native_diagnostic_counts(&self.connection, &agent)?,
+            None => None,
         };
         let mut statement = self
             .connection
@@ -1517,7 +1513,7 @@ impl Store {
             "last_handoff_digest": state.last_handoff_digest,
             "last_handoff": state.last_handoff.as_deref().map(decode_json).transpose()?,
             "owners": source_handoff::owner_bindings(&self.connection, agent_num, generation)?,
-            "observer_ready": observer_ready,
+            "observer_ready": false,
             "native_diagnostics": diagnostic_counts,
         });
         if encode_json(&state)?.len() > MAX_PAGE_BYTES {
@@ -1532,7 +1528,7 @@ impl Store {
     /// Commit one source-loss boundary and its retained acknowledgement.
     pub fn record_source_gap(&mut self, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>> {
         self.ensure_writer_healthy()?;
-        let result = self.record_source_gap_inner(gap, None, None, false, false, now);
+        let result = self.record_source_gap_inner(gap, None, false, false, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1550,20 +1546,7 @@ impl Store {
             && ["session", "turn", "message", "tool", "request"]
                 .iter()
                 .all(|family| gap.families.iter().any(|name| name == family));
-        let result = self.record_source_gap_inner(gap, None, None, false, full_control_gap, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn record_observed_source_gap(
-        &mut self,
-        gap: SourceGap,
-        expected_subject: (&str, &str),
-        now: i64,
-    ) -> Result<Change<SourceGapAck>> {
-        self.ensure_writer_healthy()?;
-        let result =
-            self.record_source_gap_inner(gap, Some(expected_subject), None, false, false, now);
+        let result = self.record_source_gap_inner(gap, None, false, full_control_gap, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1578,7 +1561,6 @@ impl Store {
         self.ensure_writer_healthy()?;
         let result = self.record_source_gap_inner(
             gap,
-            None,
             Some((producer, producer_generation)),
             false,
             false,
@@ -1594,20 +1576,12 @@ impl Store {
         &mut self,
         gap: SourceGap,
         producer: (&str, i64),
-        expected_subject: Option<(&str, &str)>,
         now: i64,
     ) -> Result<Change<SourceGapAck>> {
         self.ensure_writer_healthy()?;
         let native_producer =
             (producer != (gap.agent_id.as_str(), gap.generation)).then_some(producer);
-        if native_producer.is_some() && expected_subject.is_some() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "observer cannot record native child gaps",
-            ));
-        }
-        let result =
-            self.record_source_gap_inner(gap, expected_subject, native_producer, true, false, now);
+        let result = self.record_source_gap_inner(gap, native_producer, true, false, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1615,7 +1589,6 @@ impl Store {
     fn record_source_gap_inner(
         &mut self,
         gap: SourceGap,
-        expected_subject: Option<(&str, &str)>,
         native_producer: Option<(&str, i64)>,
         mark_stale: bool,
         block_input: bool,
@@ -1707,9 +1680,6 @@ impl Store {
                 &gap.source,
             )?;
             native_children::require_families(&families)?;
-        } else if let Some(subject) = expected_subject {
-            observer::require_live_subject(&tx, &agent, gap.generation, subject)?;
-            observer_live::require_transcript_families(&tx, &agent, &gap.source, &families)?;
         } else if !matches!(
             gap.source.as_str(),
             "daemon" | "os" | "git" | "workspace_process"
@@ -1855,7 +1825,7 @@ impl Store {
     /// command/turn facts, source cursor, and last-batch acknowledgement.
     pub fn put_batch(&mut self, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit> {
         self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, None, None, None, None, now);
+        let result = self.put_batch_inner(batch, None, None, None, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1901,9 +1871,8 @@ impl Store {
             for batch in batches {
                 tx.execute_batch("SAVEPOINT ready_tool_batch")
                     .map_err(sql_error!(@ "SAVEPOINT ready_tool_batch"))?;
-                let outcome =
-                    Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, None, now)
-                        .map_err(source_batch_error);
+                let outcome = Self::put_batch_tx(&tx, batch.into_batch(), None, None, None, now)
+                    .map_err(source_batch_error);
                 if let Err(error) = &outcome {
                     if error.is_persistence_failure() {
                         return Err(error.clone());
@@ -1934,19 +1903,7 @@ impl Store {
         now: i64,
     ) -> Result<BatchCommit> {
         self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, None, None, worktree, project_check, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn put_observed_batch(
-        &mut self,
-        batch: PreparedSourceBatch,
-        expected_subject: (&str, &str),
-        now: i64,
-    ) -> Result<BatchCommit> {
-        self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, Some(expected_subject), None, None, None, now);
+        let result = self.put_batch_inner(batch, None, worktree, project_check, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -1961,7 +1918,6 @@ impl Store {
         self.ensure_writer_healthy()?;
         let result = self.put_batch_inner(
             batch,
-            None,
             Some((producer, producer_generation)),
             None,
             None,
@@ -1974,7 +1930,6 @@ impl Store {
     fn put_batch_inner(
         &mut self,
         batch: PreparedSourceBatch,
-        expected_subject: Option<(&str, &str)>,
         native_producer: Option<(&str, i64)>,
         completion_worktree: Option<CompletionWorktreeCapture>,
         project_check: Option<bool>,
@@ -1987,7 +1942,6 @@ impl Store {
         let result = Self::put_batch_tx(
             &tx,
             batch,
-            expected_subject,
             native_producer,
             completion_worktree,
             project_check,
@@ -2005,7 +1959,6 @@ impl Store {
     fn put_batch_tx(
         tx: &Transaction<'_>,
         prepared: PreparedSourceBatch,
-        expected_subject: Option<(&str, &str)>,
         native_producer: Option<(&str, i64)>,
         completion_worktree: Option<CompletionWorktreeCapture>,
         project_check: Option<bool>,
@@ -2016,7 +1969,7 @@ impl Store {
             refused,
             replay_policy,
         } = prepared;
-        let observed = expected_subject.is_some() || native_producer.is_some();
+        let observed = native_producer.is_some();
         if let Some(worktree) = completion_worktree.as_ref() {
             worktree.validate()?;
         }
@@ -2159,32 +2112,6 @@ impl Store {
                         "native child readiness named another subject",
                     ));
                 }
-            }
-        } else if let Some(subject) = expected_subject {
-            observer::require_live_subject(tx, &projection, batch.generation, subject)?;
-            let families = batch
-                .events
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| refused.binary_search(index).is_err())
-                .map(|(_, event)| {
-                    let family = family_for_kind(&event.kind)?;
-                    if family == "session" && event.kind != core::UNCLASSIFIED_NATIVE_EVENT {
-                        return Err(Error::new(
-                            ErrorCode::NotAllowed,
-                            "observer session facts are limited to unclassified diagnostics",
-                        ));
-                    }
-                    Ok(family.to_owned())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if !families.is_empty() || batch.source != "transcript" {
-                observer_live::require_transcript_families(
-                    tx,
-                    &projection,
-                    &batch.source,
-                    &families,
-                )?;
             }
         } else {
             observer::require_controlled(&projection)?;
