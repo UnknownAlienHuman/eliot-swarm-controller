@@ -957,17 +957,11 @@ compaction start. The terminal must echo the provider's usage figures and bind
 to the current turn or an exact dispatched idle compaction command. This applies
 to both automatic and manual compaction. The source history stays incomplete
 at the recorded gap. Other unverified gaps fence the stream.
-Antigravity transcript `SYSTEM/CHECKPOINT/DONE` rows and ACP compaction
-updates identify a session. Antigravity needs an exact native prompt or turn
-binding before it can emit a normalized compaction fact. The isolated root
-supplies the transcript path for private
-profiles. Inherited profiles can bind it from an authenticated `PreInvocation`
-callback that names the exact conversation transcript under the profile root.
-ACP prompt settlement reads complete rows forward from the retained byte offset.
-Resume establishes a baseline before reporting new checkpoints. When the
-transcript is replaced, Swarm resets the offset and step watermark and uses the
-completed record digest to avoid replaying retained checkpoints. The transcript
-summary stays in the native store.
+Antigravity records manual compaction when the exact `/compact` prompt
+receives an ACP `end_turn` response. ACP compaction updates and the vendor's
+`SYSTEM/CHECKPOINT/DONE` rows identify a session and lack a prompt or turn ID.
+The shared Runtime reads back committed facts for the scope. The vendor keeps
+its transcript in the native store.
 Muse 1.4.25's generated MSP schema defines manual `session/compact` as
 admission-only and reports the terminal through `item/completed`, kind
 `compaction`, with stable `itemId`, `outcome`, `trigger` (`manual` or `auto`),

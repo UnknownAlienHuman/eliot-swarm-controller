@@ -1,4 +1,4 @@
-//! Retire a per-generation plugin only after its owned native endpoint exits.
+//! Shared native Runtime Stop evidence, stream drain and process retirement.
 
 use eliot_core::ErrorCode;
 use std::{
@@ -47,6 +47,158 @@ pub fn run_plugin_entry<F: Future>(entry: F) -> Result<F::Output> {
     });
     runtime.shutdown_timeout(PLUGIN_SHUTDOWN_TIMEOUT);
     result
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum StopProvenance {
+    Active,
+    Readback,
+}
+
+pub struct StopCandidate<'a> {
+    pub turn_id: &'a str,
+    pub opened_at: u64,
+}
+
+pub struct StopTarget {
+    pub turn_id: String,
+    pub provenance: StopProvenance,
+}
+
+pub fn bind_stop(
+    observed_at: u64,
+    active: Option<StopCandidate<'_>>,
+    unresolved: Option<StopCandidate<'_>>,
+) -> Option<StopTarget> {
+    [
+        (active, StopProvenance::Active),
+        (unresolved, StopProvenance::Readback),
+    ]
+    .into_iter()
+    .find_map(|(candidate, provenance)| {
+        let candidate = candidate.filter(|turn| observed_at > turn.opened_at)?;
+        Some(StopTarget {
+            turn_id: candidate.turn_id.to_owned(),
+            provenance,
+        })
+    })
+}
+
+/// Fence an observed native Stop to its exact turn and ordered readback.
+/// Runtime retirement still requires owned process exit and stream drain.
+pub struct OrderedStop<T> {
+    observed: Option<(StopTarget, T)>,
+    barrier: Option<String>,
+}
+
+impl<T> Default for OrderedStop<T> {
+    fn default() -> Self {
+        Self {
+            observed: None,
+            barrier: None,
+        }
+    }
+}
+
+impl<T> OrderedStop<T> {
+    pub fn is_observed(&self) -> bool {
+        self.observed.is_some()
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.is_observed() && self.barrier.is_some()
+    }
+
+    pub fn observe(&mut self, barrier: String, target: StopTarget, fact: T) {
+        self.observed = Some((target, fact));
+        self.barrier = Some(barrier);
+    }
+
+    /// Timeout cannot promote a hook to a terminal. Its exact later
+    /// ordered acknowledgement may still reconcile an unknown turn.
+    pub fn mark_turn_unresolved(&mut self, turn_id: &str) -> bool {
+        if let Some((target, _)) = self.observed.as_mut() {
+            if target.turn_id != turn_id {
+                return false;
+            }
+            target.provenance = StopProvenance::Readback;
+        }
+        true
+    }
+
+    pub fn settle(
+        &mut self,
+        harness: &str,
+        request_id: &str,
+        barrier: Result<()>,
+        active: Option<&str>,
+        unresolved: Option<&str>,
+    ) -> Result<(StopTarget, T)> {
+        if self.barrier.as_deref() != Some(request_id) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                format!("{harness} Stop barrier did not match its exact request"),
+            ));
+        }
+        self.barrier = None;
+        barrier.map_err(|error| error.with_code(ErrorCode::Unknown))?;
+        let (target, fact) = self.observed.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                format!("{harness} Stop fact disappeared"),
+            )
+        })?;
+        let (bound, reason) = match target.provenance {
+            StopProvenance::Active => (active, "Stop does not match the exact self-started turn"),
+            StopProvenance::Readback => {
+                (unresolved, "Stop did not match the unsettled native turn")
+            }
+        };
+        if bound != Some(target.turn_id.as_str()) {
+            return Err(Error::new(
+                ErrorCode::StaleTurn,
+                format!("{harness} {reason}"),
+            ));
+        }
+        Ok((target, fact))
+    }
+}
+
+pub enum CancellationProof {
+    Accepted,
+    Unconfirmed,
+}
+
+pub fn cancellation_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+pub fn stop_after_cancel(deadline: Instant, proof: CancellationProof) -> Instant {
+    match proof {
+        CancellationProof::Accepted => deadline,
+        CancellationProof::Unconfirmed => Instant::now(),
+    }
+}
+
+/// Retire the owned host when the live containment deadline expires. A
+/// committed terminal can clear the deadline while the caller waits.
+pub async fn wait_for_containment_stop<S>(
+    mut status: watch::Receiver<S>,
+    stop_at: impl Fn(&S) -> Option<Instant>,
+) {
+    loop {
+        let deadline = stop_at(&status.borrow_and_update());
+        if let Some(deadline) = deadline {
+            match timeout_at(deadline, status.changed()).await {
+                Err(_) if stop_at(&status.borrow()) == Some(deadline) => return,
+                Err(_) | Ok(Ok(())) => continue,
+                Ok(Err(_)) => break,
+            }
+        } else if status.changed().await.is_err() {
+            break;
+        }
+    }
+    pending::<()>().await;
 }
 
 /// Subscribe to the existing child waiter. A reader fault or an unconfirmed

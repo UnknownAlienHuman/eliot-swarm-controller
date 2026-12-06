@@ -2,7 +2,7 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_plugin::turn_containment::{CancellationProof, ObservedModel};
+use eliot_plugin::{native_lifecycle::CancellationProof, settle::ObservedModel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
