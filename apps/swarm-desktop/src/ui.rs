@@ -758,14 +758,14 @@ fn detail_from(reply: &AgentGetResponse) -> UiDetail {
             ),
             kind: request.kind.clone(),
             summary: request_summary(&request.details),
-            questions: serde_json::from_value::<eliot_core::requests::QuestionRequest>(
-                request.details.clone(),
-            )
+            questions: eliot_core::api::discovery::decode_reply_payload::<
+                eliot_core::requests::QuestionRequest,
+            >(&mut request.details.clone())
             .map(|request| request.questions)
             .unwrap_or_default(),
-            choices: serde_json::from_value::<eliot_core::requests::ApprovalRequest>(
-                request.details.clone(),
-            )
+            choices: eliot_core::api::discovery::decode_reply_payload::<
+                eliot_core::requests::ApprovalRequest,
+            >(&mut request.details.clone())
             .map(|request| request.choices)
             .unwrap_or_default(),
         })

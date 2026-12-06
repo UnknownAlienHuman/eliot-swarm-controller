@@ -212,6 +212,169 @@ pub fn response_schema<T: JsonSchema>() -> Value {
     .unwrap_or(Value::Bool(false))
 }
 
+/// Decode a daemon reply at the client's API boundary. Additive members in a
+/// known object can be skipped. This does not run on requests or Store records.
+pub fn decode_reply<T: DeserializeOwned>(name: &str, value: &mut Value) -> serde_json::Result<T> {
+    decode_reply_with_schema(value, || method(name).map(|method| (method.output)()))
+}
+
+/// Decode a known payload inside a daemon reply or event envelope. The
+/// transport leaves opaque data intact until a consumer identifies its type.
+pub fn decode_reply_payload<T: DeserializeOwned + JsonSchema>(
+    value: &mut Value,
+) -> serde_json::Result<T> {
+    decode_reply_with_schema(value, || Some(response_schema::<T>()))
+}
+
+fn decode_reply_with_schema<T: DeserializeOwned>(
+    value: &mut Value,
+    schema: impl FnOnce() -> Option<Value>,
+) -> serde_json::Result<T> {
+    match T::deserialize(&*value) {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            if let Some(schema) = schema()
+                && discard_reply_extensions(&schema, &schema, value)
+            {
+                return T::deserialize(&*value);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Follow every unique union branch at this value. Nullable enum schemas
+/// contain both an outer null union and the enum's own union. A flattened
+/// enum shares the value with fields declared on the enclosing object.
+fn reply_shape<'a>(
+    root: &'a Value,
+    mut schema: &'a Value,
+    value: &Value,
+) -> Option<(&'a Value, Vec<&'a Value>)> {
+    let mut wrappers = Vec::new();
+    for _ in 0..8 {
+        schema = resolve(root, schema);
+        let Some(variants) = schema.get("oneOf").or_else(|| schema.get("anyOf")) else {
+            return Some((schema, wrappers));
+        };
+        wrappers.push(schema);
+        let mut matches = variants
+            .as_array()?
+            .iter()
+            .map(|variant| resolve(root, variant))
+            .filter(|variant| reply_variant_matches(root, variant, value));
+        schema = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Walk the shapes emitted by the DTO schema generator. Keep open maps and
+/// opaque payloads intact, and do not guess which enum variant was sent.
+fn discard_reply_extensions(root: &Value, schema: &Value, value: &mut Value) -> bool {
+    let Some((variant, wrappers)) = reply_shape(root, schema, value) else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(object) = value.as_object_mut() {
+        let shape = wrappers.iter().copied().chain(std::iter::once(variant));
+        let additional = shape
+            .clone()
+            .find_map(|schema| schema.get("additionalProperties"));
+        // An omitted additionalProperties does not describe a map. Project a
+        // known object onto its members even when its generated schema is open.
+        // Flattened objects share members across the selected shape, and manual
+        // deserializers can reject extensions that their schema allowed.
+        let known_object = shape
+            .clone()
+            .any(|schema| schema.get("properties").is_some());
+        let preserve_extensions = match additional {
+            Some(Value::Bool(false)) => false,
+            Some(_) => true,
+            None => !known_object,
+        };
+        object.retain(|key, item| {
+            let property = shape
+                .clone()
+                .find_map(|schema| schema.get("properties")?.get(key));
+            if let Some(property) = property {
+                changed |= discard_reply_extensions(root, property, item);
+            } else if !preserve_extensions {
+                changed = true;
+                return false;
+            } else if let Some(additional) = additional.filter(|node| node.is_object()) {
+                changed |= discard_reply_extensions(root, additional, item);
+            }
+            true
+        });
+    } else if let Some(items) = value.as_array_mut() {
+        let prefix = variant.get("prefixItems").and_then(Value::as_array);
+        for (index, item) in items.iter_mut().enumerate() {
+            if let Some(item_schema) = prefix
+                .and_then(|prefix| prefix.get(index))
+                .or_else(|| variant.get("items"))
+            {
+                changed |= discard_reply_extensions(root, item_schema, item);
+            }
+        }
+    }
+    changed
+}
+
+fn reply_variant_matches(root: &Value, schema: &Value, value: &Value) -> bool {
+    let matches_literal = |schema: &Value, value: &Value| {
+        schema.get("const").is_none_or(|tag| tag == value)
+            && schema
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_none_or(|tags| tags.contains(value))
+    };
+    let matches_type = |kind: &str| match kind {
+        "null" => value.is_null(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "number" | "integer" => value.is_number(),
+        _ => false,
+    };
+    let type_matches = match schema.get("type") {
+        Some(Value::String(kind)) => matches_type(kind),
+        Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).any(matches_type),
+        _ => true,
+    };
+    if schema == &Value::Bool(false) || !type_matches || !matches_literal(schema, value) {
+        return false;
+    }
+    let Some(object) = value.as_object() else {
+        return schema.get("properties").is_none();
+    };
+    if schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|field| !object.contains_key(field))
+        })
+    {
+        return false;
+    }
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_none_or(|properties| {
+            properties.iter().all(|(name, property)| {
+                object
+                    .get(name)
+                    .is_none_or(|item| matches_literal(resolve(root, property), item))
+            })
+        })
+}
+
 /// Never forward serde's raw message: unknown keys/variants and invalid values
 /// can contain credentials. Only schema-owned field names and numeric indices
 /// enter the error, and the expectation comes from the DTO's schema.
