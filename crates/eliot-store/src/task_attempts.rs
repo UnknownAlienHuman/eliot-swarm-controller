@@ -8160,7 +8160,6 @@ impl Store {
             scope_admission,
             secrets,
             now,
-            false,
             None,
         )
     }
@@ -8178,8 +8177,7 @@ impl Store {
         scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
-        restoring: bool,
-        replay_adopt: Option<super::tasks::AdoptReplayExpectation>,
+        replay_adopt_outcome: Option<&str>,
     ) -> Result<Change<TaskAdoptResponse>> {
         if principal != "owner" {
             return Err(Error::new(
@@ -8207,8 +8205,8 @@ impl Store {
         self.ensure_committed_reads()?;
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
-        let admission = match replay_adopt {
-            Some(expected) => admission.with_replay_adopt(expected),
+        let admission = match replay_adopt_outcome {
+            Some(outcome) => admission.with_replay_adopt_outcome(outcome),
             None => admission,
         };
         let request_digest = canonical::digest_serializable(request)?;
@@ -8375,7 +8373,7 @@ impl Store {
                 })
                 })?
             };
-            if restoring && change.value.state != TaskAdoptionState::Pending {
+            if replay_adopt_outcome.is_some() && change.value.state != TaskAdoptionState::Pending {
                 let (Some(start_id), Some(attempt_id)) =
                     (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
                 else {
@@ -8412,7 +8410,7 @@ impl Store {
         claim: &TaskClaimInput,
         secrets: &core::SecretPolicy,
         now: i64,
-        replay_adopt: super::tasks::AdoptReplayExpectation,
+        replay_adopt_outcome: &str,
     ) -> Result<()> {
         request.validate()?;
         self.ensure_committed_reads()?;
@@ -8429,8 +8427,7 @@ impl Store {
             Ok(()),
             secrets,
             now,
-            true,
-            Some(replay_adopt),
+            Some(replay_adopt_outcome),
         )?;
         Ok(())
     }

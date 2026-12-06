@@ -34,6 +34,27 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
+        self.apply_task_gate_decision(principal, request, secrets, now, false)
+    }
+
+    pub(crate) fn replay_task_gate_decision(
+        &mut self,
+        request: &TaskGateDecisionRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<()> {
+        self.apply_task_gate_decision("owner", request, secrets, now, true)
+            .map(|_| ())
+    }
+
+    fn apply_task_gate_decision(
+        &mut self,
+        principal: &str,
+        request: &TaskGateDecisionRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+        replaying: bool,
+    ) -> Result<Change<TaskMutationResponse>> {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
@@ -67,7 +88,7 @@ impl Store {
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
                     && !decide_dependency_gate_tx(tx, request, now)?
                     && (remote
-                        || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
+                        || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events, replaying)?
                             && !Self::decide_merge_task_gate_tx(tx, request, now)?)
                 {
                     return Err(if remote {
@@ -467,11 +488,12 @@ impl Store {
         Ok(current.then_some(gate.view))
     }
 
-    pub(crate) fn decide_claim_task_gate_tx(
+    fn decide_claim_task_gate_tx(
         tx: &Transaction<'_>,
         request: &TaskGateDecisionRequest,
         now: i64,
         events: &mut Vec<Event>,
+        replaying: bool,
     ) -> Result<bool> {
         let Some(mut gate) = read_executor_gate_on(tx, &request.task_id)? else {
             return Ok(false);
@@ -496,7 +518,11 @@ impl Store {
                 "Claim Gate admission basis changed",
             ));
         }
-        if request.reject.is_none()
+        // Older releases could approve a pending adoption for a different
+        // session owner. Reproduce the witnessed approval during restore;
+        // admitting a subsequent Attempt still checks the session owner.
+        if !replaying
+            && request.reject.is_none()
             && let TaskGateSubject::Claim { route_binding } = &gate.view.subject
             && let Some(retained) = Self::pending_adoption_claim_on(tx, &request.task_id)?
             && Self::adoption_route_mismatch(&retained, route_binding)

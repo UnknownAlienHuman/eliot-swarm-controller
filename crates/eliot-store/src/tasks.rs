@@ -394,29 +394,7 @@ pub(super) struct TaskAdmission<'a> {
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
     remote: Option<RemoteFence>,
-    replay_adopt: Option<AdoptReplayExpectation>,
-}
-
-/// Original control frame a `task.adopt` replay must reproduce. Response and
-/// event encodings changed across releases (the adoption `state` field did
-/// not exist before the claim gate), so replay compares by decoded outcome
-/// instead of raw bytes and keeps the original frame verbatim on a match.
-pub(super) struct AdoptReplayExpectation {
-    raw: String,
-    hash: String,
-    outcome: String,
-    seq: i64,
-}
-
-impl AdoptReplayExpectation {
-    pub(super) fn new(raw: &str, hash: &str, outcome: &str, seq: i64) -> Self {
-        Self {
-            raw: raw.to_owned(),
-            hash: hash.to_owned(),
-            outcome: outcome.to_owned(),
-            seq,
-        }
-    }
+    replay_adopt_outcome: Option<&'a str>,
 }
 
 pub(super) struct TaskAdmissionOutcome<T> {
@@ -452,12 +430,12 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger: None,
             remote: None,
-            replay_adopt: None,
+            replay_adopt_outcome: None,
         })
     }
 
-    pub(super) fn with_replay_adopt(mut self, expected: AdoptReplayExpectation) -> Self {
-        self.replay_adopt = Some(expected);
+    pub(super) fn with_replay_adopt_outcome(mut self, outcome: &'a str) -> Self {
+        self.replay_adopt_outcome = Some(outcome);
         self
     }
 
@@ -506,7 +484,7 @@ impl<'a> TaskAdmission<'a> {
             digest,
             trigger,
             remote,
-            replay_adopt,
+            replay_adopt_outcome,
         } = self;
         if let Some(value) = replay(tx, id, principal, method, &digest)? {
             return Ok(Change {
@@ -591,7 +569,7 @@ impl<'a> TaskAdmission<'a> {
             &value,
             &events,
             now,
-            replay_adopt,
+            replay_adopt_outcome,
         )?;
         if let Some(trigger) = trigger {
             trigger.complete_tx(tx)?;
@@ -1591,7 +1569,7 @@ impl Store {
                     })?,
                     secrets,
                     record.at,
-                    AdoptReplayExpectation::new(raw, &hash, &record.outcome, record.seq),
+                    &record.outcome,
                 ),
                 "task.edit" => self
                     .edit_task_with_dependency_gate(
@@ -1642,14 +1620,11 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
-                TASK_GATE_DECIDE => self
-                    .decide_task_gate(
-                        "owner",
-                        &decode_control_payload(&record)?,
-                        secrets,
-                        record.at,
-                    )
-                    .map(|_| ()),
+                TASK_GATE_DECIDE => self.replay_task_gate_decision(
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
                 TASK_INFRA_FIXED_METHOD => self
                     .mark_task_infra_fixed(
                         "owner",
@@ -2224,7 +2199,7 @@ pub(super) fn record_task_control_tx(
     response: &impl serde::Serialize,
     events: &[Event],
     at: i64,
-    replay_adopt: Option<AdoptReplayExpectation>,
+    replay_adopt_outcome: Option<&str>,
 ) -> Result<()> {
     let Some((before, context)) = context else {
         return Ok(());
@@ -2262,29 +2237,17 @@ pub(super) fn record_task_control_tx(
             "Task adoption claim contains a credential",
         ));
     }
-    let outcome = core::task_revision_digest(encode_json(&(response, events))?.as_bytes());
+    let mut outcome = core::task_revision_digest(encode_json(&(response, events))?.as_bytes());
     if method == "task.adopt"
-        && let Some(expected) = replay_adopt
-        && outcome != expected.outcome
+        && let Some(expected) = replay_adopt_outcome
+        && outcome != expected
     {
-        let compat = adopt_compat_outcome(response, events)?;
-        if compat != expected.outcome {
+        // Only the outcome encoding changed. Regenerate the rest of the
+        // frame, including the accepted Project, under the exact hash guard.
+        outcome = adopt_compat_outcome(response, events)?;
+        if outcome != expected {
             return Err(control_error(CONTROL_REPLAY_MISMATCH));
         }
-        // Decoded-equivalent pre-upgrade frame: keep the original
-        // bytes verbatim so the journal, the watermark chain and any
-        // older reader see exactly what was admitted.
-        let changed = tx
-            .execute(
-                "UPDATE task_admissions
-                 SET control_seq=?2,control_hash=?3,control_record=?4 WHERE id=?1",
-                params![id.clone(), expected.seq, expected.hash, expected.raw],
-            )
-            .map_err(sql_error!())?;
-        if changed != 1 {
-            return Err(control_error("owner control has no admission receipt"));
-        }
-        return Ok(());
     }
     let record = ControlRecord {
         version: 1,
