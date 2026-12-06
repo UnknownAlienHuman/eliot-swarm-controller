@@ -361,15 +361,7 @@ impl PeerClient {
         let Some(sender) = sender else {
             return true;
         };
-        let result = match (response.result, response.error) {
-            (Some(value), None) => Ok(value),
-            (None, Some(error)) => Err(call_error(error)),
-            _ => Err(Error::new(
-                ErrorCode::InvalidResponse,
-                "JSON-RPC response must contain exactly one result or error",
-            )),
-        };
-        let _ = sender.send(result);
+        let _ = sender.send(response.into_result().map_err(call_error));
         true
     }
 
@@ -753,10 +745,6 @@ fn decode_frame(line: &str) -> Result<Incoming> {
                 (-32602, "JSON-RPC request requires an id and object params")
             }
             DecodeErrorKind::InvalidResponse => (-32600, "invalid JSON-RPC response"),
-            DecodeErrorKind::InvalidResponseShape => (
-                -32600,
-                "JSON-RPC response must contain exactly one result or error",
-            ),
         };
         Error::new(ErrorCode::Invalid, message).with_protocol_reply_code(code)
     })
@@ -843,7 +831,7 @@ fn decode_error_diagnostics(primary: Error, data: Option<&Value>) -> Error {
 }
 
 fn bound_response_diagnostics(response: &mut RpcResponse) {
-    let Some(error) = response.error.as_mut() else {
+    let Some(error) = response.error_mut() else {
         return;
     };
     let primary = call_error(error.clone());
@@ -863,7 +851,7 @@ fn bound_response_diagnostics(response: &mut RpcResponse) {
     bound_stderr_diagnostics(&mut diagnostics, budget);
     if !diagnostics.is_empty()
         && let Ok(encoded) = serde_json::to_value(diagnostics)
-        && let Some(error) = response.error.as_mut()
+        && let Some(error) = response.error_mut()
         && let Some(data) = error.data.as_mut().and_then(Value::as_object_mut)
     {
         data.insert("diagnostics".to_owned(), encoded);

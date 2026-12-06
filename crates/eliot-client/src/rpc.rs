@@ -654,29 +654,9 @@ async fn raw_client_call_measured(
             "daemon response does not match the request",
         ));
     }
-    match (response.result, response.error) {
-        (Some(value), None) => Ok(value),
-        (None, Some(error)) => Err(core_error(error, policy)),
-        // A `null` result is a real result (a read with nothing retained).
-        // `Option<Value>` decodes explicit null as absent, so confirm the
-        // frame carried it before rejecting a resultless reply.
-        (None, None) if frame_has_result(&line) => Ok(Value::Null),
-        _ => Err(Error::new(
-            ErrorCode::Unknown,
-            "daemon response must contain exactly one result or error",
-        )),
-    }
-}
-
-/// Whether the raw reply frame explicitly carries a `result`, even when it
-/// is `null`. `RpcResponse` decodes explicit null as absent, so a missing
-/// Goal (`goal.get` reads none as null) needs the raw frame to tell an
-/// explicit null apart from a malformed resultless reply.
-fn frame_has_result(line: &str) -> bool {
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|frame| frame.get("result").cloned())
-        .is_some()
+    response
+        .into_result()
+        .map_err(|error| core_error(error, policy))
 }
 
 fn ipc_closed(read_only_or_unsent: bool, message: &str) -> Error {

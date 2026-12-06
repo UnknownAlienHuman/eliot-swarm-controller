@@ -133,7 +133,6 @@ pub enum DecodeErrorKind {
     InvalidRequest,
     InvalidRequestParams,
     InvalidResponse,
-    InvalidResponseShape,
 }
 
 /// Decode the private protocol grammar, without transport or error policy.
@@ -154,9 +153,8 @@ pub fn decode_private_frame(line: &str) -> Result<PrivateIncoming, DecodeErrorKi
     } else {
         let response: RpcResponse =
             serde_json::from_value(value).map_err(|_| DecodeErrorKind::InvalidResponse)?;
-        if !valid_private_id(&response.id) || response.error.is_some() == response.result.is_some()
-        {
-            return Err(DecodeErrorKind::InvalidResponseShape);
+        if !valid_private_id(&response.id) {
+            return Err(DecodeErrorKind::InvalidResponse);
         }
         Ok(PrivateIncoming::Response(response))
     }
