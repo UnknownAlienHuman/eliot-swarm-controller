@@ -1072,7 +1072,9 @@ impl GitProbe {
     ///
     /// The digest includes only the HEAD tree identity and the dirty-content
     /// digest produced by the status/content pipeline.  Commit metadata such
-    /// as branch names and messages is intentionally excluded.  An unborn
+    /// as branch names and messages is intentionally excluded, and so is the
+    /// generated task card, which the done cleanliness check also ignores; a
+    /// clean submitted tree then has the CheckRun fingerprint.  An unborn
     /// HEAD is incomplete evidence, while readback failures remain errors so
     /// callers can retry instead of treating them as progress.
     pub(crate) async fn task_turn_fingerprint(&self, root: &Path) -> Result<Option<String>> {
@@ -1084,7 +1086,7 @@ impl GitProbe {
         let overrides = self.safe_overrides(&root, deadline).await?;
         self.require_exact_root(&root, &overrides, deadline).await?;
         let (status, dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline)
+            .bounded_status_dirty(&root, &overrides, deadline, true)
             .await?;
         let dirty_digest = dirty_result?;
         let Some(head) = status.head.as_deref() else {
@@ -1107,7 +1109,7 @@ impl GitProbe {
             return Err(unavailable("Git HEAD tree is malformed"));
         }
         let (final_status, final_dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline)
+            .bounded_status_dirty(&root, &overrides, deadline, true)
             .await?;
         let final_dirty_digest = final_dirty_result?;
         if final_status.head.as_deref() != Some(head)
@@ -1128,7 +1130,7 @@ impl GitProbe {
         let overrides = self.safe_overrides(&root, deadline).await?;
         self.require_exact_root(&root, &overrides, deadline).await?;
         let (status, dirty_result) = self
-            .bounded_status_dirty(&root, &overrides, deadline)
+            .bounded_status_dirty(&root, &overrides, deadline, false)
             .await?;
         let fingerprint = dirty_result
             .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
@@ -1144,6 +1146,7 @@ impl GitProbe {
         root: &Path,
         overrides: &[(String, String)],
         deadline: Instant,
+        skip_task_card: bool,
     ) -> Result<(Status, Result<String>)> {
         let status = parse_status(
             &self
@@ -1156,7 +1159,15 @@ impl GitProbe {
                 )
                 .await?,
         )?;
-        let dirty_digest = dirty_worktree_digest(root, &status.dirty)
+        let dirty: Vec<_> = status
+            .dirty
+            .iter()
+            .filter(|entry| {
+                !(skip_task_card && entry.original_path.is_none() && is_task_card(&entry.path))
+            })
+            .cloned()
+            .collect();
+        let dirty_digest = dirty_worktree_digest(root, &dirty)
             .map(|(digest, _)| digest)
             .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
         Ok((status, dirty_digest))
@@ -2819,6 +2830,12 @@ fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String
     hash_digest_part(&mut hasher, head.unwrap_or("").as_bytes());
     hash_digest_part(&mut hasher, dirty_digest.as_bytes());
     hex_digest(hasher.finalize().as_slice())
+}
+
+/// The generated Task card, with Windows case folding, as the done
+/// cleanliness check and Task WIP capture exclude it.
+fn is_task_card(path: &str) -> bool {
+    path == ".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(".swarm/task.md")
 }
 
 pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {

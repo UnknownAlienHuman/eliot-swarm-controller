@@ -180,6 +180,63 @@ impl TaskFactRequest {
     }
 }
 
+/// One native Stop execution, as the Swarm hook command received it. The
+/// command mints `id` once per hook process and reuses it for every retry of
+/// this call; the authenticated Attempt supplies the Runtime and scope.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopCallbackRequest {
+    pub id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// Unix milliseconds by which the native reply must be applied.
+    pub deadline_ms: i64,
+    /// The Runtime's Stop hook secret. The Attempt credential alone also
+    /// reaches agent tools, so it cannot prove a native Stop execution.
+    pub stop_secret: String,
+}
+
+/// The Runtime's Stop hook secret is a lowercase hex HMAC-SHA256.
+pub fn is_task_stop_secret(value: &str) -> bool {
+    crate::is_lowercase_hex(value, 64)
+}
+
+impl TaskStopCallbackRequest {
+    pub fn validate(&self) -> Result<()> {
+        crate::validate_command_id(&self.id)?;
+        if !is_task_stop_secret(&self.stop_secret) {
+            return Err(Error::invalid_field(
+                "stop_secret",
+                "Runtime Stop hook secret",
+            ));
+        }
+        for (field, value) in [("session_id", &self.session_id), ("turn_id", &self.turn_id)] {
+            if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(Error::invalid_field(field, "bounded native identity"));
+            }
+        }
+        if self.deadline_ms <= 0 {
+            return Err(Error::invalid_field(
+                "deadline_ms",
+                "positive Unix milliseconds",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The native reply for one Stop execution. `Continue` is also the reply for
+/// a late, stale or unavailable decision.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TaskStopCallbackResponse {
+    Continue,
+    Block {
+        check_run_id: String,
+        reason: String,
+    },
+}
+
 /// A native batch from an owned Task runtime. Transport custody supplies the
 /// runtime identity. The submitted scope is the frozen revision of the turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

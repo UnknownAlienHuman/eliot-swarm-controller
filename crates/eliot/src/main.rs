@@ -266,6 +266,10 @@ async fn run_inner(cli: Cli) -> ExitCode {
     // those nested frames can exhaust the default Windows main-thread stack.
     let result = match command {
         CliCommand::Plugin(PluginArgs {
+            command: PluginCommand::CodexStopHook,
+            ..
+        }) => Box::pin(cli::run_codex_stop_hook(&data_dir)).await,
+        CliCommand::Plugin(PluginArgs {
             command,
             detached_runtime,
             ..
@@ -438,6 +442,10 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
                 .map_err(|error| Failure::new(1, error.to_string()))?;
             Ok(0)
         }
+        PluginCommand::CodexStopHook => Err(Failure::new(
+            2,
+            "codex-stop-hook runs with its resolved data directory",
+        )),
     }
 }
 
