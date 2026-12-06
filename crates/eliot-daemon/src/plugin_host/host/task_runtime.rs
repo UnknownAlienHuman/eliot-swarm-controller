@@ -537,14 +537,46 @@ impl PluginHost {
         else {
             return Ok(false);
         };
+        self.prove_task_input_unsent(runtime, &steer.op_id).await
+    }
+
+    async fn prove_task_input_unsent(
+        &self,
+        runtime: &CommandScope,
+        operation: &str,
+    ) -> Result<bool> {
         let Some(journal) =
             open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
         else {
             return Ok(false);
         };
         journal
-            .proves_unsent_task_input(runtime.op_id.clone(), steer.op_id.clone())
+            .proves_unsent_task_input(runtime.op_id.clone(), operation.to_owned())
             .await
+    }
+
+    pub(crate) async fn settle_unsent_task_revision(
+        &self,
+        runtime: &CommandScope,
+        exited: bool,
+    ) -> Result<bool> {
+        let pending = self
+            .state
+            .store
+            .lock()
+            .await
+            .pending_task_revision_input(runtime)?;
+        let Some((scope, operation)) = pending else {
+            return Ok(false);
+        };
+        if !self.prove_task_input_unsent(runtime, &operation).await? {
+            return Ok(false);
+        }
+        self.state
+            .store
+            .lock()
+            .await
+            .settle_unsent_task_revision_input(runtime, &scope, &operation, exited, now_ms())
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -1763,6 +1795,7 @@ impl PluginHost {
             false,
             now_ms(),
         )?;
+        self.settle_unsent_task_revision(runtime, true).await?;
         self.recover_task_detector_after_exit(scope, runtime, exited)
             .await?;
         self.prove_task_terminal_or_readback(scope, Some(runtime), exited)

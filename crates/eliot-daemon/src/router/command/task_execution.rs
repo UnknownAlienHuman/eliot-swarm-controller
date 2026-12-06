@@ -1509,12 +1509,22 @@ impl Router {
                 .await;
         }
         if intent.revision_input_operation.is_some() {
-            // The source's exact correction receipt settles this send. The
-            // absence of that receipt cannot authorize another native input.
             if matches!(
                 intent.dispatch_state,
                 TaskDispatchState::Sending | TaskDispatchState::Unknown
             ) {
+                let runtime = self.inner.store.lock().await.task_source_runtime(scope)?;
+                if let Some(runtime) = runtime
+                    && self
+                        .inner
+                        .plugin_host
+                        .settle_unsent_task_revision(&runtime, false)
+                        .await?
+                {
+                    return Ok(());
+                }
+                // The source receipt settles a reserved send. Missing receipt
+                // alone cannot authorize another native input.
                 return self
                     .defer_task_intent(
                         scope,
