@@ -202,13 +202,27 @@ fn linux_remove_stage(parent: RawFd, name: &CStr, stage: &File) {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_clear_stage_fence(parent: RawFd, name: &CStr, stage: &File) -> io::Result<()> {
+pub(crate) fn linux_clear_stage_fence(parent: RawFd, name: &CStr, stage: &File) -> io::Result<()> {
     let marker_name = c".eliot-stand.json";
     linux_unlink_at(stage.as_raw_fd(), marker_name, false)?;
     stage.sync_all()?;
     linux_remove_stage(parent, name, stage);
     linux_open_dir_at(parent, c".")?.sync_all()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_removal_stage(
+    parent: RawFd,
+    original: &CStr,
+) -> io::Result<(std::ffi::CString, File)> {
+    let name = std::ffi::CString::new(format!(
+        "{LINUX_CLEANUP_STAGE_PREFIX}{}",
+        ulid::Ulid::generate()
+    ))
+    .expect("generated staging name has no nul");
+    let stage = linux_create_stage(parent, &name, Some(original))?;
+    Ok((name, stage))
 }
 
 /// Remove a directory entry only after atomically pinning the entry that was
@@ -221,72 +235,59 @@ pub(crate) fn linux_checked_unlink_at(
     name: &CStr,
     expected: &File,
     directory: bool,
+    confirm_location: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let stage_name = std::ffi::CString::new(format!(
-        "{LINUX_CLEANUP_STAGE_PREFIX}{}",
-        ulid::Ulid::generate()
-    ))
-    .expect("generated staging name has no nul");
-    let staged_name = std::ffi::CString::new("entry").expect("static name has no nul");
-    let stage = linux_create_stage(parent, &stage_name, Some(name))?;
+    let (stage_name, stage) = linux_removal_stage(parent, name)?;
+    let staged_name = c"entry";
     let mut safe_to_clear_fence = true;
     let result = (|| {
-        linux_capture_at(parent, name, stage.as_raw_fd(), &staged_name)?;
+        linux_capture_at(parent, name, stage.as_raw_fd(), staged_name)?;
         safe_to_clear_fence = false;
         // Persist the move into the fenced directory before any destructive
         // disposition. A crash before this point still leaves the durable
         // marker in place; a crash after it leaves the captured name durable.
         stage.sync_all()?;
         linux_open_dir_at(parent, c".")?.sync_all()?;
-        let captured = linux_stat_at(stage.as_raw_fd(), &staged_name)?;
-        let pinned = expected.metadata()?;
-        if pinned.dev() != captured.st_dev as u64 || pinned.ino() != captured.st_ino as u64 {
-            return match linux_restore_at(stage.as_raw_fd(), &staged_name, parent, name) {
-                Ok(()) => {
-                    stage.sync_all()?;
-                    linux_open_dir_at(parent, c".")?.sync_all()?;
-                    safe_to_clear_fence = true;
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "entry identity changed during staged removal; original restored",
-                    ))
-                }
-                Err(error) => Err(io::Error::other(format!(
-                    "entry identity changed and captured entry was retained for recovery: {error}"
-                ))),
-            };
-        }
-        if directory {
-            let captured_dir = linux_open_dir_at(stage.as_raw_fd(), &staged_name)?;
-            if (pinned.dev(), linux_mount_id(expected)?)
-                != (
-                    captured_dir.metadata()?.dev(),
-                    linux_mount_id(&captured_dir)?,
-                )
+        let validation = (|| {
+            let captured = linux_stat_at(stage.as_raw_fd(), staged_name)?;
+            let pinned = expected.metadata()?;
+            if u128::from(pinned.dev()) != u128::from(captured.st_dev)
+                || u128::from(pinned.ino()) != u128::from(captured.st_ino)
             {
-                return match linux_restore_at(stage.as_raw_fd(), &staged_name, parent, name) {
-                    Ok(()) => {
-                        stage.sync_all()?;
-                        linux_open_dir_at(parent, c".")?.sync_all()?;
-                        safe_to_clear_fence = true;
-                        Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "directory mount changed; original restored",
-                        ))
-                    }
-                    Err(error) => Err(io::Error::other(format!(
-                        "directory mount changed and captured entry was retained for recovery: {error}"
-                    ))),
-                };
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "entry identity changed during staged removal",
+                ));
             }
+            if directory
+                && linux_mount_id(expected)?
+                    != linux_mount_id(&linux_open_dir_at(stage.as_raw_fd(), staged_name)?)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "directory mount changed during staged removal",
+                ));
+            }
+            confirm_location(&stage)
+        })();
+        if let Err(error) = validation {
+            linux_restore_at(stage.as_raw_fd(), staged_name, parent, name).map_err(|restore| {
+                io::Error::other(format!(
+                    "{error}; captured entry was retained for recovery: {restore}"
+                ))
+            })?;
+            stage.sync_all()?;
+            linux_open_dir_at(parent, c".")?.sync_all()?;
+            safe_to_clear_fence = true;
+            return Err(error);
         }
-        linux_unlink_at(stage.as_raw_fd(), &staged_name, directory)?;
+        linux_unlink_at(stage.as_raw_fd(), staged_name, directory)?;
         stage.sync_all()?;
         safe_to_clear_fence = true;
         Ok(())
     })();
     if safe_to_clear_fence
-        && linux_stat_at(stage.as_raw_fd(), &staged_name)
+        && linux_stat_at(stage.as_raw_fd(), staged_name)
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
         let _ = linux_clear_stage_fence(parent, &stage_name, &stage);
@@ -414,7 +415,7 @@ fn release_linux_lock(parent: &File, name: &CStr, record: &File) -> io::Result<(
     if u128::from(owned.dev()) == u128::from(current.st_dev)
         && u128::from(owned.ino()) == u128::from(current.st_ino)
     {
-        linux_checked_unlink_at(parent.as_raw_fd(), name, record, false)?;
+        linux_checked_unlink_at(parent.as_raw_fd(), name, record, false, |_| Ok(()))?;
         parent.sync_all()?;
     }
     Ok(())

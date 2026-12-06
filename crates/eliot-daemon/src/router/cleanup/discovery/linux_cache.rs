@@ -1,13 +1,17 @@
 //! Handle-relative preparation and removal of a tagged Linux cache.
 use super::TaggedWorktreeCache;
+use crate::platform::script_file::{
+    linux_capture_at, linux_clear_stage_fence, linux_removal_stage, linux_restore_at,
+    linux_unlink_at,
+};
 use eliot_core::{Error, ErrorCode};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 const TAG: &str = "CACHEDIR.TAG";
@@ -19,9 +23,9 @@ pub(super) struct PreparedCache {
     root_name: CString,
     bytes: u64,
     deadline: Instant,
-    expected_root: std::path::PathBuf,
+    expected_root: PathBuf,
     expected_root_identity: String,
-    expected_cache: std::path::PathBuf,
+    expected_cache: PathBuf,
     root_device: u64,
     root_mount: u64,
 }
@@ -33,45 +37,124 @@ impl PreparedCache {
 
     pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0;
-        if let Err(error) = self.verify_bound_path() {
-            return Err((Box::new(error), 0));
-        }
-        let result = self.root.remove_contents(true, self.deadline, &mut removed);
-        if let Err(error) = result {
-            return Err((Box::new(error), removed));
-        }
-        let Some(parent) = self.root.parent.as_ref() else {
-            return Err((
-                Box::new(refused("cache root parent handle missing")),
-                removed,
-            ));
-        };
-        if let Err(error) =
-            checked_unlink(parent.as_raw_fd(), &self.root_name, &self.root.file, true)
-        {
-            return Err((
-                Box::new(unavailable(
-                    "tagged cache directory could not be removed",
-                    error,
-                )),
-                removed,
-            ));
-        }
-        Ok(removed)
+        self.remove_bound(&mut removed)
+            .map(|()| removed)
+            .map_err(|error| (Box::new(error), removed))
     }
 
-    fn verify_bound_path(&self) -> Result<(), Error> {
+    fn remove_bound(&self, removed: &mut u64) -> Result<(), Error> {
+        let (worktree, parent) = self.open_bound_parent()?;
+        let current = open_dir_at(parent.as_raw_fd(), &self.root_name)?;
+        self.verify_cache(&current)?;
+        let relative = self
+            .expected_cache
+            .strip_prefix(&self.expected_root)
+            .map_err(|_| refused("tagged cache is outside its worktree"))?;
+        let original = CString::new(relative.as_os_str().as_bytes())
+            .map_err(|_| refused("tagged cache path cannot be recorded for recovery"))?;
+        let (name, stage) =
+            linux_removal_stage(worktree.as_raw_fd(), &original).map_err(io_error)?;
+        let stage_path = self
+            .expected_root
+            .join(std::ffi::OsStr::from_bytes(name.as_bytes()));
+        let location = CacheLocation {
+            root: &self.root.file,
+            path: stage_path.join("entry"),
+        };
+        let captured = self
+            .verify_capture_parent(&parent, &stage)
+            .and_then(|()| check_removal_deadline(self.deadline))
+            .and_then(|()| {
+                linux_capture_at(
+                    parent.as_raw_fd(),
+                    &self.root_name,
+                    stage.as_raw_fd(),
+                    c"entry",
+                )
+                .map_err(|error| unavailable("tagged cache could not be moved into staging", error))
+            });
+        let result = match captured {
+            Ok(()) => {
+                let result = self.remove_staged(&parent, &stage, &location, removed);
+                if result.is_err()
+                    && descriptor_at(&stage, &stage_path)
+                    && self.origin_parent_matches(&parent).is_ok()
+                    && linux_restore_at(
+                        stage.as_raw_fd(),
+                        c"entry",
+                        parent.as_raw_fd(),
+                        &self.root_name,
+                    )
+                    .is_ok()
+                {
+                    // An interrupted run can retry from the old name when
+                    // restoration is durable and nothing filled that name.
+                    stage.sync_all().map_err(io_error)?;
+                    parent.sync_all().map_err(io_error)?;
+                }
+                result
+            }
+            Err(error) => Err(error),
+        };
+        if descriptor_at(&stage, &stage_path)
+            && stat_at_raw(stage.as_raw_fd(), c"entry")
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let _ = linux_clear_stage_fence(worktree.as_raw_fd(), &name, &stage);
+        }
+        result
+    }
+
+    fn verify_capture_parent(&self, parent: &File, stage: &File) -> Result<(), Error> {
+        ensure_same_mount(stage, self.root_device, self.root_mount)?;
+        self.origin_parent_matches(parent)
+    }
+
+    fn remove_staged(
+        &self,
+        parent: &File,
+        stage: &File,
+        location: &CacheLocation<'_>,
+        removed: &mut u64,
+    ) -> Result<(), Error> {
+        stage.sync_all().map_err(io_error)?;
+        parent.sync_all().map_err(io_error)?;
+        self.origin_parent_matches(parent)?;
+        let captured = open_dir_at(stage.as_raw_fd(), c"entry")?;
+        self.verify_cache(&captured)?;
+        location.confirm(&captured).map_err(io_error)?;
+        self.root
+            .remove_contents(true, self.deadline, removed, location)?;
+        location.confirm(&captured).map_err(io_error)?;
+        linux_unlink_at(stage.as_raw_fd(), c"entry", true)
+            .map_err(|error| unavailable("tagged cache directory could not be removed", error))?;
+        stage.sync_all().map_err(io_error)
+    }
+
+    fn origin_parent_matches(&self, expected: &File) -> Result<(), Error> {
+        let (_, parent) = self.open_bound_parent()?;
+        if eliot_plugin::file_identity(&parent).map_err(io_error)?
+            != eliot_plugin::file_identity(expected).map_err(io_error)?
+        {
+            return Err(refused("tagged cache parent moved during removal"));
+        }
+        Ok(())
+    }
+
+    fn open_bound_parent(&self) -> Result<(File, File), Error> {
         let root = open_absolute(&self.expected_root)?;
         if identity(&root)? != self.expected_root_identity || is_stand(&root)? {
             return Err(refused("worktree cache root changed before removal"));
         }
-        let relative = self
+        let relative_parent = self
             .expected_cache
             .strip_prefix(&self.expected_root)
-            .map_err(|_| refused("tagged cache escaped its worktree root"))?;
-        let mut current = root;
+            .ok()
+            .and_then(Path::parent)
+            .ok_or_else(|| refused("tagged cache escaped its worktree root"))?;
+        let mut current = root.try_clone().map_err(io_error)?;
         ensure_same_mount(&current, self.root_device, self.root_mount)?;
-        for component in relative.components() {
+        for component in relative_parent.components() {
             let Component::Normal(name) = component else {
                 return Err(refused("invalid tagged cache path before removal"));
             };
@@ -83,11 +166,43 @@ impl PreparedCache {
                 ));
             }
         }
-        if identity(&current)? != identity(&self.root.file)? {
+        Ok((root, current))
+    }
+
+    fn verify_cache(&self, directory: &File) -> Result<(), Error> {
+        ensure_same_mount(directory, self.root_device, self.root_mount)?;
+        if protected(directory)? || identity(directory)? != identity(&self.root.file)? {
             return Err(refused("tagged cache changed before removal"));
         }
         Ok(())
     }
+}
+
+struct CacheLocation<'a> {
+    root: &'a File,
+    path: PathBuf,
+}
+
+impl CacheLocation<'_> {
+    fn confirm(&self, parent: &File) -> io::Result<()> {
+        if !descriptor_at(self.root, &self.path)
+            || !descriptor_path(parent)?.starts_with(&self.path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "tagged cache moved outside its private staging",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn descriptor_path(directory: &File) -> io::Result<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+}
+
+fn descriptor_at(directory: &File, path: &Path) -> bool {
+    descriptor_path(directory).is_ok_and(|actual| actual == path)
 }
 
 struct Node {
@@ -355,6 +470,7 @@ impl Node {
         is_root: bool,
         deadline: Instant,
         removed: &mut u64,
+        location: &CacheLocation<'_>,
     ) -> Result<(), Error> {
         if protected(&self.file)? {
             return Err(refused("tagged cache contains a repository or stand"));
@@ -371,27 +487,22 @@ impl Node {
             }
         }
         for entry in &self.entries {
-            if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "tagged cache removal deadline elapsed",
-                ));
-            }
+            check_removal_deadline(deadline)?;
             match entry {
                 Entry::Directory(node) => {
-                    node.remove_contents(false, deadline, removed)?;
+                    node.remove_contents(false, deadline, removed, location)?;
                     let parent = node
                         .parent
                         .as_ref()
                         .ok_or_else(|| refused("cache directory parent handle missing"))?;
-                    checked_unlink(parent.as_raw_fd(), &node.name, &node.file, true).map_err(
+                    checked_unlink(parent, &node.name, &node.file, true, location).map_err(
                         |error| {
                             unavailable("tagged cache subdirectory could not be removed", error)
                         },
                     )?;
                 }
                 Entry::File { file, name, .. } => {
-                    let reclaimed = checked_unlink(self.file.as_raw_fd(), name, file, false)
+                    let reclaimed = checked_unlink(&self.file, name, file, false, location)
                         .map_err(|error| {
                             unavailable("tagged cache file could not be removed", error)
                         })?;
@@ -400,12 +511,7 @@ impl Node {
             }
         }
         if is_root {
-            if Instant::now() >= deadline {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "tagged cache removal deadline elapsed",
-                ));
-            }
+            check_removal_deadline(deadline)?;
             let tag_os = std::ffi::OsStr::from_bytes(TAG.as_bytes());
             for entry in std::fs::read_dir(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
                 .map_err(io_error)?
@@ -417,12 +523,22 @@ impl Node {
             }
             let tag_name = c_name(TAG.as_bytes())?;
             let tag = self.checked_tag(&tag_name)?;
-            let reclaimed = checked_unlink(self.file.as_raw_fd(), &tag_name, tag, false)
+            let reclaimed = checked_unlink(&self.file, &tag_name, tag, false, location)
                 .map_err(|error| unavailable("tagged cache marker could not be removed", error))?;
             *removed = removed.saturating_add(reclaimed);
         }
         Ok(())
     }
+}
+
+fn check_removal_deadline(deadline: Instant) -> Result<(), Error> {
+    if Instant::now() >= deadline {
+        return Err(unavailable(
+            "tagged cache removal deadline elapsed",
+            io::ErrorKind::TimedOut.into(),
+        ));
+    }
+    Ok(())
 }
 
 fn open_absolute(path: &Path) -> Result<File, Error> {
@@ -436,7 +552,7 @@ fn open_absolute(path: &Path) -> Result<File, Error> {
     Ok(current)
 }
 
-fn open_dir_at(parent: i32, name: &CString) -> Result<File, Error> {
+fn open_dir_at(parent: i32, name: &CStr) -> Result<File, Error> {
     crate::platform::script_file::linux_open_dir_at(parent, name).map_err(io_error)
 }
 
@@ -452,7 +568,7 @@ fn stat_at(parent: i32, name: &CString) -> Result<libc::stat, Error> {
     stat_at_raw(parent, name).map_err(io_error)
 }
 
-fn stat_at_raw(parent: i32, name: &CString) -> io::Result<libc::stat> {
+fn stat_at_raw(parent: i32, name: &CStr) -> io::Result<libc::stat> {
     crate::platform::script_file::linux_stat_at(parent, name)
 }
 
@@ -460,8 +576,21 @@ fn same_identity(file: &File, stat: &libc::stat) -> Result<bool, Error> {
     same_identity_io(file, stat).map_err(io_error)
 }
 
-fn checked_unlink(parent: i32, name: &CString, file: &File, directory: bool) -> io::Result<u64> {
-    crate::platform::script_file::linux_checked_unlink_at(parent, name, file, directory)?;
+fn checked_unlink(
+    parent: &File,
+    name: &CStr,
+    file: &File,
+    directory: bool,
+    location: &CacheLocation<'_>,
+) -> io::Result<u64> {
+    location.confirm(parent)?;
+    crate::platform::script_file::linux_checked_unlink_at(
+        parent.as_raw_fd(),
+        name,
+        file,
+        directory,
+        |stage| location.confirm(stage),
+    )?;
     if directory {
         return Ok(0);
     }
