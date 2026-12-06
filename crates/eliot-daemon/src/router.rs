@@ -2944,15 +2944,39 @@ impl Router {
         principal: &Principal,
         remote: Option<&eliot_core::RemoteCallContext>,
     ) -> Result<Option<Value>> {
-        let store = self.inner.store.lock().await;
-        store.ensure_committed_reads()?;
-        if [
+        let has_daemon_owned_source = [
             sources::RETAINED_SOURCE_SNAPSHOT,
             eliot_store::SEND_SOURCE_BASE_BYTES_ARG,
         ]
         .iter()
-        .any(|key| request.args.get(key).is_some())
+        .any(|key| request.args.get(key).is_some());
+        if is_user_event_verb(&request.verb)
+            && !request.has_agent_bindings()
+            && request.selector.is_none()
+            && !has_daemon_owned_source
         {
+            // Targetless event replay needs only committed rows. Admission
+            // rechecks a miss under the writer before creating a command.
+            let readers = Arc::clone(&self.inner.projection_readers);
+            let request = request.clone();
+            let principal = principal_name(principal);
+            let remote = remote.cloned();
+            let admission = tokio::task::spawn_blocking(move || {
+                readers.read(|store| {
+                    store.replay_command_submission(&principal, &request, remote.as_ref())
+                })
+            })
+            .await
+            .map_err(|_| {
+                Error::new(ErrorCode::Internal, "command replay snapshot reader failed")
+            })??;
+            return admission
+                .map(|admission| self.retained_command_result(admission))
+                .transpose();
+        }
+        let store = self.inner.store.lock().await;
+        store.ensure_committed_reads()?;
+        if has_daemon_owned_source {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "source delivery metadata is daemon-owned",
