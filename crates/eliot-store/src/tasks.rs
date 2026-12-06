@@ -570,6 +570,13 @@ impl<'a> TaskAdmission<'a> {
             }
         }
         let event = insert_daemon_event(tx, now, event_kind, "task", None, None, event_data)?;
+        // Correction order needs the admission position after event retention.
+        if matches!(method, "task.steer" | "task.interrupt") {
+            db!(tx.execute(
+                "UPDATE task_admissions SET receipt=json_set(receipt,'$.admission_seq',?2) WHERE id=?1",
+                params![id, event.seq],
+            ));
+        }
         if requeue {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }

@@ -17,6 +17,10 @@ pub struct TaskTurnAdmission {
     dispatch_digest: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction_text: Option<String>,
+    /// Sequence of this admission's Event, set in the admitting transaction.
+    /// Correction order keeps it after event retention prunes that Event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_seq: Option<i64>,
 }
 
 impl TaskTurnAdmission {
@@ -170,6 +174,7 @@ impl Store {
                 },
                 interrupt,
                 dispatch_digest,
+                admission_seq: None,
                 correction_text: None,
             };
             let retained = TaskTurnAdmission { correction_text, ..response.clone() };
@@ -357,9 +362,11 @@ pub(super) fn retained_correction_on(
     {
         return Err(invalid_receipt());
     }
+    // The receipt keeps its admission position; receipts from earlier releases
+    // use their admission Event while retention keeps it.
     Ok((
         admission.correction_text.ok_or_else(invalid_receipt)?,
-        event_seq,
+        admission.admission_seq.or(event_seq),
         created_at,
     ))
 }

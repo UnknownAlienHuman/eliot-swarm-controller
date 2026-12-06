@@ -169,9 +169,9 @@ pub(super) fn pick_task_corrections_tx(
     if pending.is_empty() {
         return Ok(request);
     }
-    // Event sequence is unique and committed by both admission paths. A
-    // missing event means the admission aged out of event retention, so those
-    // rows sort first by admission time.
+    // The admission sequence is unique and committed by both admission paths.
+    // Receipts keep it; only an earlier release's receipt whose Event aged out
+    // has none, and those sort first by admission time.
     pending.sort_unstable_by_key(|(seq, created, ..)| (seq.is_some(), seq.unwrap_or(0), *created));
     let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
     let mut selected = Vec::new();
