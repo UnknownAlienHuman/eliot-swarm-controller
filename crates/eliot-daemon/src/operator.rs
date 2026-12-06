@@ -77,7 +77,7 @@ pub fn inherited_agent_parent_data_dir() -> Option<PathBuf> {
     Some(resolved)
 }
 
-pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
+pub fn stand_removal_parent() -> Result<Option<PathBuf>> {
     if let Some(parent) = inherited_agent_parent_data_dir() {
         return Ok(Some(parent));
     }
@@ -87,7 +87,7 @@ pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
     }
     Err(Error::new(
         ErrorCode::NotAllowed,
-        "stand prune requires the local Owner or a bound Agent principal",
+        "stand removal requires the local Owner or a bound Agent principal",
     ))
 }
 

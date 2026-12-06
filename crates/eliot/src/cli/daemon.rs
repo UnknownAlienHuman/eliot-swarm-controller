@@ -65,6 +65,14 @@ pub(crate) async fn run_daemon(
             "--foreground is only valid when starting the daemon",
         ));
     }
+    if args.action.is_none()
+        && !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)?
+    {
+        return Err(Failure::for_read(eliot_core::Error::new(
+            ErrorCode::NotAllowed,
+            "daemon startup requires the local Owner",
+        )));
+    }
     match args.action {
         Some(DaemonAction::Update {
             health_decision: Some(restart_id),
