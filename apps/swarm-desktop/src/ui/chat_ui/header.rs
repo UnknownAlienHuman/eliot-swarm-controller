@@ -591,7 +591,7 @@ impl Component for Header {
                         Some(objective) => {
                             format!("No goal set: the first message is the objective: {objective}")
                         }
-                        None => "Set a goal this task keeps working toward".to_owned(),
+                        None => "View this conversation's retained goal".to_owned(),
                     },
                 ),
             };

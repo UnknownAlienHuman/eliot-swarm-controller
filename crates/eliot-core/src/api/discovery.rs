@@ -621,13 +621,13 @@ macro_rules! swarm_methods {
                 true, [Owner, RemoteManager], true, 40, direct task_interrupt(request, principal),
                 checked, "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
             TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
-                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request),
+                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request, principal),
                 checked, "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 checked, "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
-                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request),
+                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request, principal),
                 checked, "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
                 true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),
@@ -917,7 +917,7 @@ macro_rules! swarm_methods {
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
                 true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
-                checked, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
+                checked, "Move Agent work to a new session; Owner anywhere, manager for a worker in scope. To start checked work in another Project, create a Task there.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),
                 checked, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]};
@@ -938,7 +938,7 @@ macro_rules! swarm_methods {
                 "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0};
             ProjectAssignmentLaunch: "project.assignment.launch", $crate::api::ProjectAssignmentLaunchRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner], false, 30, direct project_assignment_launch(request, principal, owner_process),
-                "Reserve a free project and admit a manager launch in one transaction.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
+                "Reserve a free project and launch a plain project manager. Use task.create and task.manager.start for a managed Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
             ProjectAssignmentRelease: "project.assignment.release", $crate::api::ProjectAssignmentReleaseRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner, Agent], false, 30, direct project_assignment_release(request, principal),
                 "Release the current manager by expected epoch.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_epoch":1};
@@ -1007,7 +1007,7 @@ macro_rules! swarm_methods {
                 checked, "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
             GoalSet: "goal.set", $crate::api::GoalSetRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_set(request, principal),
-                checked, "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
+                checked, "Replay an accepted Agent Goal set with its original ID and definition. Use task.create or task.edit for managed work.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
@@ -1019,7 +1019,7 @@ macro_rules! swarm_methods {
                 checked, "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_resume(request, principal),
-                checked, "Resume a paused Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Resume a retained Eliot Goal, including one blocked by legacy cost accounting.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
                 true, [Owner], false, 30, direct goal_round(request, principal),
                 "Request one exact idle-event or cadence-slot Goal round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};

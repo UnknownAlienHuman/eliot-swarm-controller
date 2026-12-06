@@ -143,7 +143,7 @@ pub(crate) enum CliCommand {
     /// status and details when supported. Starts no model turn and performs
     /// no inference.
     Quota(QuotaArgs),
-    /// Attach to an exact native subject without taking control of it.
+    /// Replay a retained observer attach by its original ID. Use discover for inventory.
     Attach(AttachArgs),
     /// Start an Agent using the named profile.
     Launch(LaunchArgs),
@@ -199,9 +199,9 @@ pub(crate) enum CliCommand {
     Watch(WatchArgs),
     /// Read an Agent's retained turn results.
     Result(ResultArgs),
-    /// Read a bounded, private page of native or rollout history.
+    /// Read a retained observer subject. Use result for committed turns.
     History(HistoryArgs),
-    /// Detach Eliot's observer from an Agent generation.
+    /// Logically detach a retired observer binding from an Agent generation.
     Detach(DetachArgs),
     /// Stop an Agent.
     Stop(StopArgs),
@@ -1057,6 +1057,13 @@ pub(crate) enum TaskCommand {
         /// Read the complete request from FILE. Use - to read stdin.
         #[arg(value_name = "FILE")]
         request: PathBuf,
+    },
+    /// Start a manager Attempt to plan an aggregate Task.
+    ManagerStart {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
     },
     /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
@@ -2179,15 +2186,15 @@ pub(crate) struct ProviderClearHoldArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCommand {
-    /// Set (or replace) the Agent's Eliot-mode Goal with an explicit check command.
+    /// Replay an accepted legacy Agent Goal set. Use `task create` for new managed work.
     Set(Box<GoalSetArgs>),
     /// Show the Goal definition, counters, budgets and limits.
     Show(GoalShowArgs),
     /// Pause the Goal; a paused Goal takes no rounds.
     Pause(GoalPauseArgs),
-    /// Clear the Goal; only `set` revives a cleared Goal.
+    /// Clear a retained Agent Goal.
     Clear(GoalClearArgs),
-    /// Resume a paused Goal on its bound generation.
+    /// Resume a retained Goal on its bound generation, including after a legacy cost block.
     Resume(GoalResumeArgs),
     /// Run one round keyed by the exact idle event seq or cadence slot.
     Round(GoalRoundArgs),

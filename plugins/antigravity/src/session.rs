@@ -582,11 +582,6 @@ impl Session {
         {
             let mut state = self.state.lock().await;
             state.bind_conversation(&self.conversation).await?;
-            state.bind_checkpoint_transcript(
-                plan.mcp_root.as_deref(),
-                plan.checkpoint_root.as_deref(),
-                plan.resume().is_some(),
-            );
         }
         // The native model selector changes the advertised thought levels.
         // Validate each level against the config options echoed after that

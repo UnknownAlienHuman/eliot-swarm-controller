@@ -414,6 +414,7 @@ async fn run_owned(
 struct DaemonRuntime {
     store: crate::rpc_latency::StoreHandle,
     router: Router,
+    workspaces: crate::workspaces::WorkspaceManager,
     policy: Arc<SecretPolicy>,
     daemon_config: crate::config::DaemonConfig,
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
@@ -596,7 +597,7 @@ async fn initialize_runtime(
     // the loaded limits for the run instead of re-reading the file per send.
     let mail_config =
         crate::config::load_mail_config(data_dir.path()).map_err(startup_config_failure)?;
-    let router = Router::new(
+    let (router, workspaces) = Router::new(
         data_dir.path().to_path_buf(),
         data_dir.owner_token().to_owned(),
         std::sync::Arc::clone(&store),
@@ -635,14 +636,15 @@ async fn initialize_runtime(
     };
 
     router.set_previous_crash(previous_crash);
-    let recovered = router.recover_agent_runtime_sources().await?;
+    let mut recovered = router.recover_agent_runtime_sources().await?;
     {
         let mut store = store.lock().await;
         store.inference_recover()?;
+        recovered.extend(store.retire_observer_sources(now_ms())?);
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    router.settle_legacy_reset_fences().await?;
+    workspaces.settle_legacy_reset_fences(None).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
@@ -693,6 +695,7 @@ async fn initialize_runtime(
     Ok(DaemonRuntime {
         store,
         router,
+        workspaces,
         policy,
         capacity,
         capacity_retained: report.retained,
@@ -713,6 +716,7 @@ async fn spawn_workers(
     let DaemonRuntime {
         store,
         router,
+        workspaces,
         policy,
         capacity,
         capacity_retained,
@@ -720,6 +724,7 @@ async fn spawn_workers(
         cloud_mcp_config,
         attention_config,
     } = runtime;
+    let bus = capacity.bus.clone();
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
     logging::record(&policy, "daemon.ipc_bound", &[], None);
     let info = {
@@ -819,13 +824,20 @@ async fn spawn_workers(
     ));
     let attention_router = router.clone();
     let attention_reporter = worker_reporter.clone();
+    let attention_workspaces = workspaces.clone();
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
+        let workspaces = attention_workspaces.clone();
         async move {
-            let result =
-                crate::router::run_attention(router, attention_config, shutdown.clone(), reporter)
-                    .await;
+            let result = crate::router::run_attention(
+                router,
+                workspaces,
+                attention_config,
+                shutdown.clone(),
+                reporter,
+            )
+            .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };
@@ -875,14 +887,19 @@ async fn spawn_workers(
         },
     ));
     let task_controller_router = router.clone();
+    let task_events = bus.clone();
     workers.spawn(crate::daemon::workers::supervise(
         Router::TASK_CONTROLLER,
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
             let router = task_controller_router.clone();
+            let workspaces = workspaces.clone();
+            let bus = task_events.clone();
             async move {
-                let result = router.run_task_controller(shutdown.clone()).await;
+                let result = router
+                    .run_task_controller(&workspaces, &bus, shutdown.clone())
+                    .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
@@ -1005,6 +1022,7 @@ async fn spawn_workers(
     });
     let operations_router = router.clone();
     let operations_root = data_dir.path().to_path_buf();
+    let operations_bus = bus.clone();
     workers.spawn(crate::daemon::workers::supervise(
         "project_operations",
         worker_reporter.clone(),
@@ -1012,9 +1030,11 @@ async fn spawn_workers(
         move |shutdown: watch::Receiver<bool>| {
             let router = operations_router.clone();
             let data_root = operations_root.clone();
+            let bus = operations_bus.clone();
             async move {
                 let result =
-                    automation::run_project_operations(router, data_root, shutdown.clone()).await;
+                    automation::run_project_operations(router, bus, data_root, shutdown.clone())
+                        .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
@@ -1063,7 +1083,7 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown| {
             let router = switch_router.clone();
-            let events = router.subscribe_events();
+            let events = bus.subscribe();
             let reporter = switch_reporter.clone();
             async move {
                 reporter.running("provider_switch");

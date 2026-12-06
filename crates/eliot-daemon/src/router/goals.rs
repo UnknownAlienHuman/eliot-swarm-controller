@@ -42,7 +42,6 @@ use eliot_core::{
     },
     limits::MAX_FRAME_BYTES,
 };
-use eliot_plugin::sync::LockExt;
 use eliot_store::{
     GoalCheckCustody, GoalCheckDeadlineTarget, GoalCheckHistoryEntry, GoalCheckResult,
     GoalContinuation, GoalRoundClaim, GoalRoundCommit, GoalRoundDecision, GoalRoundKey,
@@ -314,58 +313,24 @@ impl Router {
         })?;
         require_eliot_mode(request.mode)?;
         let principal = super::principal_name(principal);
-        // A retry is answered from the retained result before the workspace
-        // is read again for a starting point.
-        let (replay, agent) = {
-            let mut store = self.inner.store.lock().await;
-            let replay = store.goal_set_replay(
+        let view = self
+            .inner
+            .store
+            .lock()
+            .await
+            .goal_set_replay(
                 &request.agent,
                 request.mode.as_str(),
                 &request.id,
                 &principal,
                 &request.definition,
-            )?;
-            let agent = if replay.is_none() {
-                store.get_agent(&request.agent)?
-            } else {
-                None
-            };
-            (replay, agent)
-        };
-        let view = match replay {
-            Some(view) => view,
-            None => {
-                let agent = agent
-                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
-                let cwd = request
-                    .definition
-                    .check_cwd
-                    .clone()
-                    .or(agent.workspace.clone());
-                program::resolve(request.definition.check[0].clone(), cwd).await?;
-                let scope_base = self
-                    .goal_scope_base(&request.agent, &request.definition)
-                    .await?;
-                let mut store = self.inner.store.lock().await;
-                if store.get_agent(&request.agent)?.is_none_or(|current| {
-                    current.generation != agent.generation || current.workspace != agent.workspace
-                }) {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "Goal Agent changed while its check was resolved",
-                    ));
-                }
-                store.goal_set(
-                    &request.agent,
-                    request.mode.as_str(),
-                    &request.id,
-                    &principal,
-                    &request.definition,
-                    scope_base,
-                    now_ms(),
-                )?
-            }
-        };
+            )?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Agent Goal creation and replacement have retired. Create a Task or edit the existing Task definition.",
+                )
+            })?;
         if view.definition.cadence_ms.is_none() {
             self.notify_goal_reconcile();
         }
@@ -722,7 +687,7 @@ impl Router {
         }
         drop(store);
         let workspace_permit = if let Some(workspace) = probe.workspace.as_deref() {
-            let lock = self.workspace_check_lock(workspace);
+            let lock = self.inner.workspaces.check_lock(workspace);
             Some(tokio::select! {
                 biased;
                 _ = wait_for_cancellation(&mut cancellation) => {
@@ -1221,12 +1186,7 @@ impl Router {
             self.schedule_command(escalation.command.id.clone(), None);
         }
         if let Some(admission) = &result.admission {
-            if admission.command.state == eliot_core::CommandState::Unknown {
-                self.inner
-                    .unknown_commands
-                    .lock_recover()
-                    .insert(admission.command.id.clone());
-            }
+            self.inner.bus.note_unknown_command(&admission.command);
             if admission.is_new {
                 self.schedule_command(
                     admission.command.id.clone(),
@@ -1343,7 +1303,7 @@ pub(crate) async fn run_goal_driver(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("goal_driver");
-    let mut events = router.subscribe_events();
+    let mut events = router.inner.bus.subscribe();
     let mut goal_changes = router.subscribe_goal_reconcile();
     let mut followup_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     followup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

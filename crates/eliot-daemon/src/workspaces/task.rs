@@ -501,26 +501,52 @@ impl WorkspaceManager {
         Ok((path, handoff))
     }
 
-    pub(crate) async fn probe_task_workspace_base(
+    pub(crate) async fn probe_task_infra(
         &self,
-        scope: &CommandScope,
-        registration: &ProjectRegistrationView,
-        kind: eliot_core::api::TaskKind,
+        task: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let git = WorkspaceGit::new()?;
-        let frozen = self
-            .freeze_task_workspace(
-                &git,
-                scope,
-                eliot_core::AttemptRole::Executor,
-                registration,
-                None,
-            )
-            .await?;
-        self.fetch_task_base(registration, frozen.base_oid, kind, shutdown)
-            .await?;
-        crate::automation::verify_project_registration(&self.inner.data_root, registration).await
+        let (probe, kind) = {
+            let store = self.inner.store.lock().await;
+            let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
+                return Ok(());
+            };
+            (probe, store.task_definition(task)?.0.kind)
+        };
+        let outcome = async {
+            let registration = probe.registration.as_ref().ok_or_else(|| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "Restore the Task's registered Project before retrying the base fetch",
+                )
+            })?;
+            let git = WorkspaceGit::new()?;
+            let frozen = self
+                .freeze_task_workspace(
+                    &git,
+                    &probe.scope,
+                    eliot_core::AttemptRole::Executor,
+                    registration,
+                    None,
+                )
+                .await?;
+            self.fetch_task_base(registration, frozen.base_oid, kind, shutdown.clone())
+                .await?;
+            crate::automation::verify_project_registration(&self.inner.data_root, registration)
+                .await
+        }
+        .await;
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let failure = outcome.err().map(|error| {
+            let policy = SecretPolicy::new(self.inner.secrets.lock_recover().iter());
+            policy.redact_bounded(&error.message, 4096)
+        });
+        let mut store = self.inner.store.lock().await;
+        let events = store.settle_task_infra_probe(&probe, failure.as_deref(), now_ms())?;
+        self.inner.bus.publish(&events);
+        Ok(())
     }
 
     async fn freeze_task_workspace(

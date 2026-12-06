@@ -554,11 +554,12 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `project.discover` | owner-only opened Git checkout registration through the settings writer; non-Git paths return no project |
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
 | `timer.get/run` | owner-only timer read and idempotent manual firing |
-| `goal.set/get/pause/clear/resume/round` | owner-only Eliot-mode Goal with explicit and automatic idle rounds plus explicit cadence slot rounds; automatic driving needs `max_turns` or `max_rounds`; native mode is `unsupported`; `max_cost` needs the Agent's native session cost in its unit |
+| `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
+| `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |
 | `agent.discover` | owner-only native metadata discovery, without creating Agents |
-| `agent.history` | owner-only bounded history of an exact observed subject |
+| `agent.history` | Owner-only retained observer subject for the exact generation |
 | `mail.send/inbox/read/ack`, `var.set/get/list` | addressed queued mail with separate acknowledgement, shared variables with CAS and one-scope key paging |
 | `binding.list/get` | scoped, revision-bound reads of retained Git work records |
 | `swarm.reparent` | Owner-only atomic subtree or all-children manager change; generation-bound, no native effect |
@@ -1296,8 +1297,7 @@ Unarchive applies the same state, turn, request and command guards and skips
 the custody check. The flag is durable. An explicit Owner Resume, or admission of
 steer or inject, atomically unarchives its target, including selector members,
 so new activity appears in the default list. Send and other Resume paths require
-an unarchived target. Reattaching an archived observer opens a new `observe` source and
-clears the flag, so a live reader is never hidden.
+an unarchived target.
 `agent.list` accepts `archived:"exclude"` (default), `"only"` or `"include"`;
 totals and cursors use the same filter. The default also lists an archived ended
 (stopped, failed or lost) Agent while its custody is unresolved, as when an archived
@@ -2577,6 +2577,10 @@ workspace/worktree/base overrides still use normal launch validation. The route
 preserves A's project authorization scope for handoff. The new Agent records the
 registration resolved from its workspace. No launch prompt or parent override is accepted.
 
+The handoff can carry the source's retained Goal. Switching into a different
+Project with a Goal check returns `unsupported` before the source Stop.
+Create a Task in that Project for checked work.
+
 A switch reusing its source's preset carries each frozen launch override into
 the successor unless the Owner supplies that selector. An explicit Owner switch
 to a different named profile of the same harness also carries the overrides,
@@ -3037,69 +3041,18 @@ resume or input operation.
 Owned readers finish cleanup after a client disconnect; drain waits for them and force
 cancels their own custody. New discovery rejects during shutdown.
 
-The first observation mutations use the existing command pipeline:
+Local Owner clients use external inventory to inspect native sessions and Task
+adoption to request control. Submitting a new `attach` returns `unsupported`.
+Retry a retained attach with its original mutation ID and request. A changed
+binding conflicts. Existing observe-only Agents retain their command receipts
+and committed results. Native control verbs still refuse observe-only Agents.
 
-```text
-command.submit {id, verb:"attach", expected_generation?,
-  args:{profile,harness,native_scope,native_ref,mode:"observe",project?}}
-command.submit {id, target:AGENT, verb:"detach", expected_generation?, args:{}}
-```
-
-Require an explicit profile. Resolve the same mutation id before rereading mutable
-configuration; retained retries keep their original subject/profile. Attachment reuses
-the canonical scope/reference row. The requested `native_scope` is the discovery
-page's store scope, never a subject `source` label: the proven store refuses any
-other scope before native I/O, settling the attach `failed` (never `unknown`).
-A controlled row or an active observer returns
-`busy`; this increment does not convert control or grant a second identity. Attach
-commits its generation/source fence before reader I/O and installs no Agent token.
-All native control verbs reject observe-only targets, including an owner-issued
-targeted stop; only a tree `stop` expansion skips them and reports them as skipped.
-`mode:"control"` is unsupported. The vendor plugin method is `agent.attach`; it is not
-a second public mutation method.
-
-A reader may return a bound `failed` attach result only when preparation refused before
-native startup or Codex reported `native_start_failed` under its proven no-effect startup
-contract. The Router verifies the exact Agent generation, command, and native subject, and
-accepts `failed` only after the owned reader is confirmed closed. Same-command retries replay
-the retained failure; a changed binding conflicts. An uncertain startup or cleanup remains
-`unknown`.
-
-`agent.history` is a separate owner-only read. `source` is required and must be
-`native` or `rollout`; `view` is required and must be `subject`, `turns` or `items`.
-Omitting either required field, supplying `null`, or using a wrong type is `invalid`;
-other source/view values are `invalid`, while unsupported source capabilities retain
-their existing explicit error behavior. Optional `generation`, `turn_id` and `cursor`
-may be omitted or `null` to mean absent; other wrong types are `invalid`. A supplied
-generation must be a nonnegative integer (`invalid` otherwise) and equal the current
-observer generation (`stale_generation` otherwise). `items` requires a nonempty `turn_id`;
-`subject` and `turns` forbid it. The read targets an existing observe-only Agent with no
-control identity and is bound to its current generation. The CLI defaults `--source` to
-`native` and sends that value explicitly. Absent optional request members are omitted
-when serialized, never sent as `null`.
-
-Successful reader attachment can leave the Agent `unknown`. History pages are private
-views: they neither replay lifecycle into the event bus nor acknowledge input, command
-or request delivery, or write observation pages to Store. Bind every page/cursor to
-Agent/generation, exact native subject, source/view, turn filter, ordering and selected
-store. Items require an exact turn id. A supplied history `turn_id` is limited to 16 KiB
-and rejects control characters. The `ObservationQuery` cursor bound is nonempty and at
-most 16 KiB; it has no additional control-character rule. Pages contain at most 1,000
-entries and are at most 900 KiB encoded. `entries` and `coverage` are opaque JSON values;
-the wrapper does not reinterpret native/vendor records or coverage fields.
-
-The Router rejects a non-null `next_cursor` equal to the request cursor, regardless of
-source coverage. An absent cursor does not let a wrapper infer complete history: preserve
-the opaque coverage object and do not synthesize completeness.
-Unsupported source/paging stays explicit. Observation never resumes a thread to obtain
-history. See the neutral
-`ObservationPage` bounds in [plugin protocol](plugin-protocol.md#host-requests).
-The native subject projection read at attach is retained with the applied attach
-outcome: when the live observer reader has lapsed, `source=native, view=subject` is
-served from that retained metadata bound to the current generation. Turns/items views
-still require the live reader, and a later detach still fences every read.
-Observe detach fences new reads, closes only its reader and records source closure
-after cleanup. It retains unknown native state and never reports native session end.
+`agent.history` serves the retained subject of an applied attach with `source`
+set to `native` and `view` set to `subject`, without a turn or cursor filter.
+The Owner read binds to the current observer generation, and a supplied stale
+generation is refused. Other history views return `unsupported`. Use
+`agent.result` for committed turn records. A logical `detach` uses the existing
+generation fence, retires the observer binding and leaves the native session alone.
 
 Controlled detach applies only to independently living sessions/services and remains
 unsupported until that native path exists: revoke control and become observe-only on
@@ -3881,7 +3834,10 @@ bound. `stand down` and `stand prune` report the skipped count as
 After proving the stand daemon stopped, `stand down`, `stand prune`, and parent
 `cleanup` remove stand files owned by the stand, including its scratch
 repository, and remove stand-created clean worktrees in external repositories
-under the `#885` write fence. Detached stand-created branches in external
+under the `#885` write fence. Recorded chat workspaces under the stand's
+derived chats root are removed with a matching directory identity, and the
+chats root itself once empty; chats under an explicit `daemon.chats_root`
+and the Owner's chats root are never touched. Detached stand-created branches in external
 repositories are retired to local `refs/eliot/archive/<branch>` refs. A worktree
 or branch from the stand Store is touched
 only when the external creation record matches its repository common directory,
@@ -4013,6 +3969,7 @@ swarm provider holds [--after SCOPE] [--limit N]
 swarm provider clear-hold SCOPE --corrective-evidence credentials_updated|configuration_updated|owner_verified [--expected-probe-command ID]
 swarm project assignment claim PROJECT [AGENT] [--generation N] [--revision REVISION] [--remote INSTANCE --grant-revision REV]
 swarm project assignment launch PROJECT --profile P [--adopt-worktree PATH] [--no-policy REASON] [--goal-json JSON_OBJECT]
+swarm task manager-start --task-id TASK --expected-rev REV
 swarm plugin NAME | plugin-test ... | hook ... | mcp
 swarm harnesses | doctor | quota --harness H [--profile P] | identity
 swarm launch-queue [INTENT] [--project P] [--after A]

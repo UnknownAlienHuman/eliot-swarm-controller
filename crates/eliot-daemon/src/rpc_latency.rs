@@ -136,6 +136,7 @@ pub(crate) type StoreHandle = Arc<StoreLock>;
 
 mod user_events;
 pub(crate) use user_events::UserEventDispatchContext;
+pub(crate) mod variable_writes;
 
 pub(crate) struct StoreLock {
     writer: AsyncMutex<Store>,
@@ -290,6 +291,8 @@ impl StoreLock {
         crate::logging::record_writer_holds(policy, report);
     }
 }
+
+pub(crate) mod command_submissions;
 
 struct StoreWait(Instant);
 
