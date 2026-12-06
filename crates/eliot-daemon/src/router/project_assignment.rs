@@ -48,7 +48,6 @@ impl Router {
                         routing::LaunchRouting::default(),
                     )
                     .await?;
-                    super::goals::launch::freeze_launch_goal(self, &mut launch, principal).await?;
                     if policy.contains_value(&launch.args) {
                         return Err(Error::new(
                             ErrorCode::SecretInPayload,

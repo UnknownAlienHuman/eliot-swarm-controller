@@ -188,7 +188,7 @@ impl Router {
                     audit_source: Some(source),
                     ..Default::default()
                 },
-                true,
+                false,
             )
             .await?;
         let mut store = self.inner.store.lock().await;

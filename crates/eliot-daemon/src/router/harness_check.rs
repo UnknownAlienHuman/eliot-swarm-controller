@@ -308,7 +308,7 @@ impl Router {
                     harness_check_candidate: Some(candidate),
                     ..Default::default()
                 },
-                true,
+                false,
             )
             .await
             .map_err(|error| (Box::new(error), "launch"))?;

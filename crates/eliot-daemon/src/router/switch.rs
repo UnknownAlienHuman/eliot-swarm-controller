@@ -544,6 +544,21 @@ impl Router {
                 }),
                 None => None,
             };
+            if let Some(target) = &target
+                && target.id != source.project
+                && super::goals::launch::resolve_task_launch_goal(
+                    self,
+                    &json!({"registered_project": target.id}),
+                    &Principal::Owner,
+                )
+                .await?
+                .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Switching into a Project with a Goal check requires a Task in that Project.",
+                ));
+            }
             let mut launch = SubmitCommand::new(&plan.launch_command, "launch");
             let workspace = match (
                 &target,
@@ -613,7 +628,7 @@ impl Router {
                         provider_failover: provider_failure.is_some(),
                         ..Default::default()
                     },
-                    true,
+                    false,
                 )
                 .await?;
             if let Some((_, choice, identity)) = provider_route {
@@ -732,14 +747,6 @@ impl Router {
             if scope.is_empty() {
                 prepared.request.args[SWITCH_BLANK_SCOPE_ARG] = json!(true);
             }
-            // Continuation retains the source registration unless the Owner
-            // named and verified a target project above.
-            super::goals::launch::freeze_launch_goal(
-                self,
-                &mut prepared.request,
-                &Principal::Owner,
-            )
-            .await?;
             let policy = self.secret_policy_snapshot();
             if policy.contains_value(&prepared.request.args) {
                 return Err(Error::new(
