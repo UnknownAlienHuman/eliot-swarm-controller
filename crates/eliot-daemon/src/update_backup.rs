@@ -19,7 +19,10 @@ use std::time::{Duration, Instant, SystemTime};
 use eliot_client::DaemonInfo;
 
 mod retention;
-pub(crate) use retention::sweep_runtime_retention;
+pub(crate) use retention::{
+    RUNTIME_TEMP_VARIABLES, apply_runtime_temp_environment, prepare_runtime_temp,
+    sweep_runtime_retention,
+};
 
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";

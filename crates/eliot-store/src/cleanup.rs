@@ -361,6 +361,27 @@ impl Store {
             )?)
     }
 
+    /// Workspace helpers have a separate process owner from the Agent Runtime.
+    pub fn workspace_start_temp_quiescent(&self, agent: &str, generation: i64) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        if self.get_workspace(agent)?.is_some_and(|workspace| {
+            workspace.target_generation == generation
+                && !matches!(
+                    workspace.phase,
+                    core::WorkspacePhase::Ready
+                        | core::WorkspacePhase::Failed
+                        | core::WorkspacePhase::Removed
+                )
+        }) {
+            return Ok(false);
+        }
+        self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM processes WHERE owner = ?1 AND state IN ('running','unknown'))",
+            [format!("workspace:{agent}#{generation}")],
+            |row| row.get(0),
+        ).map_err(sql_error!())
+    }
+
     /// Identifies the narrow case where a retained unknown turn from an older
     /// generation is the only historical cleanup gate for a terminal worktree.
     pub fn cleanup_has_retained_unknown_turn(&self, artifact: &ArtifactView) -> Result<bool> {

@@ -764,9 +764,17 @@ impl PluginHost {
                     "Task target environment differs from the approved process profile",
                 ));
             }
+            let binding = eliot_plugin::peer::journal::Binding::from(&request.scope);
+            let runtime_temp =
+                crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+            crate::update_backup::apply_runtime_temp_environment(
+                &mut supplied,
+                runtime_temp.as_deref(),
+            );
             prepend_controller_path(&mut supplied)?;
             request.target_environment = Value::Object(supplied);
-            self.start_task_process(&request, &mut receipt).await
+            self.start_task_process(&request, &mut receipt, runtime_temp.as_deref())
+                .await
         }
         .await;
         match result {
@@ -847,6 +855,7 @@ impl PluginHost {
         &self,
         request: &TaskAttemptRuntime,
         receipt: &mut TaskRuntimeReceipt,
+        runtime_temp: Option<&str>,
     ) -> Result<()> {
         let intent = {
             let store = self.state.store.lock().await;
@@ -877,7 +886,7 @@ impl PluginHost {
             .await?
             .expect("creating a journal returns a writer");
         let harness = request.qualification.target.harness.as_str();
-        let command = self.plugin_command(harness, &request.workspace, true)?;
+        let command = self.plugin_command(harness, &request.workspace, true, runtime_temp)?;
         if !self
             .authorize_task_start(&request.scope, &request.qualification, &request.executable)
             .await?
