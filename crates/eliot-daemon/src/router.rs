@@ -327,7 +327,7 @@ struct RouterInner {
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
     unknown_commands: UnknownCommands,
-    unknown_causes: Mutex<HashMap<String, String>>,
+    unknown_causes: Arc<Mutex<HashMap<String, String>>>,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
@@ -336,7 +336,6 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    dispatch_queue: command::DispatchQueue,
     var_writes: Arc<Mutex<crate::rpc_latency::variable_writes::VarWriteQueue>>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
@@ -353,7 +352,7 @@ struct RouterInner {
     automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
     cleanup_inventory_ready: tokio::sync::Notify,
     cleanup_worker: Mutex<Option<String>>,
-    mode: AtomicU8,
+    mode: Arc<AtomicU8>,
     restart_lease: Mutex<Option<RestartLease>>,
     restart_writes: RwLock<()>,
     shutdown_ready: AtomicBool,
@@ -889,7 +888,7 @@ impl Router {
                 secrets,
                 agent_credentials,
                 unknown_commands,
-                unknown_causes: Mutex::new(HashMap::new()),
+                unknown_causes: Arc::default(),
                 assignment_observations: Mutex::default(),
                 catalog_cache,
                 allowance_reads: Mutex::new(quota::AllowanceReads::default()),
@@ -898,7 +897,6 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                dispatch_queue: command::DispatchQueue::default(),
                 var_writes: Arc::default(),
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
@@ -925,7 +923,7 @@ impl Router {
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
                 cleanup_inventory_ready: tokio::sync::Notify::new(),
                 cleanup_worker: Mutex::new(None),
-                mode: AtomicU8::new(MODE_OPEN),
+                mode: Arc::new(AtomicU8::new(MODE_OPEN)),
                 restart_lease: Mutex::new(None),
                 restart_writes: RwLock::new(()),
                 shutdown_ready: AtomicBool::new(false),
@@ -7985,14 +7983,7 @@ impl Router {
     }
 
     fn redact_native_value(&self, value: &mut Value) {
-        let secrets = self
-            .inner
-            .secrets
-            .lock_recover()
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        crate::redaction::redact_outcome(value, &secrets);
+        crate::redaction::redact_registered_outcome(value, &self.inner.secrets);
     }
 
     pub(crate) async fn settle(
@@ -8146,26 +8137,11 @@ impl Router {
     }
 
     pub(crate) fn note_unknown(&self, events: &[Event]) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        for event in events {
-            let Some(id) = event.data.get("command_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if event.kind == "command.unknown" {
-                unknown.insert(id.to_owned());
-            } else if matches!(
-                event.kind.as_str(),
-                "command.applied"
-                    | "command.failed"
-                    | "command.rejected"
-                    | "command.cancelled"
-                    | "command.resolved"
-            ) {
-                unknown.remove(id);
-                causes.remove(id);
-            }
-        }
+        crate::bus::note_unknown_commands(
+            events,
+            &self.inner.unknown_commands,
+            &self.inner.unknown_causes,
+        );
     }
 
     fn note_unknown_id(&self, id: &str, cause: &str) {
