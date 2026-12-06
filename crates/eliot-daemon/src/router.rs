@@ -76,7 +76,7 @@ pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
-use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions, UnknownCommands};
+use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions};
 use crate::{
     bus::Bus,
     common::{now_ms, valid_environment_name},
@@ -288,8 +288,6 @@ struct RouterInner {
     cloud_mcp_credential: OnceLock<String>,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    unknown_commands: UnknownCommands,
-    unknown_causes: Arc<Mutex<HashMap<String, String>>>,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
@@ -770,7 +768,6 @@ impl Router {
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
-        let unknown_commands: UnknownCommands = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
         let (operation_cancellation, _) = watch::channel(false);
         let (goal_reconcile, _) = watch::channel(0_u64);
@@ -797,7 +794,6 @@ impl Router {
             bus.clone(),
             Arc::clone(&secrets),
             Arc::clone(&agent_credentials),
-            Arc::clone(&unknown_commands),
             progress.clone(),
             monitoring.clone(),
             Arc::clone(&acl_notices),
@@ -829,8 +825,6 @@ impl Router {
                 cloud_mcp_credential: OnceLock::new(),
                 secrets,
                 agent_credentials,
-                unknown_commands,
-                unknown_causes: Arc::default(),
                 assignment_observations: Mutex::default(),
                 catalog_cache,
                 allowance_reads: Mutex::new(quota::AllowanceReads::default()),
@@ -2137,16 +2131,25 @@ impl Router {
     }
 
     pub(crate) fn note_events(&self, events: &[Event]) {
-        self.note_unknown(events);
+        self.inner.bus.note_command_events(events);
         self.signal_progress();
     }
 
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Event> {
-        self.inner.bus.subscribe()
-    }
-
-    pub(crate) async fn event_high_water(&self) -> Result<i64> {
-        self.inner.store.lock().await.high_water()
+    async fn turn_preview_watch(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TurnPreviewWatchRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::TurnPreviewWatchResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let response = self
+            .inner
+            .bus
+            .previews()
+            .watch(&self.inner.store, request, principal)
+            .await?;
+        RpcReply::encode(response)
+            .map_err(|_| Error::new(ErrorCode::Internal, "turn preview could not be encoded"))
     }
 
     pub(crate) fn operation_cancellation_receiver(&self) -> watch::Receiver<bool> {
@@ -2484,7 +2487,7 @@ impl Router {
         // Grouped admission already published, noted, scheduled and
         // signalled; the repeats below are idempotent, like the direct
         // launch path that never scheduled here.
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
@@ -2600,7 +2603,7 @@ impl Router {
                 self.publish_locked(&admission.events);
             }
             drop(store);
-            self.note_unknown_command(&admission.command);
+            self.inner.bus.note_unknown_command(&admission.command);
             if admission.is_new && command_needs_worker(&admission.command) {
                 self.schedule_admission(&admission);
             }
@@ -2677,8 +2680,6 @@ impl Router {
                     mode: Arc::clone(&self.inner.mode),
                     restart_lease: Arc::clone(&self.inner.restart_lease),
                     bus: self.inner.bus.clone(),
-                    unknown_commands: Arc::clone(&self.inner.unknown_commands),
-                    unknown_causes: Arc::clone(&self.inner.unknown_causes),
                 },
             )
             .await;
@@ -2688,7 +2689,9 @@ impl Router {
         self.signal_progress();
         for delivery in &deliveries {
             if let Ok(receipt) = &delivery.outcome {
-                self.note_unknown_command(&receipt.admission.command);
+                self.inner
+                    .bus
+                    .note_unknown_command(&receipt.admission.command);
                 if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
                     self.schedule_admission(&receipt.admission);
                 }
@@ -2810,7 +2813,7 @@ impl Router {
             linked_command,
             ..
         } = admission;
-        self.note_unknown_command(&command);
+        self.inner.bus.note_unknown_command(&command);
         self.signal_progress();
         self.adjust_command_for_read(&mut command);
         serde_json::to_value(submit_result(&command, linked_command.as_ref())).map_err(|_| {
@@ -2882,7 +2885,7 @@ impl Router {
                 return Err(error);
             }
         };
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new {
             self.schedule_command(admission.command.id.clone(), None);
         }
@@ -2914,8 +2917,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(None);
         };
-        self.note_unknown(&admission.events);
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_command_events(&admission.events);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -3140,7 +3143,7 @@ impl Router {
                 return Err(error);
             }
         };
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new {
             self.schedule_command(admission.command.id.clone(), None);
         }
@@ -3194,7 +3197,7 @@ impl Router {
             }
         };
         let admission = submitted?;
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new && command_needs_worker(&admission.command) {
             self.schedule_admission(&admission);
         }
@@ -3225,8 +3228,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(None);
         };
-        self.note_unknown(&admission.events);
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_command_events(&admission.events);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -4693,10 +4696,10 @@ impl Router {
 
     fn adjust_command_for_read(&self, command: &mut Command) {
         if command.state.is_terminal() {
-            self.clear_unknown_id(&command.id);
+            self.inner.bus.clear_unknown_id(&command.id);
         } else if command.state == CommandState::Unknown {
             command.turn_id = None;
-        } else if let Some(cause) = self.unknown_cause(&command.id) {
+        } else if let Some(cause) = self.inner.bus.unknown_cause(&command.id) {
             command.state = CommandState::Unknown;
             command.outcome = Some(json!({"code": "unknown", "cause": cause}));
             command.turn_id = None;
@@ -6574,11 +6577,11 @@ impl Router {
     /// masking). Masking uses the post-clear ids, also like before. Taken
     /// before the snapshot's Store guard, so the guarded part never awaits.
     async fn wait_unknown_marks(&self) -> UnknownMarks {
-        let causes = self.inner.unknown_causes.lock_recover().clone();
+        let causes = self.inner.bus.unknown_causes();
         self.clear_terminal_unknown_cache().await;
         UnknownMarks {
             causes,
-            memory: self.unknown_ids(),
+            memory: self.inner.bus.unknown_ids(),
         }
     }
 
@@ -7841,7 +7844,7 @@ impl Router {
         match result {
             Ok(change) => {
                 if change.value.state.is_terminal() {
-                    self.clear_unknown_id(id);
+                    self.inner.bus.clear_unknown_id(id);
                     if let (Some(agent), Some(generation)) =
                         (change.value.target.as_deref(), change.value.generation)
                     {
@@ -7877,8 +7880,7 @@ impl Router {
     }
 
     fn publish_locked(&self, events: &[Event]) {
-        self.inner.bus.publish(events);
-        self.note_unknown(events);
+        self.inner.bus.publish_commands(events);
         for event in events {
             if event.kind == "command.restart_released"
                 && let Some(command) = event.data["command_id"].as_str()
@@ -7886,31 +7888,6 @@ impl Router {
                 self.schedule_command(command.to_owned(), None);
             }
         }
-    }
-
-    /// Remember a durable Unknown observed during admission or readback.
-    fn note_unknown_command(&self, command: &Command) {
-        if command.state == CommandState::Unknown {
-            self.inner
-                .unknown_commands
-                .lock_recover()
-                .insert(command.id.clone());
-        }
-    }
-
-    pub(crate) fn note_unknown(&self, events: &[Event]) {
-        crate::bus::note_unknown_commands(
-            events,
-            &self.inner.unknown_commands,
-            &self.inner.unknown_causes,
-        );
-    }
-
-    fn note_unknown_id(&self, id: &str, cause: &str) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        unknown.insert(id.to_owned());
-        causes.insert(id.to_owned(), cause.to_owned());
     }
 
     pub(crate) async fn note_unknown_if_uncertain(&self, id: &str, cause: &str) {
@@ -7922,22 +7899,15 @@ impl Router {
                     CommandState::Dispatched | CommandState::Unknown
                 ) =>
             {
-                self.note_unknown_id(id, cause);
+                self.inner.bus.note_unknown_id(id, cause);
             }
-            Err(_) => self.note_unknown_id(id, cause),
+            Err(_) => self.inner.bus.note_unknown_id(id, cause),
             Ok(Some(_)) | Ok(None) => {}
         }
     }
 
-    fn clear_unknown_id(&self, id: &str) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        unknown.remove(id);
-        causes.remove(id);
-    }
-
     pub(crate) async fn clear_terminal_unknown_cache(&self) {
-        let ids = self.unknown_ids();
+        let ids = self.inner.bus.unknown_ids();
         if ids.is_empty() {
             return;
         }
@@ -7954,12 +7924,8 @@ impl Router {
                 .collect::<Vec<_>>()
         };
         for id in terminal {
-            self.clear_unknown_id(&id);
+            self.inner.bus.clear_unknown_id(&id);
         }
-    }
-
-    fn unknown_cause(&self, id: &str) -> Option<String> {
-        self.inner.unknown_causes.lock_recover().get(id).cloned()
     }
 
     async fn mask_unknown_turns(&self, agent: &str, turns: &mut [Turn]) -> Result<()> {
@@ -7967,7 +7933,7 @@ impl Router {
         if turns.is_empty() {
             return Ok(());
         }
-        let memory_unknown = self.unknown_ids();
+        let memory_unknown = self.inner.bus.unknown_ids();
         let turn_keys = turns
             .iter()
             .map(|turn| (turn.generation, turn.turn_id.clone()))
@@ -7983,18 +7949,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    fn unknown_ids(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self
-            .inner
-            .unknown_commands
-            .lock_recover()
-            .iter()
-            .cloned()
-            .collect();
-        ids.sort();
-        ids
     }
 
     fn mode_name(&self) -> &'static str {
