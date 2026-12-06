@@ -298,6 +298,27 @@ pub(crate) fn record_counts(
     write_record(policy, code, &[], Some(counts), None, error)
 }
 
+pub(crate) fn record_writer_holds(policy: &SecretPolicy, sites: Vec<Value>) {
+    const SITES_PER_RECORD: usize = 64;
+    let report = ulid::Ulid::generate().to_string();
+    let parts = sites.len().div_ceil(SITES_PER_RECORD);
+    for (part, sites) in sites.chunks(SITES_PER_RECORD).enumerate() {
+        write_record(
+            policy,
+            "daemon.store_writer_holds",
+            &[],
+            None,
+            Some(Map::from_iter([
+                ("report".to_owned(), json!(report)),
+                ("part".to_owned(), json!(part)),
+                ("parts".to_owned(), json!(parts)),
+                ("sites".to_owned(), json!(sites)),
+            ])),
+            None,
+        );
+    }
+}
+
 fn write_record(
     policy: &SecretPolicy,
     code: &str,
