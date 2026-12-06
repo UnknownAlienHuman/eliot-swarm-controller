@@ -36,10 +36,14 @@ use std::ptr::{null, null_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, UNICODE_STRING,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetSecurityInfo,
@@ -1126,6 +1130,122 @@ pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
         ));
     }
     Ok(sample.record.identity.start_time)
+}
+
+/// Checks the exact process birth from a system snapshot when opening an
+/// individual process handle is denied. The snapshot is observation-only: it
+/// never grants authority to signal or otherwise control the process.
+pub(crate) fn recorded_process_alive_with_snapshot(pid: u32, start_time: u64) -> Result<bool> {
+    match recorded_process_alive(pid, start_time) {
+        Ok(alive) => Ok(alive),
+        Err(_) => process_snapshot_contains_identity(pid, start_time),
+    }
+}
+
+fn process_snapshot_contains_identity(pid: u32, start_time: u64) -> Result<bool> {
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    let mut capacity: usize = 64 * 1024;
+    while capacity <= MAX_BYTES {
+        let mut storage = vec![0u64; capacity.div_ceil(size_of::<u64>())];
+        let buffer_len = storage.len() * size_of::<u64>();
+        let mut returned = 0u32;
+        // SAFETY: storage is aligned and writable for the bounded length.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                storage.as_mut_ptr().cast(),
+                buffer_len as u32,
+                &mut returned,
+            )
+        };
+        match status {
+            0 if returned as usize <= buffer_len => {
+                // SAFETY: the initialized allocation covers the returned length.
+                let bytes = unsafe {
+                    slice::from_raw_parts(storage.as_ptr().cast::<u8>(), returned as usize)
+                };
+                return parse_process_snapshot(bytes, pid, start_time);
+            }
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL => {
+                capacity = (returned as usize).max(buffer_len * 2);
+            }
+            _ => {
+                return Err(process_snapshot_error(format!(
+                    "NtQuerySystemInformation returned {status:#010x}, length {returned}"
+                )));
+            }
+        }
+    }
+    Err(process_snapshot_error(
+        "process snapshot exceeded its bounded capacity",
+    ))
+}
+
+fn parse_process_snapshot(mut entries: &[u8], pid: u32, start_time: u64) -> Result<bool> {
+    // SYSTEM_PROCESS_INFORMATION through UniqueProcessId. Winternl.h leaves
+    // the three times in Reserved1; the process creation FILETIME is at 0x20.
+    #[repr(C)]
+    struct ProcessInformationPrefix {
+        next_entry_offset: u32,
+        _thread_count: u32,
+        _reserved: [u8; 24],
+        create_time: i64,
+        _cpu_times: [u8; 16],
+        _image_name: UNICODE_STRING,
+        _base_priority: i32,
+        process_id: usize,
+    }
+
+    // Check this process against the handle-based reading before using the
+    // snapshot as exit evidence. A layout mismatch leaves custody unknown.
+    let self_pid = std::process::id();
+    let self_birth = process_start_time(self_pid)?;
+    let mut self_matches = false;
+    let mut recorded_alive = false;
+    loop {
+        if entries.len() < size_of::<ProcessInformationPrefix>() {
+            return Err(process_snapshot_error("truncated process snapshot entry"));
+        }
+        // SAFETY: the prefix fits in the slice. Its fields admit arbitrary bits,
+        // and the image name pointer is never dereferenced.
+        let entry = unsafe {
+            entries
+                .as_ptr()
+                .cast::<ProcessInformationPrefix>()
+                .read_unaligned()
+        };
+        if entry.process_id == self_pid as usize {
+            self_matches = entry.create_time as u64 == self_birth;
+        }
+        if entry.process_id == pid as usize {
+            if entry.create_time <= 0 {
+                return Err(process_snapshot_error(
+                    "process snapshot contains an invalid CreateTime",
+                ));
+            }
+            recorded_alive |= entry.create_time as u64 == start_time;
+        }
+        let next = entry.next_entry_offset as usize;
+        if next == 0 {
+            return if self_matches {
+                Ok(recorded_alive)
+            } else {
+                Err(process_snapshot_error(
+                    "process snapshot birth layout did not match",
+                ))
+            };
+        }
+        if next < size_of::<ProcessInformationPrefix>() || next >= entries.len() {
+            return Err(process_snapshot_error(
+                "invalid process snapshot entry offset",
+            ));
+        }
+        entries = &entries[next..];
+    }
+}
+
+fn process_snapshot_error(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::ProcessObservation, message)
 }
 
 pub(crate) fn recorded_process_argv(pid: u32, start_time: u64) -> Result<Vec<String>> {

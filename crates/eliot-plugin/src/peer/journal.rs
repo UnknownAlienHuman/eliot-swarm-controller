@@ -138,8 +138,27 @@ pub enum RestoreRecord<'a> {
     Command(&'a Sending),
     Source {
         batch: &'a Batch,
-        range: Option<(i64, i64)>,
+        receipt: SourceReceipt,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum SourceReceipt {
+    Pending,
+    Acknowledged { first_seq: i64, last_seq: i64 },
+    Rejected,
+}
+
+impl SourceReceipt {
+    pub fn acknowledged_range(self) -> Option<(i64, i64)> {
+        match self {
+            Self::Acknowledged {
+                first_seq,
+                last_seq,
+            } => Some((first_seq, last_seq)),
+            Self::Pending | Self::Rejected => None,
+        }
+    }
 }
 
 type RestoreProof<'a> = dyn FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>> + 'a;
@@ -177,6 +196,7 @@ impl Journal {
     /// The base lock excludes writers from the same chain throughout recovery.
     /// For a pending source, the verifier may return no ACK only when it has
     /// independently proved the publisher is closed. That frame stays intact.
+    /// ACKs and rejections both visit the verifier before settling their frame.
     pub fn reconcile_restore(
         path: &Path,
         last_part: u64,
@@ -209,7 +229,7 @@ impl Journal {
                 &state.binding,
                 RestoreRecord::Source {
                     batch: &pending.batch,
-                    range: None,
+                    receipt: SourceReceipt::Pending,
                 },
             )? {
                 acknowledgements.push((seq, pending.digest, ack));
@@ -769,7 +789,10 @@ impl State {
                         &self.binding,
                         RestoreRecord::Source {
                             batch: &self.pending[&source_frame].batch,
-                            range: Some((first_seq, last_seq)),
+                            receipt: SourceReceipt::Acknowledged {
+                                first_seq,
+                                last_seq,
+                            },
                         },
                     )?;
                 }
@@ -788,6 +811,15 @@ impl State {
                     return Err(integrity(
                         "Runtime journal rejection does not identify its exact batch",
                     ));
+                }
+                if let Some(scan) = restore {
+                    (scan.prove)(
+                        &self.binding,
+                        RestoreRecord::Source {
+                            batch: &self.pending[&source_frame].batch,
+                            receipt: SourceReceipt::Rejected,
+                        },
+                    )?;
                 }
                 self.settle_source(source_frame);
                 Ok(())
