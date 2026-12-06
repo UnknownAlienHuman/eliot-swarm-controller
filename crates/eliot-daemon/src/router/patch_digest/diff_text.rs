@@ -1,6 +1,5 @@
 use super::load_patch_agent;
-use super::{RpcParams, RpcReply};
-use crate::router::{Principal, Router};
+use crate::router::{Principal, Router, RpcParams, RpcReply};
 use crate::{git_monitor::GitProbe, platform::script_file::Directory, workspace_git::DiffCheckout};
 use eliot_core::ErrorCode;
 use eliot_core::{

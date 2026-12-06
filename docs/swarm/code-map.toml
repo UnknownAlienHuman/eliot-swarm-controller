@@ -2947,22 +2947,22 @@ take = "Reuse exact checkout and bounded diff metadata for ReviewSubject constru
 why = "The Agent and rule digest is a projection. Verdict carry needs the stable patch identity of the frozen Candidate."
 src = "checked"
 edits = [
-  { stage = 4, what = "Build the reviewer input from exact committed base and tip with a bounded path digest, or from a frozen report or no-change payload.", symbols = ["build_task_review_input"] },
-  { stage = 9, what = "Read committed workspace and Agent evidence before computing a patch digest.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:210", "crates/eliot-daemon/src/router/patch_digest.rs:268"], symbols = ["build_agent_patch_digest"] },
-  { stage = 4, what = "Reuse exact checkout and bounded diff inputs for Candidate review. Compute stable no-context patch identity from the frozen Git objects for Verdict carry; the current agent_patch_digest and rule attachment format remain projections for their callers.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:73", "crates/eliot-daemon/src/router/patch_digest.rs:100", "crates/eliot-daemon/src/router/patch_digest.rs:200", "crates/eliot-daemon/src/router/patch_digest.rs:453", "crates/eliot-daemon/src/automation.rs:2825"], symbols = ["agent_patch_digest", "attach_rule_patch_digest", "build_agent_patch_digest"] },
+  { stage = 4, what = "Build the reviewer input from exact committed base and tip with a bounded path digest, or from a frozen report or no-change payload.", symbols = ["task_review_input"] },
+  { stage = 9, what = "Read committed workspace and Agent evidence before computing a patch digest.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:163", "crates/eliot-daemon/src/router/patch_digest.rs:194"], symbols = ["read_agent_patch_digest"] },
+  { stage = 4, what = "Keep the Agent patch digest and Task reviewer path summary as bounded projections. Verdict carry uses the patch identity of the frozen Candidate.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:74", "crates/eliot-daemon/src/router/patch_digest.rs:156"], symbols = ["read_agent_patch_digest", "task_review_input"] },
   { stage = 5, what = "Keep exact worktree check event evidence available to legacy patch digests.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:214"] },
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/router/patch_digest/cache.rs"
+path = "crates/eliot-daemon/src/monitor/patch_reads.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
 take = "Keep cache entries fenced by exact checkout identity for display reads."
-why = "The router caches Agent/rule patch projections. The Task verdict refers to immutable Candidate evidence."
+why = "Monitoring caches the Agent patch projection alongside its workspace watch. The Task verdict refers to immutable Candidate evidence."
 src = "checked"
 edits = [
-  { stage = 4, what = "Keep PatchReadCache as a display projection with checkout stamps for the router's Agent/rule digest callers. Keep the durable review subject and Verdict transfer anchored to exact Candidate objects outside this cache.", refs = ["crates/eliot-daemon/src/router/patch_digest/cache.rs:21", "crates/eliot-daemon/src/router/patch_digest/cache.rs:39", "crates/eliot-daemon/src/router.rs:345"], symbols = ["PatchReadCache"] },
+  { stage = 4, what = "Keep PatchReadCache as a display projection with checkout stamps for the Agent digest read. Keep the durable review subject and Verdict transfer anchored to exact Candidate objects outside this cache.", refs = ["crates/eliot-daemon/src/monitor/patch_reads.rs:21", "crates/eliot-daemon/src/monitor/patch_reads.rs:65", "crates/eliot-daemon/src/monitor.rs:151"], symbols = ["PatchReadCache"] },
 ]
 
 [[entry]]
@@ -3564,7 +3564,7 @@ take = "Keep exact checkout identity and local-ref readback for monitoring and d
 why = "Local tracking refs and Pending/Fallback observations cannot establish authoritative remote push outcomes."
 src = "checked"
 edits = [
-  { stage = 4, what = "Keep DiffCheckout exact identity checks for Candidate inputs and the existing monitor and diff callers. origin_default reads a local tracking ref; authoritative push settlement comes from the frozen endpoint in the Git transport.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:419", "crates/eliot-daemon/src/workspace_git/readback.rs:435", "crates/eliot-daemon/src/workspace_git/readback.rs:514", "crates/eliot-daemon/src/workspace_git/readback.rs:587", "crates/eliot-daemon/src/workspace_git/readback.rs:701", "crates/eliot-daemon/src/monitor.rs:1499", "crates/eliot-daemon/src/router/patch_digest/cache.rs:8"], symbols = ["DiffCheckout", "DiffCheckout::origin_default", "WorkspaceGit::refresh_project_readbacks"] },
+  { stage = 4, what = "Keep DiffCheckout exact identity checks for Candidate inputs and the existing monitor and diff callers. origin_default reads a local tracking ref; authoritative push settlement comes from the frozen endpoint in the Git transport.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:419", "crates/eliot-daemon/src/workspace_git/readback.rs:435", "crates/eliot-daemon/src/workspace_git/readback.rs:514", "crates/eliot-daemon/src/workspace_git/readback.rs:587", "crates/eliot-daemon/src/workspace_git/readback.rs:701", "crates/eliot-daemon/src/monitor.rs:1499", "crates/eliot-daemon/src/monitor/patch_reads.rs:8"], symbols = ["DiffCheckout", "DiffCheckout::origin_default", "WorkspaceGit::refresh_project_readbacks"] },
   { stage = 12, what = "Preserve Git readback path grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:105", "crates/eliot-daemon/src/workspace_git/readback.rs:708", "crates/eliot-daemon/src/workspace_git/readback.rs:967", "crates/eliot-daemon/src/workspace_git/readback.rs:1370"], symbols = ["BTreeMap::entry"] },
 ]
 
