@@ -264,6 +264,11 @@ impl Router {
         }
         let source = {
             let store = self.inner.store.lock().await;
+            // Reject callers outside the manager's controlled scope before
+            // resolving a source Agent or touching its workspace checkout.
+            // reserve_switch repeats this authorization in its write
+            // transaction to close the scope-change race.
+            store.authorize_switch_caller(&principal_name(principal), request)?;
             store
                 .get_agent(&request.from)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?

@@ -424,11 +424,7 @@ fn require_switch_principal(principal: &str) -> Result<()> {
 
 /// A manager moves a worker in its own controlled scope to a profile or role,
 /// in the worker's own worktree.
-fn require_switch_caller(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SwitchRequest,
-) -> Result<()> {
+fn require_switch_caller(tx: &Connection, principal: &str, request: &SwitchRequest) -> Result<()> {
     if principal == "owner" {
         return Ok(());
     }
@@ -461,8 +457,12 @@ fn require_switch_caller(
             "a manager switches another worker to a profile or role in that worker's worktree",
         ));
     }
-    let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
+    let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "command is outside the caller's scope",
+        )
+    })?;
     hierarchy::caller_may_command(tx, &caller, &source)
 }
 
@@ -1471,8 +1471,22 @@ impl Store {
         self.ensure_committed_reads()?;
         request.validate()?;
         require_switch_principal(principal)?;
+        // A retained receipt is replayable only for the same live requester
+        // generation. This preserves exact same-id retry while preventing a
+        // superseded Agent token from reading it back.
+        hierarchy::parse_caller(&self.connection, principal)?;
         let (_, digest) = switch_args(principal, request)?;
         replay_on(&self.connection, "owner", request, &digest)
+    }
+
+    /// Authorize a fresh switch before the Router inspects any source
+    /// workspace or snapshots live checkout paths. Reservation repeats this
+    /// check transactionally to close the race with scope changes.
+    pub fn authorize_switch_caller(&self, principal: &str, request: &SwitchRequest) -> Result<()> {
+        self.ensure_committed_reads()?;
+        request.validate()?;
+        require_switch_principal(principal)?;
+        require_switch_caller(&self.connection, principal, request)
     }
 
     /// Current non-observer writer workspaces. Router resolves each path to
