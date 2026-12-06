@@ -1130,6 +1130,7 @@ pub(super) fn reserve_tx(
     generation: i64,
     policy: Option<&PolicyLoader>,
     interactive_owner_launch: bool,
+    replacement: Option<(i64, i64)>,
 ) -> Result<Option<Value>> {
     if agent.observe_only {
         return Ok(None);
@@ -1157,6 +1158,10 @@ pub(super) fn reserve_tx(
         None => {}
     }
 
+    // The switch's checkout fence grants this credit only to its own linked
+    // launch. Retain the source reservation until its custody actually exits.
+    let replacement = reserved_replacement(tx, replacement)?;
+    let replaced_id = replacement.map(|(source, _)| source);
     let original = definitions::frozen_binding(agent)?;
     require_account_room(
         tx,
@@ -1168,22 +1173,32 @@ pub(super) fn reserve_tx(
         }),
         [],
         interactive_owner_launch,
+        replacement,
     )?;
-    require_free(tx, agent, id)?;
+    require_free(tx, agent, id, replaced_id)?;
     if let Some(load) = policy {
         let limits = load()?;
         let scope = CapacityScope::global_scope();
         if let Some(limit) = limits.global {
-            require_scope_free(&scope, limit, capacity_scope_usage(tx, &scope)?)?;
+            require_scope_free(
+                &scope,
+                limit,
+                capacity_scope_usage_excluding(tx, &scope, replaced_id)?,
+            )?;
         }
         if let Some(limits) = limits.projects.get(&agent.project) {
             if let Some(limit) = limits.project {
                 let scope = CapacityScope::project_scope(&agent.project);
-                require_scope_free(&scope, limit, capacity_scope_usage(tx, &scope)?)?;
+                require_scope_free(
+                    &scope,
+                    limit,
+                    capacity_scope_usage_excluding(tx, &scope, replaced_id)?,
+                )?;
             }
             if let Some(limit) = launch_queue::effective_manager_limit(tx, &agent.project, limits)?
             {
-                let (usage, member) = assignment_usage(tx, &agent.project, Some((id, generation)))?;
+                let (usage, member) =
+                    assignment_usage(tx, &agent.project, Some((id, generation)), replaced_id)?;
                 if member {
                     let scope = CapacityScope::manager_assignment_scope(&agent.project);
                     let paused = launch_queue::manager_paused(tx, &agent.project)?;
@@ -1221,6 +1236,18 @@ pub(super) fn reserve_tx(
     }))
 }
 
+fn reserved_replacement(
+    conn: &Connection,
+    replacement: Option<(i64, i64)>,
+) -> Result<Option<(i64, i64)>> {
+    if let Some((source, generation)) = replacement
+        && reservation_generation_tx(conn, source)? == Some(generation)
+    {
+        return Ok(replacement);
+    }
+    Ok(None)
+}
+
 /// The union keeps the same Agent generation in one slot as its reservation
 /// becomes a live process. The owner key remains occupied if custody is unknown.
 pub(super) fn require_account_room(
@@ -1230,6 +1257,7 @@ pub(super) fn require_account_room(
     requested: Option<&CapacityIdentity>,
     task_occupancy: impl IntoIterator<Item = CapacityIdentity>,
     interactive_owner_launch: bool,
+    replacement: Option<(i64, i64)>,
 ) -> Result<()> {
     let mut statement = conn
         .prepare(
@@ -1272,6 +1300,12 @@ pub(super) fn require_account_room(
     // in task_attempts. It uses the same Attempt identity and unions with any
     // already committed slot.
     occupied.extend(task_occupancy);
+    if let Some((agent_id, generation)) = replacement {
+        occupied.remove(&CapacityIdentity::AgentGeneration {
+            agent_id,
+            generation,
+        });
+    }
     let allowance = if interactive_owner_launch {
         limits.max_live
     } else {
@@ -1379,7 +1413,7 @@ pub(super) fn agent_uses_any_scope_tx(
             }
             if launch_queue::effective_manager_limit(tx, &agent.project, project_limits)?.is_some()
                 && blocked_scopes.contains(&CapacityScope::manager_assignment_scope(&agent.project))
-                && assignment_usage(tx, &agent.project, Some((id, generation)))?.1
+                && assignment_usage(tx, &agent.project, Some((id, generation)), None)?.1
             {
                 return Ok(true);
             }
@@ -1423,6 +1457,7 @@ fn assignment_usage(
     conn: &Connection,
     project: &str,
     candidate: Option<(i64, i64)>,
+    replaced: Option<i64>,
 ) -> Result<(usize, bool)> {
     let (candidate_id, candidate_generation) = candidate.unwrap_or((0, 0));
     conn.query_row(
@@ -1441,29 +1476,43 @@ fn assignment_usage(
              )
          )
          SELECT COUNT(*) FILTER (WHERE id <> ?2), COUNT(*) FILTER (WHERE id = ?2) > 0
-         FROM members WHERE reserved IS NOT NULL AND (
+         FROM members WHERE id <> ?4 AND reserved IS NOT NULL AND (
              id <> manager OR reserved = manager_generation OR
              (current_generation = manager_generation AND reserved - 1 = manager_generation)
          )",
-        params![project, candidate_id, candidate_generation],
+        params![
+            project,
+            candidate_id,
+            candidate_generation,
+            replaced.unwrap_or(0)
+        ],
         |row| Ok((row.get::<_, i64>(0)? as usize, row.get(1)?)),
     )
     .map_err(sql_error!())
 }
 
 pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usize> {
+    capacity_scope_usage_excluding(conn, scope, None)
+}
+
+fn capacity_scope_usage_excluding(
+    conn: &Connection,
+    scope: &str,
+    replaced: Option<i64>,
+) -> Result<usize> {
+    let replaced_id = replaced.unwrap_or(0);
     if scope == "global:swarm" {
         return conn
             .query_row(
                 "SELECT COUNT(*) FROM (
                      SELECT 'agent:'||id||'#'||capacity_generation AS owner
-                       FROM agents WHERE capacity_generation IS NOT NULL
+                       FROM agents WHERE capacity_generation IS NOT NULL AND id <> ?1
                      UNION
                      SELECT 'task:'||attempt_id FROM task_attempts
                       WHERE status IN ('starting','running','stopping','lost')
                         AND NOT (budget_charge='released' AND native_work='confirmed_absent')
                  )",
-                [],
+                [replaced_id],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )
             .map_err(sql_error!());
@@ -1473,20 +1522,20 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
             .query_row(
                 "SELECT COUNT(*) FROM (
                      SELECT 'agent:'||id||'#'||capacity_generation AS owner FROM agents
-                      WHERE project = ?1 AND capacity_generation IS NOT NULL
+                      WHERE project = ?1 AND capacity_generation IS NOT NULL AND id <> ?2
                      UNION
                      SELECT 'task:'||a.attempt_id FROM task_attempts a JOIN tasks t ON t.id=a.task_id
                       WHERE t.project_id = ?1
                         AND a.status IN ('starting','running','stopping','lost')
                         AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
                  )",
-                [project],
+                params![project, replaced_id],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )
             .map_err(sql_error!());
     }
     if let Some(project) = scope.strip_prefix("manager_assignment:") {
-        return Ok(assignment_usage(conn, project, None)?.0);
+        return Ok(assignment_usage(conn, project, None, replaced)?.0);
     }
     Err(Error::new(
         ErrorCode::Internal,
@@ -1494,28 +1543,33 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
     ))
 }
 
-fn frozen_scope_usage(conn: &Connection, id: i64, scope: &str) -> Result<usize> {
+fn frozen_scope_usage(
+    conn: &Connection,
+    id: i64,
+    scope: &str,
+    replaced: Option<i64>,
+) -> Result<usize> {
     conn.query_row(
         "SELECT COUNT(*) FROM agents a
-         WHERE a.capacity_generation IS NOT NULL AND a.id <> ?1
+         WHERE a.capacity_generation IS NOT NULL AND a.id NOT IN (?1, ?3)
            AND (?2 = 'profile:' || a.profile OR EXISTS (
                SELECT 1 FROM json_each(a.profile_snapshot, '$.capacity_scopes') s
                WHERE CASE WHEN s.type = 'object'
                           THEN json_extract(s.value, '$.scope') END = ?2
            ))",
-        params![id, scope],
+        params![id, scope, replaced.unwrap_or(0)],
         |row| Ok(row.get::<_, i64>(0)? as usize),
     )
     .map_err(sql_error!())
 }
 
-fn require_free(conn: &Connection, agent: &Agent, id: i64) -> Result<()> {
+fn require_free(conn: &Connection, agent: &Agent, id: i64, replaced: Option<i64>) -> Result<()> {
     for scope in scopes(agent)? {
         if let Some(max_live) = scope.max_live
             && !CapacityScope::is_daemon_owned(&scope.scope)
             && scope.scope.starts_with("proxy:")
         {
-            let usage = frozen_scope_usage(conn, id, &scope.scope)?;
+            let usage = frozen_scope_usage(conn, id, &scope.scope, replaced)?;
             require_scope_free(&scope.scope, max_live, usage)?;
         }
     }
@@ -1533,7 +1587,7 @@ pub(super) fn require_assignment_fits(
             .get(project)
             .and_then(|limits| limits.manager_assignment)
     {
-        let usage = assignment_usage(tx, project, None)?.0;
+        let usage = assignment_usage(tx, project, None, None)?.0;
         if usage as u64 > limit {
             return Err(scope_capacity_error(
                 &CapacityScope::manager_assignment_scope(project),
@@ -1588,7 +1642,7 @@ impl Store {
         snapshot: &Value,
         probe_at: Option<i64>,
     ) -> Result<Option<Error>> {
-        self.routing_refusal_with_reserve(profile, harness, snapshot, probe_at, false)
+        self.routing_refusal_with_reserve(profile, harness, snapshot, probe_at, false, None)
     }
 
     pub fn routing_refusal_with_reserve(
@@ -1598,6 +1652,7 @@ impl Store {
         snapshot: &Value,
         probe_at: Option<i64>,
         interactive_owner_launch: bool,
+        replacement: Option<&Agent>,
     ) -> Result<Option<Error>> {
         self.ensure_committed_reads()?;
         let mut candidate = Agent::new("a1", "routing", harness, profile, 0);
@@ -1623,6 +1678,10 @@ impl Store {
             };
         }
         let account = &routes.account[&binding.account_id];
+        let replacement = replacement
+            .map(|agent| Ok((parse_agent_id(&agent.id)?, agent.generation)))
+            .transpose()?;
+        let replacement = reserved_replacement(&self.connection, replacement)?;
         match require_account_room(
             &self.connection,
             &binding.account_id,
@@ -1630,9 +1689,16 @@ impl Store {
             None,
             [],
             interactive_owner_launch,
+            replacement,
         )
-        .and_then(|()| require_free(&self.connection, &candidate, 0))
-        {
+        .and_then(|()| {
+            require_free(
+                &self.connection,
+                &candidate,
+                0,
+                replacement.map(|(id, _)| id),
+            )
+        }) {
             Ok(()) => Ok(None),
             Err(error) if error.code == ErrorCode::CapacityUnavailable => Ok(Some(error)),
             Err(error) => Err(error),
@@ -2019,7 +2085,7 @@ pub(super) fn exact_restart_custody_receipt_on(
         .map_err(sql_error!())
 }
 
-fn reservation_generation_tx(tx: &Transaction<'_>, agent: i64) -> Result<Option<i64>> {
+fn reservation_generation_tx(tx: &Connection, agent: i64) -> Result<Option<i64>> {
     tx.query_row(
         "SELECT capacity_generation FROM agents WHERE id = ?1",
         [agent],

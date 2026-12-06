@@ -1078,7 +1078,18 @@ pub(super) fn handoff_provider_holds(
         .get("account")
         .and_then(Value::as_str)
     {
-        scopes.push(format!("account:{account}.{}", agent.harness));
+        let legacy = format!("account:{account}.{}", agent.harness);
+        let unmapped = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_holds
+                               WHERE scope = ?1 AND mapped_scope IS NULL)",
+                [&legacy],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(sql_error!())?;
+        if unmapped {
+            scopes.push(legacy);
+        }
     }
     Ok(get_many(connection, &scopes)?
         .into_values()
@@ -2817,9 +2828,7 @@ fn record_restriction_tx(
         .map(|command| probe_hold(tx, command))
         .transpose()?
         .flatten();
-    let scope = if let Some(hold) = probe {
-        hold.scope
-    } else if model_mismatch.is_some() {
+    let evidence_scope = if model_mismatch.is_some() {
         model_scope(tx, agent)?
     } else if let Some(binding) = super::definitions::frozen_binding(agent)?
         && account_restriction_applies(&binding.harness, restriction, now)
@@ -2829,6 +2838,14 @@ fn record_restriction_tx(
         binding.scope()?
     } else {
         format!("profile:{}", agent.profile)
+    };
+    // The retained key still owns the probe receipt. It can only receive
+    // account-wide evidence when the refusal qualifies for that same account.
+    let scope = match probe {
+        Some(hold) if !hold.scope.starts_with("account-id:") || hold.scope == evidence_scope => {
+            hold.scope
+        }
+        _ => evidence_scope,
     };
     let current = get(tx, &scope)?;
     if model_mismatch.is_some() && current.is_some() {

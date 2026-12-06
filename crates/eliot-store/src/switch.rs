@@ -1990,7 +1990,20 @@ impl Store {
                 )
             })?;
             let before_stop = continuation.is_some() || provider_failure.is_some();
-            if !before_stop {
+            if before_stop {
+                let stop = component(&tx, id, source_stop, 3)?;
+                if !stop.is_some_and(|stop| {
+                    stop.verb == "stop"
+                        && stop.state == CommandState::Accepted
+                        && stop.target.as_deref() == Some(agent.id.as_str())
+                        && stop.generation == Some(agent.generation)
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "switch source Stop changed before launch admission",
+                    ));
+                }
+            } else {
                 require_switch_source_exit(&tx, id, source_stop, &source)?;
             }
             if continuation.is_some()
@@ -2202,13 +2215,12 @@ impl Store {
             consume_switch_child_id(&tx, id, &request.id, "launch")?;
             let admission = admission::submit_switch_launch_tx(
                 &tx,
-                "owner",
                 request,
                 preparation,
                 now,
-                false,
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
+                before_stop.then_some((source_num, agent.generation)),
             )?;
             let target_num =
                 parse_agent_id(admission.command.target.as_deref().ok_or_else(|| {
@@ -2812,25 +2824,16 @@ impl Store {
             let source_num = parse_agent_id(&retained.request.from)?;
             let mut events = Vec::new();
             let plan = stored_result(&parent.outcome)?;
-            if let Some(launch) = component(&tx, id, &plan.launch_command, 0)?
-                && matches!(launch.state, CommandState::Accepted | CommandState::Queued)
-                && launch.generation == Some(0)
-            {
-                let target = parse_agent_id(launch.target.as_deref().ok_or_else(|| {
-                    Error::new(ErrorCode::SourceIntegrity, "switch launch has no target")
-                })?)?;
-                cancel_pending_command_tx(
+            let launch_clear = match component(&tx, id, &plan.launch_command, 0)? {
+                Some(launch) => recovery::cancel_unstarted_switch_launch(
                     &tx,
-                    target,
-                    0,
-                    &launch.id,
+                    &launch,
                     "switch_preparation_refused",
                     now,
                     &mut events,
-                )?;
-                capacity::release_unstarted_tx(&tx, target, 1, &launch.id)?;
-                fail_unstarted_launch_tx(&tx, target, &launch.id, now, &mut events)?;
-            }
+                )?,
+                None => true,
+            };
             if let Some(source) = load_agent_by_num(&tx, source_num)? {
                 let stop = retained
                     .source_stop_command
@@ -2850,7 +2853,7 @@ impl Store {
                         || handoff::session_exit_blocker(&tx, &source)
                             .is_ok_and(|blocker| blocker.is_none())
                 });
-                if pending.is_some() || (stop_settled && exit_proven) {
+                if launch_clear && (pending.is_some() || (stop_settled && exit_proven)) {
                     if let Some(stop) = pending {
                         cancel_pending_command_tx(
                             &tx,

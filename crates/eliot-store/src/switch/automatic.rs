@@ -1016,6 +1016,7 @@ impl Store {
         now: i64,
         limit: usize,
         include_ordinary: bool,
+        held_after_id: &mut i64,
         lost_after_id: &mut i64,
     ) -> Result<Vec<AutomaticHandoff>> {
         self.ensure_committed_reads()?;
@@ -1167,44 +1168,36 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        // Resolve frozen and legacy scopes before applying the match limit.
         let mut agent_ids = self
             .connection
             .prepare_cached(
                 "SELECT a.id FROM agents a
-                 WHERE a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
+                 WHERE a.id > ?2 AND a.state = 'idle' AND a.chat = 0 AND a.observe_only = 0
                    AND a.archived = 0 AND a.project <> ''
                    AND EXISTS(SELECT 1 FROM provider_holds
                               WHERE kind IN (SELECT value FROM json_each(?1)))
-                 ORDER BY a.id",
+                 ORDER BY a.id LIMIT ?3",
             )
             .map_err(sql_error!())?;
-        let agent_ids = agent_ids
-            .query_map([encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?], |row| {
-                row.get::<_, i64>(0)
-            })
+        let held = agent_ids
+            .query_map(
+                params![
+                    encode_json(&provider_holds::HANDOFF_HOLD_KINDS)?,
+                    *held_after_id,
+                    HELD_SCAN_LIMIT
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        None,
+                        None,
+                        HandoffReason::ProviderHold,
+                    ))
+                },
+            )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        let mut held = Vec::new();
-        for id in agent_ids {
-            if held.len() >= HELD_SCAN_LIMIT as usize {
-                break;
-            }
-            let id = id.map_err(sql_error!())?;
-            let Some(agent) = load_agent_by_num(&self.connection, id)? else {
-                continue;
-            };
-            if let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
-                .into_iter()
-                .min_by_key(|hold| hold.held_since)
-            {
-                held.push((
-                    id,
-                    Some(hold.kind),
-                    Some(hold.held_since),
-                    HandoffReason::ProviderHold,
-                ));
-            }
-        }
         let mut lost = self
             .connection
             .prepare_cached(concat!(
@@ -1270,7 +1263,10 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
         let last_lost_id = lost.last().map(|row| row.0);
-        let last_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let last_lost_page = lost.len() < LOST_SCAN_LIMIT as usize;
+        let last_held_id = held.last().map(|row| row.0);
+        let last_held_page = held.len() < HELD_SCAN_LIMIT as usize;
+        let mut inspected_held_id = None;
         let mut inspected_lost_id = None;
         for (id, kind, held_since, reason) in broken.into_iter().chain(held).chain(lost) {
             if candidates.len() == limit {
@@ -1279,11 +1275,25 @@ impl Store {
             if reason == HandoffReason::SessionLost {
                 inspected_lost_id = Some(id);
             }
+            if reason == HandoffReason::ProviderHold {
+                inspected_held_id = Some(id);
+            }
             if refused_agents.contains(&id) {
                 continue;
             }
             let Some(agent) = load_agent_by_num(&self.connection, id)? else {
                 continue;
+            };
+            let (kind, held_since) = if reason == HandoffReason::ProviderHold {
+                let Some(hold) = provider_holds::handoff_provider_holds(&self.connection, &agent)?
+                    .into_iter()
+                    .min_by_key(|hold| hold.held_since)
+                else {
+                    continue;
+                };
+                (Some(hold.kind), Some(hold.held_since))
+            } else {
+                (kind, held_since)
             };
             if reason != HandoffReason::SessionBroken
                 && super::super::native_session_failure::is_broken(
@@ -1339,9 +1349,13 @@ impl Store {
                 });
             }
         }
-        // Advance past every inspected loss, even if it failed eligibility or
-        // retry checks. Keep the rest of a partially consumed page for next tick.
-        if last_page && inspected_lost_id == last_lost_id {
+        // Advance past ineligible rows too, but retain an unconsumed page tail.
+        if last_held_page && inspected_held_id == last_held_id {
+            *held_after_id = 0;
+        } else if let Some(id) = inspected_held_id {
+            *held_after_id = id;
+        }
+        if last_lost_page && inspected_lost_id == last_lost_id {
             *lost_after_id = 0;
         } else if let Some(id) = inspected_lost_id {
             *lost_after_id = id;

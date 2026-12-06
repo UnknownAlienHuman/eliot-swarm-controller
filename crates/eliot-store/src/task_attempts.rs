@@ -6413,6 +6413,7 @@ fn task_account_capacity_blocker_on(
         requested.as_ref(),
         std::iter::empty(),
         false,
+        None,
     ) {
         if error.code == ErrorCode::CapacityUnavailable {
             return Ok(Some(ClaimBlocker {
