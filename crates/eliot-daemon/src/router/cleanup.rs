@@ -9,6 +9,7 @@ use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
 use futures_util::{StreamExt as _, TryStreamExt as _};
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use tokio::time::timeout;
 
@@ -2558,17 +2559,21 @@ impl Router {
             {
                 continue;
             }
-            {
+            let previous_diagnostic = {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
                 if let Some(refusal) = state.terminal_scratch_refusals.get_mut(&key) {
                     refusal.seen = true;
-                    if !refusal.changed(&workspace) {
+                    if !refusal.observation.changed(&workspace) {
                         continue;
                     }
-                    state.terminal_scratch_refusals.remove(&key);
                 }
-            }
-            let observation = TerminalScratchRefusal::observe(&self.inner.data_root, &workspace);
+                state
+                    .terminal_scratch_refusals
+                    .remove(&key)
+                    .map(|refusal| refusal.diagnostic)
+            };
+            let observation =
+                TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
             // One bounded Git preflight per scheduler tick, plus one retry for
             // transient preflight failures. A slow scan writes nothing, so a
             // retried worktree may already be healthy; the cursor advances even
@@ -2608,11 +2613,26 @@ impl Router {
                     // even after the retry: only proven persistent refusals earn
                     // change-based suppression.
                     if error.code != ErrorCode::Unavailable {
+                        let diagnostic = (
+                            error.code.clone(),
+                            Sha256::digest(error.message.as_bytes()).into(),
+                        );
+                        let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
                         self.inner
                             .automatic_cleanup
                             .lock_recover()
                             .terminal_scratch_refusals
-                            .insert(key, observation);
+                            .insert(
+                                key,
+                                TerminalScratchRefusal {
+                                    seen: true,
+                                    observation,
+                                    diagnostic,
+                                },
+                            );
+                        if repeated {
+                            return Ok(());
+                        }
                     }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -4454,9 +4474,14 @@ impl Router {
     }
 }
 
-#[cfg(windows)]
 struct TerminalScratchRefusal {
     seen: bool,
+    observation: TerminalScratchObservation,
+    diagnostic: (ErrorCode, [u8; 32]),
+}
+
+#[cfg(windows)]
+struct TerminalScratchObservation {
     workspace_update: i64,
     root_stamp: Option<(u64, u64, u32)>,
     dot_git_stamp: Option<(u64, u64, u32)>,
@@ -4465,7 +4490,7 @@ struct TerminalScratchRefusal {
 }
 
 #[cfg(windows)]
-impl TerminalScratchRefusal {
+impl TerminalScratchObservation {
     fn observe(data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
         use crate::platform::windows::DirectoryChange;
 
@@ -4479,7 +4504,6 @@ impl TerminalScratchRefusal {
             DirectoryChange::watch(&admin)
         });
         Self {
-            seen: true,
             workspace_update: workspace.updated_at,
             root_stamp: Self::stamp(root),
             dot_git_stamp: Self::stamp(&root.join(".git")),
@@ -4517,19 +4541,17 @@ impl TerminalScratchRefusal {
 }
 
 #[cfg(not(windows))]
-struct TerminalScratchRefusal {
-    seen: bool,
+struct TerminalScratchObservation {
     workspace_update: i64,
     root_stamp: Option<(std::time::SystemTime, u64)>,
     dot_git_stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 #[cfg(not(windows))]
-impl TerminalScratchRefusal {
+impl TerminalScratchObservation {
     fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
         let root = Path::new(&workspace.worktree_path);
         Self {
-            seen: true,
             workspace_update: workspace.updated_at,
             root_stamp: Self::stamp(root),
             dot_git_stamp: Self::stamp(&root.join(".git")),
