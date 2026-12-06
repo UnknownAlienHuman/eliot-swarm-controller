@@ -330,30 +330,33 @@ pub(super) fn prepare_chat_root(
     if path_comparison_key(path) == path_comparison_key(&owner) {
         return Ok((private_chat_root(path)?, None));
     }
-    let parent = path
+    let (parent, name) = path
         .parent()
+        .zip(path.file_name().and_then(|name| name.to_str()))
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand chat root parent absent"))?;
     if !parent.exists() {
         private_chat_root(parent)?;
     }
-    let _parent = Directory::open(parent)?;
-    let created = create_chat_directory(path)?;
-    let path = private_chat_root(path)?;
-    let directory = Directory::open(&path)?;
-    if created {
-        let stand = resolve_existing_prefix(data_root)
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "stand root unavailable"))?;
-        let stand = path_comparison_key(&stand);
-        let chat = path_comparison_key(&path);
-        if chat.starts_with(&stand) || stand.starts_with(&chat) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "stand chat root overlaps the daemon data directory",
-            ));
-        }
-        crate::stand_cleanup::record_stand_chat_ownership(data_root, &directory, None)?;
+    let parent = Directory::open(parent)?;
+    let stand = resolve_existing_prefix(data_root)
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "stand root unavailable"))?;
+    let stand = path_comparison_key(&stand);
+    let chat = path_comparison_key(path);
+    if chat.starts_with(&stand) || stand.starts_with(&chat) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "stand chat root overlaps the daemon data directory",
+        ));
     }
-    Ok((path, Some(directory.identity()?)))
+    let directory = if !path.exists()
+        && let Some(directory) = parent.create_private_chat_directory(name)?
+    {
+        crate::stand_cleanup::record_stand_chat_ownership(data_root, &directory, None)?;
+        directory
+    } else {
+        Directory::open(&private_chat_root(path)?)?
+    };
+    Ok((directory.path.clone(), Some(directory.identity()?)))
 }
 
 fn create_chat_directory(path: &Path) -> Result<bool> {
@@ -777,20 +780,27 @@ impl Router {
                 "stand chat parent changed after admission",
             ));
         }
-        if !create_chat_directory(path)? {
-            return Err(Error::new(
-                ErrorCode::Conflict,
-                "chat directory already exists",
-            ));
-        }
-        let directory = crate::platform::script_file::Directory::open(&private_chat_root(path)?)?;
-        if let Some(expected) = stand_parent_identity {
+        let already_exists = || Error::new(ErrorCode::Conflict, "chat directory already exists");
+        let directory = if let Some(expected) = stand_parent_identity {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat directory name absent"))?;
+            let directory = parent
+                .create_private_chat_directory(name)?
+                .ok_or_else(already_exists)?;
             crate::stand_cleanup::record_stand_chat_ownership(
                 &self.inner.data_root,
                 &directory,
                 Some(expected.to_owned()),
             )?;
-        }
+            directory
+        } else {
+            if !create_chat_directory(path)? {
+                return Err(already_exists());
+            }
+            Directory::open(&private_chat_root(path)?)?
+        };
         drop(parent);
         self.inner
             .store

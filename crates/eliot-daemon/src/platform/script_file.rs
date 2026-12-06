@@ -583,6 +583,66 @@ impl Directory {
         plain(name)?;
         let file = native::open(self.handle(), name.as_ref(), true, true).map_err(io)?;
         check(&file, true)?;
+        self.with_child_directory(name, file)
+    }
+
+    /// Publish a new private directory and retain the identity of the created
+    /// object. An occupied public name is never acquired as a new directory.
+    #[cfg(windows)]
+    pub(crate) fn create_private_chat_directory(&self, name: &str) -> Result<Option<Self>> {
+        plain(name)?;
+        let file = match native::create_private_directory(self.handle(), name.as_ref()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(io(error)),
+        };
+        check(&file, true)?;
+        self.with_child_directory(name, file).map(Some)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_private_chat_directory(&self, name: &str) -> Result<Option<Self>> {
+        plain(name)?;
+        let stage_name = format!(".{}.chat-stage", ulid::Ulid::generate());
+        let stage = native::open(self.handle(), stage_name.as_ref(), true, true).map_err(io)?;
+        let result = (|| {
+            if !native::stage_is_private(&stage).map_err(io)? {
+                return Err(refused());
+            }
+            // Only the staged child's handle can supply ownership evidence.
+            let entry = std::ffi::OsStr::new("chat");
+            let created = native::open(&stage, entry, true, true).map_err(io)?;
+            match native::move_cleanup_entry(&stage, entry, self.handle(), name.as_ref()) {
+                Ok(()) => {}
+                Err(error) => {
+                    native::remove_stage_dir(&stage, &created, "chat");
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Ok(None);
+                    }
+                    return Err(io(error));
+                }
+            }
+            native::sync(&stage).map_err(io)?;
+            native::sync(self.handle()).map_err(io)?;
+            let public = Directory::open(&self.path.join(name))?;
+            if !native::same(&created, public.handle()).map_err(io)? {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "private chat directory changed at publication",
+                ));
+            }
+            self.with_child_directory(name, created).map(Some)
+        })();
+        native::remove_stage_dir(self.handle(), &stage, &stage_name);
+        result
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    pub(crate) fn create_private_chat_directory(&self, _name: &str) -> Result<Option<Self>> {
+        Err(refused())
+    }
+
+    fn with_child_directory(&self, name: &str, file: File) -> Result<Self> {
         let mut chain = self
             .chain
             .iter()
@@ -1522,6 +1582,22 @@ mod native {
         )
     }
 
+    pub(super) fn create_private_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+        let descriptor = eliot_client::platform::windows::private_security_descriptor(true)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        // NtCreateFile applies the protected ACL at creation and holds the
+        // published directory open without sharing delete access.
+        open_relative_with_security(
+            parent,
+            name,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            descriptor.raw().cast(),
+        )
+    }
+
     fn open_mode(
         parent: &File,
         name: &OsStr,
@@ -1573,6 +1649,26 @@ mod native {
         disposition: u32,
         options: u32,
     ) -> io::Result<File> {
+        open_relative_with_security(
+            parent,
+            name,
+            access,
+            share,
+            disposition,
+            options,
+            std::ptr::null(),
+        )
+    }
+
+    fn open_relative_with_security(
+        parent: &File,
+        name: &OsStr,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        descriptor: *const windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+    ) -> io::Result<File> {
         let mut wide: Vec<u16> = name.encode_wide().collect();
         let length =
             u16::try_from(wide.len() * 2).map_err(|_| io::Error::other("name too long"))?;
@@ -1586,7 +1682,7 @@ mod native {
             RootDirectory: parent.as_raw_handle(),
             ObjectName: &mut string,
             Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-            SecurityDescriptor: std::ptr::null_mut(),
+            SecurityDescriptor: descriptor,
             SecurityQualityOfService: std::ptr::null_mut(),
         };
         let mut handle = std::ptr::null_mut();
@@ -1610,9 +1706,12 @@ mod native {
         };
         if status < 0 {
             use windows_sys::Win32::Foundation::{
-                STATUS_FILE_LOCK_CONFLICT, STATUS_LOCK_NOT_GRANTED, STATUS_OBJECT_NAME_NOT_FOUND,
-                STATUS_OBJECT_PATH_NOT_FOUND,
+                STATUS_FILE_LOCK_CONFLICT, STATUS_LOCK_NOT_GRANTED, STATUS_OBJECT_NAME_COLLISION,
+                STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
             };
+            if status == STATUS_OBJECT_NAME_COLLISION {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
             if matches!(
                 status,
                 STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
