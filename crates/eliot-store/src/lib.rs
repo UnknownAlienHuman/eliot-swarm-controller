@@ -6263,6 +6263,17 @@ fn insert_write_tx(
     Ok(())
 }
 
+/// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
+fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
+         AND json_extract(data,'$.request_id')=?1 AND json_extract(data,'$.method')=?2)",
+        params![id, method],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
     // Task operations keep their admissions after retention prunes the shared
     // binding, so their IDs stay reserved. A retained shared binding takes precedence.

@@ -1005,17 +1005,6 @@ fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
     project.ok_or_else(remote_scope_refusal)
 }
 
-/// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
-pub(super) fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE kind='remote.mutation'
-         AND json_extract(data,'$.request_id')=?1 AND json_extract(data,'$.method')=?2)",
-        params![id, method],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
-
 /// Dependencies proposed by Dependency Gate `gate` of `task`. The retained
 /// `task.dependency_proposed` Event keeps them after the decision.
 fn dependency_gate_depends_tx(tx: &Transaction<'_>, task: &str, gate: &str) -> Result<Vec<String>> {
@@ -3235,7 +3224,7 @@ pub(super) fn replay_with<T>(
     decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
 ) -> Result<Option<T>> {
     // A remote manager's receipt also carries `owner`; only that caller reads it back.
-    if principal == "owner" && remote_receipt_on(conn, id, method)? {
+    if principal == "owner" && super::remote_receipt_on(conn, id, method)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "Task operation id is already bound to another principal, method or request",
