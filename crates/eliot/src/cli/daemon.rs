@@ -52,7 +52,7 @@ pub(crate) async fn run_daemon(
     if matches!(
         &args.action,
         Some(DaemonAction::Install { .. } | DaemonAction::Uninstall { .. })
-    ) && (agent_credentials_inherited() || std::env::var_os("ELIOT_AGENT_DATA_DIR").is_some())
+    ) && eliot_client::inherited_non_owner_context()
     {
         return Err(Failure::for_mutation(eliot_core::Error::new(
             ErrorCode::NotAllowed,

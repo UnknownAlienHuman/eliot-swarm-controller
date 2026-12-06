@@ -44,7 +44,7 @@ pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use eliot_core::api::discovery::{is_mutation_id_method, is_read_only};
+use eliot_core::api::discovery::is_mutation_id_method;
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -268,21 +268,11 @@ impl ServerHandler for EliotMcpHandler {
             if parsed.command.trim().is_empty() {
                 return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
             }
-            if request.name.as_ref() == READ_TOOL && !is_read_only(&parsed.command) {
-                let error = eliot_core::Error::new(
-                    ErrorCode::NotAllowed,
-                    "method is not a read-only Swarm operation",
-                );
-                return Ok(CallToolResult::structured_error(mcp_error_value(
-                    &error,
-                    &request_id,
-                    None,
-                    bound_stdio_response,
-                ))
-                .into());
-            }
+            let read_only = request.name.as_ref() == READ_TOOL;
             let mut params_map = parsed.args;
-            let output_id = if http {
+            let output_id = if read_only {
+                None
+            } else if http {
                 params_map
                     .get("id")
                     .and_then(Value::as_str)
@@ -307,7 +297,9 @@ impl ServerHandler for EliotMcpHandler {
                 ))
                 .into());
             }
-            let result = authenticated_tool_call(&data_dir, &parsed.command, params, caller).await;
+            let result =
+                authenticated_tool_call(&data_dir, &parsed.command, params, caller, read_only)
+                    .await;
             match result {
                 Ok(value) => {
                     let output = success_output(&parsed.command, &value, output_id.as_ref(), http);
@@ -552,6 +544,7 @@ async fn search_methods(
         "api.methods",
         json!({ "query": query, "limit": SEARCH_LIMIT, "full": true }),
         caller,
+        true,
     )
     .await?;
     let methods = page
@@ -570,6 +563,7 @@ async fn search_methods(
             "api.help",
             json!({ "method": name, "full": true }),
             caller,
+            true,
         )
         .await?;
         found.push(json!({
@@ -607,11 +601,12 @@ async fn authenticated_tool_call(
     method: &str,
     params: Value,
     caller: ToolCaller<'_>,
+    read_only: bool,
 ) -> eliot_core::Result<Value> {
     match caller {
         ToolCaller::Remote { remote, credential } => {
             eliot_client::client_call_with_remote_context(
-                data_dir, credential, method, params, remote,
+                data_dir, credential, method, params, remote, read_only,
             )
             .await
         }
@@ -621,7 +616,10 @@ async fn authenticated_tool_call(
                 data_dir,
                 method,
                 params,
-                &call_id,
+                eliot_client::AgentMcpToolCall {
+                    id: &call_id,
+                    read_only,
+                },
                 &identity.agent_id,
                 identity.generation,
                 &identity.token,
@@ -634,7 +632,19 @@ async fn authenticated_tool_call(
         )),
         ToolCaller::InheritedAgent => {
             let call_id = ulid::Ulid::generate().to_string();
-            eliot_client::client_call_with_agent_mcp_tool(data_dir, method, params, &call_id).await
+            eliot_client::client_call_with_agent_mcp_tool(
+                data_dir,
+                method,
+                params,
+                eliot_client::AgentMcpToolCall {
+                    id: &call_id,
+                    read_only,
+                },
+            )
+            .await
+        }
+        ToolCaller::Local if read_only => {
+            eliot_client::client_call_read_only(data_dir, method, params).await
         }
         ToolCaller::Local => eliot_client::client_call(data_dir, method, params).await,
     }

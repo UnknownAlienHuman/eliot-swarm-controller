@@ -335,7 +335,14 @@ fn mutation_id_help(method: &Method) -> &'static str {
     if is_read_only(method.name) {
         "Read-only operation."
     } else if !is_mutation_id_method(method.name) {
-        "The expected revision guards this edit. Read back the file after an uncertain result."
+        let input = (method.input)();
+        let properties = &input["properties"];
+        if properties.get("expected_revision").is_some() || properties.get("expected_rev").is_some()
+        {
+            "The expected revision guards this edit. Read back the file after an uncertain result."
+        } else {
+            "Verify the operation's outcome before retrying."
+        }
     } else if method.name.starts_with("inference.") {
         "Supply a caller-retained literal ULID before send; do not omit it. After a lost reply retry with that same id and identical semantic payload, or read inference.write.get. Never allocate another id to recover an uncertain mutation."
     } else {

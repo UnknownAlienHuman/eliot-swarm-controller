@@ -291,11 +291,65 @@ async fn send_turn_notice(
     key: &IncidentKey,
     report: &AttentionReport,
 ) -> Result<()> {
-    let Some(id) = claim_step(router, key, &report.incident_id, Step::OwnerNotice, None).await?
-    else {
+    if let Some(id) = claim_step(router, key, &report.incident_id, Step::OwnerNotice, None).await? {
+        return super::delivery::send_notice(router, report, &id, &id).await;
+    }
+    let turn = key
+        .turn_id
+        .as_deref()
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "timed attention notice has no turn"))?;
+    let (operation_id, stored_report, command, mail_delivered, owner_receipt) = {
+        let store = router.inner.store.lock().await;
+        let Some((Some(operation_id), incident_id)) = store.attention_step_binding_for_turn(
+            &key.agent,
+            key.generation,
+            turn,
+            Step::OwnerNotice.name(),
+            None,
+        )?
+        else {
+            return Ok(());
+        };
+        let stored_report = if let Some(incident_id) = incident_id.as_deref() {
+            store
+                .attention_incident_event(incident_id)?
+                .and_then(|event| {
+                    let data = event.data.get("data").cloned().unwrap_or(event.data);
+                    serde_json::from_value::<AttentionReport>(data).ok()
+                })
+        } else {
+            None
+        };
+        let thread = incident_id
+            .as_deref()
+            .map(super::delivery::attention_thread);
+        let mail_delivered = match thread.as_deref() {
+            Some(thread) => store.swarm_mail_receipt_matches_thread(&operation_id, thread)?,
+            None => false,
+        };
+        let command = store.get_command(&operation_id)?;
+        let owner_receipt = store.owner_notify_committed(&operation_id)?;
+        (
+            operation_id,
+            stored_report,
+            command,
+            mail_delivered,
+            owner_receipt,
+        )
+    };
+    if mail_delivered || owner_receipt {
+        return Ok(());
+    }
+    if let Some(command) = command {
+        return super::delivery::resume_owner_notify(router, &operation_id, command.args).await;
+    }
+    let Some(original_report) = stored_report else {
+        // The lifetime claim remains after its diagnostic event is pruned.
+        // With no original payload and no receipt, do not reuse the id for a
+        // different report or manufacture a second notice.
         return Ok(());
     };
-    super::delivery::send_notice(router, report, &id, &id).await
+    super::delivery::send_notice(router, &original_report, &operation_id, &operation_id).await
 }
 
 async fn submit_step(router: &Router, request: CommandSubmitRequest, wait: bool) -> Result<()> {

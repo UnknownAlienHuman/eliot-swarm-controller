@@ -2,14 +2,14 @@
 
 use super::definitions::workflow_at_revision;
 use super::task_attempts::{
-    TaskIntegrationRework, enter_task_analysis_tx, load_remote_runtime_on,
-    load_task_execution_state_on, persist_task_execution_transition_tx,
+    REMOTE_IMPORT_WORK, TaskIntegrationRework, TaskRemoteImportBinding, enter_task_analysis_tx,
+    load_remote_runtime_on, load_task_execution_state_on, persist_task_execution_transition_tx,
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
     PENDING_TASK_DONE, bind_task_secret_scan_tx, record_report_gate_tx,
     record_task_queue_ticket_tx, replace_task_check_result_tx, settle_task_submission_tx,
-    task_result_on, task_summary,
+    task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -180,18 +180,11 @@ impl Store {
     /// rechecked before the result and required checks enter the ordinary lane.
     #[allow(
         clippy::too_many_arguments,
-        reason = "These fields are the complete pinned cloud result receipt."
+        reason = "Candidate admission verifies the observed base, tree and commit against the scan receipt."
     )]
     pub fn record_remote_task_result(
         &mut self,
-        scope: &CommandScope,
-        vendor: &str,
-        repository_id: u64,
-        task_id: &str,
-        session_id: &str,
-        terminal_id: &str,
-        branch: &str,
-        oid: &str,
+        binding: &TaskRemoteImportBinding,
         base: &str,
         tree: &str,
         commit: &str,
@@ -200,6 +193,22 @@ impl Store {
         scan_key: &SecretScanKey,
         now: i64,
     ) -> Result<Change<bool>> {
+        let scope = &binding.runtime.scope;
+        let runtime = &binding.runtime;
+        let (Some(task_id), Some(session_id), Some(terminal_id)) = (
+            runtime.task_id.as_deref(),
+            runtime.session_id.as_deref(),
+            runtime.terminal_id.as_deref(),
+        ) else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Cloud Candidate provider receipt is incomplete",
+            ));
+        };
+        let vendor = runtime.vendor.as_str();
+        let repository_id = runtime.repository_id;
+        let branch = binding.branch.as_str();
+        let oid = binding.oid.as_str();
         scope.validate()?;
         if !core::api::is_git_oid(oid)
             || oid != commit
@@ -214,20 +223,10 @@ impl Store {
                 "Cloud Candidate is not bound to its pinned commit and scan",
             ));
         }
-        let _binding = self.authorize_task_remote_import(
-            scope,
-            vendor,
-            repository_id,
-            task_id,
-            session_id,
-            terminal_id,
-            branch,
-            oid,
-        )?;
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(provider_binding) = load_remote_runtime_on(tx, scope)? else {
-                return Err(Error::new(ErrorCode::ScopeMismatch, "Remote terminal receipt disappeared before Candidate admission"));
+                return Ok(Change { value: false, events: Vec::new() });
             };
             if provider_binding.vendor != vendor
                 || provider_binding.repository_id != repository_id
@@ -239,22 +238,10 @@ impl Store {
                 || provider_binding.state_class != crate::RemoteProviderStateClass::TerminalOk
                 || provider_binding.orphan
             {
-                return Err(Error::new(ErrorCode::ScopeMismatch, "Remote terminal receipt changed before Candidate admission"));
+                return Ok(Change { value: false, events: Vec::new() });
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || state.status != TaskStatus::Running
-                || !state.current_attempt.as_ref().is_some_and(|attempt| {
-                    attempt.role == eliot_core::AttemptRole::Executor
-                        && attempt.status == AttemptStatus::Stopped
-                        && attempt.native_work == core::NativeWorkEvidence::Observed
-                })
-            {
-                if let Some(existing) = task_result_on(tx, &scope.task)?
-                    && matches!(existing, TaskResult::Change { scope: ref existing_scope, commit: ref existing_commit, .. }
-                        if existing_scope == scope && existing_commit == commit)
-                {
-                    return Ok(Change { value: false, events: Vec::new() });
-                }
+            if !scope_is_current(&state, scope) || !state.accepts_remote_result() {
                 return Ok(Change { value: false, events: Vec::new() });
             }
             let receipt = clean_secret_scan_receipt_on(tx, scan_key)?;
@@ -265,11 +252,13 @@ impl Store {
             if task.kind != TaskKind::Change {
                 return Err(Error::new(ErrorCode::SourceIntegrity, "Cloud result is not a change Task"));
             }
-            if let Some(rework) = task_integration_rework_on(tx, scope)?
+            let verification_rejection = if let Some(rework) = task_integration_rework_on(tx, scope)?
                 && (base != rework.required_base || commit == rework.rejected_commit)
             {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Cloud Candidate does not satisfy the rejected integration base"));
-            }
+                Some("Cloud Candidate does not satisfy the rejected integration base")
+            } else {
+                verification_rejection
+            };
             let workflow_rev = db!(tx.query_row(
                 "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                 [&scope.task], |row| row.get::<_, i64>(0),
@@ -336,20 +325,18 @@ impl Store {
         required_task_checks(&self.connection, revision)
     }
 
-    pub fn task_result_work_keys(&self) -> Result<Vec<String>> {
+    pub fn task_result_work_keys(&self, now: i64) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
+        let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?1");
         let sql = format!(
             "SELECT t.id {PENDING_TASK_DONE} {CURRENT_DONE}
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
-             UNION SELECT t.id FROM tasks t JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
-             WHERE t.status='running' AND t.result IS NULL AND rr.terminal_id IS NOT NULL
-               AND rr.state_class='terminal_ok' AND rr.orphan=0
-               AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL"
+             UNION SELECT t.id {remote_import_work}"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
-        let rows = db!(statement.query_map([], |row| row.get(0)));
+        let rows = db!(statement.query_map([now], |row| row.get(0)));
         let mut keys = rows
             .collect::<rusqlite::Result<Vec<String>>>()
             .map_err(sql_error!())?;
@@ -358,21 +345,21 @@ impl Store {
         Ok(keys)
     }
 
-    pub fn has_task_result_work(&self, task: &str) -> Result<bool> {
+    pub fn has_task_result_work(&self, task: &str, now: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
+        let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
         let sql = format!(
             "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
-             UNION ALL SELECT 1 FROM tasks t JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
-               WHERE t.id=?1 AND t.status='running' AND t.result IS NULL AND rr.terminal_id IS NOT NULL
-                 AND rr.state_class='terminal_ok' AND rr.orphan=0
-                 AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL)"
+             UNION ALL SELECT 1 {remote_import_work} AND t.id=?1)"
         );
-        Ok(db!(self
-            .connection
-            .query_row(&sql, [task], |row| row.get(0))))
+        Ok(db!(self.connection.query_row(
+            &sql,
+            params![task, now],
+            |row| row.get(0)
+        )))
     }
 
     /// Return an authorized, immutable provider result awaiting Candidate
@@ -381,8 +368,9 @@ impl Store {
     pub fn pending_remote_task_import(
         &self,
         task: &str,
+        now: i64,
     ) -> Result<Option<TaskRemoteImportBinding>> {
-        let Some(runtime) = self.next_task_remote_import(task)? else {
+        let Some(runtime) = self.next_task_remote_import(task, now)? else {
             return Ok(None);
         };
         let scope = &runtime.scope;
@@ -1000,11 +988,16 @@ impl Store {
                 |row| Ok((row.get(0)?,row.get(1)?)),
             ).optional());
             if let Some((id, status)) = previous {
-                return Ok(Some(match status.as_str() {
-                    "running" => SecretScanWork::Interrupted(id),
-                    "failed" => SecretScanWork::Settled(SecretScanOutcome::Finding),
-                    _ => SecretScanWork::Settled(SecretScanOutcome::Unavailable),
-                }));
+                let cloud_retry = status == "error"
+                    && state.status == TaskStatus::Held
+                    && state.held_reason.as_deref() == Some("infra:cloud_import");
+                if !cloud_retry {
+                    return Ok(Some(match status.as_str() {
+                        "running" => SecretScanWork::Interrupted(id),
+                        "failed" => SecretScanWork::Settled(SecretScanOutcome::Finding),
+                        _ => SecretScanWork::Settled(SecretScanOutcome::Unavailable),
+                    }));
+                }
             }
             let id = format!("secret-scan-{id}");
             db!(tx.execute(
@@ -1122,6 +1115,16 @@ fn scan_scope_is_ready_on(
         return Ok(false);
     }
     if scan_scope_is_ready(state) {
+        return Ok(true);
+    }
+    if state.status == TaskStatus::Held
+        && state.held_reason.as_deref() == Some("infra:cloud_import")
+        && state.current_attempt.as_ref().is_some_and(|attempt| {
+            attempt.role == eliot_core::AttemptRole::Executor
+                && attempt.status == AttemptStatus::Stopped
+                && attempt.native_work == core::NativeWorkEvidence::Observed
+        })
+    {
         return Ok(true);
     }
     if state.status != TaskStatus::Held

@@ -8,6 +8,16 @@ use super::tasks::{
 };
 use super::*;
 
+pub(crate) const REMOTE_IMPORT_WORK: &str = "
+    FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+    JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
+    WHERE (t.status='running' OR (t.status='held' AND t.held_reason='infra:cloud_import'))
+      AND t.result IS NULL
+      AND rr.terminal_id IS NOT NULL AND rr.state_class='terminal_ok' AND rr.orphan=0
+      AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
+      AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
+      AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
+
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
@@ -4014,6 +4024,8 @@ pub(super) mod runtime {
                           AND task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM local_infra_retries
                           WHERE task_id NOT IN (SELECT value FROM json_each(?2))
+                        UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK} AND ?4
+                          AND t.id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
@@ -5196,6 +5208,8 @@ pub(super) struct TaskOwnerWaitRow {
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
+    pub cloud_orphan_delivery_id: Option<String>,
+    pub cloud_orphan_admitted_at_ms: Option<i64>,
 }
 
 // Runtime intents already retain their operation reason. Keep retry metadata
@@ -5289,11 +5303,13 @@ pub(super) fn owner_inbox_task_waits(
               THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
-            WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
+            WHEN t.status='queued'
+              OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL)
               THEN t.status END,
           COALESCE(manager.delivery_id,m.delivery_id),
           COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
-          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
+          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
+          cloud_orphan.delivery_id,cloud_orphan.admitted_at
         FROM tasks t
         LEFT JOIN messages m ON m.thread='task:' || t.id
           AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -5308,10 +5324,30 @@ pub(super) fn owner_inbox_task_waits(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
         LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+        LEFT JOIN messages cloud_orphan ON cloud_orphan.recipient=0
+          AND cloud_orphan.thread='task-cloud:' || t.id
+          AND cloud_orphan.owner_wait_closed_at IS NULL
+          AND CASE WHEN json_valid(cloud_orphan.text)
+              THEN json_extract(cloud_orphan.text,'$.reason') END='cloud_orphaned'
+          AND EXISTS (
+            SELECT 1 FROM task_remote_runtimes rr
+            WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=a.attempt_id
+              AND rr.orphan=1 AND rr.terminal_id IS NULL
+          )
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=a.attempt_id AND (
-            ri.state='unknown'
+            (ri.state='unknown' AND NOT (
+              ri.kind='stop' AND a.status='stopped'
+              AND EXISTS (
+                SELECT 1 FROM task_remote_runtimes rr
+                WHERE rr.swarm_task_id=ri.task_id AND rr.gen=ri.gen
+                  AND rr.attempt_id=ri.attempt_id
+                  AND rr.task_id IS NOT NULL AND rr.session_id IS NOT NULL
+                  AND rr.terminal_id IS NOT NULL
+                  AND rr.state_class IN ('terminal_ok','terminal_fail','terminal_cancel')
+              )
+            ))
             OR (CASE WHEN json_valid(ri.reason)
                     THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
                 AND (ri.state IN ('planned','sending')
@@ -5322,9 +5358,10 @@ pub(super) fn owner_inbox_task_waits(
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR t.status='held'
+          AND (i.op_id IS NOT NULL OR cloud_orphan.delivery_id IS NOT NULL OR t.status='held'
                OR (t.status='running' AND h.task_probe_op IS NOT NULL)
-               OR (t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
+               OR t.status='queued'
+               OR (t.status IN ('review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
@@ -5356,6 +5393,8 @@ pub(super) fn owner_inbox_task_waits(
                         })
                     })
                     .transpose()?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<i64>>(18)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -5378,6 +5417,8 @@ pub(super) fn owner_inbox_task_waits(
                 changed_at_ms,
                 intent_reason,
                 state_wait,
+                cloud_orphan_delivery_id,
+                cloud_orphan_admitted_at_ms,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -5447,6 +5488,8 @@ pub(super) fn owner_inbox_task_waits(
                         .transpose()
                         .map_err(sql_error!())?,
                     state_wait,
+                    cloud_orphan_delivery_id,
+                    cloud_orphan_admitted_at_ms,
                 })
             },
         )
@@ -8773,23 +8816,24 @@ impl Store {
                 next_scope_expiry,
             );
         }
-        let queued_candidates: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('checking','review','queued')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        let merged_last_hour:i64=tx.query_row(
-    "SELECT COUNT(*) FROM events WHERE kind IN ('task.step_merged','step_merged') AND ts>=?1",[now.saturating_sub(3_600_000)],
-    |row|row.get(0)).map_err(sql_error!())?;
-        if queued_candidates >= 2.max(merged_last_hour) {
+        if definition.kind == core::api::TaskKind::Change
+            && let Some(pressure) = integration_queue_pressure_on(tx, &definition.project_id, now)?
+        {
+            // Name the counted Tasks in the detail only: blocking IDs key the
+            // Owner notice, and the lane changes far more often than its cause.
+            let detail = format!(
+                "This repository has {} change candidates in checking, review or queued ({}); \
+                 admission resumes below max(2, {} merges in the last hour)",
+                pressure.count,
+                pressure.candidates.join(", "),
+                pressure.merged_last_hour
+            );
             push_blocker(
                 &mut blockers,
                 ClaimBlockerReason::QueuePressure,
                 Vec::new(),
-                "Task queue pressure is above the current admission threshold",
-                None,
+                &detail,
+                Some(now.saturating_add(QUEUE_PRESSURE_RECHECK_MS)),
             );
         }
         let route_ok = match (&input.route_binding, &input.qualification_binding) {
@@ -9881,6 +9925,70 @@ fn read_task_enum_value<T: serde::de::DeserializeOwned>(value: &str) -> rusqlite
     serde_json::from_value(Value::String(value.to_owned())).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
+}
+
+/// Pressure clears when another Task leaves the lane or a merge raises the
+/// threshold, and neither commit wakes waiting Ready Tasks.
+const QUEUE_PRESSURE_RECHECK_MS: i64 = 30_000;
+const QUEUE_PRESSURE_NAMED_TASKS: i64 = 16;
+
+struct IntegrationQueuePressure {
+    count: i64,
+    candidates: Vec<String>,
+    merged_last_hour: i64,
+}
+
+/// Integration throughput is per repository, so only change candidates that
+/// will enter this repository's publication queue count against its merges.
+/// Leaving the lane never needs a claim, so this cannot block its own relief.
+fn integration_queue_pressure_on(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    now: i64,
+) -> Result<Option<IntegrationQueuePressure>> {
+    let Some(repository) = db!(tx
+        .query_row(
+            "SELECT repo_common_dir FROM project_registrations WHERE id=?1",
+            [project_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional())
+    else {
+        return Ok(None);
+    };
+    let mut statement = db!(tx.prepare_cached(
+        "SELECT t.id,COUNT(*) OVER () FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+         WHERE p.repo_common_dir=?1 AND t.status IN ('checking','review','queued')
+           AND json_extract(t.result,'$.kind')='change'
+         ORDER BY t.queue_ticket=0,t.queue_ticket,t.id LIMIT ?2"
+    ));
+    let mut rows = db!(statement.query(params![repository, QUEUE_PRESSURE_NAMED_TASKS]));
+    let Some(first) = db!(rows.next()) else {
+        return Ok(None);
+    };
+    let count = db!(first.get::<_, i64>(1));
+    if count < 2 {
+        return Ok(None);
+    }
+    let mut candidates = vec![db!(first.get::<_, String>(0))];
+    let merged_last_hour: i64 = db!(tx.query_row(
+        "SELECT COUNT(*) FROM events e
+         JOIN integration_steps s ON s.id=json_extract(e.data,'$.step_id')
+         WHERE e.kind IN ('task.step_merged','step_merged') AND e.ts>=?2 AND s.common_dir=?1",
+        params![repository, now.saturating_sub(3_600_000)],
+        |row| row.get(0),
+    ));
+    if count < merged_last_hour {
+        return Ok(None);
+    }
+    while let Some(row) = db!(rows.next()) {
+        candidates.push(db!(row.get(0)));
+    }
+    Ok(Some(IntegrationQueuePressure {
+        count,
+        candidates,
+        merged_last_hour,
+    }))
 }
 
 fn push_blocker(

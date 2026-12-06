@@ -8,6 +8,26 @@ pub const DAEMON_RPC_PROTOCOL: u64 = 1;
 /// The unversioned envelope and endpoint record predate protocol negotiation.
 pub const LEGACY_DAEMON_RPC_PROTOCOL: u64 = 1;
 pub const DAEMON_RPC_PROTOCOL_FIELD: &str = "_rpc_protocol";
+pub const DAEMON_RPC_INTENT_FIELD: &str = "_rpc_intent";
+
+/// Per-call intent in the local transport envelope, separate from credentials
+/// and method parameters.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcIntent {
+    Read,
+    Write,
+}
+
+/// Older stdio bridges forwarded these methods from the read tool without
+/// distinguishing them from a CLI call. Require a current client to opt in to
+/// writing before any of them can be admitted.
+pub fn requires_explicit_write_intent(method: &str) -> bool {
+    matches!(
+        method,
+        "cleanup.plan" | "maintenance.run" | "daemon.panic_test"
+    )
+}
 
 fn empty_object() -> Value {
     Value::Object(Map::new())

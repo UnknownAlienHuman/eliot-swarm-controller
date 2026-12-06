@@ -166,37 +166,48 @@ pub fn is_owner_swarm_server(
         || is_owner_swarm_http(url, cloud_mcp_hostname)
 }
 
-/// Whether a stdio server entry carries the owner Swarm identity: a Swarm
-/// executable command (file name or controller path) selecting `mcp`
-/// without `--require-agent`.
+/// Reject direct Swarm stdio entries that may fall back to the Owner.
+/// The command is one executable path. Only the separate native argument
+/// vector can select MCP and establish an explicit Agent or Attempt scope.
 pub fn is_owner_swarm_stdio(
     command: Option<&str>,
     args: Option<&[String]>,
     controller_executable: Option<&str>,
 ) -> bool {
-    let Some(command) = command else {
-        return false;
-    };
-    let (program, mut inline) = command_parts(command, controller_executable);
-    if !is_swarm_executable_token(program, controller_executable) {
+    if !command.is_some_and(|command| is_swarm_executable_command(command, controller_executable)) {
         return false;
     }
-    let mut argv = std::iter::from_fn(|| next_command_word(&mut inline))
-        .chain(args.into_iter().flatten().map(String::as_str));
-    // Recognize the subcommand after Swarm's global options. An option value
-    // named "mcp" is ordinary data.
+    let Some(args) = args else {
+        // An undisclosed or malformed argv provides no evidence of scope.
+        return true;
+    };
+    let mut argv = args.iter().map(String::as_str);
+    let mut mcp = false;
+    let mut scoped = false;
     while let Some(word) = argv.next() {
-        match word {
-            "mcp" => return !argv.any(|arg| arg == "--require-agent"),
-            "--data-dir" | "--id" => {
-                argv.next();
+        let (option, value) = word
+            .split_once('=')
+            .map_or((word, None), |(name, value)| (name, Some(value)));
+        if matches!(option, "--data-dir" | "--id" | "--mutation-id" | "--color")
+            || (mcp && option == "--port")
+        {
+            if value.is_none() && argv.next().is_none() {
+                return true;
             }
-            "--json" => (),
-            word if word.starts_with("--data-dir=") || word.starts_with("--id=") => (),
-            _ => return false,
+            continue;
+        }
+        match option {
+            "--json" | "--no-input" if value.is_none() => (),
+            "mcp" if !mcp && value.is_none() => mcp = true,
+            "--require-agent" | "--require-attempt" if mcp && value.is_none() => {
+                scoped = true;
+            }
+            _ if !mcp && !word.starts_with('-') => return false,
+            // Unknown options must not make a direct Swarm entry inheritable.
+            _ => return true,
         }
     }
-    false
+    mcp && !scoped
 }
 
 /// Match the configured cloud host. With no hostname, reject hosts with a
@@ -216,17 +227,10 @@ pub fn is_owner_swarm_http(url: Option<&str>, cloud_mcp_hostname: Option<&str>) 
     })
 }
 
-/// Whether `command` names a Swarm executable: file name `swarm` (with or
+/// Whether a native executable path names Swarm: file name `swarm` (with or
 /// without `.exe`, any case) or equality with the active controller binary
 /// path (covers a renamed controller binary). Empty commands never match.
 pub fn is_swarm_executable_command(command: &str, controller_executable: Option<&str>) -> bool {
-    is_swarm_executable_token(
-        command_parts(command, controller_executable).0,
-        controller_executable,
-    )
-}
-
-fn is_swarm_executable_token(command: &str, controller_executable: Option<&str>) -> bool {
     if command.trim().is_empty() {
         return false;
     }
@@ -240,37 +244,6 @@ fn is_swarm_executable_token(command: &str, controller_executable: Option<&str>)
         }
         _ => false,
     }
-}
-
-fn command_parts<'a>(command: &'a str, controller: Option<&str>) -> (&'a str, &'a str) {
-    if controller.is_some_and(|path| {
-        !path.is_empty() && normalize_executable_path(command) == normalize_executable_path(path)
-    }) {
-        return (command, "");
-    }
-    let mut tail = command;
-    (next_command_word(&mut tail).unwrap_or_default(), tail)
-}
-
-// Only the direct command string needs tokenization. Native argv is already
-// split, and its values need no interpretation.
-fn next_command_word<'a>(tail: &mut &'a str) -> Option<&'a str> {
-    let text = tail.trim_start();
-    *tail = "";
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(quote) = text.chars().next().filter(|c| matches!(c, '\'' | '"')) {
-        let (word, rest) = text[1..].split_once(quote)?;
-        if rest.starts_with(char::is_whitespace) || rest.is_empty() {
-            *tail = rest;
-            return Some(word);
-        }
-        return None;
-    }
-    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    *tail = rest;
-    Some(word)
 }
 
 /// Whether `url` points at `hostname`: the parsed URL host equals the

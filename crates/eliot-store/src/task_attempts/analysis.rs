@@ -768,7 +768,11 @@ fn analysis_admission_on(
 fn stop_proved_on(conn: &Connection, attempt: &TaskAttempt) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_attempt_custody
-           WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL)",
+           WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM task_remote_runtimes
+           WHERE swarm_task_id=?1 AND gen=?2 AND attempt_id=?3
+             AND task_id IS NOT NULL AND session_id IS NOT NULL AND terminal_id IS NOT NULL
+             AND state_class IN ('terminal_ok','terminal_fail','terminal_cancel'))",
         params![attempt.task, attempt.r#gen, attempt.id],
         |row| row.get(0),
     )))
