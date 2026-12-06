@@ -168,6 +168,16 @@ pub(crate) fn verify_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    if let Some((name, path)) = environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+    {
+        command.env(
+            name,
+            eliot_plugin::install::windows_command_path(path, false)?,
+        );
+    }
     Ok(command)
 }
 
@@ -177,6 +187,7 @@ pub(crate) fn build_environment(
     agent: &str,
     target_generation: i64,
     stand_store_root: Option<&Path>,
+    runtime_temp: Option<&str>,
 ) -> Result<Vec<(OsString, OsString)>> {
     if eliot_core::parse_agent_id(agent).is_err() || target_generation <= 0 {
         return Err(invalid(
@@ -190,6 +201,7 @@ pub(crate) fn build_environment(
         profile,
         Some(&environment),
     )?;
+    crate::update_backup::apply_runtime_temp_environment(&mut environment, runtime_temp);
     environment.insert("ELIOT_AGENT_ID".to_owned(), Value::String(agent.to_owned()));
     environment.insert(
         "ELIOT_AGENT_GENERATION".to_owned(),
