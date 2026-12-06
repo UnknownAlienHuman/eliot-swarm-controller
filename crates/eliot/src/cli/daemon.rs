@@ -4,7 +4,9 @@ use super::args::{
     DaemonAction, DaemonArgs, MaintenanceArgs, MaintenanceCommand, McpArgs,
     PurgeLegacyAttentionAdvisoriesArgs,
 };
-use super::support::{Failure, mutation_id, print_value, read_and_print, response_exit_code};
+use super::support::{
+    Failure, mutate_and_print, mutation_id, print_value, read_and_print, response_exit_code,
+};
 use crate::mcp;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
@@ -265,7 +267,7 @@ pub(crate) async fn run_maintenance(
             json_output,
         ),
         MaintenanceCommand::Run => {
-            read_and_print!(
+            mutate_and_print!(
                 &data_dir,
                 json_output,
                 "maintenance.run",
@@ -282,13 +284,23 @@ pub(crate) async fn run_maintenance(
             let request = MaintenancePurgeLegacyAttentionRequest {
                 expected_message_count: if apply { expected_count } else { None },
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "maintenance.purge_legacy_attention_advisories",
-                request,
-                MaintenancePurgeLegacyAttentionResponse
-            )
+            if apply {
+                mutate_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            } else {
+                read_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            }
         }
     }
 }
