@@ -221,6 +221,31 @@ impl Router {
         };
         let prepared = async {
             self.check_command_admission_mode("launch")?;
+            let mut launch = SubmitCommand::new(request.id.clone(), "launch");
+            launch.args = json!({
+                "workspace": request.adopt_worktree.as_deref().unwrap_or(&registration.checkout),
+                "profile": request.profile,
+            });
+            if let Some(reason) = &request.no_policy {
+                launch.args["no_policy"] = json!(reason);
+            }
+            if let Some(goal) = &request.goal {
+                launch.args["goal"] = json!(goal);
+            }
+            if request.adopt_worktree.is_none() {
+                launch.args["worktree"] = json!("");
+            }
+            normalize_launch(&mut launch, principal)?;
+            launch.args["registered_project"] = json!(request.project);
+            if super::goals::launch::resolve_task_launch_goal(self, &launch.args, principal)
+                .await?
+                .is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "A Project manager lease cannot own a managed Goal. Create a Task and use task.manager.start to plan it.",
+                ));
+            }
             if !registration.profiles.contains(&request.profile) {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -235,7 +260,6 @@ impl Router {
                     "registered repository identity changed",
                 ));
             }
-            let mut launch = SubmitCommand::new(request.id.clone(), "launch");
             // A manager launch always runs in a project worktree. Without an
             // explicit adoption the daemon prepares a fresh standard worktree
             // (`<project>/<agent>-manager`) from the frozen base OID and runs
@@ -245,10 +269,7 @@ impl Router {
             // checkout of the same repository; the daemon never adopts
             // automatically, and an adopted checkout keeps its environment
             // with no setup side effects.
-            let preparation = if let Some(adopt) = request.adopt_worktree.as_deref() {
-                launch.args = json!({"workspace": adopt, "profile": request.profile});
-                normalize_launch(&mut launch, principal)?;
-                launch.args["registered_project"] = json!(request.project);
+            let preparation = if request.adopt_worktree.is_some() {
                 let canonical = required_text(&launch.args, "workspace")?;
                 let (adopt_checkout, adopt_common) = git.repository_identity(canonical).await?;
                 if adopt_checkout != canonical || adopt_common != registration.repo_common_dir {
@@ -261,9 +282,6 @@ impl Router {
                 self.freeze_project_command_guards(&mut launch).await?;
                 None
             } else {
-                launch.args = json!({"workspace": registration.checkout, "profile": request.profile, "worktree": ""});
-                normalize_launch(&mut launch, principal)?;
-                launch.args["registered_project"] = json!(request.project);
                 // The hint carries the resolved logical name (display name,
                 // else origin, else main checkout folder), never the
                 // registration ID.
@@ -283,13 +301,6 @@ impl Router {
                 })?)
             };
             launch.args["registered_project"] = json!(registration.id);
-            if let Some(reason) = &request.no_policy {
-                launch.args["no_policy"] = json!(reason);
-            }
-            if let Some(goal) = &request.goal {
-                launch.args["goal"] = json!(goal);
-            }
-            super::goals::launch::freeze_launch_goal(self, &mut launch, principal).await?;
             self.reject_secret_command_args(&launch)?;
             Ok((launch, preparation))
         }

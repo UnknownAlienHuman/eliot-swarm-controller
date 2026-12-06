@@ -938,7 +938,7 @@ macro_rules! swarm_methods {
                 "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0};
             ProjectAssignmentLaunch: "project.assignment.launch", $crate::api::ProjectAssignmentLaunchRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner], false, 30, direct project_assignment_launch(request, principal, owner_process),
-                "Reserve a free project and admit a manager launch in one transaction.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
+                "Reserve a free project and launch a plain project manager. Use task.create and task.manager.start for a managed Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","profile":"chk-codex"};
             ProjectAssignmentRelease: "project.assignment.release", $crate::api::ProjectAssignmentReleaseRequest => $crate::api::ProjectAssignmentResult,
                 true, [Owner, Agent], false, 30, direct project_assignment_release(request, principal),
                 "Release the current manager by expected epoch.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_epoch":1};
