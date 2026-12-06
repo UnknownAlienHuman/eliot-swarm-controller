@@ -11,7 +11,7 @@ use eliot_core::api::{
     TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetRequest,
     TriggersGetResponse, WaitTurnRef,
 };
-use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
+use eliot_core::rpc::{DAEMON_RPC_INTENT_FIELD, RpcError, RpcIntent, RpcRequest, RpcResponse};
 use eliot_core::{
     Command, CommandState, Error, MAX_STDERR_DIAGNOSTIC_BYTES, Result, SecretPolicy,
     bound_stderr_diagnostics,
@@ -58,6 +58,11 @@ pub struct CallTimings {
     pub handle_ns: Option<u64>,
 }
 
+pub struct AgentMcpToolCall<'a> {
+    pub id: &'a str,
+    pub read_only: bool,
+}
+
 /// Measure the same authenticated client path, with no retry after uncertain
 /// delivery. Timings are diagnostic metadata, never part of a durable result.
 pub async fn client_call_measured(
@@ -75,6 +80,7 @@ pub async fn client_call_measured(
         identity,
         Some(&mut timings),
         None,
+        false,
     )
     .await?;
     Ok((value, timings))
@@ -89,6 +95,14 @@ pub async fn client_call(path: &Path, method: &str, params: Value) -> Result<Val
     validate_client_call(method, &params)?;
     let identity = caller_identity_for_target(path).map_err(before_send)?;
     client_call_with_identity(path, method, params, identity).await
+}
+
+/// Carry a read-only MCP invocation to the live Router while keeping the
+/// ordinary inherited CLI authority.
+pub async fn client_call_read_only(path: &Path, method: &str, params: Value) -> Result<Value> {
+    validate_client_call(method, &params)?;
+    let identity = caller_identity_for_target(path).map_err(before_send)?;
+    client_call_with_identity_measured(path, method, params, identity, None, None, true).await
 }
 
 /// Require the inherited identity to be a complete Agent identity scoped to
@@ -106,17 +120,26 @@ pub async fn client_call_with_agent_mcp_tool(
     path: &Path,
     method: &str,
     params: Value,
-    call_id: &str,
+    call: AgentMcpToolCall<'_>,
 ) -> Result<Value> {
     validate_client_call(method, &params)?;
-    if Ulid::from_string(call_id).is_err() {
+    if Ulid::from_string(call.id).is_err() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "Swarm MCP call id is invalid",
         ));
     }
     let identity = required_agent_identity_for(path)?;
-    client_call_with_identity_measured(path, method, params, identity, None, Some(call_id)).await
+    client_call_with_identity_measured(
+        path,
+        method,
+        params,
+        identity,
+        None,
+        Some(call.id),
+        call.read_only,
+    )
+    .await
 }
 
 /// Agent MCP HTTP request carrying its exact per-request authority. This
@@ -126,13 +149,13 @@ pub async fn client_call_with_explicit_agent_mcp_tool(
     path: &Path,
     method: &str,
     params: Value,
-    call_id: &str,
+    call: AgentMcpToolCall<'_>,
     agent_id: &str,
     generation: i64,
     token: &str,
 ) -> Result<Value> {
     validate_client_call(method, &params)?;
-    if Ulid::from_string(call_id).is_err()
+    if Ulid::from_string(call.id).is_err()
         || agent_id.trim().is_empty()
         || generation <= 0
         || token.is_empty()
@@ -147,7 +170,16 @@ pub async fn client_call_with_explicit_agent_mcp_tool(
         generation,
         token: token.to_owned(),
     };
-    client_call_with_identity_measured(path, method, params, identity, None, Some(call_id)).await
+    client_call_with_identity_measured(
+        path,
+        method,
+        params,
+        identity,
+        None,
+        Some(call.id),
+        call.read_only,
+    )
+    .await
 }
 
 /// Verify an exact Agent HTTP request credential against the live daemon.
@@ -189,7 +221,7 @@ async fn client_call_with_identity(
     params: Value,
     identity: ClientIdentity,
 ) -> Result<Value> {
-    client_call_with_identity_measured(path, method, params, identity, None, None).await
+    client_call_with_identity_measured(path, method, params, identity, None, None, false).await
 }
 
 async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
@@ -313,7 +345,7 @@ async fn load_harness_ui(
     let (auth, policy) = authenticated_parts(data_dir, identity)?;
     let request = HarnessListRequest::default();
     request.validate()?;
-    let value = raw_client_call(info, "harness.list", json!({}), auth, &policy)
+    let value = raw_client_call(info, "harness.list", json!({}), auth, &policy, false)
         .await
         .map_err(|error| with_connect_hint(path, error))?;
     let response: HarnessListResponse = decode_client_result("harness.list", Ok(value))?;
@@ -357,13 +389,14 @@ async fn client_call_with_identity_measured(
     identity: ClientIdentity,
     timings: Option<&mut CallTimings>,
     swarm_mcp_call_id: Option<&str>,
+    read_only: bool,
 ) -> Result<Value> {
     let (data_dir, info) = open_client_daemon_info(path).await.map_err(before_send)?;
     let (mut auth, policy) = authenticated_parts(&data_dir, identity).map_err(before_send)?;
     if let Some(call_id) = swarm_mcp_call_id {
         auth["swarm_mcp_call_id"] = json!(call_id);
     }
-    raw_client_call_measured(&info, method, params, auth, &policy, timings)
+    raw_client_call_measured(&info, method, params, auth, &policy, timings, read_only)
         .await
         .map_err(|error| with_connect_hint(path, error))
 }
@@ -395,7 +428,7 @@ pub async fn client_call_with_owner_credential(
         "credential": owner_credential,
     });
     let policy = SecretPolicy::new([owner_credential]);
-    raw_client_call(&info, method, params, auth, &policy)
+    raw_client_call(&info, method, params, auth, &policy, false)
         .await
         .map_err(|error| with_connect_hint(path, error))
 }
@@ -408,6 +441,7 @@ pub async fn client_call_with_remote_context(
     method: &str,
     params: Value,
     remote: &eliot_core::RemoteCallContext,
+    read_only: bool,
 ) -> Result<Value> {
     remote.validate()?;
     if method.trim().is_empty() || !params.is_object() {
@@ -420,7 +454,7 @@ pub async fn client_call_with_remote_context(
         &remote.identity.audience,
     ]);
     let auth = json!({"kind":"remote_mcp", "credential": credential, "remote_call": remote});
-    let result = raw_client_call(&info, method, params, auth, &policy)
+    let result = raw_client_call(&info, method, params, auth, &policy, read_only)
         .await
         .map_err(|error| with_connect_hint(path, error))?;
     let echoed: eliot_core::RemoteCallContext =
@@ -445,8 +479,9 @@ async fn raw_client_call(
     params: Value,
     auth: Value,
     policy: &SecretPolicy,
+    read_only: bool,
 ) -> Result<Value> {
-    raw_client_call_measured(daemon, method, params, auth, policy, None).await
+    raw_client_call_measured(daemon, method, params, auth, policy, None, read_only).await
 }
 
 async fn raw_client_call_measured(
@@ -456,6 +491,7 @@ async fn raw_client_call_measured(
     auth: Value,
     policy: &SecretPolicy,
     mut timings: Option<&mut CallTimings>,
+    read_only: bool,
 ) -> Result<Value> {
     use eliot_core::rpc::{
         DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAEMON_RPC_PROTOCOL,
@@ -471,6 +507,23 @@ async fn raw_client_call_measured(
         )));
     }
     let mut envelope = serde_json::Map::new();
+    if daemon.supports_rpc_intent {
+        let intent = if read_only {
+            Some(RpcIntent::Read)
+        } else if eliot_core::rpc::requires_explicit_write_intent(method) {
+            Some(RpcIntent::Write)
+        } else {
+            None
+        };
+        if let Some(intent) = intent {
+            envelope.insert(DAEMON_RPC_INTENT_FIELD.to_owned(), json!(intent));
+        }
+    } else if read_only && !is_read_only(method) {
+        return Err(before_send(Error::new(
+            ErrorCode::NotAllowed,
+            "method is not a read-only Swarm operation",
+        )));
+    }
     let id = auth
         .get("remote_call")
         .and_then(|remote| remote.get("call_id"))

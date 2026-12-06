@@ -22,6 +22,17 @@ pub const MAX_MCP_ALLOW_ENTRIES: usize = 64;
 /// Bound matching the daemon's other per-profile name fields.
 pub const MAX_MCP_SERVER_NAME_LEN: usize = 128;
 
+/// How a configured stdio command is represented. Native MCP sources vary:
+/// some store one executable path and a separately split argv, while others
+/// store a shell-like command string that this best-effort guard tokenizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpCommandForm {
+    /// `command` is exactly one executable path; `args` contains native argv.
+    AtomicExecutable,
+    /// `command` starts with an executable followed by inline command words.
+    Inline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpPolicy {
     Inherit,
@@ -162,7 +173,28 @@ pub fn is_owner_swarm_server(
     controller_executable: Option<&str>,
     cloud_mcp_hostname: Option<&str>,
 ) -> bool {
-    is_owner_swarm_stdio(command, args, controller_executable)
+    is_owner_swarm_server_with_command_form(
+        command,
+        args,
+        url,
+        controller_executable,
+        cloud_mcp_hostname,
+        McpCommandForm::Inline,
+    )
+}
+
+/// Owner identity match with an explicit representation for the stdio
+/// command. `AtomicExecutable` preserves paths containing spaces as one
+/// executable token and still scans the separately supplied native argv.
+pub fn is_owner_swarm_server_with_command_form(
+    command: Option<&str>,
+    args: Option<&[String]>,
+    url: Option<&str>,
+    controller_executable: Option<&str>,
+    cloud_mcp_hostname: Option<&str>,
+    command_form: McpCommandForm,
+) -> bool {
+    is_owner_swarm_stdio_with_command_form(command, args, controller_executable, command_form)
         || is_owner_swarm_http(url, cloud_mcp_hostname)
 }
 
@@ -173,10 +205,30 @@ pub fn is_owner_swarm_stdio(
     args: Option<&[String]>,
     controller_executable: Option<&str>,
 ) -> bool {
+    is_owner_swarm_stdio_with_command_form(
+        command,
+        args,
+        controller_executable,
+        McpCommandForm::Inline,
+    )
+}
+
+/// Reject direct Swarm stdio entries using the declared command
+/// representation. Unknown options fail closed for recognized Swarm tools;
+/// the explicit Agent/Attempt scope remains required in either form.
+pub fn is_owner_swarm_stdio_with_command_form(
+    command: Option<&str>,
+    args: Option<&[String]>,
+    controller_executable: Option<&str>,
+    command_form: McpCommandForm,
+) -> bool {
     let Some(command) = command else {
         return false;
     };
-    let (program, mut inline) = command_parts(command, controller_executable);
+    let (program, mut inline) = match command_form {
+        McpCommandForm::AtomicExecutable => (command, ""),
+        McpCommandForm::Inline => command_parts(command, controller_executable),
+    };
     if !is_swarm_executable_token(program, controller_executable) {
         return false;
     }

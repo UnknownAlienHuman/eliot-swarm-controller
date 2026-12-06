@@ -187,6 +187,26 @@ pub fn is_owner_transport(
     )
 }
 
+/// Owner-identity match when a file format defines `command` as one
+/// executable path and stores native argv separately. In particular, an
+/// OpenCode scalar command is a path, even when the path contains spaces.
+pub fn is_owner_transport_atomic_executable(
+    command: Option<&str>,
+    args: Option<&[String]>,
+    url: Option<&str>,
+    controller_executable: Option<&str>,
+    cloud_mcp_hostname: Option<&str>,
+) -> bool {
+    eliot_core::is_owner_swarm_server_with_command_form(
+        command,
+        args,
+        url,
+        controller_executable,
+        cloud_mcp_hostname,
+        eliot_core::McpCommandForm::AtomicExecutable,
+    )
+}
+
 /// Typed refusal for an owner hit: `profile_error` naming the entry and its
 /// origin. `prefix` carries the plugin wording, for example
 /// `"Claude inherit MCP keeps the owner Swarm MCP server"`.

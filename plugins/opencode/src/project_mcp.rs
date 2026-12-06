@@ -143,7 +143,7 @@ pub fn find_owner_entries<'a>(
     entries
         .iter()
         .filter(|entry| {
-            shared_scan::is_owner_transport(
+            shared_scan::is_owner_transport_atomic_executable(
                 entry.command.as_deref(),
                 entry.args.as_deref(),
                 entry.url.as_deref(),

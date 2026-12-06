@@ -4420,13 +4420,15 @@ fn refuse_effective_owner_mcp(
                 continue;
             }
             let owned = match server.command.as_deref() {
-                Some([head, tail @ ..]) => eliot_core::is_owner_swarm_server(
-                    Some(head.as_str()),
-                    Some(tail),
-                    server.url.as_deref(),
-                    controller_executable,
-                    cloud_mcp_hostname,
-                ),
+                Some([head, tail @ ..]) => {
+                    eliot_plugin::owner_scan::is_owner_transport_atomic_executable(
+                        Some(head.as_str()),
+                        Some(tail),
+                        server.url.as_deref(),
+                        controller_executable,
+                        cloud_mcp_hostname,
+                    )
+                }
                 _ => eliot_core::is_owner_swarm_server(
                     None,
                     None,
