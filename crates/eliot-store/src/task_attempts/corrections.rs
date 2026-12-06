@@ -294,6 +294,54 @@ pub(crate) fn settle_task_input_corrections(
     Ok(())
 }
 
+/// A positive readback of the original initial-send operation proves that
+/// every frozen correction carried by that operation reached the native turn.
+/// Keep this transition inside the caller's exit-settlement transaction.
+pub(super) fn settle_task_input_correction_readback_tx(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+    operation_id: &str,
+    turn_id: &str,
+) -> Result<()> {
+    for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            match &delivery.state {
+                DeliveryState::Sending { input }
+                    if input.runtime == *runtime
+                        && input.scope == *scope
+                        && input.operation_id == operation_id =>
+                {
+                    let input = input.clone();
+                    delivery.state = DeliveryState::Applied {
+                        input,
+                        turn_id: turn_id.to_owned(),
+                    };
+                    changed = true;
+                }
+                DeliveryState::Applied {
+                    input,
+                    turn_id: applied,
+                } if input.runtime == *runtime
+                    && input.scope == *scope
+                    && input.operation_id == operation_id
+                    && applied != turn_id =>
+                {
+                    return Err(invalid_receipt());
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    // There can be no frozen correction for a steer. The exact native
+    // operation readback still settles the steer itself in that case.
+    Ok(())
+}
+
 pub(super) fn correction_result_on(
     conn: &Connection,
     admission: &super::TaskTurnAdmission,

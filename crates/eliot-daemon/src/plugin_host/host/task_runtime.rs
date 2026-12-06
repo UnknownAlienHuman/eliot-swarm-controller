@@ -1700,6 +1700,8 @@ impl PluginHost {
                 pending.push((frame, digest, batch));
             }
         }
+        self.recover_task_detector_after_exit(scope, runtime, exited)
+            .await?;
         let store = self.state.store.lock().await;
         let source_proof = store.prove_task_stop_turn(
             scope,
@@ -1756,6 +1758,42 @@ impl PluginHost {
             .await
     }
 
+    async fn recover_task_detector_after_exit(
+        &self,
+        scope: &CommandScope,
+        runtime: &CommandScope,
+        exited: &ProcessIdentity,
+    ) -> Result<()> {
+        let (steer, target, committed_turn) = {
+            let store = self.state.store.lock().await;
+            let Some((steer, target)) =
+                store.task_detector_readback_after_exit(scope, runtime, exited)?
+            else {
+                return Ok(());
+            };
+            let turn = store.applied_task_correction_turn(&steer.scope, &steer.op_id)?;
+            (steer, target, turn)
+        };
+        let turn = match committed_turn {
+            Some(turn) => Some(turn),
+            None => {
+                self.task_turn_evidence(&target, Some(&steer.op_id))
+                    .await?
+                    .matched_turn_id
+            }
+        };
+        if let Some(turn) = turn {
+            let events = self
+                .state
+                .store
+                .lock()
+                .await
+                .record_task_detector_after_exit(scope, runtime, exited, &steer, &turn, now_ms())?;
+            self.state.bus.publish(&events);
+        }
+        Ok(())
+    }
+
     /// The caller has confirmed family exit and recovered any retained source.
     async fn prove_task_terminal_or_readback(
         &self,
@@ -1774,8 +1812,8 @@ impl PluginHost {
             }
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = match self.task_turn_evidence(&target).await {
-            Ok(outcome) => outcome,
+        let outcome = match self.task_turn_evidence(&target, None).await {
+            Ok(evidence) => evidence.outcome,
             Err(error)
                 if matches!(
                     error.code,

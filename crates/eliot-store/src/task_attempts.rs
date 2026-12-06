@@ -1222,9 +1222,26 @@ fn task_terminal_readback_on(
     else {
         return Ok(None);
     };
+    task_terminal_readback_for_turn_on(conn, scope, original, process, &runtime_id, &turn_id)
+}
+
+/// Build the normal native terminal target for a caller-supplied turn bound
+/// to this exact, already-dispatched Runtime. The detector exit path uses the
+/// previous turn explicitly because its own unresolved steer makes the normal
+/// terminal binding intentionally inconclusive.
+pub(super) fn task_terminal_readback_for_turn_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    original: Option<&CommandScope>,
+    process: &ProcessIdentity,
+    runtime_id: &str,
+    turn_id: &str,
+) -> Result<Option<TaskTerminalReadback>> {
+    scope.validate()?;
+    runtime::require_native_key(turn_id, "turn_id")?;
     let encoded: String = db!(conn.query_row(
         "SELECT scope_json FROM task_runtime_intents WHERE op_id=?1",
-        [&runtime_id],
+        [runtime_id],
         |row| row.get(0),
     ));
     let runtime: CommandScope = runtime::decode_runtime_json(&encoded)?;
@@ -1235,6 +1252,12 @@ fn task_terminal_readback_on(
     }
     let start = runtime::load_task_runtime_intent_on(conn, &runtime)?
         .ok_or_else(unproven_task_terminal_turn)?;
+    if start.intent_kind != TaskIntentKind::Start
+        || start.dispatch_state != TaskDispatchState::Applied
+        || start.scope != runtime
+    {
+        return Err(unproven_task_terminal_turn());
+    }
     let harness = start.attempt.route_binding.harness;
     if start.process_identity.as_ref() != Some(process) {
         return Ok(None);
@@ -1247,7 +1270,7 @@ fn task_terminal_readback_on(
             harness,
             native_scope,
             native_ref,
-            turn_id,
+            turn_id: turn_id.to_owned(),
             executable: start.qualified_executable,
         }))
 }
