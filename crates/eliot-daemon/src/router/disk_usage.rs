@@ -379,6 +379,10 @@ struct DirectoryWalk {
     cursors: Vec<ReadDir>,
     paused_identities: Vec<FileIdentity>,
     bytes: u64,
+    #[cfg(unix)]
+    root_device: Option<u64>,
+    #[cfg(unix)]
+    regular_files: HashMap<(u64, u64), (u64, u64, u64)>,
 }
 
 impl DirectoryWalk {
@@ -388,6 +392,10 @@ impl DirectoryWalk {
             cursors: Vec::new(),
             paused_identities: Vec::new(),
             bytes: 0,
+            #[cfg(unix)]
+            root_device: None,
+            #[cfg(unix)]
+            regular_files: HashMap::new(),
         }
     }
 
@@ -403,7 +411,15 @@ impl DirectoryWalk {
                     return Err("unsafe_path");
                 }
                 Ok(meta) if !meta.is_dir() => return Err("not_directory"),
-                Ok(_) => {}
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        self.root_device = Some(meta.dev());
+                    }
+                    #[cfg(not(unix))]
+                    let _ = meta;
+                }
                 Err(error)
                     if error.kind() == ErrorKind::NotFound && expected_identity.is_none() =>
                 {
@@ -452,6 +468,13 @@ impl DirectoryWalk {
             let metadata = directory
                 .entry_metadata(&entry)
                 .map_err(|_| "unavailable")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if Some(metadata.dev()) != self.root_device {
+                    continue;
+                }
+            }
             if metadata.is_dir()
                 && !metadata.file_type().is_symlink()
                 && !is_reparse_point(&metadata)
@@ -465,12 +488,43 @@ impl DirectoryWalk {
                 self.cursors
                     .push(directory.entries().map_err(|_| "unavailable")?);
             } else {
-                self.bytes = self.bytes.checked_add(metadata.len()).ok_or("overflow")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.is_file() {
+                        let key = (metadata.dev(), metadata.ino());
+                        let record = self.regular_files.entry(key).or_insert((
+                            0,
+                            metadata.nlink(),
+                            metadata.len(),
+                        ));
+                        record.0 = record.0.checked_add(1).ok_or("overflow")?;
+                    } else {
+                        self.bytes = self.bytes.checked_add(metadata.len()).ok_or("overflow")?;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    self.bytes = self.bytes.checked_add(metadata.len()).ok_or("overflow")?;
+                }
             }
         }
         if expected_identity.is_some() && Instant::now() >= deadline {
             return Ok(None);
         }
-        Ok(Some(self.bytes))
+        #[cfg(unix)]
+        let bytes =
+            self.regular_files
+                .values()
+                .try_fold(self.bytes, |sum, (seen, links, len)| {
+                    if seen == links {
+                        sum.checked_add(*len).ok_or("overflow")
+                    } else {
+                        Ok(sum)
+                    }
+                })?;
+        #[cfg(not(unix))]
+        let bytes = self.bytes;
+        Ok(Some(bytes))
     }
 }

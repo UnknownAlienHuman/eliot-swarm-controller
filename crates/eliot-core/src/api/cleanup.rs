@@ -197,6 +197,9 @@ pub struct CleanupPlanRequest {
     /// Owner nomination of a retired OpenCode store by its archived Agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_native_store: Option<String>,
+    /// Opt in to cache preview with the advertising daemon's instance identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cache_boot: Option<String>,
     /// Opaque continuation token from a previous `cleanup.plan` response.
     /// It encodes the displayed-artifact cursor, bounded inventory cursor,
     /// consumed registration offsets and pinned snapshots. New tokens bind
@@ -224,6 +227,10 @@ impl CleanupPlanRequest {
             }
         }
         if self.older_than.is_some_and(|v| v < 0)
+            || self
+                .worktree_cache_boot
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 256)
             || (self.scope == CleanupScope::Project
                 && self
                     .project
@@ -293,6 +300,12 @@ pub struct PlanContinuation {
     /// Daemon-local cursor for an incomplete scan of the next owned root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned_root_scan: Option<String>,
+    /// Daemon-local cursor for the rebuildable worktree cache inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cache_scan: Option<String>,
+    /// Enhanced cursor lifetime. Legacy continuations omit both cache fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_cache_boot: Option<String>,
     /// Rank and ledger sequence reached by the bounded Store inventory scan.
     /// This advances through empty/filtered pages without changing the
     /// displayed-artifact cursor above.
@@ -382,6 +395,14 @@ impl PlanContinuation {
                 .is_some_and(|id| crate::parse_agent_id(id).is_err())
             || self.snapshot_seq.is_some_and(|seq| seq < 0)
             || self.owned_backfill_after.is_some_and(|seq| seq < 0)
+            || self.worktree_cache_scan.is_some() != self.worktree_cache_boot.is_some()
+            || self
+                .worktree_cache_boot
+                .as_ref()
+                .is_some_and(|id| id.is_empty() || id.len() > 256)
+            || self.worktree_cache_scan.as_deref().is_some_and(|id| {
+                id != "done" && (cleanup_id(id).is_err() || self.request_binding.is_none())
+            })
             || self.owned_root_scan.as_deref().is_some_and(|id| {
                 cleanup_id(id).is_err()
                     || self.owned_backfill_after.is_none()
@@ -457,11 +478,22 @@ pub struct CleanupInventoryIssue {
     pub detail: String,
 }
 
+/// An automatically reclaimed cache, independent of whole-worktree removal.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+pub struct CleanupWorktreeCache {
+    pub owner: crate::ExecutionScope,
+    pub worktree: String,
+    pub path: String,
+    pub bytes: Option<u64>,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupPlan {
     pub plan_id: String,
     pub created_at: i64,
     pub items: Vec<CleanupCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_caches: Vec<CleanupWorktreeCache>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inventory_issues: Vec<CleanupInventoryIssue>,
     pub truncated: bool,
@@ -577,6 +609,7 @@ impl CleanupApplyAllRequest {
             project: self.project.clone(),
             older_than: self.older_than,
             retire_native_store: None,
+            worktree_cache_boot: None,
             continuation: None,
         }
     }

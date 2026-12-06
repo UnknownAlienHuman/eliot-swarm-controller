@@ -9,6 +9,239 @@ use tokio::sync::oneshot;
 const MAX_DISCOVERY_ENTRIES: usize = 1024;
 const MAX_CARGO_DEPTH: usize = 3;
 
+#[cfg(windows)]
+const MAX_TAGGED_CACHE_ENTRIES: usize = 1024;
+#[cfg(windows)]
+const MAX_TAGGED_CACHES_PER_SLICE: usize = 8;
+
+#[cfg(windows)]
+pub(super) struct TaggedWorktreeCache {
+    pub(super) path: PathBuf,
+    pub(super) identity: String,
+}
+
+/// Resumable, bounded discovery rooted at a pinned worktree collection.
+#[cfg(windows)]
+pub(super) struct WorktreeCacheWalk {
+    path: PathBuf,
+    cursors: Vec<ReadDir>,
+    paused_identities: Vec<FileIdentity>,
+}
+
+#[cfg(windows)]
+impl WorktreeCacheWalk {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cursors: Vec::new(),
+            paused_identities: Vec::new(),
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        root_identity: &str,
+        deadline: Instant,
+    ) -> Result<(Vec<TaggedWorktreeCache>, bool)> {
+        let mut found = Vec::new();
+        let resumed = !self.cursors.is_empty();
+        let mut directory = Directory::open_shared(&self.path)?;
+        if resumed {
+            if directory
+                .directory_identities(self.cursors.len())
+                .map_err(discovery_io)?
+                != self.paused_identities
+            {
+                return Err(stale_scan());
+            }
+        } else {
+            if directory.identity()? != root_identity {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "worktree cache root changed",
+                ));
+            }
+            self.cursors
+                .push(directory.entries().map_err(discovery_io)?);
+        }
+        let mut remaining = MAX_TAGGED_CACHE_ENTRIES;
+        while !self.cursors.is_empty() {
+            if remaining == 0 || Instant::now() >= deadline {
+                self.path.clone_from(&directory.path);
+                self.paused_identities = directory
+                    .directory_identities(self.cursors.len())
+                    .map_err(discovery_io)?;
+                return Ok((found, false));
+            }
+            let depth = self.cursors.len();
+            let Some(entry) = self
+                .cursors
+                .last_mut()
+                .unwrap()
+                .next()
+                .transpose()
+                .map_err(discovery_io)?
+            else {
+                self.cursors.pop();
+                if depth > 1 {
+                    directory.pop_entry_directory();
+                }
+                continue;
+            };
+            remaining -= 1;
+            let metadata = match directory.entry_metadata(&entry) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || crate::platform::is_reparse_point(&metadata)
+            {
+                continue;
+            }
+            let path = directory.path.join(entry.file_name());
+            if directory.push_entry_directory_shared(&entry).is_err() {
+                continue;
+            }
+            // Never enter nested repositories or private stand directories.
+            if protected_cargo_parent(&path) {
+                directory.pop_entry_directory();
+                continue;
+            }
+            if valid_cache_tag(&directory) {
+                found.push(TaggedWorktreeCache {
+                    path,
+                    identity: directory.identity()?,
+                });
+                directory.pop_entry_directory();
+                if found.len() >= MAX_TAGGED_CACHES_PER_SLICE {
+                    self.path.clone_from(&directory.path);
+                    self.paused_identities = directory
+                        .directory_identities(self.cursors.len())
+                        .map_err(discovery_io)?;
+                    return Ok((found, false));
+                }
+                continue;
+            }
+            self.cursors
+                .push(directory.entries().map_err(discovery_io)?);
+        }
+        Ok((found, true))
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct PreparedTaggedCache {
+    deadline: std::time::Instant,
+    tree: CleanupTree,
+}
+
+#[cfg(windows)]
+impl PreparedTaggedCache {
+    pub(super) fn remove(self) -> std::result::Result<u64, (Box<Error>, u64)> {
+        self.tree
+            .remove_cache(|| std::time::Instant::now() >= self.deadline)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn prepare_tagged_cache(
+    root: &Path,
+    root_identity: &str,
+    candidate: &TaggedWorktreeCache,
+    deadline: Instant,
+) -> Result<PreparedTaggedCache> {
+    let directory = open_tagged_windows_cache(root, root_identity, candidate, Directory::open)?;
+    let (parent, path) = directory.into_parent()?;
+    let deadline = deadline.into();
+    let tree = CleanupTree::open_cache(Arc::new(parent), &path, deadline)?;
+    if tree.identity != candidate.identity || tree.contains_daemon_lock {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "tagged cache changed before removal",
+        ));
+    }
+    Ok(PreparedTaggedCache { deadline, tree })
+}
+
+/// Measure a tagged cache for preview without acquiring exclusive Windows handles.
+#[cfg(windows)]
+pub(super) fn measure_tagged_cache(
+    root: &Path,
+    root_identity: &str,
+    candidate: &TaggedWorktreeCache,
+    deadline: Instant,
+) -> Result<u64> {
+    let directory =
+        open_tagged_windows_cache(root, root_identity, candidate, Directory::open_shared)?;
+    let (parent, path) = directory.into_parent()?;
+    CleanupTree::measure_cache(
+        Arc::new(parent),
+        &path,
+        &candidate.identity,
+        deadline.into(),
+    )
+}
+
+#[cfg(windows)]
+fn open_tagged_windows_cache(
+    root: &Path,
+    root_identity: &str,
+    candidate: &TaggedWorktreeCache,
+    open: fn(&Path) -> Result<Directory>,
+) -> Result<Directory> {
+    let mut current = open(root)?;
+    if current.identity()? != root_identity {
+        return Err(stale_scan());
+    }
+    let root = current.path.clone();
+    if ["daemon.lock", crate::stand_cleanup::STAND_MARKER]
+        .iter()
+        .any(|name| !matches!(std::fs::symlink_metadata(root.join(name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
+    {
+        return Err(Error::new(ErrorCode::NotAllowed, "worktree cache root is a protected stand directory"));
+    }
+    let relative = candidate.path.strip_prefix(&root).map_err(|_| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "tagged cache is outside its worktree root",
+        )
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "tagged cache cannot be the worktree root",
+        ));
+    }
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "invalid tagged cache path",
+            ));
+        };
+        let child = open(&current.path.join(name))?;
+        if protected_cargo_parent(&child.path) {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "tagged cache crosses a protected directory",
+            ));
+        }
+        current = child;
+    }
+    if current.identity()? != candidate.identity || !valid_cache_tag(&current) {
+        return Err(stale_scan());
+    }
+    Ok(current)
+}
+
+#[cfg(windows)]
+fn valid_cache_tag(directory: &Directory) -> bool {
+    directory
+        .shared_file(crate::platform::script_file::CACHE_TAG_NAME)
+        .is_ok_and(|mut file| crate::platform::script_file::valid_cache_tag(&mut file))
+}
+
 const MAX_OWNED_SCANS: usize = 32;
 const OWNED_SCAN_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -523,6 +756,12 @@ impl OwnedRootWalk {
 }
 
 fn protected_cargo_parent(path: &Path) -> bool {
+    if path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes()
+            .starts_with(crate::platform::script_file::LINUX_CLEANUP_STAGE_PREFIX.as_bytes())
+    }) {
+        return true;
+    }
     [".git", "daemon.lock", crate::stand_cleanup::STAND_MARKER]
         .iter()
         .any(|name| {

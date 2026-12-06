@@ -6,6 +6,8 @@ use crate::daemon::workers::WorkerReporter;
 use crate::fs_invalidation::WatchChange;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::platform::is_reparse_point;
+#[cfg(windows)]
+use crate::platform::script_file::DirectoryLock;
 use eliot_core::ErrorCode;
 use eliot_core::api::{ProjectCheckoutView, ProjectRegistrationView};
 use eliot_plugin::sync::LockExt;
@@ -475,6 +477,63 @@ impl DiffCheckout {
             git_dir: &self.git_dir.path,
             common_dir: &self.common_dir.path,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pin_cache_index(&self) -> Result<(eliot_plugin::FileIdentity, fs::File)> {
+        let index = self.git_dir.pinned_file("index")?;
+        let identity = eliot_plugin::file_identity(&index)
+            .map_err(|_| problem(ErrorCode::Unavailable, "cannot identify the Git index"))?;
+        Ok((identity, index))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn lock_cache_metadata(
+        &self,
+        stamp: &CheckoutReadStamp,
+    ) -> Result<Vec<DirectoryLock>> {
+        let mut locks = Vec::with_capacity(3);
+        self.cache_metadata_locks(&stamp.head_file, |parent, name| {
+            locks.push(parent.try_lock_file(name)?);
+            Ok(())
+        })?;
+        Ok(locks)
+    }
+
+    #[cfg(windows)]
+    fn cache_metadata_locks(
+        &self,
+        head_file: &[u8],
+        mut visit: impl FnMut(&Directory, &str) -> Result<()>,
+    ) -> Result<()> {
+        visit(&self.git_dir, "index.lock")?;
+        visit(&self.git_dir, "HEAD.lock")?;
+        let head = line(head_file)?;
+        if !is_git_oid(&head) {
+            let reference = head
+                .strip_prefix("ref: ")
+                .filter(|value| {
+                    value.starts_with("refs/heads/") && eliot_core::api::valid_diff_path(value)
+                })
+                .ok_or_else(|| {
+                    problem(
+                        ErrorCode::Unavailable,
+                        "cannot lock the checkout HEAD reference",
+                    )
+                })?;
+            let path = self.common_dir.path.join(reference);
+            let (parent, name) = path
+                .parent()
+                .zip(path.file_name().and_then(|name| name.to_str()))
+                .ok_or_else(|| {
+                    problem(
+                        ErrorCode::Unavailable,
+                        "cannot lock the checkout HEAD reference",
+                    )
+                })?;
+            visit(&Directory::open(parent)?, &format!("{name}.lock"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {

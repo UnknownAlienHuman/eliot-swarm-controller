@@ -176,6 +176,7 @@ impl Router {
             plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items,
+            worktree_caches: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,

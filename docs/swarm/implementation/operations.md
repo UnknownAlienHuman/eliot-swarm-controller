@@ -65,7 +65,44 @@ worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. Stand expiry uses the registered stand identity, expiry, and
 custody evidence.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths.
+On Windows, the cleanup owner also sweeps rebuildable caches in retained managed worktrees.
+A child directory with a regular `CACHEDIR.TAG` bearing the
+[Cache Directory Tagging Specification](https://bford.info/cachedir/)
+signature is eligible after its
+Agent becomes terminal or its Task Attempt ends, is superseded, or belongs to
+a done or cancelled Task. Committed workspace and writer custody must still
+permit removal. Cache previews and removal exclude any directory that overlaps
+a tracked path in the worktree's Git index or HEAD. If that check is unavailable
+or its evidence changes, removal is refused. The final check runs while
+the worktree's index, HEAD, and any branch referenced by HEAD are locked.
+The locks stay held through removal. Configured Windows scratch directories
+use the same Git proof as tagged caches.
+The bounded maintenance pass rechecks custody and the worktree identity
+recorded at creation, then reserves the worktree before opening exclusive
+handles. A checkout with missing creation evidence or a different directory
+identity is ineligible.
+The worker holds that reservation through cleanup while the Store remains available.
+An overlapping writer can retry after the reservation clears. Previews use
+read-only handles. The remover checks Git evidence and directory identity,
+refuses links, mount crossings, nested Git repositories and stand markers, and
+preserves the checkout, its branch, and files outside the cache, including dirty
+source. An unresolved historical turn can keep a whole worktree while its cache
+remains eligible once writer custody is closed.
+
+Linux skips tagged worktree cache cleanup.
+
+On Windows, Owner `cleanup plan` lists eligible cache paths and measured bytes in
+`worktree_caches`. The CLI checks the daemon's `api.help` schema and the
+process identity in `daemon.json` before opting in. Legacy requests retain
+their existing page format. A daemon restart starts an enhanced preview again
+from its first page. An unmeasured
+present item has unknown bytes. Hard-linked
+files contribute once when the last link is reclaimed. The automatic cleanup
+event includes bytes already reclaimed if removal stops partway. Qualification
+builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
+worktree, reads the measured bytes, and checks that source and refs survive.
+
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs`, `crates/eliot-daemon/src/router/legacy_reset_settlement.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail and reset settlement paths. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 

@@ -4457,6 +4457,13 @@ pub(super) mod runtime {
                 "Task route qualification does not match the retained Attempt",
             ));
         }
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(tx, &preparation.worktree_path)?;
+        }
         let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
@@ -4514,10 +4521,143 @@ pub(super) mod runtime {
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
-    use super::runtime::load_task_runtime_intent_on;
+    use super::runtime::{load_task_runtime_intent_on, scope_matches_attempt};
     use super::*;
 
     impl Store {
+        /// Page retained Task workspaces in stable Task/generation/Attempt order.
+        /// The cursor is a custody identity so callers can resume across Tasks.
+        pub fn task_cache_workspace_page(
+            &self,
+            after: Option<(&str, i64, &str)>,
+            project: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
+            self.ensure_committed_reads()?;
+            task_workspace_custody_page_on(&self.connection, after, project, limit)
+        }
+
+        pub(crate) fn task_workspace_cache_identity(
+            &self,
+            task: &str,
+            generation: i64,
+            attempt: &str,
+            path: &str,
+        ) -> Result<Option<String>> {
+            let encoded: Option<String> = db!(
+                self.connection.query_row(
+                    "SELECT workspace_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                       AND workspace_json IS NOT NULL AND workspace_state NOT IN ('removed','not_reserved')",
+                    params![task, generation, attempt],
+                    |row| row.get(0),
+                ).optional()
+            );
+            let Some(encoded) = encoded else {
+                return Ok(None);
+            };
+            let workspace: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            Ok(workspace
+                .worktree_identity
+                .filter(|_| workspace.preparation.worktree_path == path))
+        }
+
+        /// Revalidate current Store custody before a cache reclamation may act.
+        /// Git cleanliness, branch state and archived/gate state are deliberately
+        /// irrelevant: only exact stopped-process and workspace ownership matter.
+        pub fn task_cache_workspace_quiescent(
+            &self,
+            row: &TaskWorkspaceCustodyRow,
+        ) -> Result<bool> {
+            self.ensure_committed_reads()?;
+            let scope = &row.scope;
+            if scope.validate().is_err()
+                || row.custody.scope != *scope
+                || row.custody.project_id != row.project_id
+                || !scope_matches_attempt(scope, &row.custody.attempt)
+                || !matches!(
+                    row.attempt_status,
+                    AttemptStatus::Stopped | AttemptStatus::Parked
+                )
+            {
+                return Ok(false);
+            }
+
+            // Ready custody is committed after the workspace mutator has drained.
+            // Its retained process identity is part of creation readback.
+            let (custody, _, cleanup_quiescent) =
+                task_cleanup_workspace_on(&self.connection, scope)?;
+            if !cleanup_quiescent
+                || custody != row.custody
+                || !(matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) if identity == recorded
+                ) || matches!(
+                    (&custody.stop_proof, &row.process_identity),
+                    (Some(TaskStopProof::ConfirmedAbsent { .. }), None)
+                ))
+            {
+                return Ok(false);
+            }
+
+            let (project_id, ended): (String, bool) = db!(self.connection.query_row(
+                "SELECT project_id, status IN ('done','cancelled') OR EXISTS (
+                   SELECT 1 FROM task_attempts a WHERE a.task_id=tasks.id AND a.gen>?2)
+                 FROM tasks WHERE id=?1",
+                params![scope.task, scope.r#gen],
+                |record| Ok((record.get(0)?, record.get(1)?)),
+            ));
+            if project_id != row.project_id
+                || (!ended && row.attempt_status != AttemptStatus::Stopped)
+            {
+                return Ok(false);
+            }
+
+            let unresolved: bool = db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                   AND kind IN ('start','resume','stop','readback','revision_changed')
+                   AND state IN ('planned','sending','unknown'))
+                 OR EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
+                   AND kind='cleanup' AND state IN ('sending','unknown'))",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get(0),
+            ));
+            if unresolved {
+                return Ok(false);
+            }
+
+            let Some(preparation) = custody.preparation.as_ref() else {
+                return Ok(false);
+            };
+            let path = &preparation.worktree_path;
+            if workspace::assignment_overlaps_workspace(&self.connection, path)?
+                || workspace::workspace_has_writers(
+                    &self.connection,
+                    None,
+                    path,
+                    workspace::workspace_paths_overlap,
+                )?
+            {
+                return Ok(false);
+            }
+            let mut statement = db!(self.connection.prepare(
+                "SELECT json_extract(workspace_json,'$.worktree_path') FROM task_attempt_custody
+                 WHERE workspace_json IS NOT NULL AND workspace_state<>'removed'
+                   AND (task_id,gen,attempt_id)<>(?1,?2,?3)"
+            ));
+            let paths = db!(statement.query_map(
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |record| record.get::<_, String>(0),
+            ));
+            for other in paths {
+                if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
         pub fn task_workspace_predecessor(
             &self,
             scope: &CommandScope,
@@ -4545,6 +4685,7 @@ mod workspaces {
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
+            crate::cleanup::require_cache_workspace_unreserved(tx, &input.worktree_path)?;
             if input.project != intent.project_id
                 || input.requested_branch != scope.workspace_branch(intent.attempt.role)
                 || !core::api::is_git_oid(&input.base_oid)
@@ -4586,7 +4727,11 @@ mod workspaces {
                 _ => return Err(Error::new(ErrorCode::SourceIntegrity,
                     "Task Workspace handoff does not match verified predecessor custody")),
             }
-            let stored = StoredTaskWorkspace { preparation: input.clone(), handoff: handoff.cloned() };
+            let stored = StoredTaskWorkspace {
+                preparation: input.clone(),
+                handoff: handoff.cloned(),
+                worktree_identity: None,
+            };
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
@@ -4663,11 +4808,51 @@ mod workspaces {
             })
         }
 
-        pub fn confirm_task_workspace(&mut self, scope: &CommandScope, now: i64) -> Result<()> {
+        pub fn confirm_task_workspace(
+            &mut self,
+            scope: &CommandScope,
+            worktree_identity: Option<&str>,
+            now: i64,
+        ) -> Result<()> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
-            if intent.workspace.is_some_and(|workspace| workspace.ready) {
+            let workspace = intent.workspace.ok_or_else(stale_workspace)?;
+            let encoded: String = db!(tx.query_row(
+                "SELECT workspace_json FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NOT NULL",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            ));
+            let mut stored: StoredTaskWorkspace = runtime::decode_runtime_json(&encoded)?;
+            if workspace.ready {
+                if worktree_identity.is_some_and(|identity| {
+                    stored.worktree_identity.as_deref() != Some(identity)
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity cannot be replaced after confirmation",
+                    ));
+                }
                 return Ok(());
+            }
+            if let Some(identity) = worktree_identity {
+                if identity.trim().is_empty()
+                    || stored
+                        .worktree_identity
+                        .as_deref()
+                        .is_some_and(|prior| prior != identity)
+                {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task Workspace identity changed before confirmation",
+                    ));
+                }
+                stored.worktree_identity = Some(identity.to_owned());
+                require_workspace_change(tx.execute(
+                    "UPDATE task_attempt_custody SET workspace_json=?4,updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='reserved'",
+                    params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
+                ))?;
             }
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_state='ready',workspace_ready=1,updated_at=?4
@@ -4723,10 +4908,11 @@ mod workspaces {
         }
         let (archive, unresolved): (Option<String>, bool) = db!(conn.query_row(
             "SELECT c.workspace_archive_oid, EXISTS (
-                 SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=c.attempt_id
+                 SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id
                    AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
-             FROM task_attempt_custody c WHERE c.attempt_id=?1",
-            [&scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
+             FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
         let quiescent = custody.ready
             && custody.state == "ready"
@@ -4759,6 +4945,7 @@ mod workspaces {
     pub(crate) fn task_workspace_custody_page_on(
         conn: &Connection,
         after: Option<(&str, i64, &str)>,
+        project: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
         let (task, generation, attempt) = after.unwrap_or(("", 0, ""));
@@ -4766,10 +4953,13 @@ mod workspaces {
         "SELECT (SELECT i.scope_json FROM task_runtime_intents i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
                  ORDER BY i.created_at,i.op_id LIMIT 1)
-         FROM task_attempt_custody c
+         FROM task_attempt_custody c JOIN tasks t ON t.id=c.task_id
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
-         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?4",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
+           AND (?4 IS NULL OR t.project_id=?4)
+           AND EXISTS (SELECT 1 FROM task_runtime_intents i
+                 WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start')
+         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?5",
+    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, project, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
         scopes
             .into_iter()
@@ -4887,6 +5077,13 @@ mod workspaces {
     ) -> Result<TaskRuntimeIntent> {
         scope.validate()?;
         let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
+        if let Some(preparation) = intent
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.preparation.as_ref())
+        {
+            crate::cleanup::require_cache_workspace_unreserved(conn, &preparation.worktree_path)?;
+        }
         let state = conn
         .query_row(
                 "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
@@ -5012,6 +5209,8 @@ pub(crate) struct StoredTaskWorkspace {
     pub(crate) preparation: WorkspacePreparationInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worktree_identity: Option<String>,
 }
 
 /// The rejected Candidate and the main commit its next executor must integrate.
