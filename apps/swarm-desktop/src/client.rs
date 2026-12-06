@@ -94,8 +94,8 @@ where
 /// its type or fails its check is [`invalid_reply`]; transport and daemon
 /// errors pass through as they are.
 pub async fn call<R: Checked>(data_dir: &Path, request: &R) -> Result<R::Reply> {
-    let raw = call_raw(data_dir, request).await?;
-    let reply: R::Reply = serde_json::from_value(raw)
+    let mut raw = call_raw(data_dir, request).await?;
+    let reply: R::Reply = eliot_core::api::discovery::decode_reply(R::METHOD, &mut raw)
         .map_err(|error| invalid_reply(R::METHOD, &format!("its fields: {error}")))?;
     request
         .check_reply(&reply)
@@ -138,31 +138,33 @@ pub async fn list_agents_by_row(
     let method = AgentListRequest::METHOD;
     let mut raw = call_raw(data_dir, params).await?;
     let mut notes = Vec::new();
-    let mut reply: AgentListResponse = match serde_json::from_value(raw.clone()) {
-        Ok(reply) => reply,
-        Err(_) => {
-            // A row whose observation does not decode loses it; the page
-            // is decoded again and anything else that does not decode
-            // still fails it.
-            if let Some(rows) = raw.get_mut("agents").and_then(Value::as_array_mut) {
-                for row in rows.iter_mut() {
-                    if serde_json::from_value::<eliot_core::api::AgentListRow>(row.clone()).is_err()
-                        && let Some(fields) = row.as_object_mut()
-                        && fields.remove("observation").is_some()
-                    {
-                        let id = fields.get("id").and_then(Value::as_str).unwrap_or("?");
-                        notes.push(RowNote {
-                            id: id.to_owned(),
-                            kept: true,
-                            text: format!("{id}: its observation did not decode"),
-                        });
+    let mut reply: AgentListResponse =
+        match eliot_core::api::discovery::decode_reply(method, &mut raw) {
+            Ok(reply) => reply,
+            Err(_) => {
+                // A row whose observation does not decode loses it; the page
+                // is decoded again and anything else that does not decode
+                // still fails it.
+                if let Some(rows) = raw.get_mut("agents").and_then(Value::as_array_mut) {
+                    for row in rows.iter_mut() {
+                        if serde_json::from_value::<eliot_core::api::AgentListRow>(row.clone())
+                            .is_err()
+                            && let Some(fields) = row.as_object_mut()
+                            && fields.remove("observation").is_some()
+                        {
+                            let id = fields.get("id").and_then(Value::as_str).unwrap_or("?");
+                            notes.push(RowNote {
+                                id: id.to_owned(),
+                                kept: true,
+                                text: format!("{id}: its observation did not decode"),
+                            });
+                        }
                     }
                 }
+                serde_json::from_value(raw)
+                    .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))?
             }
-            serde_json::from_value(raw)
-                .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))?
-        }
-    };
+        };
     let keys: Vec<(String, i64)> = reply
         .agents
         .iter()
@@ -436,8 +438,8 @@ async fn typed_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
             format!("{method} request could not be encoded"),
         )
     })?;
-    let raw = eliot_client::client_call(data_dir, method, params).await?;
-    serde_json::from_value(raw)
+    let mut raw = eliot_client::client_call(data_dir, method, params).await?;
+    eliot_core::api::discovery::decode_reply(method, &mut raw)
         .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))
 }
 

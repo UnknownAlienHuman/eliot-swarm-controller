@@ -822,11 +822,12 @@ pub async fn wait_command(
 }
 
 fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
-    let result = result?;
+    let mut result = result?;
     if !result.is_object() && !result.is_null() {
         return Err(unreadable_daemon_result(method));
     }
-    serde_json::from_value(result).map_err(|_| unreadable_daemon_result(method))
+    eliot_core::api::discovery::decode_reply(method, &mut result)
+        .map_err(|_| unreadable_daemon_result(method))
 }
 
 /// A reply arrived, but its shape cannot confirm the result for this client.
