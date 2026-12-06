@@ -6,10 +6,16 @@ impl Store {
     /// still launch, continue, or retain Goal-owned process custody.
     pub fn goal_retirement_status(&self) -> Result<core::api::GoalRetirementStatus> {
         self.ensure_committed_reads()?;
+        // Goal Clear removes the cycle when it admits the auditor's Stop.
+        // Use the same frozen profile marker as Agent::is_goal_auditor.
         let row = self
             .connection
             .query_row(
                 "WITH
+                 goal_auditors AS (
+                     SELECT id, state, capacity_generation FROM agents
+                      WHERE json_type(profile_snapshot, '$.goal_audit_read_only')='true'
+                 ),
                  goal_command_refs(id, kind, require_presence) AS (
                      SELECT json_extract(state, '$.last_continuation_command_id'), 'continuation',
                             CASE WHEN COALESCE(json_extract(state, '$.status'), 'unknown')
@@ -32,6 +38,11 @@ impl Store {
                        FROM goals
                       WHERE mode='eliot'
                         AND json_type(state, '$.audit_cycle.switch_command')='text'
+                     UNION ALL
+                     SELECT c.id, 'audit', 0
+                       FROM goal_auditors a JOIN commands c ON c.target=a.id
+                      WHERE c.verb='stop'
+                        AND c.state IN ('accepted','queued','dispatched','unknown')
                      UNION ALL
                      SELECT json_extract(result, '$.outcome.Finished.command_id'), 'continuation', 0
                        FROM writes
@@ -143,14 +154,24 @@ impl Store {
                        (SELECT COUNT(*) FROM goal_command_refs r
                           LEFT JOIN commands c ON c.id=r.id
                          WHERE r.require_presence=1 AND c.id IS NULL
-                       ) AS missing_goal_commands
+                       ) AS missing_goal_commands,
+                       (SELECT COUNT(*) FROM goal_auditors a
+                         WHERE a.state IN ('starting','idle','busy','waiting')
+                            OR a.capacity_generation IS NOT NULL
+                            OR EXISTS (
+                                SELECT 1 FROM processes p
+                                 WHERE p.state IN ('running','unknown')
+                                   AND (p.owner GLOB ('agent:a' || a.id || '#*')
+                                        OR p.owner GLOB ('workspace:a' || a.id || '#*'))
+                            )
+                       ) AS goal_auditor_custody
                  )
                  SELECT legacy_launch_intents_without_plain, frozen_goal_launch_commands,
                         live_goals, pending_goal_rounds, unsettled_goal_markers,
                         unknown_goal_round_records,
                         goal_continuation_commands, pending_goal_audit_cycles,
                         audit_eligible_goals, goal_audit_commands, unknown_goal_states,
-                        missing_goal_commands
+                        missing_goal_commands, goal_auditor_custody
                    FROM counts",
                 [],
                 |row| {
@@ -167,12 +188,14 @@ impl Store {
                         row.get::<_, i64>(9)?,
                         row.get::<_, i64>(10)?,
                         row.get::<_, i64>(11)?,
+                        row.get::<_, i64>(12)?,
                     ))
                 },
             )
             .map_err(sql_error!())?;
         let counts = [
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10, row.11,
+            row.12,
         ];
         let mut status = core::api::GoalRetirementStatus {
             legacy_launch_intents_without_plain: row.0.max(0) as u64,
@@ -187,6 +210,7 @@ impl Store {
             goal_audit_commands: row.9.max(0) as u64,
             unknown_goal_states: row.10.max(0) as u64,
             missing_goal_commands: row.11.max(0) as u64,
+            goal_auditor_custody: row.12.max(0) as u64,
             drained: false,
         };
         status.drained = counts.iter().all(|count| *count == 0);

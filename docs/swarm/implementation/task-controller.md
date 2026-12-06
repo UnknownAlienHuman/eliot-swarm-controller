@@ -84,7 +84,9 @@ blocked by old cost accounting while retaining its definition and usage history.
 Before retiring the legacy driver, run `swarm goal retirement-status` on the
 drain release. It reads one committed Store snapshot of legacy launch intents,
 Goals, rounds and process custody, continuation commands, and audit cycles.
-A nonzero count keeps the retirement gate closed.
+The auditor's frozen profile identifies its pending Stops and custody even
+after Goal Clear removes the audit cycle. A nonzero count keeps the retirement
+gate closed.
 
 The ProjectAssignment launch owns a manager lease for the project team. For
 managed planning, create an aggregate Task and call `task.manager.start`

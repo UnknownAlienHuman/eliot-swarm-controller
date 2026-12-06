@@ -525,6 +525,10 @@ fn print_goal_retirement_status(status: &GoalRetirementStatus) {
         ),
         ("audit-eligible Goals", status.audit_eligible_goals),
         ("Goal audit commands", status.goal_audit_commands),
+        (
+            "Goal auditors with unsettled custody",
+            status.goal_auditor_custody,
+        ),
         ("unknown Goal states", status.unknown_goal_states),
         (
             "missing referenced Goal commands",

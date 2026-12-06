@@ -911,6 +911,7 @@ impl GoalRetirementStatusRequest {
             && response.pending_goal_audit_cycles == 0
             && response.audit_eligible_goals == 0
             && response.goal_audit_commands == 0
+            && response.goal_auditor_custody == 0
             && response.unknown_goal_states == 0
             && response.missing_goal_commands == 0;
         if response.drained != clear {
@@ -939,6 +940,7 @@ pub struct GoalRetirementStatus {
     pub pending_goal_audit_cycles: u64,
     pub audit_eligible_goals: u64,
     pub goal_audit_commands: u64,
+    pub goal_auditor_custody: u64,
     pub unknown_goal_states: u64,
     pub missing_goal_commands: u64,
 }
