@@ -3305,6 +3305,15 @@ why = "the FIFO batch, writer lifetime, and per-command receipts belong to one o
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/rpc_latency/variable_writes.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Store-owned variable write batches, ordered Owner audit publication and per-write receipts"
+why = "the writer owns FIFO selection, the shared commit and publication"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/scripts.rs"
 fate = "rewrite"
 stage = 12
