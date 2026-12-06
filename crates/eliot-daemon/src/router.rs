@@ -296,8 +296,6 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    var_writes: Arc<Mutex<crate::rpc_latency::variable_writes::VarWriteQueue>>,
-    var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
     workspaces: WorkspaceManager,
@@ -791,8 +789,6 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                var_writes: Arc::default(),
-                var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
                 workspaces: workspaces.clone(),
@@ -7167,7 +7163,7 @@ impl Router {
             }),
         };
         self.inner.plugin_host.close_discovery_admission();
-        self.finish_var_writes().await;
+        self.inner.store.finish_var_writes().await;
         self.signal_progress();
         RpcReply::encode(response?)
             .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))

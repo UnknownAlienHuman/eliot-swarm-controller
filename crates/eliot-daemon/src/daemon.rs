@@ -427,6 +427,7 @@ struct DaemonRuntime {
 /// shutdown drain. Task sets precede their shutdown senders so abort-on-drop
 /// preserves ownership if normal draining cannot complete.
 struct DaemonSupervision {
+    store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
     overload_responders: JoinSet<()>,
     progress: watch::Receiver<u64>,
@@ -1137,6 +1138,7 @@ async fn spawn_workers(
     let progress = router.progress_receiver();
     let connections = JoinSet::new();
     Ok(DaemonSupervision {
+        store,
         connections,
         overload_responders: JoinSet::new(),
         progress,
@@ -1531,6 +1533,7 @@ async fn shutdown_supervision(
     outcome: Result<()>,
 ) -> Result<()> {
     let DaemonSupervision {
+        store,
         router,
         policy,
         workers,
@@ -1550,7 +1553,7 @@ async fn shutdown_supervision(
     if outcome.is_err() {
         router.request_force().await;
     }
-    router.finish_var_writes().await;
+    store.finish_var_writes().await;
     cloud_mcp_shutdown.cancel();
     while let Some(joined) = cloud_mcp_tasks.join_next().await {
         match joined {
