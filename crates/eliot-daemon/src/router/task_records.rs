@@ -264,20 +264,26 @@ impl Router {
             return Ok(Some(receipt));
         }
         reject_launch_derived_keys(&launch.args)?;
+        self.check_command_admission_mode("launch")?;
+        self.reject_secret_command_args(launch)?;
         let mut candidate = launch.clone();
         if candidate.args["chat"] != true {
             if candidate.args.get("parent").is_some() {
                 let store = self.inner.store.lock().await;
                 hierarchy::default_child_workspace(&store, &mut candidate)?;
                 hierarchy::inherit_launch_project_scope(&store, &mut candidate)?;
-            } else if let Some(workspace) = candidate.args["workspace"].as_str() {
-                candidate.args["registered_project"] = json!(
-                    crate::bootstrap::resolve_registered_project(
-                        &self.inner.data_root,
-                        std::path::Path::new(workspace),
-                    )
+            } else {
+                let workspace = required_text(&candidate.args, "workspace")?;
+                let registration = self
+                    .resolve_launch_project(principal, std::path::Path::new(workspace))
                     .await?
-                );
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::WorkspaceUnavailable,
+                            "Could not resolve a Project for this checkout. Use chat for work without a Project.",
+                        )
+                    })?;
+                candidate.args["registered_project"] = json!(registration.id);
             }
         }
         let Some(goal) =

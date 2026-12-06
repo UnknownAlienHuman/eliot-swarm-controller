@@ -63,7 +63,10 @@ A new direct or queued managed Goal, including one inherited from Project
 policy, admits a Task or returns an explicit refusal. The launch bridge
 requires an Owner request that accepts Task receipts. Task admission binds the
 registered checkout, uses the Project's Task route and owned worktree, and
-requires an exact approved workflow check. Explicit native route, different
+requires an exact approved workflow check. An Owner workspace launch resolves
+and registers the Project from settings before reading inherited policy. A
+workspace launch without a verified Project returns a refusal. Private chat
+does not require Project resolution. Explicit native route, different
 checkout, named worktree, base and Goal policy overrides require an exact
 Task mapping before admission. A queued Goal waits in the Task scheduler, and
 the original intent reads back the Task ID. Plain launches keep Agent
