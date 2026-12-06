@@ -1161,6 +1161,22 @@ impl Store {
             remote_fence: None,
         };
         store.migrate()?;
+        // These partial indexes support refusal of case collisions with
+        // retained IDs. They contain only noncanonical keys and older
+        // readers can ignore them.
+        store
+            .connection
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
+                 WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
+                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);
+             CREATE INDEX IF NOT EXISTS completion_digests_noncanonical_id
+                 ON completion_digests(upper(id)) WHERE length(id)=26 AND id<>upper(id);",
+            )
+            .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
@@ -2080,8 +2096,7 @@ impl Store {
             }
         }
         validate_external_call_id(&tx, id, now)?;
-        insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, id, principal, method, &digest, &result_json, now)?;
         let committed = if seal {
             tx.pragma_update(None, "query_only", true)
                 .map_err(sql_error!())
@@ -6151,13 +6166,69 @@ fn insert_write_tx(
     digest: &[u8],
     result_json: &str,
     now: i64,
-) -> rusqlite::Result<()> {
-    tx.execute(
+) -> Result<()> {
+    validate_mutation_admission(tx, id)?;
+    insert_write_receipt_tx(tx, id, principal, method, digest, result_json, now)
+}
+
+/// Persist a receipt for an ID already admitted by the caller's transaction.
+fn insert_write_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    result_json: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
         "INSERT INTO writes(id, principal, method, payload_digest, result, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, principal, method, digest, result_json, now],
-    )?;
+    ));
     Ok(())
+}
+
+/// Check the shared ULID namespace at insertion, after authorization and exact
+/// replay. Derived and opaque IDs retain their own format rules.
+fn validate_mutation_admission(connection: &Connection, id: &str) -> Result<()> {
+    let Ok(ulid) = Ulid::from_string(id) else {
+        return Ok(());
+    };
+    let refusal = if ulid.to_string() != id {
+        Error::invalid_mutation_id()
+    } else {
+        let collides: bool = connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM commands WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM writes WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM task_admissions
+                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                    UNION ALL
+                    SELECT 1 FROM completion_digests
+                        WHERE length(id)=26 AND id<>upper(id) AND upper(id)=?1
+                )",
+            )
+            .map_err(sql_error!())?
+            .query_row([id], |row| row.get(0))
+            .map_err(sql_error!())?;
+        if !collides {
+            return Ok(());
+        }
+        Error::new(
+            ErrorCode::IdConflict,
+            "mutation ULID conflicts with a retained noncanonical spelling; use the original stored ID",
+        )
+    };
+    // Restore recreates previously admitted IDs under the exact journal hash
+    // guard. The original spelling is part of that evidence.
+    if tasks::task_control_replay_active(connection)? {
+        return Ok(());
+    }
+    Err(refusal)
 }
 
 fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWriteBinding>> {
@@ -6168,7 +6239,7 @@ fn write_binding(connection: &Connection, id: &str) -> Result<Option<StoredWrite
             "SELECT principal, method, payload_digest, result FROM writes WHERE id = ?1
              UNION ALL
              SELECT principal, method, digest, 'null' FROM task_admissions
-             WHERE id = ?1 AND method IN ('task.create', 'task.edit')
+             WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked')
              LIMIT 1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -6236,7 +6307,7 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM writes WHERE id = ?1
                 UNION ALL SELECT 1 FROM task_admissions
-                WHERE id = ?1 AND method IN ('task.create', 'task.edit'))",
+                WHERE id = ?1 AND method IN ('task.create', 'task.edit', 'task.done', 'task.note', 'task.blocked'))",
             [id],
             |row| row.get(0),
         )
@@ -6679,6 +6750,7 @@ fn insert_command(
     reject_shaped_command_args(command.args)?;
     let project_binding = projects::capture_project_command_binding_tx(tx, command)?;
     let assignment_binding = project_assignment::capture_binding(tx, command)?;
+    validate_mutation_admission(tx, command.id)?;
     let args = encode_json(command.args)?;
     let outcome = encode_command_outcome(command.outcome)?;
     let cause = encode_json(cause)?;

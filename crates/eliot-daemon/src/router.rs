@@ -5099,16 +5099,19 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::ObserveHeavyResponse>> {
         let request: ObserveHeavyRequest = params.decode()?;
         request.validate()?;
-        let filter: Option<Vec<String>> = match principal {
-            Principal::Owner => request.agent.clone().map(|agent| vec![agent]),
-            Principal::Agent { id, .. } => {
-                if let Some(target) = request.agent.as_deref() {
-                    let store = self.inner.store.lock().await;
-                    hierarchy::authorize_agent_read(&store, principal, target, request.generation)?;
-                    Some(vec![target.to_owned()])
+        let (filter, generation) = match principal {
+            Principal::Owner => (
+                request.agent.clone().map(|agent| vec![agent]),
+                request.generation,
+            ),
+            Principal::Agent { id, generation } => {
+                let target = request.agent.as_deref().unwrap_or(id);
+                let generation_filter = if target == id {
+                    Some(request.generation.unwrap_or(*generation))
                 } else {
-                    Some(vec![id.clone()])
-                }
+                    request.generation
+                };
+                (Some(vec![target.to_owned()]), generation_filter)
             }
             Principal::RemoteAccess(..)
             | Principal::MemoryInference { .. }
@@ -5125,9 +5128,13 @@ impl Router {
             now_ms().saturating_sub(i64::try_from(window_secs).unwrap_or(0).saturating_mul(1000));
         let (rows, truncated) = {
             let store = self.inner.store.lock().await;
+            if let Principal::Agent { id, .. } = principal {
+                let target = request.agent.as_deref().unwrap_or(id);
+                hierarchy::authorize_agent_read(&store, principal, target, request.generation)?;
+            }
             store.heavy_episodes(
                 filter.as_deref(),
-                request.generation,
+                generation,
                 since,
                 eliot_core::api::MAX_HEAVY_EPISODES,
             )?
@@ -5972,14 +5979,13 @@ impl Router {
         let response = {
             let store = self.inner.store.lock().await;
             store.ensure_committed_reads()?;
-            let resolved = store.resolve_usage_scope(&request)?;
-            let truncated = resolved.truncated;
-            let (pairs, agents_included) = match principal {
+            let (pairs, agents_included, truncated) = match principal {
                 // A remote manager's usage scope was checked before dispatch.
                 Principal::Owner | Principal::RemoteAccess(..) => {
-                    (resolved.pairs, resolved.agents_included)
+                    let resolved = store.resolve_usage_scope(&request)?;
+                    (resolved.pairs, resolved.agents_included, resolved.truncated)
                 }
-                Principal::Agent { id, .. } => {
+                Principal::Agent { id, generation } => {
                     if let Some(target) = request.agent.as_deref() {
                         hierarchy::authorize_agent_read(
                             &store,
@@ -5990,19 +5996,9 @@ impl Router {
                     } else if let Some(root) = request.root.as_deref() {
                         hierarchy::authorize_agent_read(&store, principal, root, None)?;
                     }
-                    let caller = store.get_agent(id)?.ok_or_else(|| {
-                        Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-                    })?;
-                    let mut pairs = Vec::new();
-                    let mut agents = HashSet::new();
-                    for (num, generation) in resolved.pairs.iter().copied() {
-                        let target = format!("a{num}");
-                        if target == *id || store.agent_in_scope(&caller, &target)? {
-                            agents.insert(num);
-                            pairs.push((num, generation));
-                        }
-                    }
-                    (pairs, agents.len())
+                    let resolved =
+                        store.resolve_usage_scope_for_agent(&request, id, *generation)?;
+                    (resolved.pairs, resolved.agents_included, resolved.truncated)
                 }
                 Principal::MemoryInference { .. }
                 | Principal::Attempt(..)

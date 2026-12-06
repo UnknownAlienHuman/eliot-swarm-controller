@@ -303,6 +303,17 @@ const MAX_AGGREGATE_REPORT_BYTES: usize = core::limits::MAX_FRAME_BYTES / 2;
 
 const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
 const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
+const CONTROL_REPLAY_GUARD: &str = "task_control_replay_guard";
+
+pub(super) fn task_control_replay_active(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND name=?1)",
+            [CONTROL_REPLAY_GUARD],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -535,9 +546,7 @@ impl<'a> TaskAdmission<'a> {
         {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
         }
-        db!(insert_write_tx(
-            tx, id, principal, method, &digest, "null", now
-        ));
+        insert_write_tx(tx, id, principal, method, &digest, "null", now)?;
         insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
         let mut event_data = json!(value);
         if matches!(method, "task.steer" | "task.interrupt") {
@@ -1535,7 +1544,7 @@ impl Store {
         let hash = core::task_revision_digest(raw.as_bytes());
         self.connection
             .execute_batch(&format!(
-                "CREATE TEMP TRIGGER task_control_replay_guard
+                "CREATE TEMP TRIGGER {CONTROL_REPLAY_GUARD}
              BEFORE UPDATE OF control_hash ON main.task_admissions
              WHEN NEW.control_hash IS NOT '{hash}' BEGIN
                  SELECT RAISE(ABORT, '{CONTROL_REPLAY_MISMATCH}');
@@ -1643,7 +1652,7 @@ impl Store {
         })();
         let cleanup = self
             .connection
-            .execute_batch("DROP TRIGGER temp.task_control_replay_guard;")
+            .execute_batch(&format!("DROP TRIGGER temp.{CONTROL_REPLAY_GUARD};"))
             .map_err(sql_error!());
         applied.and(cleanup)
     }
@@ -3227,6 +3236,7 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
     receipt: &T,
     now: i64,
 ) -> Result<()> {
+    validate_mutation_admission(tx, id)?;
     db!(tx.execute(
         "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",

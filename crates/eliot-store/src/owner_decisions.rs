@@ -620,8 +620,7 @@ impl Store {
                 "owner choice exceeds 64 KiB",
             ));
         }
-        insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)
-            .map_err(sql_error!())?;
+        insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(admission)
     }
@@ -985,8 +984,7 @@ impl Store {
                 &canonical::digest(&json!(request))?,
                 &result.to_string(),
                 now,
-            )
-            .map_err(sql_error!())?;
+            )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(result)
         })();

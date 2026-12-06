@@ -2782,10 +2782,12 @@ impl Error {
     /// the MCP omission rule, so a fresh agent learns the retry contract
     /// instead of hand-minting ids.
     pub fn invalid_mutation_id() -> Self {
-        Self::new(ErrorCode::Invalid, "mutation id must be a ULID").with_field(
+        let mut error = Self::invalid_field(
             "params.id",
             "ULID (26 uppercase Crockford base32 characters); omit id on MCP and the server mints one, or mint a fresh ULID for a new write",
-        )
+        );
+        *error.message = "params.id must be a canonical uppercase Crockford ULID".to_owned();
+        error
     }
 
     pub fn with_field(self, field: impl Into<String>, expected: impl Into<String>) -> Self {

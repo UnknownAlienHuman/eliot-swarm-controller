@@ -292,13 +292,23 @@ pub(crate) async fn run_maintenance(
             let request = MaintenancePurgeLegacyAttentionRequest {
                 expected_message_count: if apply { expected_count } else { None },
             };
-            read_and_print!(
-                &data_dir,
-                json_output,
-                "maintenance.purge_legacy_attention_advisories",
-                request,
-                MaintenancePurgeLegacyAttentionResponse
-            )
+            if apply {
+                mutate_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            } else {
+                read_and_print!(
+                    &data_dir,
+                    json_output,
+                    "maintenance.purge_legacy_attention_advisories",
+                    request,
+                    MaintenancePurgeLegacyAttentionResponse
+                )
+            }
         }
     }
 }
