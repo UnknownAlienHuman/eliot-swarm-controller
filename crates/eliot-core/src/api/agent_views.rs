@@ -2449,6 +2449,26 @@ pub struct AutomaticCleanupSweep {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bytes_by_class: std::collections::BTreeMap<String, AutomaticCleanupBytes>,
+    /// Logical bytes of remaining directory candidates in this sweep. A
+    /// missing measurement contributes to the item count, never zero bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_usage: Option<CleanupDiskUsage>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupDiskUsage {
+    pub measured_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub held_bytes: u64,
+    pub unmeasured_items: usize,
+    pub held_by_reason: std::collections::BTreeMap<String, CleanupHeldUsage>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupHeldUsage {
+    pub items: usize,
+    pub measured_bytes: u64,
+    pub unmeasured_items: usize,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

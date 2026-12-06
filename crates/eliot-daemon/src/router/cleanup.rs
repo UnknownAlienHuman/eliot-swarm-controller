@@ -28,6 +28,8 @@ const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
+const CLEANUP_PAGE_MEASUREMENT: Duration = Duration::from_secs(3);
+const CLEANUP_ITEM_MEASUREMENT: Duration = Duration::from_millis(500);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
@@ -406,6 +408,8 @@ impl Router {
             plan_only,
             ..Default::default()
         };
+        let mut disk_usage = CleanupDiskUsage::default();
+        let measurement_deadline = std::time::Instant::now() + CLEANUP_PAGE_MEASUREMENT;
         let policy = self.secret_policy_snapshot();
         let mut observations = Vec::new();
         for item in &plan.items {
@@ -424,7 +428,7 @@ impl Router {
             if item.verdict == "safe" {
                 sweep.planned += 1;
             }
-            let (outcome, reason, bytes) = if item.verdict != "safe" {
+            let (outcome, reason, reclaimed) = if item.verdict != "safe" {
                 ("kept", item.reason.as_str(), 0)
             } else if plan_only {
                 ("would_remove", item.reason.as_str(), 0)
@@ -439,11 +443,37 @@ impl Router {
             } else {
                 ("unknown", "missing_cleanup_outcome", 0)
             };
+            let measured = match item.bytes {
+                None if outcome != "removed" => {
+                    self.measure_held_directory(&item.artifact, measurement_deadline)
+                        .await
+                }
+                bytes => bytes,
+            };
+            if outcome != "removed" {
+                let bytes = measured.unwrap_or(0);
+                let unmeasured = usize::from(measured.is_none());
+                disk_usage.measured_bytes = disk_usage.measured_bytes.saturating_add(bytes);
+                disk_usage.unmeasured_items += unmeasured;
+                if outcome == "would_remove" {
+                    disk_usage.reclaimable_bytes =
+                        disk_usage.reclaimable_bytes.saturating_add(bytes);
+                } else {
+                    disk_usage.held_bytes = disk_usage.held_bytes.saturating_add(bytes);
+                    let held = disk_usage
+                        .held_by_reason
+                        .entry(reason.to_owned())
+                        .or_default();
+                    held.items += 1;
+                    held.measured_bytes = held.measured_bytes.saturating_add(bytes);
+                    held.unmeasured_items += unmeasured;
+                }
+            }
             let class = sweep
                 .bytes_by_class
                 .entry(item.artifact.cleanup_byte_class().to_owned())
                 .or_default();
-            if let Some(size) = item.bytes {
+            if let Some(size) = measured {
                 if item.verdict == "safe" {
                     class.planned = class.planned.saturating_add(size);
                 }
@@ -455,7 +485,7 @@ impl Router {
             } else {
                 class.unmeasured += 1;
             }
-            class.removed = class.removed.saturating_add(bytes);
+            class.removed = class.removed.saturating_add(reclaimed);
             match outcome {
                 "would_remove" => sweep.would_remove += 1,
                 "removed" => sweep.removed += 1,
@@ -470,8 +500,8 @@ impl Router {
                 "path": policy.redact_bounded(&item.artifact.path, 384),
                 "outcome": outcome,
                 "reason": reason,
-                "bytes": item.bytes,
-                "bytes_reclaimed": bytes,
+                "bytes": measured,
+                "bytes_reclaimed": reclaimed,
             });
             let digest = (settled.is_none() && matches!(outcome, "kept" | "would_remove"))
                 .then(|| eliot_core::canonical_json_sha256(&data))
@@ -484,6 +514,7 @@ impl Router {
                 })?;
             observations.push((item.artifact.id.clone(), data, digest));
         }
+        sweep.disk_usage = Some(disk_usage);
         if observations.is_empty() {
             return Ok(sweep);
         }
@@ -511,6 +542,41 @@ impl Router {
         }
         state.refresh_observations(cache_updates);
         Ok(sweep)
+    }
+
+    /// Held artifacts skip removal preflight. Measure them independently of
+    /// removal eligibility, using the retained directory identity and the
+    /// same ownership check. Registration roots can contain other candidates.
+    async fn measure_held_directory(
+        &self,
+        artifact: &ArtifactView,
+        page_deadline: std::time::Instant,
+    ) -> Option<u64> {
+        let now = std::time::Instant::now();
+        if now >= page_deadline
+            || artifact.state != "registered"
+            || !matches!(
+                artifact.kind,
+                ArtifactKind::Build
+                    | ArtifactKind::Temp
+                    | ArtifactKind::DataDir
+                    | ArtifactKind::Other
+            )
+        {
+            return None;
+        }
+        let deadline = page_deadline.min(now + CLEANUP_ITEM_MEASUREMENT);
+        let path = timeout_at(deadline.into(), self.require_cleanup_ownership(artifact))
+            .await
+            .ok()?
+            .ok()??;
+        let identity = artifact.identity.clone();
+        tokio::task::spawn_blocking(move || {
+            super::disk_usage::disk_directory_bytes(path.path(), &identity, deadline).ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn owner_decision_worktree_page(
@@ -585,6 +651,27 @@ impl Router {
                 .entry(class)
                 .or_default()
                 .accumulate(bytes);
+        }
+        if let Some(page) = page.disk_usage {
+            let report = progress
+                .summary
+                .disk_usage
+                .get_or_insert_with(CleanupDiskUsage::default);
+            report.measured_bytes = report.measured_bytes.saturating_add(page.measured_bytes);
+            report.reclaimable_bytes = report
+                .reclaimable_bytes
+                .saturating_add(page.reclaimable_bytes);
+            report.held_bytes = report.held_bytes.saturating_add(page.held_bytes);
+            report.unmeasured_items = report
+                .unmeasured_items
+                .saturating_add(page.unmeasured_items);
+            for (reason, usage) in page.held_by_reason {
+                let held = report.held_by_reason.entry(reason).or_default();
+                held.items = held.items.saturating_add(usage.items);
+                held.measured_bytes = held.measured_bytes.saturating_add(usage.measured_bytes);
+                held.unmeasured_items =
+                    held.unmeasured_items.saturating_add(usage.unmeasured_items);
+            }
         }
         progress.owner_decision_worktrees = progress
             .owner_decision_worktrees
