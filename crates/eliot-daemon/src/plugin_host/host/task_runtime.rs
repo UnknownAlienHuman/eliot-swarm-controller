@@ -4,7 +4,7 @@
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
     build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
-    prepend_controller_path, source_secret_snapshot,
+    prepare_target_path, source_secret_snapshot,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -773,7 +773,7 @@ impl PluginHost {
                     "Task target environment differs from the approved process profile",
                 ));
             }
-            prepend_controller_path(&mut supplied)?;
+            prepare_target_path(&mut supplied, Some(harness))?;
             request.target_environment = Value::Object(supplied);
             self.start_task_process(&request, &mut receipt).await
         }

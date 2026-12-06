@@ -5244,6 +5244,15 @@ impl Router {
         }
         let missing_commands = crate::config::missing_profile_commands(&self.inner.data_root);
         let profile_command_issues = self.profile_command_issues(missing_commands, &probes);
+        #[cfg(windows)]
+        let windows_shell_issue = tokio::task::spawn_blocking(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            eliot_plugin::install::windows_command_path(&path, true)
+                .err()
+                .map(|error| *error.message)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
         let store = self.inner.store.lock().await;
         let mut harnesses = Vec::new();
         for (harness, entry) in &probes {
@@ -5275,6 +5284,12 @@ impl Router {
             let contract_mismatch = store
                 .latest_event_data("harness_contract_mismatch")?
                 .and_then(|data| doctor_mismatch_text(&data));
+            #[cfg(windows)]
+            let contract_mismatch = if HarnessCapabilities::of(harness).windows_powershell_custody {
+                windows_shell_issue.clone().or(contract_mismatch)
+            } else {
+                contract_mismatch
+            };
             harnesses.push(DoctorHarnessEntry {
                 harness: (*harness).to_owned(),
                 installed,
