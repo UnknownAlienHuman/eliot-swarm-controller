@@ -297,6 +297,22 @@ impl TaskTurnOutcome {
         })
     }
 
+    fn provider_restriction(&self) -> Option<&ProviderRestriction> {
+        self.provider_restriction.as_ref().filter(|restriction| {
+            self.origin.as_deref() == Some("provider")
+                && matches!(
+                    restriction.kind,
+                    ProviderRestrictionKind::Auth
+                        | ProviderRestrictionKind::Quota
+                        | ProviderRestrictionKind::RateLimit
+                        | ProviderRestrictionKind::ModelRemoved
+                        | ProviderRestrictionKind::ModelMismatch
+                        | ProviderRestrictionKind::Outage
+                )
+                && restriction.validate().is_ok()
+        })
+    }
+
     /// A provider policy refusal classifies the request, not the route. A
     /// cyber code recorded under the earlier `provider` origin is the same fact.
     fn provider_policy_refusal(&self) -> bool {
@@ -464,6 +480,7 @@ pub(super) fn record_task_launch_hold_tx(
 fn settle_task_provider_probe_tx(
     tx: &Transaction<'_>,
     hold: &str,
+    route: &core::AcceptedRouteBinding,
     outcome: &TaskTurnOutcome,
     policy: &core::api::ProbeDefinition,
     now: i64,
@@ -518,6 +535,7 @@ fn settle_task_provider_probe_tx(
             )
             .map_err(sql_error!())?
             == 1;
+    let mut wait_scope = hold.to_owned();
     if lifted {
         close_hold_wait_tx(tx, hold, now)?;
         tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [hold])
@@ -532,13 +550,28 @@ fn settle_task_provider_probe_tx(
             json!({"scope":hold,"reason":"task_probe_succeeded","probe":outcome.scope}),
         )?);
     } else {
-        let auth = outcome
-            .provider_restriction
-            .as_ref()
-            .is_some_and(|restriction| {
-                outcome.origin.as_deref() == Some("provider")
-                    && restriction.kind == ProviderRestrictionKind::Auth
-            });
+        let restriction = outcome.provider_restriction();
+        if outcome.outcome == core::TurnOutcome::Failure
+            && let Some(restriction) = restriction
+            && let Some(account) = account_restriction_scope(route, restriction, now)
+            && account != hold
+        {
+            events.extend(record_task_hold_tx(
+                tx,
+                &account,
+                route,
+                restriction.kind,
+                Some(restriction),
+                policy,
+                now,
+            )?);
+            wait_scope = account;
+        }
+        // The qualifying refusal can widen the wait, while settlement still
+        // uses the exact scope and operation that admitted the probe.
+        let auth = wait_scope == hold
+            && restriction
+                .is_some_and(|restriction| restriction.kind == ProviderRestrictionKind::Auth);
         events.push(reschedule_task_probe_tx(
             tx,
             hold,
@@ -552,7 +585,7 @@ fn settle_task_provider_probe_tx(
         TaskProviderTransition::ProbeSucceeded
     } else {
         TaskProviderTransition::Held {
-            scope: hold.to_owned(),
+            scope: wait_scope,
             attempts: vec![outcome.scope.clone()],
         }
     };
@@ -676,7 +709,7 @@ pub(super) fn apply_task_turn_outcome_tx(
         .optional()
         .map_err(sql_error!())?;
     if let Some(held) = trial {
-        return settle_task_provider_probe_tx(tx, &held, outcome, policy, now);
+        return settle_task_provider_probe_tx(tx, &held, &route, outcome, policy, now);
     }
     if !outcome.current || !(current || auxiliary) {
         return Ok(Change {
@@ -720,19 +753,7 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
-    let restriction = outcome.provider_restriction.as_ref().filter(|restriction| {
-        outcome.origin.as_deref() == Some("provider")
-            && matches!(
-                restriction.kind,
-                ProviderRestrictionKind::Auth
-                    | ProviderRestrictionKind::Quota
-                    | ProviderRestrictionKind::RateLimit
-                    | ProviderRestrictionKind::ModelRemoved
-                    | ProviderRestrictionKind::ModelMismatch
-                    | ProviderRestrictionKind::Outage
-            )
-            && restriction.validate().is_ok()
-    });
+    let restriction = outcome.provider_restriction();
     let provider_outage = outcome.outcome == core::TurnOutcome::Failure
         && outcome.origin.as_deref() == Some("provider")
         && restriction.is_none();
@@ -769,13 +790,9 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     };
-    let hold_scope = if restriction
-        .is_some_and(|restriction| account_restriction_applies(&route.harness, restriction, now))
-    {
-        core::AcceptedRouteBinding::account_scope(&route.account_id)
-    } else {
-        route_scope.clone()
-    };
+    let hold_scope = restriction
+        .and_then(|restriction| account_restriction_scope(&route, restriction, now))
+        .unwrap_or_else(|| route_scope.clone());
     let event = record_task_hold_tx(tx, &hold_scope, &route, kind, restriction, policy, now)?;
     let mut attempts = vec![scope.clone()];
     if kind == ProviderRestrictionKind::Breaker && event.is_some() {
@@ -2787,7 +2804,11 @@ enum RestrictionEvidence<'a> {
     QuotaModel(Option<&'a str>),
 }
 
-fn account_restriction_applies(harness: &str, restriction: &ProviderRestriction, now: i64) -> bool {
+fn account_restriction_scope(
+    route: &core::AcceptedRouteBinding,
+    restriction: &ProviderRestriction,
+    now: i64,
+) -> Option<String> {
     let has_recovery = match restriction.kind {
         ProviderRestrictionKind::Auth => true,
         ProviderRestrictionKind::Quota => restriction.retry_after.is_some_and(|at| {
@@ -2795,10 +2816,11 @@ fn account_restriction_applies(harness: &str, restriction: &ProviderRestriction,
         }),
         _ => false,
     };
-    has_recovery
-        && core::api::HarnessCapabilities::of(harness)
+    (has_recovery
+        && core::api::HarnessCapabilities::of(&route.harness)
             .provider_account_restriction
-            .is_some_and(|classify| classify(restriction))
+            .is_some_and(|classify| classify(restriction)))
+    .then(|| core::AcceptedRouteBinding::account_scope(&route.account_id))
 }
 
 fn record_restriction_tx(
@@ -2828,24 +2850,20 @@ fn record_restriction_tx(
         .map(|command| probe_hold(tx, command))
         .transpose()?
         .flatten();
-    let evidence_scope = if model_mismatch.is_some() {
+    // A structured refusal chooses its own account scope. The retained probe
+    // key still owns settlement and preserves the identity of mapped routes.
+    let scope = if model_mismatch.is_some() {
         model_scope(tx, agent)?
-    } else if let Some(binding) = super::definitions::frozen_binding(agent)?
-        && account_restriction_applies(&binding.harness, restriction, now)
+    } else if let Some(account) = super::definitions::frozen_binding(agent)?
+        .and_then(|binding| account_restriction_scope(&binding, restriction, now))
     {
-        core::AcceptedRouteBinding::account_scope(&binding.account_id)
+        account
+    } else if let Some(hold) = probe.filter(|hold| !hold.scope.starts_with("account-id:")) {
+        hold.scope
     } else if let Some(binding) = route_binding(tx, agent)? {
         binding.scope()?
     } else {
         format!("profile:{}", agent.profile)
-    };
-    // The retained key still owns the probe receipt. It can only receive
-    // account-wide evidence when the refusal qualifies for that same account.
-    let scope = match probe {
-        Some(hold) if !hold.scope.starts_with("account-id:") || hold.scope == evidence_scope => {
-            hold.scope
-        }
-        _ => evidence_scope,
     };
     let current = get(tx, &scope)?;
     if model_mismatch.is_some() && current.is_some() {
