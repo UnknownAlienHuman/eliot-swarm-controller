@@ -2465,7 +2465,8 @@ struct ManagedPath {
 /// Everything recursive chat removal must not delete: the stand's chat
 /// ownership records and Store chat directories (chats), its configured chats
 /// and artifact roots, the Store's artifact roots and managed worktrees, and
-/// every registered project checkout (Store and configuration). Other
+/// every registered project checkout (Store and configuration) with the
+/// worktree gitdir and Git common directory it points to. Other
 /// artifacts (build, temp, scratch) are content a chat may contain.
 #[cfg(any(windows, target_os = "linux"))]
 fn recorded_managed_paths(
@@ -2497,16 +2498,26 @@ fn recorded_managed_paths(
             paths.push((PathBuf::from(artifact.path), chat));
         }
     }
-    paths.extend(
-        Store::list_project_checkouts_readonly(&db)?
+    // A registered checkout's Git data is protected like the checkout: a
+    // linked worktree outside the chat may keep its common directory inside.
+    let mut checkouts = Vec::new();
+    for (checkout, common) in Store::list_project_checkouts_readonly(&db)? {
+        checkouts.push(PathBuf::from(checkout));
+        paths.push((PathBuf::from(common), false));
+    }
+    checkouts.extend(
+        crate::config::load_project_registration_config(stand_root)?
             .into_iter()
-            .chain(
-                crate::config::load_project_registration_config(stand_root)?
-                    .into_iter()
-                    .map(|project| project.path),
-            )
-            .map(|path| (PathBuf::from(path), false)),
+            .map(|project| PathBuf::from(project.path)),
     );
+    for checkout in checkouts {
+        paths.extend(
+            crate::workspace_git::checkout_git_dirs(&checkout)
+                .into_iter()
+                .map(|git_dir| (git_dir, false)),
+        );
+        paths.push((checkout, false));
+    }
     paths
         .into_iter()
         .map(|(path, chat)| {
