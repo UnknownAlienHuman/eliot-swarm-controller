@@ -7,7 +7,7 @@ use crate::platform::data_dir::{
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
-use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
+use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
 use eliot_store::{RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1039,7 +1039,11 @@ fn recover_runtime_journal(
                 }
                 Ok(None)
             }
-            RestoreRecord::Source { batch, range } => {
+            RestoreRecord::Source { batch, receipt } => {
+                if matches!(receipt, SourceReceipt::Rejected) {
+                    return Ok(None);
+                }
+                let range = receipt.acknowledged_range();
                 let (source, batch_id) = runtime_batch_identity(batch);
                 let missing_receipt = || {
                     restore_gap(format!(

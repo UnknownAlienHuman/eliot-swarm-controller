@@ -227,8 +227,9 @@ fn retire_chain(
                         require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
                     }
                 }
-                RestoreRecord::Source { batch, range } => {
+                RestoreRecord::Source { batch, receipt } => {
                     let (source, id) = runtime_batch_identity(batch);
+                    let range = receipt.acknowledged_range();
                     let missing = || {
                         restore_gap(format!(
                             "Missing original Store receipt for source {source} batch {id}"
@@ -264,7 +265,10 @@ fn retire_chain(
                             return Err(backup_blocker(backup, missing()));
                         }
                     }
-                    if range.is_none() {
+                    // A rejection settles delivery only. Covered copies still
+                    // need the normal Store proof, and only pending frames
+                    // can be repaired with an ACK.
+                    if matches!(receipt, SourceReceipt::Pending) {
                         repaired_ack = true;
                         return Ok(Some(live_ack));
                     }
