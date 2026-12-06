@@ -4,6 +4,11 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Public response to a remote authorization refusal. The daemon logs the cause.
+pub fn remote_scope_refusal() -> Error {
+    Error::new(ErrorCode::NotAllowed, "remote access is not allowed")
+}
+
 /// Owner-configured identity binding for a remote manager.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

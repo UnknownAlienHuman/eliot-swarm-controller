@@ -120,7 +120,7 @@ pub use presentation::{
 };
 pub use remote_call::{
     REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
-    RemoteManagerGrant,
+    RemoteManagerGrant, remote_scope_refusal,
 };
 pub use restart::{
     CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,

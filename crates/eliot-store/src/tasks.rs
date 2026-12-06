@@ -781,15 +781,17 @@ impl RemoteFence {
         let Some((principal, bound_method, bound_digest)) = binding else {
             return Ok(None);
         };
-        if bound_method == method
-            && bound_digest == digest
-            && self.owns_binding(conn, id, method, &principal)?
-        {
+        if bound_method != method || !self.owns_binding(conn, id, method, &principal)? {
+            return Err(remote_scope_denial(
+                "Task receipt is outside the caller's method or identity scope",
+            ));
+        }
+        if bound_digest == digest {
             return replay_bound_with(conn, id, &principal, method, digest, serde_json::from_value);
         }
         Err(Error::new(
             ErrorCode::IdConflict,
-            "Task operation id is already bound to another principal, method or request",
+            "Task operation id is already bound to a different request",
         ))
     }
 
@@ -816,15 +818,17 @@ impl RemoteFence {
         else {
             return Ok(None);
         };
-        if bound_method == method
-            && bound_digest == digest
-            && self.owns_binding(conn, id, method, &principal)?
-        {
+        if bound_method != method || !self.owns_binding(conn, id, method, &principal)? {
+            return Err(remote_scope_denial(
+                "write receipt is outside the caller's method or identity scope",
+            ));
+        }
+        if bound_digest == digest {
             return Ok(Some(result));
         }
         Err(Error::new(
             ErrorCode::IdConflict,
-            "write id is already bound to another principal, method, or payload",
+            "write id is already bound to a different payload",
         ))
     }
 
@@ -889,7 +893,12 @@ impl RemoteFence {
                 // readback of its committed reply is scoped by its recipients;
                 // a new reply cannot be scoped and is refused.
                 None if self.holds_write_tx(tx, id, method, digest)? => {}
-                _ => return Err(remote_scope_refusal()),
+                None => return Err(remote_scope_denial("reply delivery does not exist")),
+                Some(_) => {
+                    return Err(remote_scope_denial(
+                        "reply delivery has a non-Agent recipient",
+                    ));
+                }
             }
         }
         Self::verify_scope_tx(tx, method, RemoteScope::Agents(&participants), &grant)
@@ -923,10 +932,25 @@ impl RemoteFence {
             [],
             |row| row.get(0),
         ));
-        if !grant.matches_identity(&self.identity)
-            || grant.revision != self.grant_revision
-            || self.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64
-            || !grant.allows(method, admitted_at)
+        if !grant.matches_identity(&self.identity) {
+            return Err(remote_scope_denial(
+                "remote Access identity differs from the Grant",
+            ));
+        }
+        if grant.revision != self.grant_revision {
+            return Err(remote_scope_denial("remote access Grant revision changed"));
+        }
+        if self.expires_at.saturating_mul(1_000) <= admitted_at.max(0) as u64 {
+            return Err(remote_scope_denial(
+                "remote Access identity expired before admission",
+            ));
+        }
+        if grant.expires_utc_ms <= admitted_at {
+            return Err(remote_scope_denial(
+                "remote access Grant expired before admission",
+            ));
+        }
+        if !grant.allows(method, admitted_at)
             || !method_decl.remote
             || !method_decl
                 .principals
@@ -978,8 +1002,8 @@ impl RemoteFence {
             }
             RemoteScope::Agents(agents) => {
                 for agent in agents {
-                    let agent_id =
-                        core::parse_agent_id(agent).map_err(|_| remote_scope_refusal())?;
+                    let agent_id = core::parse_agent_id(agent)
+                        .map_err(|_| remote_scope_denial("invalid Agent in mail scope"))?;
                     let project: Option<String> = db!(tx
                         .query_row(
                             "SELECT project FROM agents WHERE id=?1",
@@ -987,23 +1011,29 @@ impl RemoteFence {
                             |row| row.get(0),
                         )
                         .optional());
-                    projects.push(project.ok_or_else(remote_scope_refusal)?);
+                    projects
+                        .push(project.ok_or_else(|| remote_scope_denial("Agent does not exist"))?);
                 }
             }
         }
-        let primary_project = projects.first().cloned().ok_or_else(remote_scope_refusal)?;
+        let primary_project = projects
+            .first()
+            .cloned()
+            .ok_or_else(|| remote_scope_denial("mutation has no Project scope"))?;
         if projects
             .iter()
             .any(|project| !grant.allows_project(project))
         {
-            return Err(remote_scope_refusal());
+            return Err(remote_scope_denial(
+                "mutation touches a Project outside the remote Grant",
+            ));
         }
         projects.sort();
         projects.dedup();
         for project in &projects {
             require_registered_task_project(tx, project).map_err(|error| {
                 if error.code == ErrorCode::NotFound {
-                    remote_scope_refusal()
+                    remote_scope_denial("Project is no longer registered")
                 } else {
                     error
                 }
@@ -1060,7 +1090,7 @@ fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
             row.get(0)
         })
         .optional());
-    project.ok_or_else(remote_scope_refusal)
+    project.ok_or_else(|| remote_scope_denial("Task does not exist"))
 }
 
 /// Dependencies proposed by Dependency Gate `gate` of `task`. The retained
@@ -1083,8 +1113,8 @@ fn dependency_gate_depends_tx(tx: &Transaction<'_>, task: &str, gate: &str) -> R
         .map(Option::unwrap_or_default)
 }
 
-fn remote_scope_refusal() -> Error {
-    Error::new(ErrorCode::NotAllowed, "outside the remote project Grant")
+fn remote_scope_denial(reason: &'static str) -> Error {
+    Error::new(ErrorCode::NotAllowed, reason)
 }
 
 impl Store {

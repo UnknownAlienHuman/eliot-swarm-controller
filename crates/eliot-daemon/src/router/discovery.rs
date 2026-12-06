@@ -31,6 +31,12 @@ fn method_suggestions(requested: &str, principal: &Principal) -> Vec<&'static st
 }
 
 pub(super) fn unavailable_method(requested: &str, principal: &Principal) -> Error {
+    if matches!(principal, Principal::RemoteAccess(..)) {
+        return Error::new(
+            ErrorCode::NotAllowed,
+            "requested method is unknown or outside the remote Grant",
+        );
+    }
     let suggestions = method_suggestions(requested, principal);
     let message = if suggestions.is_empty() {
         "Method unavailable. Use api.methods for callable names.".to_owned()

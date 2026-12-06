@@ -337,13 +337,21 @@ impl ServerHandler for EliotMcpHandler {
                         Ok(response.into())
                     }
                 }
-                Err(error) => Ok(CallToolResult::structured_error(mcp_error_value(
-                    &error,
-                    &request_id,
-                    output_id.as_ref(),
-                    bound_stdio_response,
-                ))
-                .into()),
+                Err(error) => {
+                    // A denied remote method and an unknown one must have the
+                    // same shape, even if only one declares a mutation ID.
+                    let caller_id = output_id.as_ref().filter(|_| {
+                        !matches!(caller, ToolCaller::Remote { .. })
+                            || error.code != ErrorCode::NotAllowed
+                    });
+                    Ok(CallToolResult::structured_error(mcp_error_value(
+                        &error,
+                        &request_id,
+                        caller_id,
+                        bound_stdio_response,
+                    ))
+                    .into())
+                }
             }
         }
     }

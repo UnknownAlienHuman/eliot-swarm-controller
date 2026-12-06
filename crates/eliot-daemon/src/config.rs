@@ -2746,24 +2746,25 @@ pub(crate) fn active_cloud_access_grant(
     data_root: &Path,
     identity: &core::RemoteIdentity,
 ) -> core::Result<core::RemoteAccessGrant> {
-    let now = crate::common::now_ms();
-    enabled_cloud_mcp(data_root)?
-        .filter(|settings| settings.access_audience_tag == identity.audience)
+    let denied = |reason| core::Error::new(ErrorCode::NotAllowed, reason);
+    let settings = enabled_cloud_mcp(data_root)?.ok_or_else(|| denied("remote MCP is disabled"))?;
+    if settings.access_audience_tag != identity.audience {
+        return Err(denied(
+            "remote Access audience differs from the configured audience",
+        ));
+    }
+    let grant = settings
+        .grants
         .into_iter()
-        .flat_map(|settings| settings.grants)
-        .find(|grant| {
-            grant.issuer == identity.issuer
-                && grant.subject == identity.subject
-                && grant.expires_utc_ms > now
-                && !grant.methods.is_empty()
-        })
-        .map(Into::into)
-        .ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::NotAllowed,
-                "remote Access identity has no active Grant",
-            )
-        })
+        .find(|grant| grant.issuer == identity.issuer && grant.subject == identity.subject)
+        .ok_or_else(|| denied("remote access Grant is missing or revoked"))?;
+    if grant.expires_utc_ms <= crate::common::now_ms() {
+        return Err(denied("remote access Grant expired"));
+    }
+    if grant.methods.is_empty() {
+        return Err(denied("remote access Grant permits no methods"));
+    }
+    Ok(grant.into())
 }
 
 /// Reject an origin request from a verified identity without a current Grant.

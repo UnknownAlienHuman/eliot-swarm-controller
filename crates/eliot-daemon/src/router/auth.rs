@@ -357,33 +357,35 @@ impl Router {
         params: &Value,
     ) -> Result<()> {
         let text = |field: &str| params.get(field).and_then(Value::as_str);
+        let denied = |reason| Error::new(ErrorCode::NotAllowed, reason);
         let project = |project: Option<&str>| {
-            let project = project
-                .filter(|project| grant.allows_project(project))
-                .ok_or_else(|| outside_remote_grant("Project"))?;
+            let project = project.ok_or_else(|| denied("request has no Project scope"))?;
+            if !grant.allows_project(project) {
+                return Err(denied("Project is outside the remote Grant"));
+            }
             if store.get_project_registration("owner", project)?.is_none() {
-                return Err(outside_remote_grant("Project"));
+                return Err(denied("Project is not registered"));
             }
             Ok(())
         };
         // A Task or Agent outside the Grant is refused like a missing one.
         let task = |task: Option<&str>| {
-            let task = task.ok_or_else(|| outside_remote_grant("Task"))?;
+            let task = task.ok_or_else(|| denied("request has no Task scope"))?;
             match store.task_definition(task) {
-                Ok((task, _)) => project(Some(&task.project_id)).map_err(refused_as("Task")),
+                Ok((task, _)) => project(Some(&task.project_id)),
                 Err(error) if error.code == ErrorCode::NotFound => {
-                    Err(outside_remote_grant("Task"))
+                    Err(denied("Task does not exist"))
                 }
                 Err(error) => Err(error),
             }
         };
         let agent = |agent: Option<&str>| {
-            let agent = agent.ok_or_else(|| outside_remote_grant("Agent"))?;
+            let agent = agent.ok_or_else(|| denied("request has no Agent scope"))?;
             match store.get_agent(agent) {
-                Ok(Some(agent)) => project(Some(&agent.project)).map_err(refused_as("Agent")),
-                Ok(None) => Err(outside_remote_grant("Agent")),
+                Ok(Some(agent)) => project(Some(&agent.project)),
+                Ok(None) => Err(denied("Agent does not exist")),
                 Err(error) if error.code == ErrorCode::Invalid => {
-                    Err(outside_remote_grant("Agent"))
+                    Err(denied("request has an invalid Agent scope"))
                 }
                 Err(error) => Err(error),
             }
@@ -451,30 +453,12 @@ impl Router {
             "usage.summary" => match (text("agent"), text("project"), text("root")) {
                 (Some(id), None, None) | (None, None, Some(id)) => agent(Some(id)),
                 (None, Some(_), None) => project(text("project")),
-                _ => Err(outside_remote_grant("usage scope")),
+                _ => Err(denied("request has no permitted usage scope")),
             },
             _ => Err(Error::new(
                 ErrorCode::NotAllowed,
                 "method has no remote Project scope",
             )),
-        }
-    }
-}
-
-fn outside_remote_grant(what: &str) -> Error {
-    Error::new(
-        ErrorCode::NotAllowed,
-        format!("{what} is outside the remote project Grant"),
-    )
-}
-
-/// Replace a Project refusal with the refusal for the referenced item.
-fn refused_as(what: &'static str) -> impl Fn(Error) -> Error {
-    move |error| {
-        if error.code == ErrorCode::NotAllowed {
-            outside_remote_grant(what)
-        } else {
-            error
         }
     }
 }
@@ -503,21 +487,29 @@ pub(super) fn authorize_rpc_method(
 
     let role = match principal {
         Principal::Owner => Role::Owner,
-        Principal::RemoteAccess(..) => Role::RemoteManager,
+        Principal::RemoteAccess(grant, _) => {
+            let denied = |reason| Error::new(ErrorCode::NotAllowed, reason);
+            let now = crate::common::now_ms();
+            if grant.expires_utc_ms <= now {
+                return Err(denied(
+                    "remote access Grant expired before method authorization",
+                ));
+            }
+            let op = operation.ok_or_else(|| denied("requested method is not registered"))?;
+            if !op.remote || !op.principals.contains(&Role::RemoteManager) {
+                return Err(denied("registered method does not permit remote access"));
+            }
+            if !grant.allows(op.name, now) {
+                return Err(denied("method is missing from the remote Grant"));
+            }
+            return Ok(());
+        }
         Principal::Swarm(_) => Role::Swarm,
         Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
         Principal::Attempt(..) => Role::Attempt,
     };
-    if operation.is_some_and(|op| {
-        op.principals.contains(&role)
-            && match principal {
-                Principal::RemoteAccess(grant, _) => {
-                    op.remote && grant.allows(op.name, crate::common::now_ms())
-                }
-                _ => true,
-            }
-    }) {
+    if operation.is_some_and(|op| op.principals.contains(&role)) {
         return Ok(());
     }
     // Preserve the existing refusal for unknown names in the reserved inference namespace.
@@ -539,7 +531,6 @@ pub(super) fn authorize_rpc_method(
             "Owner-only read. For Agent-scoped information, use api.identity, who, or agent.get on yourself."
         }
         Role::Attempt => "method is outside the Task Attempt grant",
-        Role::RemoteManager => "method is outside the remote manager grant",
         _ if operation.is_none() => return Ok(()),
         _ if operation.is_some_and(|op| op.handler == MethodHandler::ChildRun) => {
             "child.run requires a current Agent principal"
