@@ -43,6 +43,10 @@ pub struct MethodsRequest {
     /// Include one-line method summaries.
     #[serde(default)]
     pub full: bool,
+    /// Include request and response JSON Schemas. Requires api.help authority.
+    /// The response byte bound may shorten the page and return a cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_schemas: bool,
 }
 
 impl MethodsRequest {
@@ -149,6 +153,10 @@ pub struct MethodSummary {
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
