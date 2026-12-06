@@ -352,9 +352,15 @@ fn dispatch_resume_tx(
             "a dispatched Stop, or an unknown Stop without proven owned exit, still targets this Agent generation",
         ));
     }
-    if restart_resume
-        && (capacity::owner_stop_fences_restart_resume_tx(tx, agent_num, old_generation)?
-            || capacity::restart_ancestor_fences_resume_tx(tx, agent_num)?)
+    if capacity::owner_stop_fences_restart_resume_tx(tx, agent_num, old_generation)?
+        && (restart_resume
+            || super::attention_steps::process_loss_resume_intent_tx(
+                tx,
+                agent_num,
+                old_generation,
+                id,
+            )?)
+        || restart_resume && capacity::restart_ancestor_fences_resume_tx(tx, agent_num)?
     {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -744,6 +750,9 @@ fn dispatch_send_tx(
     send: Option<SendDispatch<'_>>,
     events: &mut Vec<Event>,
 ) -> Result<Option<Command>> {
+    if super::restart_queue::process_loss_send_held(tx, id)? {
+        return Ok(Some(command.command.clone()));
+    }
     if command_generation != agent.generation {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
