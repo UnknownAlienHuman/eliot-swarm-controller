@@ -283,6 +283,11 @@ fn dispatch_launch_tx(
     Ok(())
 }
 
+/// The Owner-rules snapshot a Resume freezes for its new generation; `None`
+/// carries no rules.
+#[derive(Clone, Copy)]
+pub(crate) struct ResumeOwnerRules<'a>(pub(crate) Option<&'a core::api::OwnerRulesDeliveryView>);
+
 /// Dispatch one `resume`: close the old generation, carry the native
 /// subject forward, and cancel superseded commands.
 #[allow(
@@ -297,6 +302,7 @@ fn dispatch_resume_tx(
     agent_num: i64,
     command_generation: i64,
     refreshed_profile_snapshot: Option<&Value>,
+    owner_rules: Option<ResumeOwnerRules<'_>>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -457,6 +463,9 @@ fn dispatch_resume_tx(
             ErrorCode::StaleGeneration,
             "resume target changed before its new generation was committed",
         ));
+    }
+    if let Some(ResumeOwnerRules(view)) = owner_rules {
+        super::freeze_generation_owner_rules_tx(tx, agent_num, next_generation, view)?;
     }
     if agent.chat
         && let Some(workspace) = agent.workspace.as_deref()
@@ -1494,6 +1503,7 @@ impl Store {
         native_store: Option<(&Agent, &core::ProfileStoreResult)>,
         resume_executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
         input: Option<&mut SendInput>,
+        resume_owner_rules: Option<ResumeOwnerRules<'_>>,
     ) -> Result<Change<Command>> {
         let tx = self
             .connection
@@ -1603,6 +1613,7 @@ impl Store {
                     agent_num,
                     command_generation,
                     refreshed_profile_snapshot.as_ref(),
+                    resume_owner_rules,
                     now,
                     &mut events,
                 )?;

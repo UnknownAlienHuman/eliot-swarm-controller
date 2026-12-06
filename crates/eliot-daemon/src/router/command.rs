@@ -70,7 +70,12 @@ struct PreparedCommand {
     git_fetch_registration: Option<ProjectRegistrationView>,
     start_binding: Option<StartBinding>,
     resume_source_state: Option<Value>,
+    resume_owner_rules: Option<ResumeOwnerRules>,
 }
+
+/// The current settings snapshot a Resume freezes in the transaction that
+/// commits its new generation; `None` carries no Owner rules.
+struct ResumeOwnerRules(Option<eliot_core::api::OwnerRulesDeliveryView>);
 
 struct DispatchedCommand {
     command: Command,
@@ -139,6 +144,7 @@ impl Router {
                 &mut receiver,
                 &prepared.command,
                 &prepared.start_binding,
+                prepared.resume_owner_rules.as_ref(),
             )
             .await
         else {
@@ -197,12 +203,18 @@ impl Router {
         if !self.prepare_start_workspace(id, &command).await {
             return None;
         }
+        let resume_owner_rules = if command.verb == "resume" {
+            Some(self.resume_owner_rules(id, &command).await?)
+        } else {
+            None
+        };
         let inputs = self.load_dispatch_binding(id, &command).await?;
         Some(PreparedCommand {
             command,
             git_fetch_registration,
             start_binding: inputs.start_binding,
             resume_source_state: inputs.resume_source_state,
+            resume_owner_rules,
         })
     }
 
@@ -475,10 +487,6 @@ impl Router {
             return false;
         }
         if command.verb == "launch" && !self.capture_launch_instruction_delivery(id, command).await
-        {
-            return false;
-        }
-        if command.verb == "resume" && !self.capture_resume_owner_rules_delivery(id, command).await
         {
             return false;
         }
@@ -762,7 +770,12 @@ impl Router {
         }))
     }
 
-    async fn capture_resume_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
+    /// Read the current settings snapshot a Resume freezes for its new
+    /// generation. Nothing is written here: the dispatch transaction that
+    /// commits the generation applies it, so a refused or interrupted resume
+    /// leaves the previous generation's receipt unchanged. Returns `None`
+    /// after settling a rejection.
+    async fn resume_owner_rules(&self, id: &str, command: &Command) -> Option<ResumeOwnerRules> {
         let result = async {
             let agent_id = command.target.as_deref().ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "resume has no Agent target")
@@ -773,47 +786,16 @@ impl Router {
                     .get_agent(agent_id)?
                     .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
             };
-            // A resume starts a new generation: freeze the CURRENT settings
-            // snapshot instead of reusing the retained digest, so a rules
-            // edit between stop and resume never strands the agent. An
-            // unchanged digest keeps its receipt (and delivery state) as is;
-            // an explicit opt-out clears the slot for the new generation.
-            let current = self.read_owner_rules_receipt(&agent.harness)?;
-            let retained = {
-                let store = self.inner.store.lock().await;
-                store.get_agent_owner_rules_delivery(agent_id)?
-            };
-            let unchanged = match (&retained, &current) {
-                (None, None) => true,
-                (Some(view), Some(want)) => view.digest == want.digest,
-                _ => false,
-            };
-            if unchanged {
-                return Ok::<_, Error>(());
-            }
-            let mut store = self.inner.store.lock().await;
-            if !store.record_resume_owner_rules(agent_id, agent.generation, current.as_ref())? {
-                let retained = store.get_agent_owner_rules_delivery(agent_id)?;
-                let matches = match (&retained, &current) {
-                    (None, None) => true,
-                    (Some(view), Some(want)) => view.digest == want.digest,
-                    _ => false,
-                };
-                if !matches {
-                    return Err(Error::new(
-                        ErrorCode::OwnerRulesUnavailable,
-                        "resume could not retain owner rules delivery",
-                    ));
-                }
-            }
-            Ok::<_, Error>(())
+            self.read_owner_rules_receipt(&agent.harness)
         }
         .await;
-        if let Err(error) = result {
-            self.reject_undispatched_error(id, &error).await;
-            return false;
+        match result {
+            Ok(view) => Some(ResumeOwnerRules(view)),
+            Err(error) => {
+                self.reject_undispatched_error(id, &error).await;
+                None
+            }
         }
-        true
     }
 
     async fn capture_send_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
@@ -1050,6 +1032,7 @@ impl Router {
         receiver: &mut broadcast::Receiver<Event>,
         command: &Command,
         start_binding: &Option<StartBinding>,
+        resume_owner_rules: Option<&ResumeOwnerRules>,
     ) -> Option<DispatchedCommand> {
         loop {
             self.refresh_model_hold_for_dispatch(command).await;
@@ -1092,15 +1075,19 @@ impl Router {
                                 change.events,
                             )
                         }),
-                    Some(StartBinding::Resume(expected_agent, binding)) => store
-                        .dispatch_with_resume_executable(id, now_ms(), expected_agent, binding)
-                        .map(|change| {
-                            (
-                                change.value,
-                                eliot_store::SendInput::default(),
-                                change.events,
-                            )
-                        }),
+                    Some(StartBinding::Resume(expected_agent, binding)) => dispatch_resume(
+                        &mut store,
+                        id,
+                        Some((expected_agent, binding)),
+                        resume_owner_rules,
+                    )
+                    .map(|change| {
+                        (
+                            change.value,
+                            eliot_store::SendInput::default(),
+                            change.events,
+                        )
+                    }),
                     None if command.verb == "run"
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
@@ -1142,6 +1129,15 @@ impl Router {
                             ErrorCode::BadState,
                             "force shutdown prevents coordination dispatch",
                         ))
+                    }
+                    None if command.verb == "resume" => {
+                        dispatch_resume(&mut store, id, None, resume_owner_rules).map(|change| {
+                            (
+                                change.value,
+                                eliot_store::SendInput::default(),
+                                change.events,
+                            )
+                        })
                     }
                     None if command.verb == "send" => store
                         .dispatch_with_context(id, now_ms())
@@ -2232,4 +2228,22 @@ pub(super) fn coordination_commit_error_state(code: &str) -> CommandState {
         | "history_gap" | "version_conflict" | "mailbox_full" => CommandState::Rejected,
         _ => CommandState::Unknown,
     }
+}
+
+/// Dispatch a Resume with the Owner-rules snapshot its preparation read.
+/// A Resume never dispatches without one, so the column is never cleared
+/// for want of a snapshot.
+fn dispatch_resume(
+    store: &mut eliot_store::Store,
+    id: &str,
+    executable: Option<(&Agent, &RouteQualificationBinding)>,
+    owner_rules: Option<&ResumeOwnerRules>,
+) -> Result<eliot_store::Change<Command>> {
+    let owner_rules = owner_rules.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "resume dispatch has no prepared owner rules snapshot",
+        )
+    })?;
+    store.dispatch_resume(id, now_ms(), executable, owner_rules.0.as_ref())
 }
