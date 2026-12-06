@@ -1559,7 +1559,7 @@ impl PluginHost {
             &key,
             scope.r#gen,
         )?;
-        if !super::runtime_platform::is_retained_runtime(&identity) {
+        if !super::is_retained_runtime(&identity)? {
             return Ok(None);
         }
         #[cfg(windows)]
@@ -1662,7 +1662,7 @@ impl PluginHost {
         .await;
         #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
-            && super::runtime_platform::is_retained_runtime(identity)
+            && !matches!(super::is_retained_runtime(identity), Ok(false))
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
@@ -1824,7 +1824,7 @@ impl PluginHost {
     ) -> Result<Option<i32>> {
         let owner = scope.execution_scope();
         #[cfg(any(windows, target_os = "linux"))]
-        let detached = super::runtime_platform::is_retained_runtime(identity);
+        let detached = super::is_retained_runtime(identity)?;
         #[cfg(not(any(windows, target_os = "linux")))]
         let detached = false;
         #[cfg(any(windows, target_os = "linux"))]
@@ -1924,7 +1924,7 @@ impl PluginHost {
         let Some(identity) = &intent.process_identity else {
             return Ok(false);
         };
-        if !crate::platform::windows::runtime::is_retained_runtime(identity) {
+        if !super::is_retained_runtime(identity)? {
             return Ok(false);
         }
         self.terminate_detached_runtime(

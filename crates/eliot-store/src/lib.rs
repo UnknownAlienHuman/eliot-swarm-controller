@@ -4225,8 +4225,8 @@ pub struct AgentRuntimeReadback {
 }
 
 pub enum RuntimeReadback {
-    /// Construct only after authenticating the peer and checking OS boot and
-    /// process birth against its bound start. Store checks the durable owner.
+    /// Construct after authenticating the peer and checking its OS process
+    /// identity against the bound start. Store checks the durable owner.
     Verified {
         start_op_id: String,
         process: ProcessIdentity,
@@ -4255,14 +4255,15 @@ fn matches_agent_runtime_start(
              AND a.state IN ('idle','busy','waiting') AND a.native_ref = ?3 AND a.native_scope = ?8
              AND c.id = ?4 AND c.verb IN ('launch','resume') AND c.state = 'applied'
              AND p.role = 'plugin' AND p.state <> 'exited'
-             AND p.host_boot_id = ?5 AND p.pid = ?6 AND p.start_time = ?7
+             AND (?5 IS NULL OR p.host_boot_id = ?5)
+             AND p.pid = ?6 AND p.start_time = ?7
          )",
         params![
             agent,
             generation,
             native_ref,
             start_op_id,
-            process.host_boot_id,
+            (!cfg!(windows)).then_some(process.host_boot_id.as_str()),
             process.pid,
             start_time,
             native_scope

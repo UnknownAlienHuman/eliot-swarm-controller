@@ -347,7 +347,7 @@ impl DataDir {
         {
             #[cfg(windows)]
             let (boot_id, process_birth) = (
-                super::windows::host_boot_id()?,
+                eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
                 super::windows::current_process_birth()?,
             );
             #[cfg(unix)]

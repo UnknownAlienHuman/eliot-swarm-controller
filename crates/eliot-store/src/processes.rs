@@ -51,17 +51,14 @@ impl Store {
         let mut changed = false;
         for record in records {
             let start_time = validate_process_identity(&record.identity)?;
-            let old = tx
-                .query_row(
-                    "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-                     FROM processes WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3",
-                    params![record.identity.host_boot_id, record.identity.pid, start_time],
-                    process_record_from_row,
-                )
-                .optional()
-                .map_err(sql_error!())?;
+            let old = prior_process_record(&tx, record, start_time, &expected_owner)?;
             let mut next = record.clone();
             next.updated_at = now;
+            // Reuse a legacy row's stored key for the same Windows process.
+            #[cfg(windows)]
+            if let Some(old) = &old {
+                next.identity.host_boot_id = old.identity.host_boot_id.clone();
+            }
             merge_process_record(old.as_ref(), &mut next, scope, &expected_owner)?;
             if source.state == "closed" && next.state != ProcessState::Exited {
                 return Err(Error::new(
@@ -151,6 +148,49 @@ impl Store {
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
+    }
+}
+
+fn prior_process_record(
+    tx: &Transaction<'_>,
+    record: &ProcessRecord,
+    start_time: i64,
+    expected_owner: &str,
+) -> Result<Option<ProcessRecord>> {
+    let exact = tx
+        .query_row(
+            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+             FROM processes WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3",
+            params![
+                record.identity.host_boot_id,
+                record.identity.pid,
+                start_time
+            ],
+            process_record_from_row,
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+
+    #[cfg(windows)]
+    {
+        // The owner index bounds the lookup of a legacy PID/FILETIME row.
+        tx.query_row(
+            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+             FROM processes WHERE owner = ?1 AND pid = ?2 AND start_time = ?3
+             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
+            params![expected_owner, record.identity.pid, start_time],
+            process_record_from_row,
+        )
+        .optional()
+        .map_err(sql_error!())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_owner;
+        Ok(None)
     }
 }
 

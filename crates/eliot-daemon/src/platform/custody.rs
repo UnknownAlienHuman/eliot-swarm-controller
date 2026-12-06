@@ -400,7 +400,7 @@ impl OwnedChild {
             }
             Ok(eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: super::windows::host_boot_id()?,
+                host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         }
@@ -765,7 +765,7 @@ impl OwnedChild {
             })?;
             record(&eliot_core::ProcessIdentity {
                 pid,
-                host_boot_id: super::windows::host_boot_id()?,
+                host_boot_id: eliot_core::WINDOWS_PROCESS_BOOT_FIELD.to_owned(),
                 start_time: super::windows::process_start_time(pid)?,
             })
         })
@@ -1094,7 +1094,7 @@ pub(crate) fn terminate_recorded_task_custody(
         || scope_key.chars().any(char::is_control)
         || generation <= 0
         || identity.pid == 0
-        || identity.host_boot_id.trim().is_empty()
+        || (cfg!(not(windows)) && identity.host_boot_id.trim().is_empty())
         || identity.start_time == 0
     {
         return Err(Error::new(
@@ -1263,8 +1263,7 @@ fn linux_failed_exit_live(snapshot: &eliot_store::FailedGenerationExitSnapshot) 
 
 #[cfg(windows)]
 fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -> Result<bool> {
-    // Compare exact process births independently of the wall-clock boot
-    // estimate. The caller still checks the named Job for family exit.
+    // The caller still checks the named Job for family exit.
     for process in generation
         .processes
         .iter()

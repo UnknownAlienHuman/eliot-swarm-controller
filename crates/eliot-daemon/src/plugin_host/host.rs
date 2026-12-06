@@ -70,6 +70,14 @@ use ulid::Ulid;
 pub(crate) use source_intake::task_turn_capture;
 pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
+#[cfg(windows)]
+use runtime_platform::is_retained_runtime;
+
+#[cfg(target_os = "linux")]
+fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
+    Ok(runtime_platform::is_retained_runtime(identity))
+}
+
 const RPC_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const OWNER_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPACT_RPC_DEADLINE: Duration = Duration::from_secs(180);
@@ -1126,7 +1134,7 @@ impl PluginHost {
                 next_step: "Swarm keeps the old custody reserved and blocks replacement until it can prove exit and drain the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: Some(match error.code {
-                    ErrorCode::ProcessIdentity => "The recorded boot and process birth could not be verified. Verify the original Runtime and preserve its journal.",
+                    ErrorCode::ProcessIdentity => "The recorded process identity could not be verified. Verify the original Runtime and preserve its journal.",
                     ErrorCode::ProcessCustodyForeign => "This Runtime belongs to another data directory. Check it from the original data directory and preserve its journal.",
                     _ => "Verify whether the original Runtime and its harness have stopped, and preserve the source journal for readback.",
                 }.to_owned()),
@@ -1218,8 +1226,7 @@ impl PluginHost {
                 .map_err(AgentSpawnError::NotSpawned)?;
             let mut command = command;
             command.arg("--detached-runtime");
-            let (child, identity) =
-                crate::platform::windows::runtime::spawn_detached(command, &bootstrap.boot_id)?;
+            let (child, identity) = crate::platform::windows::runtime::spawn_detached(command)?;
             return Ok(StartingPlugin::Detached {
                 child: Box::new(child),
                 identity,
@@ -1353,7 +1360,7 @@ impl PluginHost {
                                     "The retained start has no matching Runtime journal"
                                 }
                                 ErrorCode::ProcessIdentity | ErrorCode::ScopeMismatch => {
-                                    "The Runtime connection did not prove its original start, boot and process birth"
+                                    "The Runtime connection did not prove its original start and process identity"
                                 }
                                 ErrorCode::NativeReadback => {
                                     "The original native session could not be read back"
@@ -1403,7 +1410,7 @@ impl PluginHost {
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
         };
-        if !runtime_platform::is_retained_runtime(&identity) {
+        if !is_retained_runtime(&identity)? {
             return Ok(None);
         }
         let key = AgentKey {
@@ -1444,6 +1451,7 @@ impl PluginHost {
                 if record.role == "plugin"
                     && record.state != eliot_core::ProcessState::Exited
                     && let Some(previous) = process.replace(record.identity.clone())
+                    && previous != record.identity
                 {
                     let error = Error::new(
                         ErrorCode::ProcessIdentity,
@@ -1451,7 +1459,7 @@ impl PluginHost {
                     );
                     if let Some(identity) = [&previous, &record.identity]
                         .into_iter()
-                        .find(|item| runtime_platform::is_retained_runtime(item))
+                        .find(|item| !matches!(is_retained_runtime(item), Ok(false)))
                     {
                         let scope = ExecutionScope::AgentGeneration {
                             agent_id: agent.id.clone(),
@@ -1516,7 +1524,7 @@ impl PluginHost {
             })?;
         let bootstrap =
             self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
-        if !runtime_platform::is_retained_runtime(&identity) {
+        if !is_retained_runtime(&identity)? {
             return Err(missing());
         }
         #[cfg(windows)]
@@ -2938,7 +2946,7 @@ impl PluginHost {
             snapshot
         };
         if let Some(identity) = self.agent_plugin_identity(agent).await?
-            && crate::platform::windows::runtime::is_retained_runtime(&identity)
+            && is_retained_runtime(&identity)?
         {
             let key = AgentKey {
                 id: agent.id.clone(),
@@ -3703,7 +3711,7 @@ impl PluginHost {
             .await?
         {
             if let Some(identity) = self.agent_plugin_identity(agent).await?
-                && crate::platform::windows::runtime::is_retained_runtime(&identity)
+                && is_retained_runtime(&identity)?
             {
                 let scope = ExecutionScope::AgentGeneration {
                     agent_id: agent.id.clone(),

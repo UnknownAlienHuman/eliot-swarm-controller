@@ -402,16 +402,16 @@ impl Store {
             return Ok(None);
         }
         let owner = format!("agent:{}#{}", input.agent, input.generation);
-        let proc_row: Option<ProcessRecord> = tx
-            .query_row(
-                "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
-                 FROM processes
-                 WHERE host_boot_id = ?1 AND pid = ?2 AND start_time = ?3",
-                params![input.process.host_boot_id, input.process.pid, start_time],
-                process_record_from_row,
-            )
-            .optional()
-            .map_err(sql_error!())?;
+        let boot = (!cfg!(windows)).then_some(input.process.host_boot_id.as_str());
+        let process_query = tx.query_row(
+            "SELECT host_boot_id, pid, start_time, owner, role, state, exit_code, updated_at
+             FROM processes WHERE owner = ?1 AND pid = ?2 AND start_time = ?3
+               AND (?4 IS NULL OR host_boot_id = ?4)
+             ORDER BY updated_at DESC, host_boot_id LIMIT 1",
+            params![owner, input.process.pid, start_time, boot],
+            process_record_from_row,
+        );
+        let proc_row: Option<ProcessRecord> = process_query.optional().map_err(sql_error!())?;
         let Some(proc_row) = proc_row else {
             return Ok(None);
         };
@@ -421,23 +421,21 @@ impl Store {
         {
             return Ok(None);
         }
-        let already_woken: bool = tx
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM background_process_wakes
-                     WHERE agent = ?1 AND generation = ?2
-                       AND host_boot_id = ?3 AND pid = ?4 AND start_time = ?5
-                 )",
-                params![
-                    agent_num,
-                    input.generation,
-                    input.process.host_boot_id,
-                    input.process.pid,
-                    start_time
-                ],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
+        let boot = (!cfg!(windows)).then_some(input.process.host_boot_id.as_str());
+        let already_woken = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM background_process_wakes
+             WHERE agent = ?1 AND generation = ?2 AND pid = ?3 AND start_time = ?4
+               AND (?5 IS NULL OR host_boot_id = ?5))",
+            params![
+                agent_num,
+                input.generation,
+                input.process.pid,
+                start_time,
+                boot,
+            ],
+            |row| row.get(0),
+        );
+        let already_woken = already_woken.map_err(sql_error!())?;
         if already_woken {
             return Ok(None);
         }

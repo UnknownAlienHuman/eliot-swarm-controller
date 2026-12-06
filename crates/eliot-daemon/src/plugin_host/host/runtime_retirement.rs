@@ -1,6 +1,6 @@
 //! Retire a refused detached Runtime by its retained process and generation.
 
-use super::{AgentKey, PluginHost, replay_agent_source, runtime_platform};
+use super::{AgentKey, PluginHost, is_retained_runtime, replay_agent_source};
 use crate::{
     common::now_ms,
     logging,
@@ -73,7 +73,7 @@ impl PluginHost {
             generation: agent.generation,
         };
         let identity = match self.agent_plugin_identity(agent).await {
-            Ok(Some(identity)) if runtime_platform::is_retained_runtime(&identity) => identity,
+            Ok(Some(identity)) if !matches!(is_retained_runtime(&identity), Ok(false)) => identity,
             Ok(_) => return Ok(()),
             Err(error) => {
                 logging::record(
