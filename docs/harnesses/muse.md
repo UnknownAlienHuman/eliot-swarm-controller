@@ -848,14 +848,16 @@ child revision as `turn.workflow_child` on the parent source, with the exact
 session, turn, workflow run, item revision, child ID, native status and signed
 attempt number. The fact identity incorporates the MSP method and view cursor.
 An explicit native terminal is recorded when present. A late revision can
-observe an already completed parent turn. It does not settle a new turn or
-start another Agent. Existing observe-only Agent records remain readable.
+observe an already completed parent turn with a start receipt in the same
+Runtime. It does not settle a new turn or start another Agent. Existing
+observe-only Agent records remain readable.
 
-The wire supplies no independent child session or turn ID. If a frame omits its
-parent turn, the adapter records an unclassified observation. Children have no
-control verbs and stop with the owning Runtime. Swarm keeps lifecycle metadata
-only. It excludes transcript composites, result references and child usage from
-these facts.
+The wire supplies no independent child session or turn ID. The adapter records
+an unclassified observation when it cannot bind a frame to a turn of the current
+Runtime, including late revisions from an earlier generation of a resumed MSP
+session. Children have no control verbs and stop with the owning Runtime. Swarm
+keeps lifecycle metadata only. It excludes transcript composites, result
+references and child usage from these facts.
 
 ## Route and final checks
 

@@ -80,25 +80,21 @@ const PATCH_READ_BYTES: i64 = 128 * 1024;
 /// stalling the loop behind a hung host.
 const PATCH_READ_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Already-applied live view cursors, newest last. A cursor is remembered
-/// only after its notification normalized successfully, so a replayed copy
-/// arriving later (same cursor, same fact) skips normalization while the
-/// first application keeps the exact session/turn binding and conflict
-/// checks. Extraction already scopes cursors to the owned session.
+/// Bounded identities retained by this event actor, newest last.
 #[derive(Default)]
-struct AppliedViewCursors {
+struct RecentIds {
     seen: HashSet<String>,
     order: VecDeque<String>,
 }
 
-impl AppliedViewCursors {
-    fn contains(&self, cursor: &str) -> bool {
-        self.seen.contains(cursor)
+impl RecentIds {
+    fn contains(&self, id: &str) -> bool {
+        self.seen.contains(id)
     }
 
-    fn insert(&mut self, cursor: String) {
-        if self.seen.insert(cursor.clone()) {
-            self.order.push_back(cursor);
+    fn insert(&mut self, id: String) {
+        if self.seen.insert(id.clone()) {
+            self.order.push_back(id);
             while self.order.len() > APPLIED_VIEW_HISTORY {
                 if let Some(expired) = self.order.pop_front() {
                     self.seen.remove(&expired);
@@ -315,6 +311,7 @@ enum Control {
         turn_id: String,
         reply: oneshot::Sender<()>,
     },
+    RetainedTurnStart(String),
     ViewReadback {
         session_id: String,
         reason: Option<NativeHistoryNoneReason>,
@@ -606,7 +603,10 @@ struct EventProcessor {
     /// Cursors already normalized on this actor. A replayed copy skips
     /// normalization; the first application did the binding and conflict
     /// checks. Remembered only on success, never on gaps or failures.
-    applied_view_cursors: AppliedViewCursors,
+    applied_view_cursors: RecentIds,
+    /// Native turns with a start receipt on this exact parent source. A
+    /// resumed MSP session can still emit work from an earlier Runtime.
+    observed_turn_starts: RecentIds,
     messages: TurnMessages,
     pending_requests: HashMap<String, PendingNativeRequest>,
     /// Native approval/user-input id to public pending id.
@@ -737,7 +737,11 @@ impl EventHandle {
                 json!({"command_id":command_id, "turn_id":turn_id}),
                 input,
             )
-            .await
+            .await?;
+        self.actor
+            .deliver(Control::RetainedTurnStart(turn_id.to_owned()))
+            .await;
+        Ok(())
     }
 
     pub(crate) async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
@@ -1076,7 +1080,8 @@ impl EventProcessor {
             view_stale_reported: false,
             session_usage: None,
             session_usage_turn: None,
-            applied_view_cursors: AppliedViewCursors::default(),
+            applied_view_cursors: RecentIds::default(),
+            observed_turn_starts: RecentIds::default(),
             messages: TurnMessages::default(),
             pending_requests: HashMap::new(),
             native_index: HashMap::new(),
@@ -1104,6 +1109,10 @@ impl EventProcessor {
             Control::RetainUnknownTurn { turn_id, reply } => {
                 self.status.retained_unknown_turn = Some(turn_id);
                 let _ = reply.send(());
+                true
+            }
+            Control::RetainedTurnStart(turn_id) => {
+                self.observed_turn_starts.insert(turn_id);
                 true
             }
             Control::ViewReadback {
@@ -1798,6 +1807,7 @@ impl EventProcessor {
         } else {
             self.commit_event("turn.started", native_id, data).await?;
         }
+        self.observed_turn_starts.insert(turn_id);
         self.pending_native_starts.remove(&native_command_id);
         self.messages = TurnMessages::default();
         self.flush_buffer().await?;
@@ -1840,6 +1850,7 @@ impl EventProcessor {
             .stream_source()
             .commit_native_wake(native_id, &turn_id, trigger)
             .await?;
+        self.observed_turn_starts.insert(turn_id);
         self.messages = TurnMessages::default();
         if cancellation.is_some() {
             self.status.contain_runtime = true;
@@ -4718,11 +4729,9 @@ impl EventProcessor {
                 .record_unclassified_native("muse.workflow.parent", "missing")
                 .await;
         };
-        if self.status.active_turn_id.as_deref() != Some(turn)
-            && !self.proves_terminal_item_turn(session, turn).await
-        {
+        if !self.observed_turn_starts.contains(turn) {
             return self
-                .record_gap("Muse workflow update has no proven parent turn")
+                .record_unclassified_native("muse.workflow.parent", "unproven")
                 .await;
         }
 
