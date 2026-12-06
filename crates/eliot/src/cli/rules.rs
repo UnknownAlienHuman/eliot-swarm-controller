@@ -10,9 +10,10 @@ use super::support::{
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalClearRequest, GoalCostLimit, GoalDefinition, GoalEscalation, GoalGetRequest, GoalMode,
-    GoalPauseRequest, GoalResumeRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest,
-    GoalView, ProjectOverviewRequest, ProjectOverviewResponse, ProjectRegistrationView,
-    ProviderClearHoldRequest, ProviderCorrectiveEvidence, ProviderHoldsRequest,
+    GoalPauseRequest, GoalResumeRequest, GoalRetirementStatus, GoalRetirementStatusRequest,
+    GoalRoundRequest, GoalRoundResponse, GoalSetRequest, GoalView, ProjectOverviewRequest,
+    ProjectOverviewResponse, ProjectRegistrationView, ProviderClearHoldRequest,
+    ProviderCorrectiveEvidence, ProviderHoldsRequest,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -262,6 +263,23 @@ pub(crate) async fn run_goal(
     id: Option<String>,
 ) -> Result<u8, Failure> {
     match command {
+        GoalCommand::RetirementStatus => {
+            let request = GoalRetirementStatusRequest {};
+            request.validate().map_err(Failure::for_read)?;
+            let response: GoalRetirementStatus =
+                crate::cli::support::call_typed(&data_dir, "goal.retirement_status", &request)
+                    .await
+                    .map_err(Failure::for_read)?;
+            request
+                .validate_response(&response)
+                .map_err(Failure::invalid_response)?;
+            let value = serde_json::to_value(&response)
+                .map_err(|_| Failure::new(4, "goal retirement status response is invalid"))?;
+            print_value_or_human(&value, json_output, || {
+                print_goal_retirement_status(&response)
+            });
+            Ok(if response.drained { 0 } else { 6 })
+        }
         GoalCommand::Set(args) => {
             let GoalSetArgs {
                 agent,
@@ -472,6 +490,49 @@ pub(crate) async fn run_goal(
                 .map_err(|_| Failure::new(4, "goal.round response is invalid"))?;
             print_value(&value, json_output);
             Ok(0)
+        }
+    }
+}
+
+fn print_goal_retirement_status(status: &GoalRetirementStatus) {
+    outln!(
+        "legacy Goal driver drained: {}",
+        if status.drained { "yes" } else { "no" }
+    );
+    for (label, count) in [
+        (
+            "legacy launch intents without plain flag",
+            status.legacy_launch_intents_without_plain,
+        ),
+        (
+            "frozen Goal launch commands",
+            status.frozen_goal_launch_commands,
+        ),
+        ("live or nonterminal Goals", status.live_goals),
+        ("pending retained Goal rounds", status.pending_goal_rounds),
+        (
+            "unknown retained Goal round records",
+            status.unknown_goal_round_records,
+        ),
+        ("unsettled Goal markers", status.unsettled_goal_markers),
+        (
+            "Goal continuation commands",
+            status.goal_continuation_commands,
+        ),
+        (
+            "pending Goal audit cycles",
+            status.pending_goal_audit_cycles,
+        ),
+        ("audit-eligible Goals", status.audit_eligible_goals),
+        ("Goal audit commands", status.goal_audit_commands),
+        ("unknown Goal states", status.unknown_goal_states),
+        (
+            "missing referenced Goal commands",
+            status.missing_goal_commands,
+        ),
+    ] {
+        if count > 0 {
+            outln!("{label}: {count}");
         }
     }
 }

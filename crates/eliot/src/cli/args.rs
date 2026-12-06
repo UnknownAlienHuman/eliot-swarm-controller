@@ -2186,6 +2186,8 @@ pub(crate) struct ProviderClearHoldArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCommand {
+    /// Read the durable retirement gate for the legacy Agent Goal driver.
+    RetirementStatus,
     /// Replay an accepted legacy Agent Goal set. Use `task create` for new managed work.
     Set(Box<GoalSetArgs>),
     /// Show the Goal definition, counters, budgets and limits.
