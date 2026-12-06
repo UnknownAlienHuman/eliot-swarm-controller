@@ -78,6 +78,13 @@ execution path and receipts.
 definition. New managed work uses Task admission. Existing Agent Goals can
 finish their retained rounds while the legacy driver drains.
 
+The ProjectAssignment launch owns a manager lease for the project team. For
+managed planning, create an aggregate Task and call `task.manager.start`
+with its current revision. A lease launch with an explicit or inherited Goal
+returns `unsupported` before Workspace preparation. The Owner can
+choose a plain manager with an explicit policy opt-out. Exact retries of
+previously accepted manager launches return the original assignment receipt.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

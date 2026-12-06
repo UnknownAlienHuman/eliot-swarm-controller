@@ -1058,6 +1058,13 @@ pub(crate) enum TaskCommand {
         #[arg(value_name = "FILE")]
         request: PathBuf,
     },
+    /// Start a manager Attempt to plan an aggregate Task.
+    ManagerStart {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+    },
     /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
     Edit {
         #[arg(long)]

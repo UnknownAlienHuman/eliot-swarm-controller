@@ -4014,6 +4014,7 @@ swarm provider holds [--after SCOPE] [--limit N]
 swarm provider clear-hold SCOPE --corrective-evidence credentials_updated|configuration_updated|owner_verified [--expected-probe-command ID]
 swarm project assignment claim PROJECT [AGENT] [--generation N] [--revision REVISION] [--remote INSTANCE --grant-revision REV]
 swarm project assignment launch PROJECT --profile P [--adopt-worktree PATH] [--no-policy REASON] [--goal-json JSON_OBJECT]
+swarm task manager-start --task-id TASK --expected-rev REV
 swarm plugin NAME | plugin-test ... | hook ... | mcp
 swarm harnesses | doctor | quota --harness H [--profile P] | identity
 swarm launch-queue [INTENT] [--project P] [--after A]

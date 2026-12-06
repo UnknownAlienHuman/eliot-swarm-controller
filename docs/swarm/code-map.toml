@@ -2990,7 +2990,8 @@ src = "checked"
 edits = [
   { stage = 2, what = "Keep manager authority checks and transfer on the existing project epoch/revision path when folder automation moves.", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:11", "crates/eliot-daemon/src/router/project_assignment.rs:131", "crates/eliot-daemon/src/router/project_assignment.rs:145", "crates/eliot-daemon/src/router/project_assignment.rs:178", "crates/eliot-daemon/src/router/project_assignment.rs:200", "crates/eliot-daemon/src/router/project_assignment.rs:215"], symbols = ["project_transfer", "project_assignment_get", "project_assignment_claim", "project_assignment_usage", "project_assignment_release", "project_assignment_launch"] },
   { stage = 9, what = "Use the writer for assignment and transfer mutations with epoch and revision checks, and committed assignment reads.", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:22", "crates/eliot-daemon/src/router/project_assignment.rs:63", "crates/eliot-daemon/src/router/project_assignment.rs:138", "crates/eliot-daemon/src/router/project_assignment.rs:151", "crates/eliot-daemon/src/router/project_assignment.rs:187-188", "crates/eliot-daemon/src/router/project_assignment.rs:206", "crates/eliot-daemon/src/router/project_assignment.rs:225", "crates/eliot-daemon/src/router/project_assignment.rs:310"], symbols = ["project_transfer", "project_assignment_get", "project_assignment_claim", "project_assignment_usage", "project_assignment_release", "project_assignment_launch"] },
-  { stage = 5, what = "Relocate Goal freeze for both project manager launch routes. Retain ProjectAssignment authority.", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:50", "crates/eliot-daemon/src/router/project_assignment.rs:305"], symbols = ["freeze_launch_goal"] },
+  { stage = 5, what = "Keep the Goal freeze for legacy Project transfer continuation.", symbols = ["freeze_launch_goal"] },
+  { stage = 7, what = "Refuse managed Goals at ProjectAssignment launch and retain plain leases and exact launch receipts.", symbols = ["project_assignment_launch"] },
 ]
 
 [[entry]]
@@ -5029,6 +5030,7 @@ take = "Construct checked Task definitions and reads through eliot-client."
 why = "The standalone Task command uses the same admission and reads as MCP."
 src = "checked"
 edits = [
+  { stage = 7, what = "Expose Task manager admission through the typed task.manager.start request." },
   { stage = 7, what = "Use the typed Task Gate commands and retain the original mutation id.", refs = ["crates/eliot/src/cli/task.rs:295", "crates/eliot/src/cli/task.rs:305"] },
 ]
 
