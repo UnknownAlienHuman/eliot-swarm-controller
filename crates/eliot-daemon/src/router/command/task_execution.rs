@@ -223,7 +223,11 @@ impl Router {
                                     TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Cleanup => workspaces.cleanup_task_workspace(&task, check_shutdown).await,
                                     TaskDispatch::InfraProbe => workspaces.probe_task_infra(&task, check_shutdown).await,
-                                    TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
+                                    TaskDispatch::Steer(steer) => {
+                                        let blocker = router.task_steer_disk_blocker(&steer).await?;
+                                        let runtime = &router.inner.plugin_host;
+                                        runtime.dispatch_task_detector_steer(&steer, blocker).await
+                                    }
                                 }
                             });
                             dispatches.insert(worker.id(), (key, dispatch));
@@ -513,69 +517,18 @@ impl Router {
             .collect())
     }
 
-    async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
-        let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
-            let (_, definition) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_definition(&steer.scope.task)?;
-            let disk_blocker = self
-                .project_disk_reserve_blocker(&definition.project_id)
-                .await?;
-            let input = {
-                let mut store = self.inner.store.lock().await;
-                let text = self.inner.plugin_host.prepare_task_input_context(
-                    &store,
-                    &steer.scope,
-                    "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
-                );
-                // Store can still supersede a stale steer if no context was renderable.
-                let change =
-                    store.begin_task_detector_steer(steer, text, disk_blocker, now_ms())?;
-                self.publish_locked(&change.events);
-                change.value
-            };
-            let Some(input) = input else {
-                return Ok(());
-            };
-            match self
-                .inner
-                .plugin_host
-                .send_task_input(&steer.op_id, &input)
-                .await
-            {
-                Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
-                Err(error) if error.code == ErrorCode::NativeNotDispatched => {
-                    (TaskDispatchState::Refused, None)
-                }
-                Err(_) => (TaskDispatchState::Unknown, None),
-            }
-        } else if self
+    async fn task_steer_disk_blocker(&self, steer: &TaskDetectorSteer) -> Result<Option<String>> {
+        if steer.state != TaskDispatchState::Planned {
+            return Ok(None);
+        }
+        let (_, definition) = self
             .inner
-            .plugin_host
-            .prove_task_detector_steer_unsent(steer)
+            .store
+            .lock()
             .await
-            .unwrap_or(false)
-        {
-            (TaskDispatchState::Refused, None)
-        } else {
-            match self
-                .inner
-                .plugin_host
-                .read_task_detector_steer(&steer.scope, &steer.op_id, &steer.previous_turn_id)
-                .await
-            {
-                Ok(Some(turn_id)) => (TaskDispatchState::Applied, Some(turn_id)),
-                _ => (TaskDispatchState::Unknown, None),
-            }
-        };
-        let mut store = self.inner.store.lock().await;
-        let events =
-            store.settle_task_detector_steer(steer, outcome, turn_id.as_deref(), now_ms())?;
-        self.publish_locked(&events);
-        Ok(())
+            .task_definition(&steer.scope.task)?;
+        self.project_disk_reserve_blocker(&definition.project_id)
+            .await
     }
 
     async fn defer_task_reconcile(
