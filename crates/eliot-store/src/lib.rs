@@ -5430,7 +5430,10 @@ fn validate_process_generation(
     installing: bool,
 ) -> Result<()> {
     if agent.observe_only && installing {
-        observer::require_reader_source(connection, agent, generation)?;
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "retired observer generations cannot register processes",
+        ));
     }
     if generation <= 0 {
         return Err(Error::new(
@@ -9003,18 +9006,6 @@ fn required_string(value: &Value, field: &str) -> Result<String> {
                 format!("{field} must be a non-empty string"),
             )
         })
-}
-
-fn optional_string(value: &Value, field: &str) -> Result<Option<String>> {
-    match value.get(field) {
-        None => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(Value::Null) => Ok(None),
-        Some(_) => Err(Error::new(
-            ErrorCode::Invalid,
-            format!("{field} must be a string"),
-        )),
-    }
 }
 
 fn check_input(text: &str) -> Result<()> {

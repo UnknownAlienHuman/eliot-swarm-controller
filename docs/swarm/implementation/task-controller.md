@@ -19,7 +19,7 @@
 - Расход хранится под исходным Attempt. Без подтверждённой стоимости сохраняется unknown.
 - Задачи с пересекающимися областями записи не идут одновременно.
 - Исполнитель паркуется, пока Task в review, queued или integrating: процессы остановлены, сессия и worktree сохранены (automata.md, Attempt).
-- Остановка не бывает молчаливой. Вход в held той же транзакцией создаёт Envelope владельцу: причина, что система сделает сама и когда, что нужно от владельца. Пока причина действует, Task видна в списке ожидающих (`swarm inbox`); повторного напоминания нет. Ожидание человека — только там, где действие может сделать лишь он: новый вход, деньги сверх автопродлений, его собственный stop или вопрос к нему.
+- Ожидание показывает причину и следующий автоматический шаг. При отказе провайдера контроллер сначала ищет разрешённый квалифицированный маршрут. Если маршруты исчерпаны, `swarm inbox` показывает один Owner Envelope с причиной, следующим шагом и действием владельца.
 
 **Зависит от.** [automata.md](automata.md) (полная таблица переходов — обязательна), [store.md](store.md), [daemon.md](daemon.md) (захват, поколения, сверка), [integrator.md](integrator.md) (очередь), [config.md](config.md) (workflow.toml: gate, сроки).
 
@@ -73,6 +73,13 @@ the original intent reads back the Task ID. Plain launches keep Agent
 admission. A queued plain launch stays plain if Project policy changes while
 it waits. Previously accepted launches and rounds keep their existing IDs,
 execution path and receipts.
+
+`goal.set` reads back accepted Agent Goal writes by their original ID and
+definition. New managed work uses Task admission. Existing Agent Goals can
+finish their retained rounds while the legacy driver drains.
+Provider quota governs admission. Goal usage is accounting only. Legacy cost
+caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
+blocked by old cost accounting while retaining its definition and usage history.
 
 ### Запуск Task
 

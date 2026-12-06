@@ -2039,49 +2039,12 @@ workspaces. The Router captures it from that exact workspace, and Store commits 
 for the captured Agent generation and Goal revision. A pre-dispatch recovery reuses an
 already committed baseline rather than replacing it.
 
-**Cost budget.** `max_cost {unit, amount_micros}` budgets the Agent's native
-session cost since the baseline snapshot, in its verbatim unit. Claude reports
-`usd_estimate`. Subscription quota is separate. At an idle `set`, the Store
-requires the generation's latest `session_usage` snapshot in that unit to be
-as recent as its last completed turn. It reports the baseline's epoch
-timestamp as `cost_baseline_observed_at`. On a running turn, `set` retains the
-exact turn and native session and reports the cost baseline as pending.
-The budget starts with the first turn that begins after the Goal is set.
-The Store binds the baseline atomically when it commits a fresh cumulative
-cost snapshot for the exact completed turn, session and unit. An observation
-carrying the turn's terminal usage binding can establish the baseline when its
-native timestamp is at or after the recorded turn start; it may be observed
-after the terminal commits. If that authenticated snapshot arrives while the turn is
-still running, the Store retains the exact snapshot in the pending Goal state
-without changing its revision. When the verified `turn.completed` commits, the
-same transaction settles the pending baseline from that retained snapshot. A
-later exact-bound snapshot resolves it as before. Both paths require the Goal's
-generation, native reference, turn id, recorded start timestamp, cost unit and
-nonempty source to match; a snapshot without an explicit observation timestamp
-cannot establish the boundary. A newer unrelated session snapshot cannot replace
-the captured turn boundary. Rounds wait for this boundary. If the turn ends without
-verified cost or its completion becomes unknown, the Goal's cost status and
-round refusal identify the unresolved turn. The Owner can set the Goal again
-at a verified idle boundary.
-Older Goals without the retained timestamp continue to report their budget
-and spend with the baseline time unavailable.
-For a launch-installed Goal, Store initializes a zero cost baseline at admission,
-when the new native session has no usage. The baseline binds to the first observed
-session. The Git scope baseline is captured separately after workspace setup.
-`set` is refused as `unsupported` when the harness reports no session cost, reports
-another unit, or ran turns without one, once the Agent is idle. After each failed check, the round commit reads
-the latest snapshot. The spent cost is that cumulative amount minus the baseline. It
-counts only for the same native session and unit, from a snapshot observed no earlier
-than the last completed turn, and never with a decreasing cumulative. Anything else is
-`cost_unverified`, never zero, and blocks the Goal: an Owner budget that cannot be
-checked does not silently become unlimited. A spent cost at or above the budget blocks
-as `cost_limit`. A passing check still completes. The budget is checked between turns,
-so it limits new continuations but cannot cap a turn already running. Snapshot and
-turn times share the host clock: plugins are local processes, and Claude commits
-`session.usage` after its `turn.completed`. A snapshot without a source cannot prove the
-same session against a non-zero baseline. A handoff does not carry the baseline,
-because it belongs to the source Agent's session: the destination's next failed round
-blocks as `cost_unverified` until the Owner sets the Goal again.
+**Cost accounting.** Provider quota governs admission. A retained Agent
+Goal's `max_cost` and recorded cost baseline remain readable for historical
+receipts. A handoff or failed round needs no usable cost baseline. An Owner can
+resume a Goal blocked by former cost enforcement through the ordinary
+generation and custody fences. Native session usage stays available in the
+Agent readback.
 
 **Diagnosis and escalation.** A failed round whose fully captured check output repeats the
 previous round's counts toward `consecutive_same_failure`, whatever the workspace did.

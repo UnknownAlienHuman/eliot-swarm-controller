@@ -1,5 +1,5 @@
 //! A bounded read-only plugin instance, independent of every Agent identity.
-use super::reader::{READER_CLOSE_BUDGET, ReaderTransport};
+use super::native_reader::{READER_CLOSE_BUDGET, ReaderTransport};
 use super::{
     AgentKey, PluginHost, build_process_environment, metadata_secret_snapshot, redact_native_error,
     require_proxy_capability, signal_progress,
@@ -130,7 +130,7 @@ impl PluginHost {
                         _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
                     };
                     let closure = reader
-                        .close_until(&host, None, metadata_reader_close_deadline(&stop))
+                        .close_until(&host, metadata_reader_close_deadline(&stop))
                         .await;
                     MetadataRead {
                         result: require_reader_cleanup(result, closure.closed, METHOD),
@@ -237,7 +237,6 @@ impl PluginHost {
                 harness,
                 &request.profile,
                 &request.target_environment,
-                None,
             )
             .await
         };
@@ -312,7 +311,7 @@ impl PluginHost {
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Native history reader was cancelled")),
         };
         let closure = reader
-            .close_until(self, None, metadata_reader_close_deadline(&stop))
+            .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
         MetadataRead {
             result: require_reader_cleanup(result, closure.closed, method),
@@ -330,8 +329,7 @@ impl PluginHost {
     }
 
     pub(crate) fn reader_count(&self) -> usize {
-        let discoveries = metadata_reader_count(&self.state.readers);
-        discoveries + self.observer_count()
+        metadata_reader_count(&self.state.readers)
     }
 
     pub(crate) async fn cancel_discoveries(&self) -> bool {
@@ -626,7 +624,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -654,7 +651,7 @@ impl PluginHost {
         };
         let secrets = reader.secrets.clone();
         let closure = reader
-            .close_until(self, None, metadata_reader_close_deadline(&stop))
+            .close_until(self, metadata_reader_close_deadline(&stop))
             .await;
         let result = require_reader_cleanup(result, closure.closed, method)
             .map_err(|error| redact_native_error(error, &secrets));
@@ -763,7 +760,6 @@ impl PluginHost {
                     harness,
                     &profile,
                     &environment,
-                    None,
                 )
                 .await;
             let completion = match opened.result {
@@ -950,7 +946,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1044,7 +1039,6 @@ impl PluginHost {
                 &harness,
                 &profile,
                 &environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1230,7 +1224,6 @@ impl PluginHost {
                 &harness,
                 profile,
                 environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1280,7 +1273,7 @@ impl PluginHost {
     ) -> MetadataRead<T> {
         let secrets = reader.secrets.clone();
         let close_until = metadata_reader_close_deadline(stop);
-        let closure = reader.close_until(self, None, close_until).await;
+        let closure = reader.close_until(self, close_until).await;
         let result = require_reader_cleanup(result, closure.closed, operation);
         let result = result.map_err(|error| {
             let error = redact_native_error(
@@ -1432,7 +1425,6 @@ impl PluginHost {
                 harness,
                 &params.profile,
                 &params.target_environment,
-                None,
             )
             .await;
         let mut reader = match opened.result {
@@ -1577,7 +1569,7 @@ impl PluginHost {
         let secrets = reader.secrets.clone();
         let metadata_secrets = reader.metadata_secrets.clone();
         let close_until = metadata_reader_close_deadline(&stop);
-        let closure = reader.close_until(self, None, close_until).await;
+        let closure = reader.close_until(self, close_until).await;
         let result = require_reader_cleanup(result, closure.closed, "discovery");
         let result = match result {
             Ok(mut value) => {
