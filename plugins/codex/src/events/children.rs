@@ -867,8 +867,11 @@ impl EventProcessor {
         } else {
             producer
         };
-        if let Some(state) = self.child_states.get_mut(subject) {
-            return state
+        if self.child_states.contains_key(subject) {
+            let result = self
+                .child_states
+                .get_mut(subject)
+                .expect("checked")
                 .commit_event(
                     &mut self.sink,
                     &self.host,
@@ -878,6 +881,13 @@ impl EventProcessor {
                     data,
                 )
                 .await;
+            if let Err(error) = result {
+                self.note_child_event_failure(subject, error, "native activity")
+                    .await;
+            }
+            // This is advisory child state. A child publication failure must
+            // not be reclassified as failure of the parent event stream.
+            return Ok(());
         }
         self.commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
             .await
@@ -944,26 +954,10 @@ impl EventProcessor {
     }
 
     async fn handle_thread_started_error(&mut self, child_thread: &str, error: Error) {
-        if self.child_states.contains_key(child_thread) {
-            let rejected = error.failure_where.as_deref() == Some("plugin.events.put");
-            let (should_gap, reason) = {
-                let state = self.child_states.get_mut(child_thread).expect("checked");
-                state.source_unknown = true;
-                let reason = format!(
-                    "Codex child thread/started could not be normalized ({})",
-                    error.code
-                );
-                if state.failure.is_none() {
-                    state.failure = Some(*error.message);
-                }
-                (
-                    !rejected && !state.gap_reported && !state.writes_blocked,
-                    reason,
-                )
-            };
-            if should_gap {
-                self.record_child_gap_visible(child_thread, &reason).await;
-            }
+        if self
+            .note_child_event_failure(child_thread, error.clone(), "thread/started")
+            .await
+        {
             return;
         }
         if self.child_pending.contains_key(child_thread)
@@ -976,6 +970,31 @@ impl EventProcessor {
             error.code
         );
         let _ = self.record_gap(&reason).await;
+    }
+
+    async fn note_child_event_failure(
+        &mut self,
+        child_thread: &str,
+        error: Error,
+        context: &str,
+    ) -> bool {
+        let Some(state) = self.child_states.get_mut(child_thread) else {
+            return false;
+        };
+        let rejected = error.failure_where.as_deref() == Some("plugin.events.put");
+        state.source_unknown = true;
+        let reason = format!(
+            "Codex child {context} could not be normalized ({})",
+            error.code
+        );
+        if state.failure.is_none() {
+            state.failure = Some(*error.message);
+        }
+        let should_gap = !rejected && !state.gap_reported && !state.writes_blocked;
+        if should_gap {
+            self.record_child_gap_visible(child_thread, &reason).await;
+        }
+        true
     }
 
     pub(super) async fn handle_child_notification(&mut self, method: &str, params: Value) {
@@ -1079,27 +1098,8 @@ impl EventProcessor {
             .process_child_notification(&child_thread, method, params)
             .await
         {
-            let rejected = error.failure_where.as_deref() == Some("plugin.events.put");
-            let (should_gap, reason) = {
-                let Some(state) = self.child_states.get_mut(&child_thread) else {
-                    return;
-                };
-                state.source_unknown = true;
-                let reason = format!(
-                    "Codex child {method} notification could not be normalized ({})",
-                    error.code
-                );
-                if state.failure.is_none() {
-                    state.failure = Some(*error.message);
-                }
-                (
-                    !rejected && !state.gap_reported && !state.writes_blocked,
-                    reason,
-                )
-            };
-            if should_gap {
-                self.record_child_gap_visible(&child_thread, &reason).await;
-            }
+            self.note_child_event_failure(&child_thread, error, &format!("{method} notification"))
+                .await;
         }
     }
 

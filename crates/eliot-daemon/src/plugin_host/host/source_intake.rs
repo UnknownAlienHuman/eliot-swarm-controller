@@ -724,15 +724,29 @@ async fn dispatch_agent_request(
             }
         }
     };
-    let result = if let Some(gap) = rejected_batch
-        && !persist_rejected_batch_gap(store, bus, binding, gap, reply_deadline).await
-    {
-        Err(late_batch_error(
-            state,
-            agent_id,
-            generation,
-            "rejected_gap",
-        ))
+    let result = if let Some(gap) = rejected_batch {
+        let child_rejection =
+            gap.agent_id != binding.agent_id || gap.generation != binding.generation;
+        if persist_rejected_batch_gap(store, bus, binding, gap, reply_deadline).await {
+            result
+        } else if child_rejection
+            && result.as_ref().is_err_and(|error| {
+                eliot_plugin::peer::is_definite_batch_rejection(error.code.as_str())
+            })
+        {
+            // The source batch itself was definitively rejected and its original
+            // frame remains in the Runtime journal. Failure to persist the
+            // secondary child gap must not retire the producer Runtime. Keep
+            // ambiguous outcomes on the existing unknown path.
+            result
+        } else {
+            Err(late_batch_error(
+                state,
+                agent_id,
+                generation,
+                "rejected_gap",
+            ))
+        }
     } else {
         result
     };
@@ -1489,7 +1503,17 @@ async fn put_events(
                 error.code.as_str(),
                 "not_allowed" | "stale_generation" | "not_found" | "unknown"
             ) {
-                *rejected = rejection_gap(gap, &cause, credentials);
+                // A closed native-child source is already terminal. The
+                // producer's Runtime journal retains the exact rejected
+                // frame, while trying to persist a second gap against that
+                // closed child would turn a definite rejection into an
+                // unknown parent transport outcome.
+                let closed_child_source = is_child
+                    && error.failure_where.as_deref()
+                        == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION);
+                if !closed_child_source {
+                    *rejected = rejection_gap(gap, &cause, credentials);
+                }
             }
             match error.code.as_str() {
                 "unknown" | "busy" | "not_allowed" | "stale_generation" => Err(error),

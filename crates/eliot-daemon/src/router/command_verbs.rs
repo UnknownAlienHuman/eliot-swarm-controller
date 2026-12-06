@@ -1192,6 +1192,9 @@ impl Router {
                 if let Some(code) = value.get("native_stop_error_code") {
                     summary["native_stop_error_code"] = code.clone();
                 }
+                if let Some(basis) = value.get("stop_basis") {
+                    summary["stop_basis"] = basis.clone();
+                }
                 if let Some(diagnostics) = value.get("diagnostics") {
                     summary["diagnostics"] = diagnostics.clone();
                 }
@@ -1381,9 +1384,19 @@ impl Router {
         if !proof.is_complete() && failed_basis.is_none() {
             return None;
         }
+        let stop_basis = failed_basis.as_deref().unwrap_or_else(|| {
+            if dispatched.principal == "owner"
+                && dispatched.args.get("update_stop_preparation").is_none()
+                && proof.is_complete()
+            {
+                "runtime_already_exited"
+            } else {
+                "owned_process_exit"
+            }
+        });
         Some(json!({
             "state": "applied",
-            "stop_basis": failed_basis.as_deref().unwrap_or("owned_process_exit"),
+            "stop_basis": stop_basis,
             "process_custody_exit_proven": proof.process_custody_exited,
             "native_source_drain_proven": proof.native_source_drained,
             "native_session_end_observed": false,
