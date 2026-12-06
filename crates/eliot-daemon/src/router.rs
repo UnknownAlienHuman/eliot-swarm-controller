@@ -1223,15 +1223,6 @@ impl Router {
         let Some(native_scope) = native_scope else {
             return encode(Reply::Continue);
         };
-        let capture = plugin_host::task_turn_capture(
-            &self.inner.store,
-            Some(&self.inner.data_root),
-            &runtime,
-            scope,
-            &request.turn_id,
-            live_until,
-        )
-        .await;
         let callback = eliot_store::TaskStopCallback {
             runtime,
             scope: scope.clone(),
@@ -1243,7 +1234,24 @@ impl Router {
             invocation_id: request.id.clone(),
             deadline_ms: request.deadline_ms,
         };
-        let decision = {
+        let readback = self
+            .inner
+            .store
+            .lock()
+            .await
+            .read_live_task_stop_callback(&callback, live_until.into_std())?;
+        let decision = if let Some(retained) = readback {
+            retained
+        } else {
+            let capture = plugin_host::task_turn_capture(
+                &self.inner.store,
+                Some(&self.inner.data_root),
+                &callback.runtime,
+                scope,
+                &callback.turn_id,
+                live_until,
+            )
+            .await;
             let mut store = self.inner.store.lock().await;
             let change = store.decide_task_stop_callback(
                 &callback,

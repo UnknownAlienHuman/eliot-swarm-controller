@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use eliot_core::canonical_json_sha256;
+use eliot_core::{api::TaskHookSurface, canonical_json_sha256};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -49,6 +49,11 @@ struct Declaration {
     hash: String,
 }
 
+pub(crate) struct HookConfig {
+    declarations: [Declaration; HOOKS.len()],
+    digest: Option<[u8; 32]>,
+}
+
 /// Codex finds these PowerShell executables without PATH. Either one makes
 /// its Windows turn shell PowerShell; without both it may fall back to cmd.exe.
 /// [detection](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L264-L292),
@@ -66,12 +71,12 @@ const POWERSHELL_PATHS: [&str; 2] = [
 /// the declaration continue-only.
 /// [shell](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/session/mod.rs#L6574-L6582),
 /// [PowerShell on Windows](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L363-L366)
-fn declarations() -> [Declaration; 2] {
+fn stop_command() -> String {
     let powershell = cfg!(windows)
         && POWERSHELL_PATHS
             .iter()
             .any(|path| std::path::Path::new(path).is_file());
-    let stop = std::env::current_exe()
+    std::env::current_exe()
         .ok()
         .filter(|_| powershell)
         .and_then(|path| path.to_str().map(str::to_owned))
@@ -79,15 +84,7 @@ fn declarations() -> [Declaration; 2] {
         .map_or_else(
             || CONTINUE_COMMAND.to_owned(),
             |path| format!("& '{path}' plugin codex-stop-hook"),
-        );
-    let declare = |hook: &Hook, command: String| Declaration {
-        hash: hook_hash(hook.key_event, &command),
-        command,
-    };
-    [
-        declare(&HOOKS[0], stop),
-        declare(&HOOKS[1], CONTINUE_COMMAND.to_owned()),
-    ]
+        )
 }
 
 /// Codex 0.174.0 hashes the normalized group, keys sorted and compact:
@@ -116,23 +113,71 @@ impl Hook {
     }
 }
 
-pub(crate) fn configure(request: &mut Value) {
-    let mut hooks = Map::new();
-    let mut state = Map::new();
-    for (hook, declared) in HOOKS.iter().zip(declarations()) {
-        hooks.insert(
-            hook.config_name.to_owned(),
-            json!([{"hooks": [{"type": "command", "command": declared.command, "timeout": TIMEOUT_SECS}]}]),
-        );
-        state.insert(hook.key(), json!({"trusted_hash": declared.hash}));
+impl HookConfig {
+    fn new(stop: String) -> Self {
+        let declare = |hook: &Hook, command: String| Declaration {
+            hash: hook_hash(hook.key_event, &command),
+            command,
+        };
+        let declarations = [
+            declare(&HOOKS[0], stop),
+            declare(&HOOKS[1], CONTINUE_COMMAND.to_owned()),
+        ];
+        Self {
+            digest: effective_configuration_digest(&declarations),
+            declarations,
+        }
     }
-    hooks.insert("state".to_owned(), Value::Object(state));
-    request["config"]["hooks"] = Value::Object(hooks);
+
+    pub(crate) fn candidate() -> Self {
+        Self::new(stop_command())
+    }
+
+    pub(crate) fn for_route(
+        surface: Option<TaskHookSurface>,
+        expected: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        let continue_only = || Self::new(CONTINUE_COMMAND.to_owned());
+        match surface? {
+            TaskHookSurface::CodexAppServer0172 | TaskHookSurface::CodexAppServer0173 => {
+                Some(continue_only())
+            }
+            TaskHookSurface::CodexAppServer0174 => {
+                let expected = Some(expected?);
+                let candidate = Self::candidate();
+                if candidate.digest == expected {
+                    Some(candidate)
+                } else {
+                    let legacy = continue_only();
+                    (legacy.digest == expected).then_some(legacy)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn can_block(&self) -> bool {
+        self.declarations[0].command != CONTINUE_COMMAND
+    }
+
+    pub(crate) fn configure(&self, request: &mut Value) {
+        let mut hooks = Map::new();
+        let mut state = Map::new();
+        for (hook, declared) in HOOKS.iter().zip(&self.declarations) {
+            hooks.insert(
+                hook.config_name.to_owned(),
+                json!([{"hooks": [{"type": "command", "command": declared.command, "timeout": TIMEOUT_SECS}]}]),
+            );
+            state.insert(hook.key(), json!({"trusted_hash": declared.hash}));
+        }
+        hooks.insert("state".to_owned(), Value::Object(state));
+        request["config"]["hooks"] = Value::Object(hooks);
+    }
 }
 
 pub(crate) struct TaskHooks {
     handlers: [Option<HandlerBinding>; HOOKS.len()],
     config_digest: Option<[u8; 32]>,
+    blocking: bool,
     observation_enabled: bool,
     observations: Vec<Observation>,
     compacted: bool,
@@ -152,10 +197,11 @@ struct Observation {
 }
 
 impl TaskHooks {
-    pub(crate) async fn read(client: &NativeClient, thread_id: &str) -> Self {
+    pub(crate) async fn read(client: &NativeClient, thread_id: &str, config: &HookConfig) -> Self {
         let mut result = Self {
             handlers: [const { None }; HOOKS.len()],
             config_digest: None,
+            blocking: config.can_block(),
             observation_enabled: true,
             observations: Vec::new(),
             compacted: false,
@@ -174,7 +220,7 @@ impl TaskHooks {
         let Some(data) = response["data"].as_array() else {
             return result;
         };
-        let declared = declarations();
+        let declared = &config.declarations;
         for (index, expected) in HOOKS.iter().enumerate() {
             let key = expected.key();
             let mut entries = data
@@ -204,7 +250,7 @@ impl TaskHooks {
             }
         }
         if result.handlers.iter().all(Option::is_some) {
-            result.config_digest = effective_configuration_digest();
+            result.config_digest = config.digest;
         }
         result
     }
@@ -330,7 +376,7 @@ impl TaskHooks {
         json!({
             "events": results,
             "configuration_digest": self.config_digest.filter(|_| self.observation_enabled),
-            "stop_decision": "swarm_hook_command",
+            "stop_decision": if self.blocking { "swarm_hook_command" } else { "unqualified_invocation_identity" },
             "incomplete": std::mem::take(&mut self.incomplete)
         })
     }
@@ -345,10 +391,10 @@ fn timed_out(run: &Value) -> bool {
     })
 }
 
-fn effective_configuration_digest() -> Option<[u8; 32]> {
+fn effective_configuration_digest(declarations: &[Declaration; HOOKS.len()]) -> Option<[u8; 32]> {
     let declarations: Vec<_> = HOOKS
         .iter()
-        .zip(declarations())
+        .zip(declarations)
         .map(|(hook, declared)| {
             json!({
                 "config_name": hook.config_name,

@@ -58,11 +58,7 @@ impl Store {
             events: Vec::new(),
         };
         let mut change = self.task_write(|tx| {
-            let previous = retained_stop_decision(tx, callback, &digest)?;
-            if !stop_callback_live(callback, live_until) || !current_stop_turn(tx, callback)? {
-                return Ok(continue_without_write());
-            }
-            if let Some(value) = previous {
+            if let Some(value) = live_stop_decision(tx, callback, &digest, live_until)? {
                 return Ok(Change {
                     value,
                     events: Vec::new(),
@@ -173,6 +169,22 @@ impl Store {
     ) -> Result<Option<TaskStopDecision>> {
         self.ensure_committed_reads()?;
         retained_stop_decision(&self.connection, callback, &stop_callback_digest(callback)?)
+    }
+
+    /// Answer a live retry from the retained decision before gathering new
+    /// evidence. Only a live, current invocation without a receipt needs Git.
+    pub fn read_live_task_stop_callback(
+        &self,
+        callback: &TaskStopCallback,
+        live_until: Instant,
+    ) -> Result<Option<TaskStopDecision>> {
+        self.ensure_committed_reads()?;
+        live_stop_decision(
+            &self.connection,
+            callback,
+            &stop_callback_digest(callback)?,
+            live_until,
+        )
     }
 
     pub fn task_turn_capture_boundary(
@@ -375,6 +387,19 @@ fn stop_now_ms() -> i64 {
 fn stop_callback_live(callback: &TaskStopCallback, until: Instant) -> bool {
     let remaining_ms = callback.deadline_ms.saturating_sub(stop_now_ms());
     (1..=2_000).contains(&remaining_ms) && Instant::now() < until
+}
+
+fn live_stop_decision(
+    conn: &Connection,
+    callback: &TaskStopCallback,
+    digest: &[u8],
+    live_until: Instant,
+) -> Result<Option<TaskStopDecision>> {
+    let previous = retained_stop_decision(conn, callback, digest)?;
+    if !current_stop_turn(conn, callback)? || !stop_callback_live(callback, live_until) {
+        return Ok(Some(TaskStopDecision::Continue));
+    }
+    Ok(previous)
 }
 
 fn current_stop_turn(conn: &Connection, callback: &TaskStopCallback) -> Result<bool> {

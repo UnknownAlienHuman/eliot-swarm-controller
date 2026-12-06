@@ -21,13 +21,11 @@ use crate::{
     },
     observe::{self, ObserverSession},
     route::CodexRoute,
-    task_hooks::{self, TaskHooks},
+    task_hooks::{HookConfig, TaskHooks},
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::{
-    CodexAppServer0172, CodexAppServer0173, CodexAppServer0174,
-};
+use eliot_core::api::TaskHookSurface::CodexAppServer0174;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -2336,7 +2334,8 @@ impl CodexPlugin {
             if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
                 params["model"] = json!(model);
             }
-            task_hooks::configure(&mut params);
+            let config = HookConfig::candidate();
+            config.configure(&mut params);
             let response = client
                 .call("thread/start", params, deadline)
                 .await
@@ -2351,7 +2350,7 @@ impl CodexPlugin {
                         "Codex Task hook qualification omitted its native thread identity",
                     )
                 })?;
-            let hooks = TaskHooks::read(&client, thread_id).await;
+            let hooks = TaskHooks::read(&client, thread_id, &config).await;
             Ok::<_, Error>(json!({
                 "configuration_digest": hooks.configuration_digest()
             }))
@@ -3075,11 +3074,19 @@ impl CodexPlugin {
                 local_start_plan_profile_error("Codex app-server route is unavailable")
             })?;
         args.splice(app_server..app_server, mcp);
+        let hook_config = HookConfig::for_route(params.task_hook_surface, params.task_hook_config);
+        // An unqualified or observation-only thread must not be able to use
+        // a callback even if a resumed or user-supplied hook invokes it.
+        let stop_secret = if hook_config.as_ref().is_some_and(HookConfig::can_block) {
+            params.task_stop_secret.as_str()
+        } else {
+            ""
+        };
         for (name, value) in [
-            ("ELIOT_TASK_CREDENTIAL", &params.task_credential),
-            ("ELIOT_TASK_STOP_SECRET", &params.task_stop_secret),
-            ("ELIOT_TASK_DATA_SCOPE", &params.task_data_scope),
-            ("ELIOT_HOME", &params.task_data_root),
+            ("ELIOT_TASK_CREDENTIAL", params.task_credential.as_str()),
+            ("ELIOT_TASK_STOP_SECRET", stop_secret),
+            ("ELIOT_TASK_DATA_SCOPE", params.task_data_scope.as_str()),
+            ("ELIOT_HOME", params.task_data_root.as_str()),
         ] {
             target
                 .variables
@@ -3099,18 +3106,13 @@ impl CodexPlugin {
             NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
         let frames = native.take_frames()?;
         let client = native.client();
-        let task_hooks_enabled = matches!(
-            params.task_hook_surface,
-            Some(CodexAppServer0172 | CodexAppServer0173)
-        ) || (params.task_hook_surface == Some(CodexAppServer0174)
-            && params.task_hook_config.is_some());
         let (selected, native_scope, codex_home) = Self::initialize_native(
             &client,
             &workspace,
             requested_model.as_deref(),
             daemon_model.as_deref(),
             requested_effort.as_deref(),
-            task_hooks_enabled,
+            hook_config.is_some(),
             NativeStartContext {
                 route: &route,
                 store: &frozen_store,
@@ -3211,8 +3213,8 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread params could not be encoded",
             )
         })?;
-        if task_hooks_enabled {
-            task_hooks::configure(&mut thread_params);
+        if let Some(config) = &hook_config {
+            config.configure(&mut thread_params);
         }
         let response = client
             .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
@@ -3245,11 +3247,17 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread identity did not match its exact binding",
             ));
         }
-        let hooks = if task_hooks_enabled {
-            let mut hooks = TaskHooks::read(&client, &native_ref).await;
+        let hooks = if let Some(config) = &hook_config {
+            let mut hooks = TaskHooks::read(&client, &native_ref, config).await;
             if params.task_hook_surface == Some(CodexAppServer0174)
                 && let Some(expected) = params.task_hook_config
             {
+                if config.can_block() && hooks.configuration_digest() != Some(expected) {
+                    return Err(Error::new(
+                        ErrorCode::ProfileError,
+                        "Codex Task Stop hook did not match its qualified thread configuration",
+                    ));
+                }
                 hooks.restrict_to_config(expected);
             }
             Some(hooks)
