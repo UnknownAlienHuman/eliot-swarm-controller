@@ -464,6 +464,7 @@ impl PluginHost {
         request: &TaskAttemptInitialSendParams,
     ) -> Result<String> {
         const METHOD: &str = "task.initial_send";
+        crate::platform::assert_turn_power();
         let scope = &request.scope;
         request.validate()?;
         if request
@@ -672,6 +673,7 @@ impl PluginHost {
         &self,
         mut request: TaskAttemptRuntime,
     ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
+        crate::platform::assert_turn_power();
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
             process: None,

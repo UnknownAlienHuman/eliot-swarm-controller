@@ -4,6 +4,15 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{AccountDefinition, RoutesDefinition, ScopeLimits};
 use eliot_core::{AcceptedRouteBinding, CapacityScope};
 
+/// Loss labels of one physical event: the plugin process family exited
+/// without a native session terminal. The actor records whichever of root
+/// exit, reader EOF or its closed routing channel it observes first.
+const PROCESS_LOSS_REASONS: [&str; 3] = [
+    core::PLUGIN_ROOT_EXITED_REASON,
+    "stream_eof_without_session_terminal",
+    "plugin_owner_closed_without_session_terminal",
+];
+
 pub(super) type PolicyLoader = dyn Fn() -> Result<ScopeLimits> + Send + Sync;
 
 /// Capacity ownership is disjoint between Agent generations and Task Attempts.
@@ -502,7 +511,9 @@ impl Store {
     }
 
     /// Reopen only a fully drained, previously idle native session. This
-    /// read and resume admission use the same serialized Store writer.
+    /// read and resume admission use the same serialized Store writer. Every
+    /// label of one plugin exit without a session terminal qualifies; the
+    /// owned exit and reader drain are proven separately below.
     pub fn process_loss_resume_evidence(
         &self,
         agent: &str,
@@ -515,7 +526,7 @@ impl Store {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM events e JOIN agents a ON a.id = e.agent
              WHERE e.seq = ?1 AND e.agent = ?2 AND e.generation = ?3
-               AND e.kind = 'agent.lost' AND json_extract(e.data, '$.reason') = ?4
+               AND e.kind = 'agent.lost' AND json_extract(e.data, '$.reason') IN (?4, ?5, ?6)
                AND json_extract(e.data, '$.previous_state') = 'idle'
                AND a.generation = e.generation AND a.state = 'lost'
                AND a.observe_only = 0 AND a.archived = 0 AND a.capacity_generation IS NULL
@@ -548,7 +559,9 @@ impl Store {
                     event_seq,
                     agent,
                     generation,
-                    core::PLUGIN_ROOT_EXITED_REASON
+                    PROCESS_LOSS_REASONS[0],
+                    PROCESS_LOSS_REASONS[1],
+                    PROCESS_LOSS_REASONS[2],
                 ],
                 |row| row.get::<_, bool>(0),
             )
@@ -889,6 +902,39 @@ impl Store {
             )
             .map_err(sql_error!())?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())
+    }
+
+    /// Whether any managed Agent turn or Task attempt is in flight, including
+    /// a dispatched turn-starting command whose turn is not yet observed, an
+    /// unknown turn of a live generation, and an unresolved send whose
+    /// turn has not been associated. Reads only indexed Agent state, open
+    /// commands, unknown turns and Task attempt status.
+    pub fn has_active_work(&self) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents
+                               WHERE state IN ('starting', 'busy', 'waiting')
+                                 AND observe_only = 0 AND generation > 0)
+                     OR EXISTS(SELECT 1 FROM commands
+                               WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                                 AND state = 'dispatched'
+                                 AND verb IN ('launch', 'resume', 'send', 'compact'))
+                     OR EXISTS(SELECT 1 FROM turns t
+                               JOIN agents a ON a.id = t.agent AND a.generation = t.generation
+                               WHERE t.state = 'unknown'
+                                 AND a.state IN ('starting', 'idle', 'busy', 'waiting')
+                                 AND a.observe_only = 0)
+                     OR EXISTS(SELECT 1 FROM agents a
+                               JOIN commands c ON c.target = a.id AND c.generation = a.generation
+                               WHERE a.state = 'idle' AND a.observe_only = 0
+                                 AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
+                                 AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
+                     OR EXISTS(SELECT 1 FROM task_attempts
+                               WHERE status IN ('starting', 'running', 'stopping'))",
+                [],
+                |row| row.get(0),
+            )
             .map_err(sql_error!())
     }
 
