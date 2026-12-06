@@ -297,7 +297,7 @@ const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
 // later SEND can have a sealed marker from a separate drain of that generation.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
     "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
-       (state = 'accepted' AND principal = 'owner' AND parent_command IS NULL
+       (state = 'accepted' AND (principal = 'owner' OR verb = 'send') AND parent_command IS NULL
         AND selector IS NULL
         AND NOT EXISTS (SELECT 1 FROM workspaces w
             WHERE w.agent = commands.target AND w.start_command_id = commands.id))
@@ -320,6 +320,11 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
                  AND resumed.verb='resume' AND resumed.state='applied'
                  AND resumed.rowid>commands.rowid
                WHERE d.command_id=commands.id AND d.sealed=1)))";
+
+// The local event and Applied receipt commit together. A targetless user
+// event still in Dispatched has no committed effect and can finish at startup.
+const RECOVER_DISPATCHED_USER_EVENT_FILTER: &str =
+    "state = 'dispatched' AND verb IN ('notify', 'emit') AND target IS NULL AND generation IS NULL";
 
 /// Retained-unresolved unknowns as a SQL predicate over durable Store facts
 /// (on the `commands` table, without alias): a stored `unknown` command whose
@@ -3048,8 +3053,7 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Page only keys for unattempted ordinary Owner admissions in index order.
-    /// Rule actions, linked inputs and managed starts retain their own recovery.
+    /// Page keys for recoverable admissions and unfinished local user events.
     /// The rowid cursor remains usable if an earlier page settles or is pruned.
     pub fn recover_accepted_command_keys(
         &self,
@@ -3061,7 +3065,7 @@ impl Store {
         let (created_at, rowid) = after.unwrap_or((i64::MIN, i64::MIN));
         let sql = format!(
             "SELECT id, created_at, rowid FROM commands
-             WHERE ({RECOVER_ACCEPTED_COMMAND_FILTER})
+             WHERE (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
                AND (created_at, rowid) > (?1, ?2)
              ORDER BY created_at, rowid LIMIT ?3"
         );
@@ -3084,7 +3088,8 @@ impl Store {
             .query_row(
                 &format!(
                     "SELECT EXISTS(SELECT 1 FROM commands
-                     WHERE id = ?1 AND ({RECOVER_ACCEPTED_COMMAND_FILTER}))"
+                     WHERE id = ?1
+                       AND (({RECOVER_ACCEPTED_COMMAND_FILTER}) OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER})))"
                 ),
                 [id],
                 |row| row.get::<_, bool>(0),
@@ -3977,10 +3982,11 @@ impl Store {
             [],
         ));
         let mut dispatched_statement = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT id, target, generation, verb, outcome FROM commands
-                 WHERE state = 'dispatched' ORDER BY created_at, rowid",
-            )
+                 WHERE state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
+                 ORDER BY created_at, rowid"
+            ))
             .map_err(sql_error!())?;
         let dispatched_rows = dispatched_statement
             .query_map([], |row| {
