@@ -3030,31 +3030,34 @@ impl CodexPlugin {
                 "Task Attempt MCP identity is invalid",
             ));
         }
-        let mut mcp = Vec::new();
+        let mut overrides = Vec::new();
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.command"),
             toml_string(executable_text.ok_or_else(|| {
                 local_start_plan_profile_error("Task Attempt MCP executable path is not UTF-8")
             })?)?,
         );
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.args"),
             "[\"mcp\", \"--require-attempt\"]".to_owned(),
         );
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.env_vars"),
             "[\"ELIOT_TASK_CREDENTIAL\", \"ELIOT_TASK_DATA_SCOPE\", \"ELIOT_HOME\"]".to_owned(),
         );
         // Codex can require approval for write tools even when the server is
         // connected. This tool's daemon authority is limited to the Attempt.
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             &format!("mcp_servers.{server}.tools.swarm_run.approval_mode"),
             "\"approve\"".to_owned(),
         );
+        // Legacy notify inherits the app-server environment outside the tool
+        // policy. A Task process must not run it with the Stop hook secret.
+        push_task_override(&mut overrides, "notify", "[]".to_owned());
         // Hook processes inherit the app-server environment unfiltered, while
         // agent tools get the shell policy's environment. Setting this one
         // key masks the Stop hook secret from every agent tool and keeps the
@@ -3063,7 +3066,7 @@ impl CodexPlugin {
         // [hook env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/hooks/src/registry.rs#L84-L86),
         // [tool env](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/shell_environment.rs#L157-L162)
         push_task_override(
-            &mut mcp,
+            &mut overrides,
             "shell_environment_policy.set.ELIOT_TASK_STOP_SECRET",
             "\"\"".to_owned(),
         );
@@ -3073,7 +3076,7 @@ impl CodexPlugin {
             .ok_or_else(|| {
                 local_start_plan_profile_error("Codex app-server route is unavailable")
             })?;
-        args.splice(app_server..app_server, mcp);
+        args.splice(app_server..app_server, overrides);
         let hook_config = HookConfig::for_route(params.task_hook_surface, params.task_hook_config);
         // An unqualified or observation-only thread must not be able to use
         // a callback even if a resumed or user-supplied hook invokes it.
