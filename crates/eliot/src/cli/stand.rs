@@ -38,6 +38,10 @@ pub(crate) async fn up(
     ttl: Option<String>,
     json_output: bool,
 ) -> Result<u8, Failure> {
+    if read_only_copy.is_some() {
+        eliot_daemon::operator::require_local_store_owner("stand copy")
+            .map_err(Failure::for_mutation)?;
+    }
     if read_only_copy.is_some() && (settings.is_some() || !profile.is_empty() || binary.is_some()) {
         return Err(Failure::new(
             2,
