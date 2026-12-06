@@ -10,7 +10,6 @@ use tokio::{sync::watch, task::JoinSet, time::Instant};
 pub(crate) const WORKER_NAMES: &[&str] = &[
     "project_operations",
     "trigger_scheduler",
-    "goal_driver",
     "project_checks",
     "maintenance",
     "monitor",
