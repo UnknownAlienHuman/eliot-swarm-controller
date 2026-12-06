@@ -346,11 +346,17 @@ impl Store {
                     json!({"command_id":id, "turn_id":turn_id}),
                 )?);
             }
-            if load_turn(&tx, agent, generation, turn_id)?.is_some_and(|turn| {
-                turn.state == TurnState::Completed
-                    && turn.resolution_source != Some(core::TurnResolutionSource::Owner)
-            }) {
-                let event = settle_acknowledged_interrupt_tx(&tx, id, turn_id, now)?;
+            if let Some(turn) = load_turn(&tx, agent, generation, turn_id)?
+                && turn.state == TurnState::Completed
+                && turn.resolution_source != Some(core::TurnResolutionSource::Owner)
+            {
+                let event = settle_acknowledged_interrupt_tx(
+                    &tx,
+                    id,
+                    turn_id,
+                    turn.outcome.unwrap_or(TurnOutcome::Unknown),
+                    now,
+                )?;
                 events.push(event.commit(&tx, agent, generation, now)?);
             }
             commit_transaction(tx, &self.write_faulted)?;
@@ -365,13 +371,14 @@ fn settle_acknowledged_interrupt_tx(
     tx: &Transaction<'_>,
     id: &str,
     turn_id: &str,
+    terminal_outcome: TurnOutcome,
     now: i64,
 ) -> Result<PendingCommandEvent> {
     let outcome = json!({
         "state": "applied",
         "command_id": id,
         "turn_id": turn_id,
-        "interrupt_confirmed": true,
+        "interrupt_confirmed": terminal_outcome == TurnOutcome::Interrupted,
     });
     update_command_state(tx, id, CommandState::Applied, Some(&outcome), None, now)?;
     Ok(PendingCommandEvent {
@@ -381,11 +388,16 @@ fn settle_acknowledged_interrupt_tx(
     })
 }
 
-fn settle_acknowledged_interrupts(
-    scope: EffectScope<'_, '_>,
+/// Settle acknowledged interrupts only for the exact native terminal proof.
+pub(super) fn settle_acknowledged_interrupts_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
     turn_id: &str,
+    terminal_outcome: TurnOutcome,
+    now: i64,
 ) -> Result<Vec<PendingCommandEvent>> {
-    let mut statement = db!(scope.tx.prepare_cached(
+    let mut statement = db!(tx.prepare_cached(
         "SELECT c.id FROM commands c
          WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
            AND c.state IN ('dispatched','unknown')
@@ -395,14 +407,14 @@ fn settle_acknowledged_interrupts(
              AND json_extract(e.data,'$.turn_id')=c.turn_id)
          ORDER BY c.rowid"
     ));
-    let ids = db!(statement
-        .query_map(params![scope.agent_num, scope.generation, turn_id], |row| {
-            row.get::<_, String>(0)
-        }))
+    let ids = db!(
+        statement.query_map(params![agent, generation, turn_id], |row| row
+            .get::<_, String>(0))
+    )
     .collect::<rusqlite::Result<Vec<_>>>()
     .map_err(sql_error!())?;
     ids.iter()
-        .map(|id| settle_acknowledged_interrupt_tx(scope.tx, id, turn_id, scope.now))
+        .map(|id| settle_acknowledged_interrupt_tx(tx, id, turn_id, terminal_outcome, now))
         .collect()
 }
 
@@ -541,7 +553,20 @@ pub(super) fn persist_effects(
                     *completed_at,
                 )?);
                 if native_event.kind == "turn.completed" && *state == TurnState::Completed {
-                    command_events.extend(settle_acknowledged_interrupts(scope, turn_id)?);
+                    let terminal_outcome = outcome.unwrap_or_else(|| {
+                        TurnOutcome::classify_legacy_status_for_harness(
+                            &next_agent.harness,
+                            status.as_deref(),
+                        )
+                    });
+                    command_events.extend(settle_acknowledged_interrupts_tx(
+                        tx,
+                        agent_num,
+                        generation,
+                        turn_id,
+                        terminal_outcome,
+                        now,
+                    )?);
                     super::goals::resolve_pending_goal_cost_base_tx(
                         tx, agent_num, next_agent, turn_id, None, now,
                     )?;
