@@ -296,6 +296,89 @@ pub fn path_search_dirs() -> Vec<PathBuf> {
     std::env::var_os("PATH").map_or_else(Vec::new, |paths| std::env::split_paths(&paths).collect())
 }
 
+/// Remove Windows app execution alias directories from a managed child PATH.
+#[cfg(windows)]
+pub fn windows_command_path(
+    path: &std::ffi::OsStr,
+    require_powershell: bool,
+) -> core::Result<std::ffi::OsString> {
+    let dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|dir| !windows_apps_path(dir))
+        .collect();
+    if require_powershell
+        && !dirs
+            .iter()
+            .map(|dir| dir.join("pwsh.exe"))
+            .any(|file| unpackaged_shell(&file))
+        && !windows_system_directory().is_some_and(|dir| {
+            unpackaged_shell(&dir.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        })
+    {
+        return Err(core::Error::new(
+            ErrorCode::NativeNotDispatched,
+            "Windows shell custody gap: no unpackaged PowerShell is available. Install desktop PowerShell on PATH or restore Windows PowerShell.",
+        ));
+    }
+    std::env::join_paths(dirs).map_err(|_| {
+        core::Error::new(
+            ErrorCode::NativeNotDispatched,
+            "Cannot construct the Windows harness PATH",
+        )
+    })
+}
+
+#[cfg(windows)]
+fn windows_apps_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.ancestors().any(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
+                && dir.parent().is_some_and(|parent| {
+                    let key = core::workspace_path_key(&parent.to_string_lossy()).into_owned();
+                    // A private stand can replace LOCALAPPDATA while retaining the
+                    // ordinary user's WindowsApps entry in the incoming PATH.
+                    key.ends_with("/appdata/local/microsoft")
+                        || std::env::var_os("LOCALAPPDATA").is_some_and(|root| {
+                            let microsoft = PathBuf::from(root).join("Microsoft");
+                            core::workspace_path_key(&microsoft.to_string_lossy()) == key
+                        })
+                        || ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+                            .into_iter()
+                            .filter_map(std::env::var_os)
+                            .any(|root| core::workspace_path_key(&root.to_string_lossy()) == key)
+                })
+        })
+}
+
+#[cfg(windows)]
+fn unpackaged_shell(file: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    fs::canonicalize(file).is_ok_and(|resolved| {
+        !windows_apps_path(&resolved)
+            && fs::symlink_metadata(resolved).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+    })
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Read the host's Windows system directory from the OS."
+)]
+fn windows_system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: the writable UTF-16 buffer has the length supplied to Windows.
+    let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (size > 0 && size < buffer.len())
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size])))
+}
+
 /// Native executable file name for `stem` on this platform: `stem.exe` on
 /// Windows, the bare stem on Unix.
 pub fn native_exe_name(stem: &str) -> String {

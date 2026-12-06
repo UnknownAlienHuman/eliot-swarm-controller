@@ -18,10 +18,9 @@ use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
     AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, AgentWakeCondition, AgentWakeRequest,
-    AgentWakeResponse, CommandGetRequest, DiscoverPage, ExternalSessionAdoptionPreflight,
-    HarnessListRequest, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
-    HarnessQuotaRequest, HarnessQuotaResponse, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest,
-    SwarmDigestResponse, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    CommandGetRequest, ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessModelsRequest,
+    HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmDigestRequest, SwarmDigestResponse,
+    SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -76,23 +75,11 @@ pub(crate) async fn run_discover(
         limit,
         adoption_preflight,
     };
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "agent.discover",
-        params,
-        DiscoverPage
-    )
+    read_and_print!(&data_dir, json_output, params)
 }
 
 pub(crate) async fn run_harnesses(data_dir: PathBuf, json_output: bool) -> Result<u8, Failure> {
-    read_and_print!(
-        &data_dir,
-        json_output,
-        "harness.list",
-        HarnessListRequest {},
-        HarnessListResponse
-    )
+    read_and_print!(&data_dir, json_output, HarnessListRequest {})
 }
 
 pub(crate) async fn run_models(
@@ -108,7 +95,7 @@ pub(crate) async fn run_models(
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    use eliot_core::api::{ModelsCatalogRequest, ModelsCatalogResponse};
+    use eliot_core::api::ModelsCatalogRequest;
     if let Some(harness) = harness {
         if harness.trim().is_empty() {
             return Err(Failure::new(2, "--harness must not be empty"));
@@ -128,14 +115,12 @@ pub(crate) async fn run_models(
         read_and_print!(
             &data_dir,
             json_output,
-            "harness.models",
             HarnessModelsRequest {
                 harness,
                 profile,
                 agent,
                 workspace,
-            },
-            HarnessModelsResponse
+            }
         )
     } else {
         if profile.is_some() {
@@ -159,13 +144,11 @@ pub(crate) async fn run_models(
         read_and_print!(
             &data_dir,
             json_output,
-            "models.catalog",
             ModelsCatalogRequest {
                 query,
                 after,
                 limit,
-            },
-            ModelsCatalogResponse
+            }
         )
     }
 }
@@ -185,14 +168,7 @@ pub(crate) async fn run_quota(
         return Err(Failure::new(2, "--profile must not be empty"));
     }
     let request = HarnessQuotaRequest { harness, profile };
-    request.validate().map_err(Failure::for_read)?;
-    let response: HarnessQuotaResponse =
-        crate::cli::support::call_typed(&data_dir, "harness.quota", &request)
-            .await
-            .map_err(Failure::for_read)?;
-    request
-        .validate_response(&response)
-        .map_err(Failure::invalid_response)?;
+    let response = super::support::read_checked(&data_dir, &request).await?;
     if json_output {
         let value = serde_json::to_value(response)
             .map_err(|_| Failure::new(4, "harness.quota response is invalid"))?;
@@ -973,13 +949,7 @@ pub(crate) async fn run_wake(
         condition: AgentWakeCondition::FileAppears { path: args.file },
         timeout_secs: args.timeout_seconds,
     };
-    mutate_and_print!(
-        &data_dir,
-        json_output,
-        "agent.wake",
-        request,
-        AgentWakeResponse
-    )
+    mutate_and_print!(&data_dir, json_output, request)
 }
 
 pub(crate) async fn run_wait(
@@ -1301,16 +1271,7 @@ pub(crate) async fn capture_exact_turn(
 }
 
 async fn read_agent_for_control(data_dir: &Path, agent: &str) -> Result<AgentGetResponse, Failure> {
-    let params = AgentGetRequest::new(agent);
-    params.validate().map_err(Failure::for_read)?;
-    let response: AgentGetResponse =
-        crate::cli::support::call_typed(data_dir, "agent.get", &params)
-            .await
-            .map_err(Failure::for_read)?;
-    params
-        .validate_response(&response)
-        .map_err(Failure::invalid_response)?;
-    Ok(response)
+    super::support::read_checked(data_dir, &AgentGetRequest::new(agent)).await
 }
 
 /// Resolve the exact binding a turn-control command submits. Explicit flags

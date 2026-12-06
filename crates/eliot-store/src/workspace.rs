@@ -1462,6 +1462,29 @@ pub(super) fn preserve_native_git_write_marker(previous: Option<&Value>, outcome
     }
 }
 
+fn set_workspace_git_effect_marker(
+    workspace: &mut WorkspacePreparation,
+    removal_tip: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let marker = workspace
+        .outcome
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "workspace outcome is not an object",
+            )
+        })?;
+    marker.insert("native_git_write_dispatched".to_owned(), Value::Bool(true));
+    if let Some(tip) = removal_tip {
+        marker.insert("branch_tip_before_remove".to_owned(), json!(tip));
+    }
+    workspace.updated_at = now;
+    Ok(())
+}
+
 fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
     let prior = previous
         .and_then(|value| value.get("worktree_identity"))
@@ -2869,24 +2892,9 @@ impl Store {
             return Ok(WorkspaceGitReservation::Deferred);
         }
 
-        let old = workspace.clone();
-        let mut workspace = workspace;
-        let marker = workspace
-            .outcome
-            .as_mut()
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "workspace outcome is not an object",
-                )
-            })?;
-        marker.insert("native_git_write_dispatched".to_owned(), Value::Bool(true));
-        if let Some(tip) = removal_tip {
-            marker.insert("branch_tip_before_remove".to_owned(), json!(tip));
-        }
-        workspace.updated_at = now;
-        persist_workspace(&tx, &old, &workspace)?;
+        let mut reserved = workspace.clone();
+        set_workspace_git_effect_marker(&mut reserved, removal_tip, now)?;
+        persist_workspace(&tx, &workspace, &reserved)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(WorkspaceGitReservation::Reserved)
     }

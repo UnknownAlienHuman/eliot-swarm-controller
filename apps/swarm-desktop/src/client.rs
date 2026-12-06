@@ -45,6 +45,7 @@ use eliot_core::api::{
         AuthLoginRequest, AuthLoginResponse,
     },
 };
+use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{Command, Error, Result};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -52,7 +53,6 @@ use serde_json::Value;
 use crate::chat::{CHAT_KINDS, InputText, bound_text};
 use crate::live::WAKE_WAIT_MS;
 
-const MAX_TEXT_BYTES: usize = 512 * 1024;
 /// Concurrent ordinary reads issued by one worker (the issue's initial cap).
 pub const MAX_CONCURRENT_READS: usize = 4;
 /// Server-side scan bound per `events.read` call.
@@ -94,13 +94,21 @@ where
 /// its type or fails its check is [`invalid_reply`]; transport and daemon
 /// errors pass through as they are.
 pub async fn call<R: Checked>(data_dir: &Path, request: &R) -> Result<R::Reply> {
-    let mut raw = call_raw(data_dir, request).await?;
-    let reply: R::Reply = eliot_core::api::discovery::decode_reply(R::METHOD, &mut raw)
-        .map_err(|error| invalid_reply(R::METHOD, &format!("its fields: {error}")))?;
-    request
-        .check_reply(&reply)
-        .map_err(|error| invalid_reply(R::METHOD, &error.message))?;
-    Ok(reply)
+    eliot_client::client_call_checked(data_dir, request, eliot_client::CheckedReplyShape::Typed)
+        .await
+        .map_err(|error| match error {
+            eliot_client::CheckedCallError::Call(error) => error,
+            eliot_client::CheckedCallError::Encode => Error::new(
+                ErrorCode::Invalid,
+                format!("{} request could not be encoded", R::METHOD),
+            ),
+            eliot_client::CheckedCallError::Decode(error) => {
+                invalid_reply(R::METHOD, &format!("its fields: {error}"))
+            }
+            eliot_client::CheckedCallError::Reply(error) => {
+                invalid_reply(R::METHOD, &error.message)
+            }
+        })
 }
 
 /// The request's own check and the call: the reply as the daemon sent it.
@@ -222,17 +230,17 @@ pub fn invalid_reply(method: &str, what: &str) -> Error {
     )
 }
 
-fn check_text(text: &str) -> Result<()> {
+fn check_text(text: &str, max_bytes: usize) -> Result<()> {
     if text.trim().is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "input text must not be blank",
         ));
     }
-    if text.len() > MAX_TEXT_BYTES {
+    if text.len() > max_bytes {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "input text exceeds the 512 KiB limit",
+            format!("input text exceeds the {} KiB limit", max_bytes / 1024),
         ));
     }
     Ok(())
@@ -243,36 +251,6 @@ fn check_text(text: &str) -> Result<()> {
 pub async fn list_agents(data_dir: &Path, params: &AgentListRequest) -> Result<AgentListResponse> {
     let reply: AgentListResponse = call(data_dir, params).await?;
     Ok(reply)
-}
-
-/// Per-row chat and archived flags of one `agent.list` page.
-pub type ListFlags = std::collections::HashMap<String, (bool, bool)>;
-
-/// One validated `agent.list` page plus each row's `chat` and `archived`
-/// flags, under the `archived` filter (`exclude` default, `include`, `only`).
-pub async fn list_agents_flagged(
-    data_dir: &Path,
-    params: &AgentListRequest,
-    archived: Option<&str>,
-) -> Result<(AgentListResponse, ListFlags)> {
-    let mut params = params.clone();
-    params.archived = match archived {
-        Some("only") => ArchivedFilter::Only,
-        Some("include") => ArchivedFilter::Include,
-        _ => ArchivedFilter::Exclude,
-    };
-    let reply = list_agents(data_dir, &params).await?;
-    let flags = reply
-        .agents
-        .iter()
-        .map(|row| {
-            (
-                row.summary.id.clone(),
-                (row.summary.chat, row.summary.archived),
-            )
-        })
-        .collect();
-    Ok((reply, flags))
 }
 
 /// The `agent.list` error, worded for the sidebar's Show archived toggle.
@@ -1206,7 +1184,7 @@ pub async fn submit_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<CommandSubmitResponse> {
-    let mut args = launch_args(target, place, text, goal)?;
+    let mut args = launch_args(target, place, text, goal, MAX_EVENT_BYTES)?;
     if !matches!(place, LaunchPlace::Chat) {
         args["task_intake"] = Value::Bool(true);
     }
@@ -1229,7 +1207,7 @@ pub async fn enqueue_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<LaunchIntentView> {
-    let mut args = launch_args(target, place, text, goal)?;
+    let mut args = launch_args(target, place, text, goal, MAX_TEXT_BYTES)?;
     if !matches!(place, LaunchPlace::Chat) {
         args["task_intake"] = Value::Bool(true);
     }
@@ -1443,9 +1421,10 @@ fn launch_args(
     place: &LaunchPlace,
     text: Option<String>,
     goal: Option<LaunchGoal>,
+    max_text_bytes: usize,
 ) -> Result<Value> {
     if let Some(text) = text.as_deref() {
-        check_text(text)?;
+        check_text(text, max_text_bytes)?;
     }
     let nonblank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
     let mut args = eliot_core::api::LaunchCommandArgs {
@@ -1646,7 +1625,7 @@ pub async fn submit_send(
     agent: &str,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_EVENT_BYTES)?;
     submit(
         data_dir,
         &submit_request(
@@ -1670,7 +1649,7 @@ pub async fn submit_steer(
     turn_id: String,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_TEXT_BYTES)?;
     let mut request = submit_request(
         mutation_id,
         Some(agent.to_owned()),
@@ -1694,7 +1673,7 @@ pub async fn submit_resume(
 ) -> Result<CommandSubmitResponse> {
     let mut args = serde_json::Map::new();
     if let Some(text) = text {
-        check_text(text)?;
+        check_text(text, MAX_EVENT_BYTES)?;
         args.insert("text".to_owned(), Value::String(text.to_owned()));
     }
     let mut request = submit_request(
@@ -1842,7 +1821,7 @@ pub async fn submit_inject(
     generation: i64,
     text: &str,
 ) -> Result<CommandSubmitResponse> {
-    check_text(text)?;
+    check_text(text, MAX_TEXT_BYTES)?;
     let mut request = submit_request(
         mutation_id,
         Some(agent.to_owned()),

@@ -45,6 +45,7 @@ pub use http::run_http;
 use std::path::{Path, PathBuf};
 
 use eliot_core::api::discovery::is_mutation_id_method;
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -59,6 +60,7 @@ const SEARCH_TOOL: &str = "swarm_search";
 const RUN_TOOL: &str = "swarm_run";
 const READ_TOOL: &str = "swarm_read";
 const SEARCH_LIMIT: usize = 10;
+const SEARCH_HELP_CONCURRENCY: usize = 4;
 /// Leave room for the JSON-RPC result envelope when accepting a stdio frame.
 const MCP_RESPONSE_ENVELOPE_RESERVE_BYTES: usize = 16 * 1024;
 const MCP_RECEIPT_STATE_MAX_BYTES: usize = 512;
@@ -556,31 +558,28 @@ async fn search_methods(
         true,
     )
     .await?;
-    let methods = page
-        .get("methods")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            eliot_core::Error::new(ErrorCode::Unknown, "method search response is invalid")
-        })?;
-    let mut found = Vec::with_capacity(methods.len().min(SEARCH_LIMIT));
+    let methods = page["methods"].as_array().ok_or_else(|| {
+        eliot_core::Error::new(ErrorCode::Unknown, "method search response is invalid")
+    })?;
+    let mut requests = Vec::with_capacity(methods.len().min(SEARCH_LIMIT));
     for method in methods.iter().take(SEARCH_LIMIT) {
-        let Some(name) = method.get("method").and_then(Value::as_str) else {
+        let Some(name) = method["method"].as_str() else {
             continue;
         };
-        let help = authenticated_tool_call(
-            data_dir,
-            "api.help",
-            json!({ "method": name, "full": true }),
-            caller,
-            true,
-        )
-        .await?;
-        found.push(json!({
-            "name": name,
-            "summary": help.get("summary").cloned().unwrap_or_else(|| method.get("summary").cloned().unwrap_or(Value::Null)),
-            "arguments": help.get("request_schema").cloned().unwrap_or(Value::Null),
-        }));
+        requests.push(async move {
+            let args = json!({ "method": name, "full": true });
+            let help = authenticated_tool_call(data_dir, "api.help", args, caller, true).await?;
+            Ok::<_, eliot_core::Error>(json!({
+                "name": name,
+                "summary": help.get("summary").unwrap_or(&method["summary"]),
+                "arguments": help["request_schema"],
+            }))
+        });
     }
+    let found: Vec<_> = stream::iter(requests)
+        .buffered(SEARCH_HELP_CONCURRENCY)
+        .try_collect()
+        .await?;
     let result = json!({ "methods": found, "truncated": page["next"].is_string() });
     if serde_json::to_vec(&CallToolResult::structured(result.clone()))
         .is_ok_and(|bytes| bytes.len().saturating_add(4096) <= eliot_client::MAX_RPC_FRAME_BYTES)

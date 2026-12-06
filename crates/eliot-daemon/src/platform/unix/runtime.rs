@@ -138,22 +138,6 @@ pub(crate) fn identity(pid: u32) -> Result<ProcessIdentity> {
     retained_identity(pid)
 }
 
-pub(crate) fn new_bootstrap(
-    binding: Binding,
-    job_name: String,
-    data_scope: String,
-    owner_token: &str,
-) -> Result<Bootstrap> {
-    let process = identity(std::process::id())?;
-    Bootstrap::new(
-        binding,
-        job_name,
-        data_scope,
-        owner_token,
-        process.host_boot_id,
-    )
-}
-
 fn endpoint(bootstrap: &Bootstrap) -> Result<SocketAddr> {
     let name = format!("eliot-runtime-{}", bootstrap.endpoint_digest()?);
     SocketAddr::from_abstract_name(name.as_bytes())

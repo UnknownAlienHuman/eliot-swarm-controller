@@ -782,6 +782,7 @@ macro_rules! dispatch_rpc {
         $($(#[$attr:meta])* $variant:ident: $name:literal, $request:ty => $response:ty,
             $mutates:literal, [$($allowed:ident),+], $remote:literal, $deadline:literal,
             $style:ident $handler:ident($($argument:ident),*),
+            $($checked:ident,)?
             $summary:literal, $example:tt;)*) => {{
         match $binding {
             $($(#[$attr])* MethodHandler::$variant => {
@@ -2439,8 +2440,10 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        if task_intake
-            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        if request.verb == "launch"
+            && let Some(receipt) = self
+                .admit_managed_goal_launch(&replay_request, principal, task_intake)
+                .await?
         {
             return Ok(task_launch_submit_result(receipt));
         }
@@ -2485,6 +2488,7 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
+                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2496,7 +2500,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
+                        plain_agent_launch,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -3972,6 +3976,33 @@ impl Router {
         Ok(identity.is_ok_and(|(root, _)| root == workspace))
     }
 
+    async fn resolve_launch_project(
+        &self,
+        principal: &Principal,
+        workspace: &std::path::Path,
+    ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
+        if matches!(principal, Principal::Owner) {
+            return Ok(crate::bootstrap::discover_project(
+                &self.inner.data_root,
+                &self.inner.store,
+                workspace,
+                &self.secret_policy_snapshot(),
+            )
+            .await?
+            .project);
+        }
+        let Some(project) =
+            crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace).await?
+        else {
+            return Ok(None);
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", &project)
+    }
+
     async fn freeze_launch_admission(
         &self,
         principal: &Principal,
@@ -4027,26 +4058,7 @@ impl Router {
                 launch.workspace.as_deref(),
                 "workspace",
             )?);
-            let registration = if matches!(principal, Principal::Owner) {
-                crate::bootstrap::discover_project(
-                    &self.inner.data_root,
-                    &self.inner.store,
-                    workspace,
-                    &self.secret_policy_snapshot(),
-                )
-                .await?
-                .project
-            } else {
-                match crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace)
-                    .await?
-                {
-                    Some(project) => {
-                        let store = self.inner.store.lock().await;
-                        store.get_project_registration("owner", &project)?
-                    }
-                    None => None,
-                }
-            };
+            let registration = self.resolve_launch_project(principal, workspace).await?;
             if let Some(project) = registration {
                 request.args["registered_project"] = json!(project.id);
                 registered_checkout = Some(project.checkout);
@@ -5244,6 +5256,15 @@ impl Router {
         }
         let missing_commands = crate::config::missing_profile_commands(&self.inner.data_root);
         let profile_command_issues = self.profile_command_issues(missing_commands, &probes);
+        #[cfg(windows)]
+        let windows_shell_issue = tokio::task::spawn_blocking(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            eliot_plugin::install::windows_command_path(&path, true)
+                .err()
+                .map(|error| *error.message)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
         let store = self.inner.store.lock().await;
         let mut harnesses = Vec::new();
         for (harness, entry) in &probes {
@@ -5275,6 +5296,12 @@ impl Router {
             let contract_mismatch = store
                 .latest_event_data("harness_contract_mismatch")?
                 .and_then(|data| doctor_mismatch_text(&data));
+            #[cfg(windows)]
+            let contract_mismatch = if HarnessCapabilities::of(harness).windows_powershell_custody {
+                windows_shell_issue.clone().or(contract_mismatch)
+            } else {
+                contract_mismatch
+            };
             harnesses.push(DoctorHarnessEntry {
                 harness: (*harness).to_owned(),
                 installed,
@@ -9485,6 +9512,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         eliot_core::PROJECT_POLICY_APPLIED_ARG,
         "admission_mode",
         "auto_worktree",
+        launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
         "project_transfer_launch",
         "profile_choice",

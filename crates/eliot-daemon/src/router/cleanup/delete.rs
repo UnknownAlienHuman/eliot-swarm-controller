@@ -126,6 +126,7 @@ impl Router {
                     bytes: None,
                     verdict: "safe".to_owned(),
                     reason: "native_archive_pending".to_owned(),
+                    detail: None,
                 });
             }
 
@@ -133,7 +134,6 @@ impl Router {
                 let tip = self
                     .worktree_cleanup_preflight(
                         &artifact,
-                        false,
                         false,
                         Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
                     )
@@ -146,6 +146,7 @@ impl Router {
                     bytes: None,
                     verdict: "safe".to_owned(),
                     reason: "clean_worktree".to_owned(),
+                    detail: None,
                 });
             }
             #[cfg(windows)]
@@ -163,6 +164,7 @@ impl Router {
                         "terminal_owned_artifact"
                     }
                     .to_owned(),
+                    detail: None,
                 });
             }
             if items.len() > MAX_CLEANUP_ITEMS {

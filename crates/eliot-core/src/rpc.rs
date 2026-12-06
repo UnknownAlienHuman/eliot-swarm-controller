@@ -46,10 +46,42 @@ pub struct RpcRequest {
 pub struct RpcResponse {
     pub jsonrpc: String,
     pub id: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<RpcError>,
+    #[serde(flatten)]
+    payload: ResponsePayload,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case", try_from = "ResponseFields")]
+enum ResponsePayload {
+    Result(Value),
+    Error(RpcError),
+}
+
+#[derive(Deserialize)]
+struct ResponseFields {
+    #[serde(default, deserialize_with = "present")]
+    result: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<RpcError>,
+}
+
+// A present result may contain null. A present error must decode as an error.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<ResponseFields> for ResponsePayload {
+    type Error = &'static str;
+
+    fn try_from(fields: ResponseFields) -> Result<Self, &'static str> {
+        match (fields.result, fields.error) {
+            (Some(result), None) => Ok(Self::Result(result)),
+            (None, Some(error)) => Ok(Self::Error(error)),
+            _ => Err("response must contain exactly one result or error"),
+        }
+    }
 }
 
 impl RpcResponse {
@@ -57,8 +89,7 @@ impl RpcResponse {
         Self {
             jsonrpc: "2.0".to_owned(),
             id,
-            result: Some(result),
-            error: None,
+            payload: ResponsePayload::Result(result),
         }
     }
 
@@ -66,8 +97,21 @@ impl RpcResponse {
         Self {
             jsonrpc: "2.0".to_owned(),
             id,
-            result: None,
-            error: Some(error),
+            payload: ResponsePayload::Error(error),
+        }
+    }
+
+    pub fn into_result(self) -> Result<Value, RpcError> {
+        match self.payload {
+            ResponsePayload::Result(result) => Ok(result),
+            ResponsePayload::Error(error) => Err(error),
+        }
+    }
+
+    pub fn error_mut(&mut self) -> Option<&mut RpcError> {
+        match &mut self.payload {
+            ResponsePayload::Result(_) => None,
+            ResponsePayload::Error(error) => Some(error),
         }
     }
 }

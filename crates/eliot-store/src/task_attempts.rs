@@ -2958,7 +2958,12 @@ pub(super) mod runtime {
                         "Native authentication refusal does not match the active Task start",
                     ));
                 }
-                let encoded_identity = encode_runtime_json(identity)?;
+                let encoded_identity = encode_runtime_json(
+                    intent
+                        .process_identity
+                        .as_ref()
+                        .expect("matched retained Task process identity"),
+                )?;
                 let absent_proof = encode_runtime_json(&TaskStopProof::ConfirmedAbsent {
                     observed_at_ms,
                 })?;
@@ -3238,7 +3243,24 @@ pub(super) mod runtime {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(sql_error!())?;
-            let encoded = encode_runtime_json(proof)?;
+            let stored_identity: Option<ProcessIdentity> =
+                process.as_deref().map(decode_runtime_json).transpose()?;
+            let canonical_proof = match (proof, stored_identity.as_ref()) {
+                (
+                    TaskStopProof::ProcessExited {
+                        identity,
+                        exit_code,
+                        observed_at_ms,
+                    },
+                    Some(stored),
+                ) if stored == identity => TaskStopProof::ProcessExited {
+                    identity: stored.clone(),
+                    exit_code: *exit_code,
+                    observed_at_ms: *observed_at_ms,
+                },
+                _ => proof.clone(),
+            };
+            let encoded = encode_runtime_json(&canonical_proof)?;
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
                 require_task_terminal_turn(tx, scope, None, [])?;
             }
@@ -3261,7 +3283,8 @@ pub(super) mod runtime {
                 ));
             }
             if let Some(existing) = &existing {
-                if *existing != encoded {
+                let retained: TaskStopProof = decode_runtime_json(existing)?;
+                if retained != canonical_proof {
                     return Err(Error::new(
                         ErrorCode::IdConflict,
                         "Task Attempt already has different stop proof",

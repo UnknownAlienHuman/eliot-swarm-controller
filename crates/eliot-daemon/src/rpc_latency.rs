@@ -10,6 +10,8 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, VecDeque},
     future::Future,
+    ops::{Deref, DerefMut},
+    panic::Location,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -136,6 +138,46 @@ pub(crate) struct StoreLock {
     writer: AsyncMutex<Store>,
     ordinary_waiter: Semaphore,
     owner_gate_waiters: Semaphore,
+    holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
+}
+
+#[derive(Default)]
+struct WriterHolds {
+    duration: Histogram,
+    total_us: u64,
+}
+
+pub(crate) struct StoreGuard<'a> {
+    guard: Option<MutexGuard<'a, Store>>,
+    sample: Option<(&'a StoreLock, &'static Location<'static>, Instant)>,
+}
+
+impl Deref for StoreGuard<'_> {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        self.guard.as_deref().expect("live Store guard")
+    }
+}
+
+impl DerefMut for StoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.guard.as_deref_mut().expect("live Store guard")
+    }
+}
+
+impl Drop for StoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((store, site, acquired)) = self.sample {
+            let hold = acquired.elapsed();
+            // Histogram allocation and contention must stay outside the writer.
+            drop(self.guard.take());
+            let mut sites = store.holds.as_ref().expect("enabled probe").lock_recover();
+            let sample = sites.entry(site).or_default();
+            sample.duration.record(hold);
+            sample.total_us = sample.total_us.saturating_add(micros(hold));
+        }
+    }
 }
 
 impl StoreLock {
@@ -144,46 +186,75 @@ impl StoreLock {
             writer: AsyncMutex::new(store),
             ordinary_waiter: Semaphore::new(1),
             owner_gate_waiters: Semaphore::new(8),
+            holds: std::env::var_os("SWARM_STORE_HOLD_TIMING")
+                .filter(|value| value == "1")
+                .map(|_| Mutex::default()),
         }
     }
 
-    pub(crate) async fn lock(&self) -> MutexGuard<'_, Store> {
-        // Only one admitted ordinary waiter can be ahead of a reserved Gate
-        // write. Release this permit as soon as the writer is acquired.
-        let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-        let _waiting = self
-            .ordinary_waiter
-            .acquire()
-            .await
-            .expect("Store lane stays open");
-        self.writer.lock().await
+    fn guard<'a>(
+        &'a self,
+        guard: MutexGuard<'a, Store>,
+        site: &'static Location<'static>,
+    ) -> StoreGuard<'a> {
+        StoreGuard {
+            guard: Some(guard),
+            sample: self.holds.as_ref().map(|_| (self, site, Instant::now())),
+        }
     }
 
-    pub(crate) async fn lock_owner_gate(&self) -> eliot_core::Result<MutexGuard<'_, Store>> {
-        let _waiting = self.owner_gate_waiters.try_acquire().map_err(|_| {
-            eliot_core::Error::new(
-                eliot_core::ErrorCode::Unavailable,
-                "Owner Gate admission is busy; retry the same decision ID",
-            )
-        })?;
-        let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-        Ok(self.writer.lock().await)
+    #[track_caller]
+    pub(crate) fn lock(&self) -> impl Future<Output = StoreGuard<'_>> {
+        let site = Location::caller();
+        async move {
+            // Only one admitted ordinary waiter can be ahead of a reserved Gate
+            // write. Release this permit as soon as the writer is acquired.
+            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+            let _waiting = self
+                .ordinary_waiter
+                .acquire()
+                .await
+                .expect("Store lane stays open");
+            self.guard(self.writer.lock().await, site)
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn lock_owner_gate(
+        &self,
+    ) -> impl Future<Output = eliot_core::Result<StoreGuard<'_>>> {
+        let site = Location::caller();
+        async move {
+            let _waiting = self.owner_gate_waiters.try_acquire().map_err(|_| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Unavailable,
+                    "Owner Gate admission is busy; retry the same decision ID",
+                )
+            })?;
+            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+            Ok(self.guard(self.writer.lock().await, site))
+        }
     }
 
     /// Acquire the writer for a group on behalf of queued callers: like
     /// lock, but outside this task's timing scope. Each grouped item
     /// reports its own queue-to-acquire wait, so instrumenting the
     /// leader's scope as well would count this acquisition twice.
-    pub(crate) async fn lock_for_group(&self) -> MutexGuard<'_, Store> {
-        let _waiting = self
-            .ordinary_waiter
-            .acquire()
-            .await
-            .expect("Store lane stays open");
-        self.writer.lock().await
+    #[track_caller]
+    pub(crate) fn lock_for_group(&self) -> impl Future<Output = StoreGuard<'_>> {
+        let site = Location::caller();
+        async move {
+            let _waiting = self
+                .ordinary_waiter
+                .acquire()
+                .await
+                .expect("Store lane stays open");
+            self.guard(self.writer.lock().await, site)
+        }
     }
 
-    pub(crate) fn try_lock(&self) -> Result<MutexGuard<'_, Store>, TryLockError> {
+    #[track_caller]
+    pub(crate) fn try_lock(&self) -> Result<StoreGuard<'_>, TryLockError> {
         let guard = self.writer.try_lock()?;
         // An immediate acquisition waits for nothing; a failed one is not an
         // acquisition at all and leaves the previous sample untouched.
@@ -192,7 +263,26 @@ impl StoreLock {
             sample.last_acquire = Duration::ZERO;
             timing.set(sample);
         });
-        Ok(guard)
+        Ok(self.guard(guard, Location::caller()))
+    }
+
+    pub(crate) fn log_writer_holds(&self, policy: &eliot_core::SecretPolicy) {
+        let Some(holds) = &self.holds else {
+            return;
+        };
+        let report: Vec<_> = holds
+            .lock_recover()
+            .iter()
+            .map(|(site, sample)| {
+                serde_json::json!({
+                    "site": site.to_string(),
+                    "hold_us": sample.duration.percentiles(),
+                    "max_us": sample.duration.max_us,
+                    "total_us": sample.total_us,
+                })
+            })
+            .collect();
+        crate::logging::record_writer_holds(policy, report);
     }
 }
 

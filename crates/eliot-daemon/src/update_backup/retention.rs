@@ -1,6 +1,9 @@
 //! Retirement of closed, covered Runtime journal chains.
 use super::*;
-use crate::{common::now_ms, rpc_latency::StoreHandle};
+use crate::{
+    common::now_ms,
+    rpc_latency::{StoreGuard, StoreHandle},
+};
 use eliot_core::api::OwnerWait;
 use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
 
@@ -73,7 +76,7 @@ pub(crate) fn sweep_runtime_retention(
     Ok(())
 }
 
-fn retention_writer(store: &StoreHandle) -> Result<tokio::sync::MutexGuard<'_, Store>> {
+fn retention_writer(store: &StoreHandle) -> Result<StoreGuard<'_>> {
     tokio::runtime::Handle::current()
         .block_on(async { tokio::time::timeout(Duration::from_secs(2), store.lock()).await })
         .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))
@@ -153,7 +156,7 @@ fn retire_chain<'a>(
     name: &str,
     last_part: Option<u64>,
     writer: &'a StoreHandle,
-) -> Result<tokio::sync::MutexGuard<'a, Store>> {
+) -> Result<StoreGuard<'a>> {
     let last_part = last_part.filter(|part| *part < MAX_PARTS).ok_or_else(|| {
         restore_gap("Runtime journal segment number exceeds the cleanup proof budget")
     })?;
@@ -532,7 +535,7 @@ fn unlink_parts(
     marker: &Path,
     receipt: &RetirementReceipt,
 ) -> Result<()> {
-    for part in (0..receipt.part_hashes.len() as u64).rev() {
+    for part in 0..receipt.part_hashes.len() as u64 {
         let path = part_path(plugins, name, part);
         let staged = staged_path(plugins, name, part);
         if existing_store_file(&path)? {
@@ -540,6 +543,11 @@ fn unlink_parts(
             // Use the platform's durable replacement before removing the
             // payload, so the journal namespace stays retired after a crash.
             replace_file(&path, &staged)?;
+        }
+        if part == 0 {
+            // Startup opens the chain by its base. Persist its removal from
+            // that name, including on retry, before unlinking any later part.
+            sync_directory(plugins)?;
         }
         if existing_store_file(&staged)? {
             fs::remove_file(staged)

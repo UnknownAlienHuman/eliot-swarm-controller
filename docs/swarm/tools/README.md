@@ -1,6 +1,6 @@
 # Скрипты проверок
 
-> Приложение В v2.6. Скрипты вынесены в исполняемые файлы рядом: [check.py](check.py), [deps.py](deps.py), [scc.py](scc.py). Храповик для CI — [ratchet.py](ratchet.py) с порогами в [ratchet.toml](ratchet.toml); он запускает [codemap.py](codemap.py) и [target_docs.py](target_docs.py). Сборка документации из v2.6 — [split_v26.py](split_v26.py), [build_index.py](build_index.py), [build_backlog.py](build_backlog.py); [coverage.py](coverage.py) проверяет, что каждая строка v2.6 попала в документы.
+> [Исходная спецификация v2.6](../archive/spec-v2.6.md) хранится в архиве. Текущие документы правятся вручную. Храповик для CI — [ratchet.py](ratchet.py) с порогами в [ratchet.toml](ratchet.toml).
 
 Запуск:
 - `python3 -I check.py ../implementation/automata.md` — актуальные канонические автоматы по таблицам. Архивная v2.6 не содержит всех обязательных полей нового checker.
@@ -9,7 +9,6 @@
 - `python3 -I docs/swarm/tools/codemap.py` из корня репозитория — манифест судьбы старого кода [code-map.toml](../code-map.toml), подробно в разделе «codemap.py» ниже. The default checks closed stages, the earliest unfinished stage and any stage whose backlog section says `Open alongside earlier stages.` Use `--stage N` to preview and `--open-stage N` to audit an open stage.
 - `python3 -I docs/swarm/tools/target_docs.py` из корня репозитория — ссылки на текущий Rust-код в целевых документах.
 - `python3 -I docs/swarm/tools/ratchet.py` из корня репозитория — все проверки и сравнение порогов с базовой веткой (`GITHUB_BASE_REF`, `SWARM_RATCHET_BASE_REF` или локальный `main`). CI загружает полную историю, чтобы база была доступна.
-- Пересборка документов: `python3 -I split_v26.py ../archive/spec-v2.6.md ..`, затем `build_index.py` и `build_backlog.py` с теми же аргументами, затем `coverage.py`. Пересборка затирает ручные правки в собранных файлах: после того как документы начали жить своей жизнью, правьте их напрямую, а скрипты сборки оставьте как историю.
 
 ---
 

@@ -685,7 +685,7 @@ impl Store {
         self.write_local_check_receipt(run, |receipt| {
             if !receipt.armed
                 || receipt.process.is_some()
-                || receipt.boot_id != process.host_boot_id
+                || (!cfg!(windows) && receipt.boot_id != process.host_boot_id)
             {
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,

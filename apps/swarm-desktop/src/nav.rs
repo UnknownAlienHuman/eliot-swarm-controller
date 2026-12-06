@@ -112,8 +112,8 @@ impl UiAgent {
             // children.
             native_child: summary.activity.is_some(),
             tokens: summary.fleet_usage().map(|(tokens, _)| tokens),
-            chat: false,
-            archived: false,
+            chat: summary.chat,
+            archived: summary.archived,
             pending: false,
             organization: summary.organization.clone(),
             tags: summary.tags.clone(),
