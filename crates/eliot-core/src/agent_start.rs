@@ -198,7 +198,11 @@ impl TaskAttemptInitialSendParams {
                 "Task initial business input is invalid",
             ));
         }
-        if self.next_turn_op_id.is_some() != self.previous_turn_id.is_some()
+        let previous_without_next = self.previous_turn_id.is_some()
+            && self.next_turn_op_id.is_none()
+            && self.corrections.is_some();
+        if (!previous_without_next
+            && self.next_turn_op_id.is_some() != self.previous_turn_id.is_some())
             || self
                 .next_turn_op_id
                 .as_deref()

@@ -1125,14 +1125,8 @@ fn task_source_scope_is_bound_on(
     )))
 }
 
-/// Identify the last admitted native turn using the retained Runtime identity.
-/// A pending batch is evidence only under that exact source and Attempt.
-fn require_task_terminal_turn<'a>(
-    conn: &Connection,
-    scope: &CommandScope,
-    pending_source: Option<&CommandScope>,
-    pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
-) -> Result<()> {
+/// Identify the last admitted native turn from committed Runtime evidence.
+fn require_task_terminal_turn(conn: &Connection, scope: &CommandScope) -> Result<()> {
     let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
     let Some(turn) = turn else {
         return if matches!(
@@ -1145,25 +1139,7 @@ fn require_task_terminal_turn<'a>(
         };
     };
     let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-    let committed = task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some();
-    let mut pending_terminal = false;
-    if let Some(source) = pending_source {
-        if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
-            return Err(unproven_task_terminal_turn());
-        }
-        for batch in pending {
-            require_task_source_scope_on(conn, source, &batch.scope)?;
-            pending_terminal |= batch.events.iter().any(|event| {
-                event.kind == "turn.completed"
-                    && event.data["turn_id"].as_str() == Some(turn.as_str())
-                    && matches!(
-                        event.data["outcome"].as_str(),
-                        Some("success" | "failure" | "interrupted")
-                    )
-            });
-        }
-    }
-    if committed || pending_terminal {
+    if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
         Ok(())
     } else {
         Err(unproven_task_terminal_turn())
@@ -1194,7 +1170,7 @@ fn task_terminal_outcome(
 }
 
 fn task_revision_input_ready_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
-    match require_task_terminal_turn(conn, scope, None, []) {
+    match require_task_terminal_turn(conn, scope) {
         Ok(()) => Ok(true),
         Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
         Err(error) => Err(error),
@@ -1230,6 +1206,52 @@ fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result
         return Err(unproven_task_terminal_turn());
     }
     Ok((turn, state, runtime_id))
+}
+
+/// Return the exact terminal turn a live revision correction must follow.
+/// A confirmed-absent send can already have cleared the custody turn on older
+/// Stores, so recover it only from retained terminal evidence for this Attempt.
+fn task_previous_terminal_turn_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<Option<String>> {
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
+    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
+    if let Some(turn) = turn {
+        return if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
+            Ok(Some(turn))
+        } else {
+            Err(unproven_task_terminal_turn())
+        };
+    }
+    if state.as_deref() != Some("confirmed_absent") {
+        return Ok(None);
+    }
+    let retained: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(e.data,'$.turn_id') FROM events e
+             JOIN task_attempt_custody c
+               ON c.task_id=e.task_id AND c.gen=e.task_gen AND c.attempt_id=e.attempt_id
+             WHERE e.task_id=?1 AND e.task_gen=?2 AND e.attempt_id=?3 AND e.kind='turn.completed'
+               AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
+               AND ((e.source IN ('runtime','native_readback') AND e.runtime_id IS NOT NULL)
+                    OR (e.source='runtime_exit' AND e.runtime_id=?4))
+               AND EXISTS (SELECT 1 FROM task_runtime_intents i
+                   WHERE i.op_id=e.runtime_id AND i.task_id=e.task_id AND i.gen=e.task_gen
+                     AND i.attempt_id=e.attempt_id AND i.kind='start')
+               AND json_extract(e.data,'$.outcome') IN ('success','failure','interrupted')
+             ORDER BY e.seq DESC LIMIT 1",
+            params![scope.task, scope.r#gen, scope.attempt_id, runtime_id],
+            |row| row.get(0),
+        )
+        .optional());
+    match retained {
+        Some(turn) => {
+            runtime::require_native_key(&turn, "turn_id")?;
+            Ok(Some(turn))
+        }
+        None => Ok(None),
+    }
 }
 
 fn task_custody_wait_thread(scope: &CommandScope) -> String {
@@ -2489,6 +2511,11 @@ pub(super) mod runtime {
                     ));
                 }
                 let config = super::config_overlay::task_send_config(tx, scope)?;
+                let previous_turn_id = if revision_input {
+                    task_previous_terminal_turn_on(tx, scope)?
+                } else {
+                    None
+                };
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -2514,7 +2541,7 @@ pub(super) mod runtime {
                         scope: scope.clone(),
                         text: text?,
                         next_turn_op_id: None,
-                        previous_turn_id: None,
+                        previous_turn_id,
                         config,
                         corrections: None,
                         correction_texts: Vec::new(),
@@ -2579,11 +2606,12 @@ pub(super) mod runtime {
                     .execute(
                         "UPDATE task_attempt_custody
                          SET turn_start_state=CASE WHEN ?6 THEN 'confirmed_absent' ELSE 'unknown' END,
+                             turn_id=CASE WHEN ?6 AND turn_id IS NULL THEN ?7 ELSE turn_id END,
                              updated_at=?4
                          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_op_id=?5
                            AND (turn_start_state='sending' OR (?6 AND turn_start_state='unknown'))",
                         params![scope.task, scope.r#gen, scope.attempt_id, now, logical_id,
-                            not_dispatched],
+                            not_dispatched, input.previous_turn_id],
                     )
                     .map_err(sql_error!())?;
                 if changed == 1 && intent.revision_input_operation.is_some() {
@@ -3256,7 +3284,7 @@ pub(super) mod runtime {
             };
             let encoded = encode_runtime_json(&canonical_proof)?;
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
-                require_task_terminal_turn(tx, scope, None, [])?;
+                require_task_terminal_turn(tx, scope)?;
             }
             let stop_reason = TaskIntentReason::read(
                 tx.query_row(
@@ -3504,7 +3532,7 @@ pub(super) mod runtime {
                     "Task WIP writer does not match its retained start",
                 ));
             }
-            require_task_terminal_turn(&self.connection, scope, None, [])?;
+            require_task_terminal_turn(&self.connection, scope)?;
             Ok((start, wip))
         }
 
@@ -3698,7 +3726,7 @@ pub(super) mod runtime {
                         "Task exit evidence does not match its retained Runtime readback",
                     ));
                 }
-                require_task_terminal_turn(tx, start, None, [])?;
+                require_task_terminal_turn(tx, start)?;
                 let mut reason = TaskIntentReason::read(db!(tx.query_row(
                     "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
                     [&readback.op_id],
@@ -3746,7 +3774,7 @@ pub(super) mod runtime {
                         "Task stop exit does not match the recorded process",
                     ));
                 }
-                require_task_terminal_turn(tx, scope, None, [])?;
+                require_task_terminal_turn(tx, scope)?;
                 let mut reason = TaskIntentReason::read(
                     tx.query_row(
                         "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
@@ -3873,7 +3901,7 @@ pub(super) mod runtime {
                 return self.mark_task_start_unknown(start, NativeWorkEvidence::Unknown, now);
             };
             self.task_write(|tx| {
-            require_task_terminal_turn(tx, start, None, [])?;
+            require_task_terminal_turn(tx, start)?;
             let intent = load_task_runtime_intent_on(tx, start)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
             let TaskStopProof::ProcessExited { identity, .. } = &proof else {
@@ -7781,15 +7809,10 @@ impl Store {
         task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
-    pub fn prove_task_stop_turn<'a>(
-        &self,
-        scope: &CommandScope,
-        pending_source: Option<&CommandScope>,
-        pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
-    ) -> Result<()> {
+    pub fn prove_task_stop_turn(&self, scope: &CommandScope) -> Result<()> {
         self.ensure_committed_reads()?;
         scope.validate()?;
-        require_task_terminal_turn(&self.connection, scope, pending_source, pending)
+        require_task_terminal_turn(&self.connection, scope)
     }
 
     pub fn task_terminal_readback(
@@ -7818,7 +7841,7 @@ impl Store {
             {
                 return Err(unproven_task_terminal_turn());
             }
-            match require_task_terminal_turn(tx, scope, None, []) {
+            match require_task_terminal_turn(tx, scope) {
                 Ok(()) => return Ok(None),
                 Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {}
                 Err(error) => return Err(error),

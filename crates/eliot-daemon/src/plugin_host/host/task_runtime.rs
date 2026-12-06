@@ -1720,37 +1720,8 @@ impl PluginHost {
                 )
             })??;
         let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
-        let mut pending = Vec::new();
-        if let Some(journal) = &journal {
-            for (frame, digest, batch) in journal.pending().await? {
-                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task journal contains an unrelated source",
-                    ));
-                };
-                pending.push((frame, digest, batch));
-            }
-        }
-        self.recover_task_detector_after_exit(scope, runtime, exited)
-            .await?;
-        let store = self.state.store.lock().await;
-        let source_proof = store.prove_task_stop_turn(
-            scope,
-            Some(runtime),
-            legacy
-                .iter()
-                .chain(pending.iter().map(|(_, _, batch)| batch)),
-        );
-        if let Err(error) = source_proof
-            && (error.code != ErrorCode::ProcessCustodyUnproven
-                || store
-                    .task_terminal_readback(scope, Some(runtime), exited)?
-                    .is_none())
-        {
-            return Err(error);
-        }
-        drop(store);
+        // Family exit is already proven. A retained correction receipt can
+        // settle the send and identify the exact turn for terminal proof.
         if let Some(batch) = legacy {
             let change =
                 self.state
@@ -1770,7 +1741,13 @@ impl PluginHost {
             }
         }
         if let Some(journal) = journal {
-            for (frame, digest, batch) in pending {
+            for (frame, digest, batch) in journal.pending().await? {
+                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task journal contains an unrelated source",
+                    ));
+                };
                 let change = self.state.store.lock().await.put_task_batch(
                     runtime,
                     batch,
@@ -1786,6 +1763,8 @@ impl PluginHost {
             false,
             now_ms(),
         )?;
+        self.recover_task_detector_after_exit(scope, runtime, exited)
+            .await?;
         self.prove_task_terminal_or_readback(scope, Some(runtime), exited)
             .await
     }
@@ -1835,7 +1814,7 @@ impl PluginHost {
     ) -> Result<()> {
         let (target, missing) = {
             let store = self.state.store.lock().await;
-            match store.prove_task_stop_turn(scope, runtime, []) {
+            match store.prove_task_stop_turn(scope) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
                     (store.task_terminal_readback(scope, runtime, exited)?, error)
