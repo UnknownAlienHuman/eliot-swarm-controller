@@ -1820,7 +1820,7 @@ fn project_handoffs(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
-    _stats: &mut SwarmLiveness,
+    stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
@@ -1879,17 +1879,20 @@ fn project_handoffs(
                 a.harness, a.profile,
                 CASE WHEN json_type(a.profile_snapshot,'$.account') = 'text'
                     THEN json_extract(a.profile_snapshot,'$.account') END,
-                json_extract(e.data,'$.switch_command')
+                json_extract(e.data,'$.switch_command'),
+                CASE WHEN json_extract(e.data,'$.reason') = 'cyber_policy' THEN COALESCE(
+                    CASE WHEN json_type(e.data,'$.refusal_event_seq') = 'integer'
+                        THEN json_extract(e.data,'$.refusal_event_seq') END,
+                    (SELECT json_extract(queued.data,'$.refusal_event_seq')
+                       FROM events queued INDEXED BY events_agent
+                      WHERE queued.agent = e.agent AND queued.generation = e.generation
+                        AND queued.kind = 'handoff.queued' AND queued.seq < e.seq
+                        AND json_type(queued.data,'$.refusal_event_seq') = 'integer'
+                        AND json_extract(queued.data,'$.switch_command') = json_extract(e.data,'$.switch_command')
+                      ORDER BY queued.seq DESC LIMIT 1)) END
          FROM events e INDEXED BY events_kind
          JOIN agents a ON a.id = e.agent AND a.generation = e.generation
          WHERE e.kind = 'handoff.waiting' AND a.archived = 0
-           AND (json_extract(e.data,'$.reason') IS NOT 'cyber_policy'
-                OR (json_extract(e.data,'$.refusal_event_seq') IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM events queued INDEXED BY events_agent
-                        WHERE queued.agent = e.agent AND queued.generation = e.generation
-                          AND queued.kind = 'handoff.queued' AND queued.seq < e.seq
-                          AND json_extract(queued.data,'$.refusal_event_seq') IS NOT NULL
-                          AND json_extract(queued.data,'$.switch_command') = json_extract(e.data,'$.switch_command'))))
            AND NOT EXISTS(SELECT 1 FROM agent_successors s WHERE s.agent = a.id)
            AND ((json_extract(e.data,'$.withheld_routes_blocked') = 1 AND a.state IN ('idle','lost','failed','stopped'))
                 OR (a.state IN ('idle','stopped','lost','failed') AND EXISTS (
@@ -1910,11 +1913,7 @@ fn project_handoffs(
                           AND json_extract(withheld.data,'$.task_command') <> ''
                            AND withheld.seq < e.seq))
                 OR (json_extract(e.data,'$.reason') = 'cyber_policy'
-                    AND a.state IN ('idle','lost','failed')
-                    AND EXISTS(SELECT 1 FROM events refused INDEXED BY events_agent
-                        WHERE refused.agent = e.agent AND refused.generation = e.generation
-                          AND refused.kind = 'provider.cyber_policy_refused'
-                          AND refused.seq < e.seq)))
+                     AND e.source = 'daemon' AND a.state IN ('idle','lost','failed','stopped')))
            AND NOT EXISTS(SELECT 1 FROM events newer INDEXED BY events_agent
                WHERE newer.agent = a.id AND newer.generation = a.generation AND newer.seq > e.seq
                  AND newer.kind IN ('handoff.waiting','handoff.queued','handoff.settled'))
@@ -1970,12 +1969,34 @@ fn project_handoffs(
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (seq, since, agent, generation, message, reason, harness, profile, account, switch) =
-            row.map_err(sql_error!())?;
+        let (
+            seq,
+            since,
+            agent,
+            generation,
+            message,
+            reason,
+            harness,
+            profile,
+            account,
+            switch,
+            refusal,
+        ) = row.map_err(sql_error!())?;
+        if let Some(refusal) = refusal {
+            // Both kinds of wait can outlive the refusal event in the journal.
+            // Reuse the exact projection so a link alone never hides a wait.
+            let mut replacement = Vec::new();
+            project_cyber_policy_refusals(db, now, &mut replacement, stats, &[&refusal])?;
+            let subject = format!("refusal:a{agent}:g{generation}:{refusal}");
+            if replacement.iter().any(|item| item.subject == subject) {
+                continue;
+            }
+        }
         if reason == "provider_hold" && switch.is_none() {
             let Some(agent) = crate::load_agent_by_num(db, agent)? else {
                 continue;
@@ -2033,8 +2054,7 @@ fn project_cyber_policy_refusals(
                 EXISTS(SELECT 1 FROM goal_markers g WHERE g.agent = e.agent
                        AND (g.state = 'running' OR (g.state = 'unknown'
                             AND a.state NOT IN ('stopped','failed','lost')))),
-                later.seq IS NOT NULL, COALESCE(json_extract(later.data,'$.command_id'),
-                                                json_extract(later.cause,'$.command_id')),
+                later.seq IS NOT NULL, later_send.id,
                 (SELECT c.id FROM commands c INDEXED BY commands_target
                  WHERE c.target = e.agent AND c.generation = e.generation
                    AND c.verb = 'send' AND c.principal = 'owner' AND c.state IN ('accepted','queued')
@@ -2048,6 +2068,12 @@ fn project_cyber_policy_refusals(
                AND next.kind IN ('turn.started','turn.completed')
                AND json_extract(next.data,'$.turn_id') <> json_extract(e.data,'$.turn_id')
              ORDER BY next.seq LIMIT 1)
+         LEFT JOIN commands later_send ON later_send.id = COALESCE(json_extract(later.data,'$.command_id'),
+                                                                    json_extract(later.cause,'$.command_id'))
+           AND later_send.target = e.agent AND later_send.generation = e.generation
+           AND later_send.turn_id = json_extract(later.data,'$.turn_id')
+           AND later_send.verb = 'send' AND later_send.principal = 'owner'
+           AND later_send.id IS NOT json_extract(e.data,'$.task_command')
          LEFT JOIN events queued ON queued.seq = (
              SELECT q.seq FROM events q INDEXED BY events_handoff_generation
              WHERE q.agent = e.agent AND q.generation = e.generation AND q.seq > e.seq
@@ -2111,7 +2137,7 @@ fn project_cyber_policy_refusals(
             },
         };
         let mut choices = vec![action("inspect", "agent.get", json!({"id": agent}))];
-        if let Some(id) = later_command.or(pending_send) {
+        if let Some(id) = pending_send.or(later_command) {
             choices.push(action("inspect_command", "command.get", json!({"id": id})));
         }
         let mut notice = item(
