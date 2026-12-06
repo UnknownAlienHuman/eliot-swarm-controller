@@ -1876,7 +1876,7 @@ pub(super) fn open_retained_claim_gate_tx(
         .and_then(|authority| authority.replacement.clone());
     let basis = route_basis_on(
         tx,
-        &task,
+        task,
         &route,
         replacement
             .as_ref()
