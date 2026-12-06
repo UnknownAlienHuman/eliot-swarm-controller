@@ -3276,6 +3276,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/rpc_latency/command_submissions.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Store-owned grouped command admission with per-request fences and receipts"
+why = "the writer owns grouped preflight, the commit and ordered publication"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/rpc_latency.rs"
 fate = "keep"
 stage = 12
