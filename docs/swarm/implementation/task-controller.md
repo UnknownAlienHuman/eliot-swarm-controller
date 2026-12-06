@@ -74,6 +74,13 @@ admission. A queued plain launch stays plain if Project policy changes while
 it waits. Previously accepted launches and rounds keep their existing IDs,
 execution path and receipts.
 
+`goal.set` reads back accepted Agent Goal writes by their original ID and
+definition. New managed work uses Task admission. Existing Agent Goals can
+finish their retained rounds while the legacy driver drains.
+Provider quota governs admission. Goal usage is accounting only. Legacy cost
+caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
+blocked by old cost accounting while retaining its definition and usage history.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

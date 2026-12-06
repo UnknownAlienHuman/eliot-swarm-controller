@@ -1007,7 +1007,7 @@ macro_rules! swarm_methods {
                 checked, "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
             GoalSet: "goal.set", $crate::api::GoalSetRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_set(request, principal),
-                checked, "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
+                checked, "Replay an accepted Agent Goal set with its original ID and definition. Use task.create or task.edit for managed work.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
@@ -1019,7 +1019,7 @@ macro_rules! swarm_methods {
                 checked, "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_resume(request, principal),
-                checked, "Resume a paused Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Resume a retained Eliot Goal, including one blocked by legacy cost accounting.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
                 true, [Owner], false, 30, direct goal_round(request, principal),
                 "Request one exact idle-event or cadence-slot Goal round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};

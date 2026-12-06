@@ -267,8 +267,7 @@ pub struct GoalDefinition {
     /// separate review. Workspace files named by the check argv are added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_inputs: Vec<String>,
-    /// Money budget over the Agent's native session cost since its baseline snapshot, in
-    /// that native unit (never converted). Checked after each failed check.
+    /// Retained legacy cost cap in the native unit. Cost is accounting only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost: Option<GoalCostLimit>,
     /// One Owner-authorized model or effort change, applied once when the
@@ -759,8 +758,7 @@ pub struct GoalView {
     /// Starting point of a Goal with `scope` or `check_inputs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_start: Option<GoalScopeStart>,
-    /// `untracked` without `max_cost`; otherwise the spent and budgeted
-    /// amounts, or why the spent cost is unverified.
+    /// `untracked` without a legacy cost cap; otherwise retained accounting readback.
     pub cost_status: String,
     /// Epoch milliseconds of the native snapshot used as the cost baseline.
     /// Absent for a launch-zero baseline or a Goal without a recorded time.
