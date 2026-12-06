@@ -91,16 +91,27 @@ impl StoreLock {
         context: TaskControlContext,
     ) -> Result<TaskControlResponse> {
         let policy = SecretPolicy::new(context.secrets.lock_recover().iter());
-        let (mut store, admission) = self
-            .lock_after_task_controls(&context.data_root, &context.secrets, false)
-            .await?;
+        let admission = self.task_control_journal.admission.lock().await;
+        let mut store = self.lock().await;
+        if self.task_control_journal.failed.load(Ordering::Relaxed) {
+            // Preserve the pre-admission fence after a known journal failure.
+            let (next, durability) = self
+                .flush_task_controls(store, &context.data_root, &context.secrets, None)
+                .await;
+            durability?;
+            store = next;
+        }
         context.check_decision(&store)?;
+        // Order the committed intent behind earlier frames. Runtime dispatch
+        // and the RPC receipt still wait for the journal acknowledgement.
         let change = context.admit(&mut store, |store, principal| {
             store.resume_task(principal, &request, &policy, now_ms())
         })?;
         drop(admission);
+        let id =
+            matches!(&context.caller, TaskControlCaller::Local(_)).then_some(request.id.as_str());
         let (_store, durability) = self
-            .flush_task_controls(store, &context.data_root, &context.secrets, None)
+            .flush_task_controls(store, &context.data_root, &context.secrets, id)
             .await;
         durability?;
         record_owner_ack();
@@ -156,7 +167,7 @@ impl StoreLock {
                 Err(_) => {
                     drop(store);
                     let append = self.task_control_journal.append.clone().lock_owned().await;
-                    (append, self.lock().await)
+                    (append, self.lock_task_control_ack().await)
                 }
             };
         loop {
@@ -184,13 +195,14 @@ impl StoreLock {
                 (append, hash, result)
             })
             .await;
-            store = self.lock().await;
             let result = match written {
                 Ok((guard, hash, result)) => {
                     append = guard;
+                    store = self.lock_task_control_ack().await;
                     result.and_then(|()| store.acknowledge_task_control(seq, &hash))
                 }
                 Err(_) => {
+                    let mut store = self.lock().await;
                     let error = Error::new(
                         ErrorCode::Unavailable,
                         "Task control journal worker did not finish",

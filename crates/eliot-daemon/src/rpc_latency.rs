@@ -253,6 +253,17 @@ impl StoreLock {
         }
     }
 
+    /// Only the current journal appender uses this path. It has one place at
+    /// the writer, independent of the queue for new ordinary admissions.
+    #[track_caller]
+    pub(crate) fn lock_task_control_ack(&self) -> impl Future<Output = StoreGuard<'_>> {
+        let site = Location::caller();
+        async move {
+            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+            self.guard(self.writer.lock().await, site)
+        }
+    }
+
     /// Acquire the writer for a group on behalf of queued callers: like
     /// lock, but outside this task's timing scope. Each grouped item
     /// reports its own queue-to-acquire wait, so instrumenting the
