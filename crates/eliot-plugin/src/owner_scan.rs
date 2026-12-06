@@ -146,17 +146,16 @@ pub fn project_command_value(value: Option<&Value>) -> (Option<String>, Option<V
         None | Some(Value::Null) => (None, None),
         Some(Value::String(command)) => (Some(command.clone()), Some(Vec::new())),
         Some(Value::Array(items)) => {
-            if items.len() > MAX_SCAN_ARGS + 1 {
-                return (None, None);
-            }
-            let mut items = items.iter();
-            let Some(command) = items.next() else {
+            let Some((command, items)) = items.split_first() else {
                 return (None, Some(Vec::new()));
             };
             let Some(command) = command.as_str() else {
                 return (None, None);
             };
-            let mut args = Vec::new();
+            if items.len() > MAX_SCAN_ARGS {
+                return (Some(command.to_owned()), None);
+            }
+            let mut args = Vec::with_capacity(items.len());
             for item in items {
                 match item.as_str() {
                     Some(arg) if arg.len() <= MAX_SCAN_ARG_BYTES => args.push(arg.to_owned()),
@@ -167,44 +166,6 @@ pub fn project_command_value(value: Option<&Value>) -> (Option<String>, Option<V
         }
         Some(_) => (None, None),
     }
-}
-
-/// Owner-identity match over one entry transport. Direct Swarm stdio entries
-/// require an explicit Agent or Attempt scope. HTTP uses the cloud hostname.
-pub fn is_owner_transport(
-    command: Option<&str>,
-    args: Option<&[String]>,
-    url: Option<&str>,
-    controller_executable: Option<&str>,
-    cloud_mcp_hostname: Option<&str>,
-) -> bool {
-    eliot_core::is_owner_swarm_server(
-        command,
-        args,
-        url,
-        controller_executable,
-        cloud_mcp_hostname,
-    )
-}
-
-/// Owner-identity match when a file format defines `command` as one
-/// executable path and stores native argv separately. In particular, an
-/// OpenCode scalar command is a path, even when the path contains spaces.
-pub fn is_owner_transport_atomic_executable(
-    command: Option<&str>,
-    args: Option<&[String]>,
-    url: Option<&str>,
-    controller_executable: Option<&str>,
-    cloud_mcp_hostname: Option<&str>,
-) -> bool {
-    eliot_core::is_owner_swarm_server_with_command_form(
-        command,
-        args,
-        url,
-        controller_executable,
-        cloud_mcp_hostname,
-        eliot_core::McpCommandForm::AtomicExecutable,
-    )
 }
 
 /// Typed refusal for an owner hit: `profile_error` naming the entry and its

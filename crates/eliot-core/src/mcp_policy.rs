@@ -22,17 +22,6 @@ pub const MAX_MCP_ALLOW_ENTRIES: usize = 64;
 /// Bound matching the daemon's other per-profile name fields.
 pub const MAX_MCP_SERVER_NAME_LEN: usize = 128;
 
-/// How a configured stdio command is represented. Native MCP sources vary:
-/// some store one executable path and a separately split argv, while others
-/// store a shell-like command string that this best-effort guard tokenizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McpCommandForm {
-    /// `command` is exactly one executable path; `args` contains native argv.
-    AtomicExecutable,
-    /// `command` starts with an executable followed by inline command words.
-    Inline,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpPolicy {
     Inherit,
@@ -173,67 +162,26 @@ pub fn is_owner_swarm_server(
     controller_executable: Option<&str>,
     cloud_mcp_hostname: Option<&str>,
 ) -> bool {
-    is_owner_swarm_server_with_command_form(
-        command,
-        args,
-        url,
-        controller_executable,
-        cloud_mcp_hostname,
-        McpCommandForm::Inline,
-    )
-}
-
-/// Owner identity match with an explicit representation for the stdio
-/// command. `AtomicExecutable` preserves paths containing spaces as one
-/// executable token and still scans the separately supplied native argv.
-pub fn is_owner_swarm_server_with_command_form(
-    command: Option<&str>,
-    args: Option<&[String]>,
-    url: Option<&str>,
-    controller_executable: Option<&str>,
-    cloud_mcp_hostname: Option<&str>,
-    command_form: McpCommandForm,
-) -> bool {
-    is_owner_swarm_stdio_with_command_form(command, args, controller_executable, command_form)
+    is_owner_swarm_stdio(command, args, controller_executable)
         || is_owner_swarm_http(url, cloud_mcp_hostname)
 }
 
 /// Reject direct Swarm stdio entries that may fall back to the Owner.
-/// A recognized MCP invocation requires an explicit Agent or Attempt identity.
+/// The command is one executable path. Only the separate native argument
+/// vector can select MCP and establish an explicit Agent or Attempt scope.
 pub fn is_owner_swarm_stdio(
     command: Option<&str>,
     args: Option<&[String]>,
     controller_executable: Option<&str>,
 ) -> bool {
-    is_owner_swarm_stdio_with_command_form(
-        command,
-        args,
-        controller_executable,
-        McpCommandForm::Inline,
-    )
-}
-
-/// Reject direct Swarm stdio entries using the declared command
-/// representation. Unknown options fail closed for recognized Swarm tools;
-/// the explicit Agent/Attempt scope remains required in either form.
-pub fn is_owner_swarm_stdio_with_command_form(
-    command: Option<&str>,
-    args: Option<&[String]>,
-    controller_executable: Option<&str>,
-    command_form: McpCommandForm,
-) -> bool {
-    let Some(command) = command else {
-        return false;
-    };
-    let (program, mut inline) = match command_form {
-        McpCommandForm::AtomicExecutable => (command, ""),
-        McpCommandForm::Inline => command_parts(command, controller_executable),
-    };
-    if !is_swarm_executable_token(program, controller_executable) {
+    if !command.is_some_and(|command| is_swarm_executable_command(command, controller_executable)) {
         return false;
     }
-    let mut argv = std::iter::from_fn(|| next_command_word(&mut inline))
-        .chain(args.into_iter().flatten().map(String::as_str));
+    let Some(args) = args else {
+        // An undisclosed or malformed argv provides no evidence of scope.
+        return true;
+    };
+    let mut argv = args.iter().map(String::as_str);
     let mut mcp = false;
     let mut scoped = false;
     while let Some(word) = argv.next() {
@@ -279,17 +227,10 @@ pub fn is_owner_swarm_http(url: Option<&str>, cloud_mcp_hostname: Option<&str>) 
     })
 }
 
-/// Whether `command` names a Swarm executable: file name `swarm` (with or
+/// Whether a native executable path names Swarm: file name `swarm` (with or
 /// without `.exe`, any case) or equality with the active controller binary
 /// path (covers a renamed controller binary). Empty commands never match.
 pub fn is_swarm_executable_command(command: &str, controller_executable: Option<&str>) -> bool {
-    is_swarm_executable_token(
-        command_parts(command, controller_executable).0,
-        controller_executable,
-    )
-}
-
-fn is_swarm_executable_token(command: &str, controller_executable: Option<&str>) -> bool {
     if command.trim().is_empty() {
         return false;
     }
@@ -303,37 +244,6 @@ fn is_swarm_executable_token(command: &str, controller_executable: Option<&str>)
         }
         _ => false,
     }
-}
-
-fn command_parts<'a>(command: &'a str, controller: Option<&str>) -> (&'a str, &'a str) {
-    if controller.is_some_and(|path| {
-        !path.is_empty() && normalize_executable_path(command) == normalize_executable_path(path)
-    }) {
-        return (command, "");
-    }
-    let mut tail = command;
-    (next_command_word(&mut tail).unwrap_or_default(), tail)
-}
-
-// Only the direct command string needs tokenization. Native argv is already
-// split, and its values need no interpretation.
-fn next_command_word<'a>(tail: &mut &'a str) -> Option<&'a str> {
-    let text = tail.trim_start();
-    *tail = "";
-    if text.is_empty() {
-        return None;
-    }
-    if let Some(quote) = text.chars().next().filter(|c| matches!(c, '\'' | '"')) {
-        let (word, rest) = text[1..].split_once(quote)?;
-        if rest.starts_with(char::is_whitespace) || rest.is_empty() {
-            *tail = rest;
-            return Some(word);
-        }
-        return None;
-    }
-    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    *tail = rest;
-    Some(word)
 }
 
 /// Whether `url` points at `hostname`: the parsed URL host equals the
