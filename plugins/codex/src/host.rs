@@ -5933,8 +5933,9 @@ impl CodexPlugin {
                 "Codex replacement is outside the retained native scope",
             ));
         }
-        session.events.begin_restart().await?;
+        let retire = session.events.begin_restart(client.clone()).await?;
         session.phase = SessionPhase::Unknown;
+        retire.send_replace(true);
         let until = Instant::now() + RPC_TIMEOUT;
         session
             .native
@@ -6110,7 +6111,9 @@ impl CodexPlugin {
                     result.map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?
                 }
                 Err(_) => {
-                    session.phase = SessionPhase::Unknown;
+                    // restart_agent marks the session unknown when it starts
+                    // retiring the old transport. A timeout in preparation
+                    // leaves that transport available for another SEND.
                     return Err(restart_deadline_error());
                 }
             }

@@ -345,6 +345,7 @@ enum Control {
         reply: oneshot::Sender<Result<()>>,
     },
     BeginRestart {
+        readback: RestartReadback,
         reply: oneshot::Sender<Result<()>>,
     },
     ReplaceTransport {
@@ -413,6 +414,7 @@ struct EventProcessor {
     accept_frames: bool,
     loss_reason: Option<String>,
     stop_drain: StopDrain,
+    restart_readback: Option<RestartReadback>,
     writes_blocked: bool,
     gap_reported: bool,
     final_text: Option<String>,
@@ -463,6 +465,11 @@ struct EventProcessor {
     source_health_attempted: bool,
     deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
+}
+
+struct RestartReadback {
+    replacement: NativeClient,
+    retiring: watch::Receiver<bool>,
 }
 
 pub(crate) fn spawn(
@@ -610,8 +617,20 @@ impl EventHandle {
         self.send(|reply| Control::BeginStop { reply }).await
     }
 
-    pub(crate) async fn begin_restart(&self) -> Result<()> {
-        self.send(|reply| Control::BeginRestart { reply }).await
+    pub(crate) async fn begin_restart(
+        &self,
+        replacement: NativeClient,
+    ) -> Result<watch::Sender<bool>> {
+        let (retire, retiring) = watch::channel(false);
+        self.send(|reply| Control::BeginRestart {
+            readback: RestartReadback {
+                replacement,
+                retiring,
+            },
+            reply,
+        })
+        .await?;
+        Ok(retire)
     }
 
     pub(crate) async fn replace_transport(
@@ -709,6 +728,7 @@ impl EventProcessor {
             accept_frames: true,
             loss_reason: None,
             stop_drain: StopDrain::default(),
+            restart_readback: None,
             writes_blocked: false,
             gap_reported: false,
             final_text: None,
@@ -857,7 +877,6 @@ impl EventProcessor {
             || self.status.active_command_id.is_some()
             || self.status.compaction.is_some()
             || self.status.source_unknown
-            || self.status.pending_late_item_readbacks != 0
             || !self.pending_requests.is_empty()
         {
             return Err(Error::new(
@@ -868,10 +887,31 @@ impl EventProcessor {
         Ok(())
     }
 
-    async fn qualify_restart_items(&mut self) -> Result<()> {
+    async fn qualify_restart_items(
+        &mut self,
+        frames: &mpsc::Receiver<NativeFrame>,
+    ) -> Result<bool> {
         self.require_idle_restart()?;
+        if !frames.is_empty() || self.status.pending_late_item_readbacks != 0 {
+            return Ok(false);
+        }
+        self.qualify_buffered_items().await;
+        self.require_idle_restart()?;
+        // A frame can arrive during normalization. Keep processing the live
+        // queue and readback completions before authorizing the close.
+        Ok(frames.is_empty() && self.status.pending_late_item_readbacks == 0)
+    }
+
+    fn restart_readback(&self) -> Option<&NativeClient> {
+        self.restart_readback
+            .as_ref()
+            .filter(|readback| *readback.retiring.borrow())
+            .map(|readback| &readback.replacement)
+    }
+
+    async fn qualify_buffered_items(&mut self) {
         // No turn/start is awaiting association at this boundary. Check the
-        // owned items before shutting down the transport that can prove them.
+        // buffered items for exact terminal proof.
         while let Some(BufferedNativeFrame::Notification { method, params }) =
             self.buffer.take_first(|frame| {
                 matches!(frame, BufferedNativeFrame::Notification { method, params }
@@ -881,11 +921,12 @@ impl EventProcessor {
         {
             self.normalize_owned_notification(&method, params).await;
         }
-        // A lookup in flight leaves the old transport open for its receipt.
-        self.require_idle_restart()
     }
 
     async fn handle_stream_state(&mut self, current: StreamState) {
+        if self.restart_readback().is_some() {
+            self.stop_drain.begin();
+        }
         if current == StreamState::Open {
             return;
         }
@@ -973,8 +1014,13 @@ impl EventProcessor {
             }
             None => {
                 self.accept_frames = false;
+                if self.restart_readback().is_some() {
+                    // Finish anything buffered between preparation and the host
+                    // committing to retirement. The old stdin is now closed.
+                    self.qualify_buffered_items().await;
+                }
                 // The pump has failed pending RPCs before closing the queue.
-                // Settle readbacks on this transport before allowing replacement.
+                // Settle readbacks before allowing replacement.
                 while let Some(readback) = self.child_readbacks.join_next().await {
                     self.apply_child_readback(readback).await;
                 }
@@ -1108,15 +1154,16 @@ impl EventProcessor {
         if self.is_repeated_terminal(method, params) {
             return false;
         }
-        // A late item for the last settled turn cannot be racing the next
-        // turn's association reply. Classify it even while the Agent is idle.
+        // During retirement there is no new association to wait for. Outside
+        // retirement, only the last settled turn can bypass idle buffering.
         if matches!(method, "item/started" | "item/completed")
             && self.status.ready
             && params.get("threadId").and_then(Value::as_str) == self.status.thread_id.as_deref()
-            && params
-                .get("turnId")
-                .and_then(Value::as_str)
-                .is_some_and(|turn| self.is_last_terminal_turn(turn))
+            && (self.restart_readback().is_some()
+                || params
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|turn| self.is_last_terminal_turn(turn)))
         {
             return false;
         }
@@ -2076,9 +2123,10 @@ impl EventProcessor {
         if self.child_readbacks.len() >= children::MAX_CHILD_THREADS {
             return self.record_gap(gap_reason).await;
         }
-        // Use the frame's transport. The actor keeps draining stdout while
-        // the lookup runs and settles its result before replacing the transport.
-        let client = self.native.clone();
+        // The old transport proves queued frames during preparation. Once
+        // stdin is being closed, the verified replacement can read the same
+        // retained thread while the actor consumes the old stdout tail.
+        let client = self.restart_readback().unwrap_or(&self.native).clone();
         let thread_id = thread_id.to_owned();
         let turn_id = turn_id.to_owned();
         let native_tag = if eliot_core::is_native_discriminator(item_type) {
@@ -3419,6 +3467,7 @@ async fn run(
     status_tx: watch::Sender<EventStatus>,
 ) {
     let mut input_failure_reported = false;
+    let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
@@ -3431,18 +3480,14 @@ async fn run(
             }
             control = controls.recv() => {
                 match control {
-                    Some(Control::BeginRestart { reply }) => {
-                        // Controls and native frames arrive on separate channels.
-                        // Give frames already queued on the old transport first claim.
-                        for _ in 0..frames.len() {
-                            if let Ok(frame) = frames.try_recv() {
-                                processor.handle_frame(Some(frame)).await;
-                            }
-                        }
-                        let result = processor.qualify_restart_items().await;
-                        let ready = result.is_ok();
-                        if reply.send(result).is_ok() && ready {
-                            processor.stop_drain.begin();
+                    Some(Control::BeginRestart { readback, reply }) => {
+                        if restart.as_ref().is_some_and(|(_, pending)| !pending.is_closed()) {
+                            let _ = reply.send(Err(Error::new(
+                                ErrorCode::NativeNotDispatched,
+                                "Codex idle restart is already being prepared",
+                            )));
+                        } else {
+                            restart = Some((readback, reply));
                         }
                     }
                     Some(Control::ReplaceTransport { native, frames: replacement, stream: replacement_stream, reply }) => {
@@ -3456,6 +3501,7 @@ async fn run(
                             stream = replacement_stream;
                             processor.native = native;
                             processor.stop_drain = StopDrain::default();
+                            processor.restart_readback = None;
                             processor.accept_frames = true;
                             processor.status.network_permission_revoked = false;
                             processor.resolved_transport_ids.clear();
@@ -3493,6 +3539,21 @@ async fn run(
                     frames.is_empty() && processor.child_readbacks.is_empty(),
                 )
                 .await;
+        }
+        if let Some((readback, reply)) = restart.take()
+            && !reply.is_closed()
+        {
+            match processor.qualify_restart_items(&frames).await {
+                Ok(false) => restart = Some((readback, reply)),
+                Ok(true) => {
+                    if reply.send(Ok(())).is_ok() {
+                        processor.restart_readback = Some(readback);
+                    }
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
         }
         // Full gaps close the Store gate when committed. A batch failure can
         // latch input locally without such a gap. Report that before exposing
