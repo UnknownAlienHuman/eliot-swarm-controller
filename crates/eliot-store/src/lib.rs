@@ -297,7 +297,8 @@ const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
 // later SEND can have a sealed marker from a separate drain of that generation.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
     "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
-       (state = 'accepted' AND (principal = 'owner' OR verb = 'send') AND parent_command IS NULL
+       (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
+          OR (state = 'queued' AND verb = 'send')) AND parent_command IS NULL
         AND selector IS NULL
         AND NOT EXISTS (SELECT 1 FROM workspaces w
             WHERE w.agent = commands.target AND w.start_command_id = commands.id))
