@@ -1111,9 +1111,14 @@ async fn drain_prepared(
                 // Admission is closed and admitted work drained: no frame
                 // can land between this read and the commit.
                 if let Some(check) = policy.reader_gate {
+                    let started = Instant::now();
                     check
                         .recheck(path, &path.join("eliot.db"))
                         .map_err(rollback_journal_failure)?;
+                    diag!(
+                        "Verified the rollback control journal in {:.3}s",
+                        started.elapsed().as_secs_f64()
+                    );
                 }
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),

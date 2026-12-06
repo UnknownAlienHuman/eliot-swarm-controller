@@ -181,7 +181,7 @@ fn check_control_suffix(file: &mut File, start: u64, expected: &[u8]) -> Result<
     Ok(written)
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ControlCursor {
     seq: i64,
     hash: String,
@@ -244,23 +244,23 @@ fn control_coordinates(raw: &str, reader: Option<u8>) -> Result<(i64, String, i6
     Store::task_control_coordinates(raw)
 }
 
-/// Shared boot and offline/fenced rollback validation. A rollback checkpoint
-/// only covers acknowledged frames, so recovery evidence after it is checked
-/// against the same Store boundaries as boot.
+/// Boot and both rollback checks read from genesis. The rollback checkpoint
+/// binds the previously observed endpoint to the bytes just read.
 fn validate_control_journal(
     file: Option<&mut File>,
     head: &ControlHead,
-    mut cursor: ControlCursor,
+    checkpoint: &ControlCursor,
     store: TaskControlReader<'_>,
     control_reader: Option<u8>,
 ) -> Result<Option<u64>> {
     let watermark = store.watermark()?;
-    if head.seq < watermark.0 || watermark.0 < cursor.seq || head.end < cursor.end {
+    if head.seq < watermark.0 || watermark.0 < checkpoint.seq || head.end < checkpoint.end {
         return Err(control_gap(format!(
             "witnessed record {}, Store watermark {}, and checked prefix {} disagree",
-            head.seq, watermark.0, cursor.seq
+            head.seq, watermark.0, checkpoint.seq
         )));
     }
+    let mut cursor = ControlCursor::default();
     cursor.check_watermark(&watermark)?;
     let mut pending = store.next_pending(0)?;
     let mut replay_event = store.high_water()?;
@@ -273,13 +273,21 @@ fn validate_control_journal(
                 head.seq
             )));
         }
-        file.seek(SeekFrom::Start(cursor.end)).map_err(journal_io)?;
+        file.rewind().map_err(journal_io)?;
         let mut reader = BufReader::new(file);
         let mut raw = Vec::new();
         while cursor.seq < head.seq {
             let offset = cursor.end;
             let (first_boundary, before) =
                 cursor.read(&mut reader, &mut raw, head.end, control_reader)?;
+            if cursor.seq == checkpoint.seq
+                && (cursor.hash != checkpoint.hash || cursor.end != checkpoint.end)
+            {
+                return Err(control_gap(format!(
+                    "previously checked prefix changed at record {}",
+                    cursor.seq
+                )));
+            }
             cursor.check_watermark(&watermark)?;
             let seq = cursor.seq;
             if seq <= watermark.0 {
@@ -434,7 +442,7 @@ pub(crate) fn recover_task_controls(
     let replay_from = validate_control_journal(
         Some(&mut file),
         &head,
-        ControlCursor::default(),
+        &ControlCursor::default(),
         store.task_control_reader()?,
         None,
     )?;
@@ -1640,9 +1648,8 @@ fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<Fil
     }
 }
 
-/// A verified prefix of the append-only control log, bound to its open file.
-/// Only acknowledged frames qualify for reuse. The remaining frames still need
-/// to be compared with one settled Store snapshot under the restart fence.
+/// A prefix verified before taking the restart lease, bound to its open file.
+/// The settled checks re-read it to detect in-place changes since the pre-scan.
 pub struct ControlReaderCheck {
     reader: u8,
     cursor: ControlCursor,
@@ -1689,14 +1696,8 @@ impl ControlReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
-            validate_control_journal(
-                file.as_mut(),
-                &head,
-                self.cursor.clone(),
-                store,
-                Some(self.reader),
-            )
-            .map(|_| ())
+            validate_control_journal(file.as_mut(), &head, &self.cursor, store, Some(self.reader))
+                .map(|_| ())
         })
     }
 }
