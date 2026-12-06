@@ -1,6 +1,6 @@
 # Индекс и навигация
 
-> Документация Swarm собрана из целевой архитектуры v2.6 (27.11.2026). Этот файл раньше генерировался скриптом [tools/build_index.py](tools/build_index.py); теперь он правится вручную (решение аудита 01.12.2026).
+> Документация Swarm собрана из [целевой архитектуры v2.6](archive/spec-v2.6.md) (27.11.2026). Этот индекс правится вручную (решение аудита 01.12.2026).
 
 ## Как пользоваться
 
@@ -77,17 +77,13 @@
 | [implementation/store.md](implementation/store.md) | Store: единственная правда (eliot-store) |
 | [implementation/task-controller.md](implementation/task-controller.md) | Task controller: цикл задачи до готовности |
 | [tools/README.md](tools/README.md) | Скрипты проверок |
-| [tools/build_backlog.py](tools/build_backlog.py) | исторический генератор из v2.6; не запускать поверх живого backlog |
-| [tools/build_index.py](tools/build_index.py) | прежний генератор этого файла; не запускать, файл правится вручную |
 | [tools/check.py](tools/check.py) | проверка автоматов по таблицам |
 | [tools/codemap.py](tools/codemap.py) | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) |
-| [tools/coverage.py](tools/coverage.py) | историческая сверка исходного разбиения; не критерий целевых контрактов |
 | [tools/deps.py](tools/deps.py) | запрещённые рёбра крейтов (храповик) |
 | [tools/ratchet.py](tools/ratchet.py) | храповик: граф, автоматы, карта, целевые документы и неослабление порогов |
 | [tools/target_docs.py](tools/target_docs.py) | Границы целевых контрактов и состав этапов 1–12 |
 | [tools/ratchet.toml](tools/ratchet.toml) | пороги храповика (текущие числа main) |
 | [tools/scc.py](tools/scc.py) | самый большой цикл модулей (храповик) |
-| [tools/split_v26.py](tools/split_v26.py) | историческое разбиение v2.6; не запускать поверх живых контрактов |
 | [archive/DONORS.md](archive/DONORS.md) | Архив: доноры, проверенные по коду |
 | [archive/HISTORY.md](archive/HISTORY.md) | Архив: история версий архитектуры |
 | [archive/INVENTORY.md](archive/INVENTORY.md) | Архив: инвентаризация старых возможностей |
