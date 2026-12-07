@@ -1280,6 +1280,7 @@ take = "Reuse the pure wait-reason classification pattern and current owner-inbo
 why = "The Store owner inbox calls mover for legacy Agent and queue waits. The Task detector uses committed Task counters and verified F/K; retain the existing diagnostic readback."
 src = "checked"
 edits = [
+  { stage = 7, what = "Remove the Agent Goal liveness classifier after its final projection caller retires. Retain the ordinary Agent classifications and historical Inbox kind decoding.", symbols = ["LivenessObject::Goal"] },
   { stage = 3, what = "Use mover as a diagnostic donor only. Project Task waits from committed reasons and keep ordinary inbox classifications.", refs = ["crates/eliot-core/src/liveness.rs:5", "crates/eliot-core/src/liveness.rs:110", "crates/eliot-core/src/liveness.rs:454"], symbols = ["mover"] },
   { stage = 7, what = "Classify Task liveness from committed Stop, Hold and Gate reasons. Keep ordinary Agent attention signals outside Task admission.", refs = ["crates/eliot-core/src/liveness.rs:135", "crates/eliot-core/src/liveness.rs:147", "crates/eliot-core/src/liveness.rs:169", "crates/eliot-core/src/liveness.rs:181", "crates/eliot-core/src/liveness.rs:202", "crates/eliot-core/src/liveness.rs:224", "crates/eliot-core/src/liveness.rs:238", "crates/eliot-core/src/liveness.rs:250", "crates/eliot-core/src/liveness.rs:277", "crates/eliot-core/src/liveness.rs:289", "crates/eliot-core/src/liveness.rs:319", "crates/eliot-core/src/liveness.rs:329", "crates/eliot-core/src/liveness.rs:335", "crates/eliot-core/src/liveness.rs:365", "crates/eliot-core/src/liveness.rs:377", "crates/eliot-core/src/liveness.rs:396", "crates/eliot-core/src/liveness.rs:428", "crates/eliot-core/src/liveness.rs:440"], symbols = ["crate::api::OwnerInboxKind::Agent", "crate::api::OwnerInboxKind::BlockedGoal", "crate::api::OwnerInboxKind::HarnessRequest", "crate::api::OwnerInboxKind::Hold", "crate::api::OwnerInboxKind::LaunchQueue", "crate::api::OwnerInboxKind::UnknownCommand", "crate::api::OwnerInboxKind::UnknownTurn"] },
 ]
@@ -3711,12 +3712,12 @@ fate = "keep"
 stage = 2
 target = "store.md"
 take = "Reuse request digest/replay and one-transaction ownership checks for Task admission."
-why = "The Store admits ordinary commands and preserves exact command replay. Triggers use Task and Delivery admission."
+why = "The Store admits ordinary commands and preserves exact command replay. Triggers use Task and Delivery admission. Folder briefs enter through Task intake."
 src = "checked"
 edits = [
   { stage = 12, what = "Remove the unreachable Rule-action admission mode after trigger cutover. Keep existing command refusals and exact retained readback.", symbols = ["submit_tx", "replay_command_binding"] },
   { stage = 2, what = "Reuse the committed digest and replay pattern; the Task Store owner writes Task admission, revision and export in one transaction.", refs = ["crates/eliot-store/src/admission.rs:53", "crates/eliot-store/src/admission.rs:119", "crates/eliot-store/src/admission.rs:2260", "crates/eliot-store/src/admission.rs:2308"], symbols = ["command_payload_digest", "replay_command_binding", "submit_tx", "admit_start_postlude_tx"] },
-  { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths. Legacy launch admission calls assignment::record_admission_tx and goals::install_assignment_goal_tx; ordinary goal installation remains live.", refs = ["crates/eliot-store/src/admission.rs:1211", "crates/eliot-store/src/admission.rs:1213", "crates/eliot-store/src/admission.rs:1224"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
+  { stage = 4, what = "Refuse fresh legacy folder launches after command receipt replay. The sole folder writer admits a Task and records its brief source.", symbols = ["submit_head_tx", "replay_command_binding"] },
   { stage = 4, what = "Keep legacy local integration admission and same-ID command readback separate from Task queue and Step admission. The router calls Store admission after freezing the legacy branch inputs.", refs = ["crates/eliot-store/src/admission.rs:720-743", "crates/eliot-daemon/src/router.rs:2398"] },
 ]
 
@@ -3748,7 +3749,7 @@ take = "Source dedupe, legacy floor and exact live-generation/drain proof for pr
 why = "Folder-specific source admission and capacity give way to Tasks. Retain read and custody evidence for prior Agent generations until they drain."
 src = "checked"
 edits = [
-  { stage = 4, what = "Import source dedupe and floor evidence, remove new folder Agent writes and the folder-specific slot gate after cutover. Keep assignment identity, Goal-open and drain readback for existing Agents until safe retirement. Folder preparation, Store admission, rule completion and Agent cleanup are the readers or writers. The floor is a selection guard alongside exact dedupe.", refs = ["crates/eliot-store/src/assignment.rs:22", "crates/eliot-store/src/assignment.rs:118", "crates/eliot-store/src/assignment.rs:150", "crates/eliot-store/src/assignment.rs:181", "crates/eliot-store/src/assignment.rs:194", "crates/eliot-store/src/assignment.rs:207", "crates/eliot-store/src/assignment.rs:264", "crates/eliot-store/src/assignment.rs:365", "crates/eliot-store/src/assignment.rs:404"], symbols = ["unadmitted_briefs", "record_admission_tx", "assignment_generation_drained", "is_assignment_event", "assignment_key_for_agent"] },
+  { stage = 4, what = "Admit folder briefs through Task with exact dedupe and the legacy floor. Keep launch custody and startup readback for existing Agents and queued legacy launches.", symbols = ["record_folder_source_tx", "unadmitted_briefs", "assignment_generation_drained", "require_legacy_folder_intents_drained"] },
 ]
 
 [[entry]]
@@ -4654,6 +4655,15 @@ fate = "rewrite"
 stage = 7
 target = "config.md"
 why = "история настроек переписывается под один записываемый источник (workflow.toml, routes.toml) с ревизией"
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/source_state.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Own source_state writes through typed Store operations in existing transactions."
+why = "One module owns source state persistence across recovery and observation callers."
 src = "checked"
 
 [[entry]]

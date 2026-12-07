@@ -995,12 +995,16 @@ impl MusePlugin {
                 "Muse plugin already received agent.start",
             ));
         }
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Muse",
-        )?;
+        // Task Attempt generations can start at zero. `task_start` already
+        // validates the exact Task scope before adapting it to these params.
+        if task.is_none() {
+            validate_identity(
+                &params.agent_id,
+                params.generation,
+                &params.command_id,
+                "Muse",
+            )?;
+        }
         let initialized = self
             .initialized
             .as_ref()

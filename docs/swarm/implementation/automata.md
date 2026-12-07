@@ -145,9 +145,9 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `launch_ok` | runtime: харнесс начал первый ход текущей rev; после edit требуется safe-boundary ACK новой rev | claimed |
 | `launch_failed` | runtime или supervisor; class = route или other | claimed |
 | `claim_ttl` | таймер claim\_ttl | claimed |
-| `result_change` | агент: swarm done для kind = change | running |
-| `result_no_change` | агент: swarm done --no-change с обоснованием | running |
-| `result_report` | агент: swarm done для kind = report | running |
+| `result_change` | агент: swarm task done для kind = change | running |
+| `result_no_change` | агент: swarm task done --no-change с обоснованием | running |
+| `result_report` | агент: swarm task done для kind = report | running |
 | `result_unavailable` | task controller could not capture or read the submitted result or its verification inputs | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
@@ -175,8 +175,8 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `step_not_sent_exhausted` | Origin and sender custody prove the single allowed publication retry was also unsent. | integrating |
 | `integrate_ttl` | таймер integrate\_ttl | integrating |
 | `edit` | task.edit владельца или менеджера | НЕФИНАЛЬНЫЕ |
-| `cancel` | swarm cancel владельца | НЕФИНАЛЬНЫЕ |
-| `blocked` | агент: swarm blocked \<тип> | running |
+| `cancel` | swarm task cancel владельца | НЕФИНАЛЬНЫЕ |
+| `blocked` | агент: swarm task blocked \<тип> | running |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
 | `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |
@@ -652,7 +652,7 @@ value = 2
 action = "analysis"    # none | ping | steer | interrupt | resume | analysis | hold
 class = ""             # проекция классификации из Verdict; исходный Stop/Event не переписывается
 origin = "detector"    # detector | agent | owner | runtime | supervisor | task_controller | check_runner | integrator | reconcile | provider | review | swarm
-evidence = "красные проверки после swarm done, кандидат a1b2"
+evidence = "красные проверки после swarm task done, кандидат a1b2"
 stderr_tail = ""       # последние 4 КиБ stderr харнесса, если причина в процессе
 ```
 

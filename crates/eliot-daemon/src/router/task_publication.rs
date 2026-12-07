@@ -404,12 +404,13 @@ impl Router {
                 .finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
                 .await;
         };
-        let (_, definition) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_definition(&step.candidate.author.task)?;
+        let (definition, frozen_check_inputs) = {
+            let store = self.inner.store.lock().await;
+            let (_, definition) = store.task_definition(&step.candidate.author.task)?;
+            let frozen_check_inputs =
+                store.task_launch_check_inputs(&step.candidate.author.task)?;
+            (definition, frozen_check_inputs)
+        };
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == definition.project_id)
@@ -424,6 +425,7 @@ impl Router {
             &paths,
             &definition.scope,
             project.policy.as_ref(),
+            frozen_check_inputs.as_deref(),
         )
         .is_some()
         {
@@ -1193,17 +1195,19 @@ impl Router {
         new_oid: &str,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<(PublicationGit, String)> {
-        let (registration, definition) = {
+        let (registration, definition, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
             store.verify_integration_target(step)?;
             let (_, definition) = store.task_definition(&step.candidate.author.task)?;
+            let frozen_check_inputs =
+                store.task_launch_check_inputs(&step.candidate.author.task)?;
             let registration = store
                 .get_project_registration("owner", &definition.project_id)?
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
                         .with_where("publication.target.registration")
                 })?;
-            (registration, definition)
+            (registration, definition, frozen_check_inputs)
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await
@@ -1224,6 +1228,7 @@ impl Router {
             &paths,
             &definition.scope,
             project.policy.as_ref(),
+            frozen_check_inputs.as_deref(),
         )
         .is_some()
         {

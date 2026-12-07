@@ -172,6 +172,355 @@ use std::{
 use ulid::Ulid;
 use workspace::recover_workspaces;
 
+struct InsertObservedChildArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    parent: i64,
+    root: i64,
+    depth: i64,
+    created_at: i64,
+    chat: bool,
+    project_scope: Option<&'a str>,
+}
+struct ResumeGenerationArgs<'a> {
+    generation: i64,
+    token: &'a str,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    clear_native: bool,
+    profile_snapshot: Option<&'a str>,
+}
+struct CreateAgentArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    workspace: &'a str,
+    parent: Option<i64>,
+    depth: i64,
+    control: &'a str,
+    profile_inherited: i64,
+    created_at: i64,
+    project_scope: Option<&'a str>,
+    policy_applied: bool,
+    policy_opt_out_reason: Option<&'a str>,
+}
+
+fn assign_worktree_path(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET workspace = ?1 WHERE id = ?2",
+        params![workspace, id],
+    )
+}
+fn set_initial_workspace_state(
+    c: &Connection,
+    state: &str,
+    updated_at: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'", params![state, updated_at, id])
+}
+fn move_agent_tree_node(
+    c: &Connection,
+    id: i64,
+    parent: Option<i64>,
+    root: i64,
+    depth: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
+        params![id, parent, root, depth],
+    )
+}
+fn unarchive_observer(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived = 0, updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND archived = 1",
+        params![updated_at, id, generation],
+    )
+}
+fn advance_observer_generation(
+    c: &Connection,
+    generation: i64,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
+        WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
+        params![generation, updated_at, id, previous_generation],
+    )
+}
+fn mark_observer_unknown(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1", params![updated_at, id, generation])
+}
+fn clear_native_wake_interruption(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = NULL
+             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
+        params![id, generation],
+    )
+}
+fn insert_observed_child(
+    c: &Connection,
+    a: InsertObservedChildArgs<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
+                 native_scope, native_ref, state, origin, observe_only, token,
+                 parent, root, depth, control, created_at, updated_at, chat, project_scope)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
+                 ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
+        params![
+            a.project,
+            a.harness,
+            a.profile,
+            a.profile_snapshot,
+            a.native_scope,
+            a.native_ref,
+            a.parent,
+            a.root,
+            a.depth,
+            a.created_at,
+            a.chat,
+            a.project_scope
+        ],
+    )
+}
+fn stop_observed_child(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
+        params![updated_at, id, generation],
+    )
+}
+fn clear_custody_namespace(c: &Connection, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
+        params![id, generation],
+    )
+}
+fn stop_idle_native(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents AS a SET state = 'stopped', updated_at = ?1
+         WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
+           AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
+           AND a.active_turn IS NULL AND a.pending = '[]'
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
+               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
+           AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
+               AND r.generation = a.generation AND r.state = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
+             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
+               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))", params![updated_at, id, generation])
+}
+fn mark_lost(c: &Connection, updated_at: i64, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn mark_failed(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn mark_stopped(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn start_first_generation(
+    c: &Connection,
+    token: &str,
+    updated_at: i64,
+    profile_snapshot: Option<&str>,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET generation = 1, state = 'starting', token = ?1,
+                                 updated_at = ?2,
+                                 custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
+                                 profile_snapshot = COALESCE(?3, profile_snapshot)
+             WHERE id = ?4 AND generation = 0 AND state = 'created'", params![token, updated_at, profile_snapshot, id])
+}
+fn resume_generation(c: &Connection, a: ResumeGenerationArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents
+         SET generation = ?1, state = 'starting', active_turn = NULL,
+             pending = '[]', token = ?2, updated_at = ?3,
+             native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
+             native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
+             profile_snapshot = COALESCE(?9, profile_snapshot),
+             custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
+         WHERE id = ?4 AND generation = ?5
+           AND state IN ('stopped', 'failed', 'lost')
+           AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
+        params![
+            a.generation,
+            a.token,
+            a.updated_at,
+            a.id,
+            a.previous_generation,
+            a.native_scope,
+            a.native_ref,
+            a.clear_native,
+            a.profile_snapshot
+        ],
+    )
+}
+fn record_native_wake_interruption(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
+        params![generation, id],
+    )
+}
+fn set_legacy_routing_account(c: &Connection, account: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+        params![account, id],
+    )
+}
+fn set_accepted_routing_account(
+    c: &Connection,
+    account: &str,
+    binding: &str,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1,
+             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
+         WHERE id = ?3",
+        params![account, binding, id],
+    )
+}
+fn reserve_capacity_generation(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+    expected: Option<i64>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = ?1
+             WHERE id = ?2 AND capacity_generation IS ?3",
+        params![generation, id, expected],
+    )
+}
+fn release_capacity_generation(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = NULL
+         WHERE id = ?1 AND capacity_generation = ?2",
+        params![id, generation],
+    )
+}
+fn set_archived(
+    c: &Connection,
+    archived: bool,
+    updated_at: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
+        params![archived, updated_at, id],
+    )
+}
+fn clear_deleted_agent_links(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn delete_selected_agents(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn create_agent(c: &Connection, a: CreateAgentArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute("INSERT INTO agents(generation, project, harness, profile,
+                                profile_snapshot, workspace, state,
+                                parent, depth, control, profile_inherited,
+                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)", params![a.project, a.harness, a.profile, a.profile_snapshot, a.workspace, a.parent, a.depth, a.control, a.profile_inherited, a.created_at, a.project_scope, a.policy_applied, a.policy_opt_out_reason])
+}
+fn inherit_chat(c: &Connection, id: i64) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET chat=1 WHERE id=?1", params![id])
+}
+fn set_private_chat_workspace(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
+        params![workspace, id],
+    )
+}
+fn set_profile_choice(c: &Connection, choice: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET profile_choice=?1 WHERE id=?2",
+        params![choice, id],
+    )
+}
+fn set_root(c: &Connection, root: i64, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET root = ?1 WHERE id = ?2",
+        params![root, id],
+    )
+}
+
 const MAX_PAGE_ENTRIES: usize = 1_000;
 /// Legacy subject copies have the daemon's thread and report or recovery
 /// envelope for this recipient. A matching thread alone can be ordinary mail.
@@ -419,6 +768,49 @@ macro_rules! db {
     };
 }
 
+/// Candidate `c` is an admitted launch or user SEND, including an explicit
+/// Resume's linked input and a handoff brief: the brief is the successor's
+/// first Owner task text when its launch carries none. Use the same predicate
+/// for admission and backfill. The trim set is Unicode White_Space, matching
+/// Rust's command validation.
+pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
+    c.principal = 'owner'
+    AND c.state <> 'rejected'
+    AND json_extract(c.cause, '$.rule') IS NULL
+    AND c.verb IN ('launch', 'send')
+    AND json_type(c.args, '$.text') = 'text'
+    AND trim(json_extract(c.args, '$.text'),
+             char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
+                  8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''
+    AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
+         OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
+         AND (c.parent_command IS NULL OR c.link_kind = 'selector'
+              OR c.link_kind = 'handoff' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'handoff')
+              OR c.link_kind = 'send' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'resume'
+                    AND json_type(p.args, '$.continue_from_stop') IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
+                                    WHERE r.command_id = p.id))))
+";
+
+/// Pin the first Owner input once its command and links have been admitted.
+pub(crate) fn pin_first_owner_message_tx(tx: &Transaction<'_>, command: &str) -> Result<()> {
+    db!(tx.execute(
+        &format!(
+            "UPDATE agents SET first_owner_command = ?1
+             WHERE id = (SELECT target FROM commands WHERE id = ?1)
+               AND first_owner_command IS NULL AND (parent IS NULL OR chat = 1)
+               AND EXISTS (SELECT 1 FROM commands c WHERE c.id = ?1
+                           AND {FIRST_OWNER_MESSAGE_PREDICATE})"
+        ),
+        [command],
+    ));
+    Ok(())
+}
+
 mod admission;
 mod attention_lookup;
 pub use attention_lookup::AttentionVersionReader;
@@ -492,6 +884,7 @@ mod resolution;
 mod retention;
 mod schema;
 mod source_batches;
+mod source_state;
 pub use source_batches::{
     CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
 };
@@ -533,7 +926,7 @@ pub use task_integration::{
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
     TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskLaunchBinding,
-    read_task_control_store,
+    TaskLaunchCheckBinding, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};
@@ -3991,6 +4384,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        restart_queue::close_restored_update_stop_waits_tx(&tx, None, now)?;
         coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
@@ -4036,10 +4430,7 @@ impl Store {
         ));
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE state = 'open'
-             AND EXISTS(SELECT 1 FROM agents a WHERE a.id = source_state.agent AND a.observe_only = 1)", [now],
-        ));
+        db!(source_state::stale_observe_only_at_restart(&tx, now));
         let adopted_process_owners = encode_json(
             &adopted
                 .keys()
@@ -4051,12 +4442,7 @@ impl Store {
              WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
             params![now, adopted_process_owners],
         ));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1
-             WHERE source IN ('os', 'git', 'workspace_process') AND state = 'open'
-               AND (source <> 'os' OR agent NOT IN (SELECT value FROM json_each(?2)))",
-            params![now, agent_ids],
-        ));
+        db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
         db!(tx.execute(
@@ -4101,7 +4487,8 @@ impl Store {
         let mut events = Vec::new();
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
-        Self::recover_lost_native_children_tx(&tx, now, &mut events)?;
+        let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
+        Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;
         let mut stops = Vec::new();
         for (command_id, target, generation, verb, encoded_outcome, dispatched) in
             dispatched_commands
@@ -4143,6 +4530,7 @@ impl Store {
                 resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
             }
         }
+        coordination::close_retired_workspace_resume_waits_tx(&tx, None, now)?;
 
         // A generation-0 Created Agent still has its accepted initial launch:
         // dispatch advances it to Starting and marks that launch dispatched
@@ -4234,6 +4622,7 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
+        events.extend(provider_holds::recover_removed_route_holds_tx(&tx, now)?);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
@@ -4575,10 +4964,12 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, 'os')",
                     params![agent_num, generation, scope.family(), scope.source()],
                 ));
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-                    params![agent_num, generation, scope.source(), now],
+                db!(source_state::open_source(
+                    &tx,
+                    agent_num,
+                    generation,
+                    scope.source(),
+                    now
                 ));
                 events.push(insert_daemon_event(
                     &tx,
@@ -4683,10 +5074,14 @@ impl Store {
         };
         let mut events = Vec::new();
         if state != source.state || health != source.health {
-            db!(tx.execute(
-                "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-                 WHERE agent = ?4 AND generation = ?5 AND source = ?6",
-                params![state, health, now, agent_num, generation, scope.source()],
+            db!(source_state::set_process_source_status(
+                &tx,
+                state,
+                health,
+                now,
+                agent_num,
+                generation,
+                scope.source()
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -4818,7 +5213,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let current = current_git_agent(&tx, agent, generation, Some(workspace))?;
+            let current = git::current_git_agent(&tx, agent, generation, Some(workspace))?;
             let agent_num = parse_agent_id(agent)?;
             let mut statement = tx
                 .prepare(
@@ -4845,10 +5240,8 @@ impl Store {
                         params![agent_num, generation, family],
                     ));
                 }
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, 'git', 'open', 'ok', ?3)",
-                    params![agent_num, generation, now],
+                db!(source_state::open_source(
+                    &tx, agent_num, generation, GIT_SOURCE, now
                 ));
                 events.push(insert_daemon_event(
                     &tx, now, "source.opened", "source", Some(agent_num), Some(generation),
@@ -4871,528 +5264,6 @@ impl Store {
         self.fault_on_persistence_error(&result);
         result
     }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One Git commit carries the source and workspace checkpoint boundaries"
-    )]
-    pub fn record_git_observation(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        snapshot: &GitSnapshot,
-        hints: &[FileChangeHint],
-        through: u64,
-        now: i64,
-        checkpoint: bool,
-    ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = self.record_git_observation_inner(
-            agent, generation, snapshot, hints, through, now, checkpoint,
-        );
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn git_baseline(&self, workspace: &str) -> Result<Option<GitBaseline>> {
-        require_nonempty(workspace, "Git workspace")?;
-        load_git_baseline(&self.connection, workspace)
-    }
-
-    pub fn git_cursor(&self, agent: &str, generation: i64) -> Result<u64> {
-        retained_git_workspace(&self.connection, agent, generation)?;
-        let source = require_git_source(&self.connection, parse_agent_id(agent)?, generation)?;
-        git_source_cursor(&source)
-    }
-
-    pub fn git_hint_page(
-        &self,
-        agent: &str,
-        generation: i64,
-        after: u64,
-        limit: usize,
-    ) -> Result<GitHintPage> {
-        retained_git_workspace(&self.connection, agent, generation)?;
-        require_git_source(&self.connection, parse_agent_id(agent)?, generation)?;
-        validate_limit(limit)?;
-        scan_git_hints(
-            &self.connection,
-            agent,
-            generation,
-            after,
-            self.high_water()?,
-            limit,
-        )
-    }
-
-    /// Cleanup candidates include retained provenance from every Agent generation.
-    pub fn git_edit_paths(&self, workspace: &str, limit: usize) -> Result<(Vec<String>, bool)> {
-        require_nonempty(workspace, "Git workspace")?;
-        validate_limit(limit)?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT DISTINCT path FROM agent_edits WHERE workspace = ?1
-             ORDER BY path LIMIT ?2",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(params![workspace, limit as i64 + 1], |row| row.get(0))
-            .map_err(sql_error!())?;
-        let mut paths = rows
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .map_err(sql_error!())?;
-        let complete = paths.len() <= limit;
-        paths.truncate(limit);
-        Ok((paths, complete))
-    }
-
-    pub fn list_agent_edits(
-        &self,
-        agent: &str,
-        generation: i64,
-        after_path: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<AgentEdit>> {
-        let agent_num = parse_agent_id(agent)?;
-        validate_limit(limit)?;
-        if let Some(path) = after_path {
-            validate_git_path(path)?;
-        }
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT workspace, path, updated_at FROM agent_edits
-             WHERE agent = ?1 AND generation = ?2 AND (?3 IS NULL OR path > ?3)
-             ORDER BY path LIMIT ?4",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(
-                params![agent_num, generation, after_path, limit as i64],
-                |row| {
-                    Ok(AgentEdit {
-                        agent: agent.to_owned(),
-                        generation,
-                        workspace: row.get(0)?,
-                        path: row.get(1)?,
-                        updated_at: row.get(2)?,
-                    })
-                },
-            )
-            .map_err(sql_error!())?;
-        let mut edits = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        enforce_page_bytes(&mut edits)?;
-        Ok(edits)
-    }
-
-    pub fn set_git_source_status(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        health: &str,
-        closed: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            if !matches!(health, "ok" | "slow" | "stale" | "error") {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Git source health must be ok, slow, stale, or error",
-                ));
-            }
-            let agent_num = parse_agent_id(agent)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let current = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git source Agent was not found"))?;
-            if generation <= 0 || generation > current.generation {
-                return Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "Git source generation is not committed",
-                ));
-            }
-            let source = require_git_source(&tx, agent_num, generation)?;
-            if closed && pending_git_hints(&tx, agent_num, generation, git_source_cursor(&source)?)?
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Git source still has unconsumed native file-change hints",
-                ));
-            }
-            let closing_workspace = closed
-                .then(|| retained_git_workspace(&tx, agent, generation))
-                .transpose()?;
-            let events = git::write_git_source_status_tx(
-                &tx, agent_num, generation, &source, health, closed, now,
-            )?
-            .into_iter()
-            .collect();
-            let retire_workspace = if let Some(workspace) = closing_workspace {
-                let shared: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM source_state s JOIN agents a ON a.id=s.agent
-                     WHERE s.source='git' AND s.state='open' AND COALESCE(
-                       (SELECT json_extract(e.data,'$.workspace') FROM events e
-                        WHERE e.agent=s.agent AND e.generation=s.generation AND e.kind='source.opened'
-                          AND json_extract(e.data,'$.source')='git' ORDER BY e.seq DESC LIMIT 1),
-                       CASE WHEN s.generation=a.generation THEN a.workspace END)=?1)",
-                    [&workspace], |row| row.get(0),
-                ).map_err(sql_error!())?;
-                (!shared).then_some(workspace)
-            } else {
-                None
-            };
-            commit_transaction(tx, &self.write_faulted)?;
-            if let Some(workspace) = retire_workspace {
-                self.git_observed_at.remove(&workspace);
-            }
-            Ok(events)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-}
-
-fn retained_git_workspace(connection: &Connection, agent: &str, generation: i64) -> Result<String> {
-    let agent_num = parse_agent_id(agent)?;
-    let current = load_agent_by_num(connection, agent_num)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
-    if generation <= 0 || generation > current.generation {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "Git generation is not committed",
-        ));
-    }
-    let opened: Option<String> = connection.query_row(
-        "SELECT data FROM events WHERE agent = ?1 AND generation = ?2 AND kind = 'source.opened'
-         AND json_extract(data, '$.source') = 'git' ORDER BY seq DESC LIMIT 1",
-        params![agent_num, generation], |row| row.get(0),
-    ).optional().map_err(sql_error!())?;
-    if let Some(opened) = opened {
-        return decode_json(&opened)?
-            .get("workspace")
-            .and_then(Value::as_str)
-            .filter(|workspace| !workspace.trim().is_empty())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Git source has no retained workspace",
-                )
-            });
-    }
-    if generation == current.generation {
-        return current
-            .workspace
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git workspace is missing"));
-    }
-    Err(Error::new(
-        ErrorCode::SourceIntegrity,
-        "historical Git workspace evidence is unavailable",
-    ))
-}
-
-fn git_interval_gap_covers(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    source: &SourceStateRecord,
-    cursor: u64,
-    through: u64,
-    family: &str,
-) -> Result<bool> {
-    if source.gap_from.as_deref() != Some(cursor.to_string().as_str())
-        || source.gap_to.as_deref() != Some(through.to_string().as_str())
-    {
-        return Ok(false);
-    }
-    let Some(seq) = source.gap_seq else {
-        return Ok(false);
-    };
-    let data: Option<String> = connection.query_row(
-        "SELECT data FROM events WHERE seq = ?1 AND agent = ?2 AND generation = ?3 AND kind = 'source.gap'",
-        params![seq, agent, generation], |row| row.get(0),
-    ).optional().map_err(sql_error!())?;
-    let Some(data) = data else {
-        return Ok(false);
-    };
-    let data = decode_json(&data)?;
-    Ok(
-        data.get("source").and_then(Value::as_str) == Some(GIT_SOURCE)
-            && data.get("gap_id").and_then(Value::as_str) == source.gap_id.as_deref()
-            && data
-                .get("families")
-                .and_then(Value::as_array)
-                .is_some_and(|families| {
-                    families.iter().any(|value| value.as_str() == Some(family))
-                })
-            && source.gap_digest.as_deref() == Some(canonical::digest(&data)?.as_slice()),
-    )
-}
-
-fn pending_git_hints(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    cursor: u64,
-) -> Result<bool> {
-    Ok(last_pending_git_hint(connection, agent, generation, cursor)?.is_some())
-}
-
-fn last_pending_git_hint(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    cursor: u64,
-) -> Result<Option<i64>> {
-    // Persisted native hints remain authoritative after their family changes owner.
-    connection
-        .query_row(
-            "SELECT MAX(e.seq) FROM events e
-            WHERE e.agent = ?1 AND e.generation = ?2 AND e.seq > ?3 AND e.family = 'tool'
-              AND e.kind = 'tool.completed' AND e.native_id IS NOT NULL
-              AND e.source NOT IN ('git', 'os', 'daemon')
-              AND json_extract(e.data, '$.tool') = 'fileChange'
-              AND json_extract(e.data, '$.status') = 'completed'
-              AND (CASE WHEN json_type(e.data, '$.changed_paths') = 'array'
-                        THEN json_array_length(e.data, '$.changed_paths') > 0 ELSE 0 END
-                   OR json_type(e.data, '$.changed_paths_truncated') = 'true'
-                   OR json_type(e.data, '$.redacted') = 'true')",
-            params![agent, generation, git_sequence(cursor)?],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
-fn current_git_agent(
-    connection: &Connection,
-    agent: &str,
-    generation: i64,
-    workspace: Option<&str>,
-) -> Result<Agent> {
-    let current = load_agent_by_num(connection, parse_agent_id(agent)?)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
-    observer::require_controlled(&current)?;
-    if generation <= 0 || generation != current.generation {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "Git observation generation is not current",
-        ));
-    }
-    let admitted = current.workspace.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Invalid,
-            "Git observation requires an admitted workspace",
-        )
-    })?;
-    require_nonempty(admitted, "Git workspace")?;
-    if workspace.is_some_and(|value| value != admitted) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git workspace does not match the Agent",
-        ));
-    }
-    Ok(current)
-}
-
-fn require_git_source(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-) -> Result<SourceStateRecord> {
-    let count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM source_owners WHERE agent = ?1 AND generation = ?2
-         AND family IN ('git', 'file') AND source = 'git' AND mechanism = 'git'",
-            params![agent, generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if count != 2 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git/file ownership was not committed before observation",
-        ));
-    }
-    load_source_state(connection, agent, generation, GIT_SOURCE)?
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git source state is missing"))
-}
-
-fn git_source_cursor(source: &SourceStateRecord) -> Result<u64> {
-    source
-        .cursor
-        .as_deref()
-        .unwrap_or("0")
-        .parse::<u64>()
-        .map_err(|_| Error::new(ErrorCode::Internal, "invalid stored Git hint cursor"))
-}
-
-fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<GitBaseline>> {
-    connection
-        .prepare_cached("SELECT head, updated_at FROM git_workspaces WHERE workspace = ?1")
-        .map_err(sql_error!())?
-        .query_row([workspace], |row| {
-            Ok(GitBaseline {
-                head: row.get(0)?,
-                updated_at: row.get(1)?,
-            })
-        })
-        .optional()
-        .map_err(sql_error!())
-}
-
-fn git_sequence(seq: u64) -> Result<i64> {
-    i64::try_from(seq).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "Git cursor exceeds signed 64-bit event sequence",
-        )
-    })
-}
-
-fn is_native_file_hint(event: &Event) -> bool {
-    event.kind == "tool.completed"
-        && event.native_id.is_some()
-        && event.data.get("tool").and_then(Value::as_str) == Some("fileChange")
-        && event.data.get("status").and_then(Value::as_str) == Some("completed")
-        && (event
-            .data
-            .get("changed_paths")
-            .and_then(Value::as_array)
-            .is_some_and(|paths| !paths.is_empty())
-            || event
-                .data
-                .get("changed_paths_truncated")
-                .and_then(Value::as_bool)
-                == Some(true)
-            || event.data.get("redacted").and_then(Value::as_bool) == Some(true))
-}
-
-fn scan_git_hints(
-    connection: &Connection,
-    agent: &str,
-    generation: i64,
-    after: u64,
-    through: i64,
-    limit: usize,
-) -> Result<GitHintPage> {
-    let after = git_sequence(after)?;
-    if after > through {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Git cursor exceeds committed high-water",
-        ));
-    }
-    let mut statement = connection
-        .prepare(
-            "SELECT seq, ts, kind, agent, generation, source, native_id, data, subject, cause
-         FROM events INDEXED BY events_git_hints WHERE seq > ?1 AND seq <= ?2
-           AND agent = ?4 AND generation = ?5 AND kind = 'tool.completed'
-           AND native_id IS NOT NULL AND source NOT IN ('git', 'os', 'daemon')
-           AND json_extract(data, '$.tool') = 'fileChange'
-           AND json_extract(data, '$.status') = 'completed'
-           AND (CASE WHEN json_type(data, '$.changed_paths') = 'array'
-                     THEN json_array_length(data, '$.changed_paths') > 0 ELSE 0 END
-                OR json_type(data, '$.changed_paths_truncated') = 'true'
-                OR json_type(data, '$.redacted') = 'true')
-         ORDER BY seq LIMIT ?3",
-        )
-        .map_err(sql_error!())?;
-    let rows = statement
-        .query_map(
-            params![
-                after,
-                through,
-                limit as i64,
-                parse_agent_id(agent)?,
-                generation
-            ],
-            event_record_from_row,
-        )
-        .map_err(sql_error!())?;
-    let mut scanned = Vec::new();
-    for row in rows {
-        scanned.push(event_from_record(row.map_err(sql_error!())?)?);
-    }
-    let rows_read = scanned.len();
-    enforce_page_bytes(&mut scanned)?;
-    // A short, untrimmed matching page proves the rest of this interval has
-    // no hints. A full or byte-trimmed page advances only through its tail.
-    let boundary = if rows_read < limit && scanned.len() == rows_read {
-        through
-    } else {
-        scanned.last().map_or(after, |event| event.seq)
-    };
-    scanned.retain(|event| {
-        event.agent.as_deref() == Some(agent)
-            && event.generation == Some(generation)
-            && event.source != GIT_SOURCE
-            && event.source != PROCESS_SOURCE
-            && event.source != "daemon"
-            && is_native_file_hint(event)
-    });
-    Ok(GitHintPage {
-        events: scanned,
-        through: boundary as u64,
-    })
-}
-
-fn load_native_git_hint(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    seq: u64,
-) -> Result<Event> {
-    let record = connection
-        .query_row(
-            "SELECT e.seq, e.ts, e.kind, e.agent, e.generation, e.source, e.native_id, e.data, e.subject, e.cause
-         FROM events e
-         WHERE e.seq = ?1 AND e.agent = ?2 AND e.generation = ?3 AND e.family = 'tool'
-           AND e.source NOT IN ('git', 'os', 'daemon') AND e.native_id IS NOT NULL",
-            params![git_sequence(seq)?, agent, generation],
-            event_record_from_row,
-        )
-        .optional()
-        .map_err(sql_error!())?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "file hint has no exact authoritative native event",
-            )
-        })?;
-    let event = event_from_record(record)?;
-    if !is_native_file_hint(&event)
-        || event.data.get("redacted").and_then(Value::as_bool) == Some(true)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "file hint is not a completed native file change",
-        ));
-    }
-    Ok(event)
-}
-
-fn validate_git_path(path: &str) -> Result<()> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
-        || path.contains(':')
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Git path must be normalized and workspace-relative",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_git_oid(oid: &str) -> Result<()> {
@@ -5520,10 +5391,8 @@ fn close_drained_workspace_process_source(
     if state == source.state && health == source.health {
         return Ok(());
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-         WHERE agent = ?4 AND generation = ?5 AND source = 'workspace_process' AND state = 'open'",
-        params![state, health, now, agent, generation],
+    db!(source_state::close_workspace_process_source(
+        tx, state, health, now, agent, generation
     ));
     events.push(insert_daemon_event(
         tx,
@@ -8135,10 +8004,12 @@ fn install_initial_source_plan(
     // manifest plan is installed by `install_plugin_sources` after PluginHost
     // manifest validation and before `agent.start`, so launch/resume dispatch
     // must not choose families per harness here.
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-        params![agent, generation, INITIAL_SOURCE, now],
+    db!(source_state::open_source(
+        tx,
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }
@@ -8157,10 +8028,12 @@ fn install_stream_source_plan(
             params![agent, generation, family, INITIAL_SOURCE],
         ));
     }
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-        params![agent, generation, INITIAL_SOURCE, now],
+    db!(source_state::open_source(
+        tx,
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }

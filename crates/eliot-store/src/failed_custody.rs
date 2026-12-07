@@ -335,12 +335,7 @@ pub(super) fn record_failed_exit(
         ],
     )
     .map_err(sql_error!())?;
-    tx.execute(
-        "UPDATE source_state SET state='closed',updated_at=?1
-         WHERE agent=?2 AND generation=?3 AND source='os' AND state='open'",
-        params![now, agent, generation],
-    )
-    .map_err(sql_error!())?;
+    source_state::close_os(tx, now, agent, generation).map_err(sql_error!())?;
     let mut events = vec![insert_daemon_event(
         tx,
         now,

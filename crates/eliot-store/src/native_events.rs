@@ -773,11 +773,7 @@ fn persist_turn_associated(
         )?;
     }
     if explicit_input_principal(&command.command.principal) {
-        db!(tx.execute(
-            "UPDATE agents SET native_wake_interrupted_generation = NULL
-             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
-            params![agent_num, generation],
-        ));
+        db!(clear_native_wake_interruption(tx, agent_num, generation));
     }
     // A SEND dispatched before Stop may acquire its exact turn after Stop
     // dispatch. Capture the association before any drained session terminal

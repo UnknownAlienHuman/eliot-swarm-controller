@@ -320,7 +320,8 @@ impl Store {
         &mut self,
         request: &RoutesEditRequest,
         now: i64,
-    ) -> Result<RoutesGetResponse> {
+    ) -> Result<Change<RoutesGetResponse>> {
+        let mut events = Vec::new();
         let rev = self.edit_definition(
             ROUTES,
             &request.id,
@@ -333,13 +334,18 @@ impl Store {
                     capacity::migrate_account_bindings_tx(tx, definition)?;
                     provider_holds::migrate_route_holds_tx(tx, revision, definition)?;
                 }
+                events =
+                    provider_holds::release_removed_route_holds_tx(tx, revision, definition, now)?;
                 Ok(())
             },
         )?;
         let definition = at_revision(&self.connection, ROUTES, rev)?;
-        Ok(RoutesGetResponse {
-            routes_rev: rev,
-            definition: Some(definition),
+        Ok(Change {
+            value: RoutesGetResponse {
+                routes_rev: rev,
+                definition: Some(definition),
+            },
+            events,
         })
     }
 

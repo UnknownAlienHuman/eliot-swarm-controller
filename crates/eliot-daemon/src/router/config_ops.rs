@@ -142,14 +142,11 @@ impl Router {
             &request.definition,
             &self.secret_policy_snapshot(),
         )?;
-        let response = self
-            .inner
-            .store
-            .lock()
-            .await
-            .edit_routes(&request, now_ms())?;
+        let mut store = self.inner.store.lock().await;
+        let change = store.edit_routes(&request, now_ms())?;
+        self.publish_locked(&change.events);
         self.signal_launch_arbitration();
-        encode(response, "accepted routes")
+        encode(change.value, "accepted routes")
     }
 
     pub(super) async fn workflow_get(

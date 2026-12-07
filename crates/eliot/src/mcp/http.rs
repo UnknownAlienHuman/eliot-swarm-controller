@@ -96,6 +96,7 @@ pub async fn run_http(data_dir: PathBuf, port: u16, managed_child: bool) -> Resu
                 remote_credential: Some(Arc::from(remote_credential.clone())),
                 require_agent: false,
                 agent_http: false,
+                local_owner: false,
                 session_lifetime: Arc::new(SessionLifetime::default()),
             })
         },
@@ -174,6 +175,7 @@ impl AgentMcpBridge {
                     remote_credential: None,
                     require_agent: true,
                     agent_http: true,
+                    local_owner: false,
                     session_lifetime: Arc::new(SessionLifetime::default()),
                 })
             },
