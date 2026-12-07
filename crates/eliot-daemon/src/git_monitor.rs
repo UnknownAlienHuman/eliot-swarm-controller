@@ -36,11 +36,11 @@ const INPUT_BYTES: usize = 32 * 1024;
 const CONFIG_PAIRS: usize = 256;
 const CONFIG_BYTES: usize = 16 * 1024;
 const HISTORY_COMMITS: usize = 64;
-const WORK_DIFF_MAX_FILES: usize = 1_000;
-const WORK_TRACKED_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const WORK_UNTRACKED_MAX_BYTES_PER_FILE: u64 = 512 * 1024;
-const WORK_UNTRACKED_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const WORK_MAX_COMMITS_AHEAD: u64 = 10_000;
+/// Streaming fingerprint reads hold one chunk per file. Dirty-path and
+/// content digests take no count or size cap: every dirty path is hashed,
+/// so large workspaces stay verifiable instead of refusing their check.
+const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
 const PROBE_TIME: Duration = Duration::from_secs(15);
 const CLEANUP_TIME: Duration = Duration::from_secs(2);
 const INDEX_ARGS: &[&str] = &["ls-files", "--stage", "-v", "-z"];
@@ -848,7 +848,7 @@ impl GitProbe {
         if !complete {
             return Ok(unavailable_work("partial_status", None, !dirty.is_empty()));
         }
-        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index);
+        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index, deadline);
         let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
         let Some(base) = base else {
             return Ok(unavailable_work(
@@ -1030,9 +1030,7 @@ impl GitProbe {
                     !dirty.is_empty() || commits_ahead > 0,
                 ));
             };
-            if changed_paths.insert(path.clone()) && changed_paths.len() > WORK_DIFF_MAX_FILES {
-                return Ok(unavailable_work("cap_exceeded", Some(dirty_digest), true));
-            }
+            changed_paths.insert(path.clone());
             if added != "-" {
                 let Ok(value) = added.parse::<u64>() else {
                     return Ok(unavailable_work(
@@ -1061,9 +1059,6 @@ impl GitProbe {
         for (path, lines) in untracked_lines {
             if !changed_paths.contains(&path) {
                 changed_paths.insert(path.clone());
-                if changed_paths.len() > WORK_DIFF_MAX_FILES {
-                    return Ok(unavailable_work("cap_exceeded", Some(dirty_digest), true));
-                }
                 insertions = insertions.saturating_add(lines);
                 hash_digest_part(&mut diff_hasher, b"untracked");
                 hash_digest_part(&mut diff_hasher, path.as_bytes());
@@ -1232,7 +1227,7 @@ impl GitProbe {
             })
             .cloned()
             .collect();
-        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index)
+        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index, deadline)
             .map(|(digest, _)| digest)
             .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
         Ok((status, dirty_digest))
@@ -2718,15 +2713,17 @@ fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
     staged_index: &BTreeMap<String, Vec<String>>,
+    deadline: Instant,
 ) -> std::result::Result<(String, BTreeMap<String, u64>), &'static str> {
-    if dirty.len() > WORK_DIFF_MAX_FILES {
-        return Err("cap_exceeded");
-    }
+    // No file-count or byte caps: every dirty path is folded into the
+    // digest in bounded memory, so large workspaces stay verifiable.
+    // Only the shared observation deadline can interrupt the walk.
     let mut hasher = Sha256::new();
     let mut untracked_lines = BTreeMap::new();
-    let mut tracked_bytes = 0_u64;
-    let mut untracked_bytes = 0_u64;
     for entry in dirty {
+        if Instant::now() >= deadline {
+            return Err("deadline_elapsed");
+        }
         hash_dirty_entry(&mut hasher, entry);
         if let Some(identity) = staged_index.get(&entry.path) {
             hash_digest_part(&mut hasher, b"index");
@@ -2734,28 +2731,7 @@ fn dirty_worktree_digest(
                 hash_digest_part(&mut hasher, part.as_bytes());
             }
         }
-        let (max_file_bytes, max_total_bytes, total_bytes) = if entry.status == "??" {
-            (
-                WORK_UNTRACKED_MAX_BYTES_PER_FILE,
-                WORK_UNTRACKED_MAX_TOTAL_BYTES,
-                &mut untracked_bytes,
-            )
-        } else {
-            // Tracked edits have their own bounded budget; do not charge
-            // them against the smaller untracked-content budget.
-            (
-                WORK_TRACKED_MAX_BYTES,
-                WORK_TRACKED_MAX_BYTES,
-                &mut tracked_bytes,
-            )
-        };
-        match read_path_content(
-            root,
-            &entry.path,
-            max_file_bytes,
-            max_total_bytes,
-            total_bytes,
-        )? {
+        match read_path_digest(root, &entry.path, deadline)? {
             PathContent::Link(target) => {
                 hash_digest_part(&mut hasher, b"symlink");
                 hash_digest_part(&mut hasher, target.to_string_lossy().as_bytes());
@@ -2763,15 +2739,10 @@ fn dirty_worktree_digest(
                     untracked_lines.insert(entry.path.clone(), 0);
                 }
             }
-            PathContent::File(bytes) => {
-                hash_dirty_file(&mut hasher, &bytes);
+            PathContent::File(digest) => {
+                hash_file_digest(&mut hasher, digest.len, &digest.sha256);
                 if entry.status == "??" {
-                    let lines = if bytes.contains(&0) {
-                        0
-                    } else {
-                        count_text_lines(&bytes)
-                    };
-                    untracked_lines.insert(entry.path.clone(), lines);
+                    untracked_lines.insert(entry.path.clone(), digest.text_lines);
                 }
             }
             PathContent::Other => {
@@ -2791,16 +2762,23 @@ fn dirty_worktree_digest(
 pub(crate) enum PathContent {
     Missing,
     Link(PathBuf),
-    File(Vec<u8>),
+    File(FileContentDigest),
     Other,
 }
 
-pub(crate) fn read_path_content(
+/// Streaming digest of one file: byte length, SHA-256 over the content,
+/// and the text line count (zero for binary content). It matches the
+/// former whole-file reads exactly while holding one chunk in memory.
+pub(crate) struct FileContentDigest {
+    len: u64,
+    sha256: [u8; 32],
+    text_lines: u64,
+}
+
+pub(crate) fn read_path_digest(
     root: &Path,
     path: &str,
-    max_file_bytes: u64,
-    max_total_bytes: u64,
-    total_bytes: &mut u64,
+    deadline: Instant,
 ) -> std::result::Result<PathContent, &'static str> {
     let mut current = root.to_path_buf();
     let parts: Vec<&str> = path.split('/').collect();
@@ -2828,40 +2806,53 @@ pub(crate) fn read_path_content(
         if !meta.is_file() {
             return Ok(PathContent::Other);
         }
-        let len = meta.len();
-        if len > max_file_bytes || total_bytes.saturating_add(len) > max_total_bytes {
-            return Err("cap_exceeded");
+        let mut file = fs::File::open(&current).map_err(|_| "unavailable")?;
+        let mut file_hasher = Sha256::new();
+        let mut chunk = vec![0_u8; DIGEST_CHUNK_BYTES];
+        let mut len = 0_u64;
+        let mut newlines = 0_u64;
+        let mut binary = false;
+        let mut last = 0_u8;
+        loop {
+            if Instant::now() >= deadline {
+                return Err("deadline_elapsed");
+            }
+            let read = file.read(&mut chunk).map_err(|_| "unavailable")?;
+            if read == 0 {
+                break;
+            }
+            let bytes = &chunk[..read];
+            file_hasher.update(bytes);
+            len += read as u64;
+            binary |= bytes.contains(&0);
+            newlines += bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+            last = bytes[read - 1];
         }
-        let file = fs::File::open(&current).map_err(|_| "unavailable")?;
-        let max_read = max_file_bytes.min(max_total_bytes - *total_bytes);
-        let mut bytes = Vec::with_capacity(len.min(max_read) as usize);
-        file.take(max_read.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|_| "unavailable")?;
-        if bytes.len() as u64 > max_read {
-            return Err("cap_exceeded");
-        }
-        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        return Ok(PathContent::File(bytes));
+        let text_lines = if binary || len == 0 {
+            0
+        } else if last == b'\n' {
+            newlines
+        } else {
+            newlines.saturating_add(1)
+        };
+        return Ok(PathContent::File(FileContentDigest {
+            len,
+            sha256: file_hasher.finalize().into(),
+            text_lines,
+        }));
     }
     Err("unavailable")
-}
-
-fn count_text_lines(bytes: &[u8]) -> u64 {
-    if bytes.is_empty() {
-        return 0;
-    }
-    let newlines = bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
-    if bytes.ends_with(b"\n") {
-        newlines
-    } else {
-        newlines.saturating_add(1)
-    }
 }
 
 fn hash_digest_part(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
+}
+
+fn hash_file_digest(hasher: &mut Sha256, len: u64, sha256: &[u8]) {
+    hash_digest_part(hasher, b"file");
+    hash_digest_part(hasher, &len.to_le_bytes());
+    hash_digest_part(hasher, sha256);
 }
 
 fn hash_dirty_entry(hasher: &mut Sha256, entry: &GitPathStatus) {
@@ -2871,12 +2862,6 @@ fn hash_dirty_entry(hasher: &mut Sha256, entry: &GitPathStatus) {
     if let Some(original) = &entry.original_path {
         hash_digest_part(hasher, original.as_bytes());
     }
-}
-
-fn hash_dirty_file(hasher: &mut Sha256, bytes: &[u8]) {
-    hash_digest_part(hasher, b"file");
-    hash_digest_part(hasher, &(bytes.len() as u64).to_le_bytes());
-    hash_digest_part(hasher, Sha256::digest(bytes).as_slice());
 }
 
 pub(crate) fn work_fingerprint_from_snapshot(snapshot: &GitSnapshot) -> Result<String> {

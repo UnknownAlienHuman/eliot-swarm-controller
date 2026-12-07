@@ -652,9 +652,6 @@ async fn check_after_edit(
     let before = match work_fingerprint(&work.workspace).await {
         Ok(fingerprint) => fingerprint,
         Err(error) => {
-            if fingerprint_cap_exceeded(&error) {
-                sync_fingerprint_cap_wait(router, key, true).await;
-            }
             settle_project_check_obligations(router, &edit.review, "refused").await;
             log_error(
                 router,
@@ -796,9 +793,6 @@ async fn check_after_edit(
             Ok(CheckOutcome::Passed) => match work_fingerprint(&work.workspace).await {
                 Ok(fingerprint) => checked_fingerprint = Some(fingerprint),
                 Err(error) => {
-                    if work.check.is_some() && fingerprint_cap_exceeded(&error) {
-                        sync_fingerprint_cap_wait(router, key, true).await;
-                    }
                     log_error(
                         router,
                         "daemon.project_check_fingerprint_failed",
@@ -996,9 +990,6 @@ async fn pre_dispatch_fingerprint(
     let dispatch_fingerprint = match work_fingerprint(workspace).await {
         Ok(fingerprint) => fingerprint,
         Err(error) => {
-            if fingerprint_cap_exceeded(&error) {
-                sync_fingerprint_cap_wait(router, key, true).await;
-            }
             settle_project_check_obligations(router, review, "refused").await;
             log_error(
                 router,
@@ -1046,11 +1037,6 @@ async fn pre_dispatch_fingerprint(
 
 async fn work_fingerprint(workspace: &str) -> Result<String> {
     GitProbe::new()?.work_fingerprint(workspace).await
-}
-
-fn fingerprint_cap_exceeded(error: &Error) -> bool {
-    error.code == ErrorCode::Unavailable
-        && error.message.as_str() == "workspace content digest: cap_exceeded"
 }
 
 async fn sync_fingerprint_cap_wait(router: &Router, key: &WorkKey, blocked: bool) {
