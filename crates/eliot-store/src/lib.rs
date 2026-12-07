@@ -8650,6 +8650,64 @@ fn load_source_state(
         .map_err(sql_error!())
 }
 
+fn delete_agent_tree_source_owners_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM source_owners WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+struct ManifestSourceOwner<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    mechanism: &'a str,
+}
+
+fn insert_manifest_source_owner_tx(
+    tx: &Transaction<'_>,
+    owner: ManifestSourceOwner<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO source_owners(agent, generation, family, source, mechanism)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            owner.agent,
+            owner.generation,
+            owner.family,
+            INITIAL_SOURCE,
+            owner.mechanism,
+        ],
+    )
+}
+
+struct SourceOwnerTransfer<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    predecessor: &'a str,
+    successor: &'a str,
+    mechanism: &'a str,
+}
+
+fn transfer_source_owner_tx(
+    tx: &Transaction<'_>,
+    transfer: SourceOwnerTransfer<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE source_owners SET source = ?1, mechanism = ?2
+                 WHERE agent = ?3 AND generation = ?4 AND family = ?5 AND source = ?6",
+        params![
+            transfer.successor,
+            transfer.mechanism,
+            transfer.agent,
+            transfer.generation,
+            transfer.family,
+            transfer.predecessor,
+        ],
+    )
+}
+
 fn install_initial_source_plan(
     tx: &Transaction<'_>,
     agent: i64,

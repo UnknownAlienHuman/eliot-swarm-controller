@@ -287,20 +287,18 @@ impl Store {
                 Some(handoff.generation), json!({"source":handoff.successor,"mechanism":handoff.mechanism,"families":handoff.families}))?);
         }
         for family in &handoff.families {
-            let changed = tx
-                .execute(
-                    "UPDATE source_owners SET source = ?1, mechanism = ?2
-                 WHERE agent = ?3 AND generation = ?4 AND family = ?5 AND source = ?6",
-                    params![
-                        handoff.successor,
-                        handoff.mechanism,
-                        agent_num,
-                        handoff.generation,
-                        family,
-                        handoff.source
-                    ],
-                )
-                .map_err(sql_error!())?;
+            let changed = transfer_source_owner_tx(
+                &tx,
+                SourceOwnerTransfer {
+                    agent: agent_num,
+                    generation: handoff.generation,
+                    family,
+                    predecessor: &handoff.source,
+                    successor: &handoff.successor,
+                    mechanism: &handoff.mechanism,
+                },
+            )
+            .map_err(sql_error!())?;
             if changed != 1 {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
