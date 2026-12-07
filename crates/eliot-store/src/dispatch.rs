@@ -879,6 +879,25 @@ fn dispatch_stop_tx(
             "another stop is unresolved for this generation",
         ));
     }
+    // A Created Agent has not dispatched its first native generation. An
+    // Owner Stop can retire its ordinary pending launch in this same commit;
+    // a managed launch instead uses the workspace cancellation latch.
+    let unstarted_launch = if command.command.principal == "owner"
+        && agent.generation == 0
+        && agent.state == AgentState::Created
+        && workspace::load_workspace(tx, agent_num)?.is_none()
+    {
+        tx.query_row(
+            "SELECT id FROM commands WHERE target=?1 AND verb='launch' AND generation=0
+             AND state IN ('accepted','queued')",
+            [agent_num],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+    } else {
+        None
+    };
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;
     events.push(insert_daemon_command_event(
         tx,
@@ -889,6 +908,30 @@ fn dispatch_stop_tx(
         id,
         json!({"command_id": id, "verb": "stop", "live_at_dispatch": !agent.is_terminal()}),
     )?);
+    if let Some(launch_id) = unstarted_launch {
+        let cancelled = Store::settle_command_tx(
+            tx,
+            &launch_id,
+            CommandState::Rejected,
+            Some(
+                json!({"reason": "stopped_before_launch", "stop_command_id": id,
+                        "native_dispatched": false}),
+            ),
+            now,
+            false,
+        )?;
+        events.extend(cancelled.events);
+        let stopped = Store::settle_command_tx(
+            tx,
+            id,
+            CommandState::Applied,
+            Some(json!({"state": "applied", "stage": "launch_cancel",
+                        "start_command_id": launch_id, "native_dispatched": false})),
+            now,
+            false,
+        )?;
+        events.extend(stopped.events);
+    }
     Ok(())
 }
 

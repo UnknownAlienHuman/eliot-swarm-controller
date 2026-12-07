@@ -894,40 +894,31 @@ impl Router {
                         return None;
                     }
                 };
-                let binding = if command.args.get("workspace_preparation").is_some() {
-                    // Admission retains this input only for a managed launch.
-                    // Its row must still be present and bound to this command.
-                    let mut committed = self.inner.bus.subscribe();
-                    match self.launch_preparation_active(id, &agent.id).await {
-                        Ok(true) => {}
-                        Ok(false) => return None,
-                        Err(error) => {
+                let mut committed = self.inner.bus.subscribe();
+                match self.pending_launch_active(id, &agent.id).await {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => {
+                        if is_transient_dispatch_snapshot_error(&error) {
+                            self.abandon_unreadable_command(id, &error).await;
+                        } else {
+                            self.reject_undispatched_error(id, &error).await;
+                        }
+                        return None;
+                    }
+                }
+                let binding = tokio::select! {
+                    binding = self.inner.plugin_host.profile_store(agent.profile_snapshot.clone(), workspace) => binding,
+                    cancelled = self.wait_for_pending_launch_cancel(id, &agent.id, &mut committed) => {
+                        if let Err(error) = cancelled {
                             if is_transient_dispatch_snapshot_error(&error) {
                                 self.abandon_unreadable_command(id, &error).await;
                             } else {
                                 self.reject_undispatched_error(id, &error).await;
                             }
-                            return None;
                         }
-                    }
-                    tokio::select! {
-                        binding = self.inner.plugin_host.profile_store(agent.profile_snapshot.clone(), workspace) => binding,
-                        cancelled = self.wait_for_launch_preparation_cancel(id, &agent.id, &mut committed) => {
-                            if let Err(error) = cancelled {
-                                if is_transient_dispatch_snapshot_error(&error) {
-                                    self.abandon_unreadable_command(id, &error).await;
-                                } else {
-                                    self.reject_undispatched_error(id, &error).await;
-                                }
-                            }
-                            return None;
-                        },
-                    }
-                } else {
-                    self.inner
-                        .plugin_host
-                        .profile_store(agent.profile_snapshot.clone(), workspace)
-                        .await
+                        return None;
+                    },
                 };
                 let binding = match binding {
                     Ok(binding) => binding,
@@ -959,11 +950,11 @@ impl Router {
         })
     }
 
-    /// An Owner Stop can withdraw a workspace launch while its detached
+    /// An Owner Stop can withdraw a pending launch while its detached
     /// command worker waits for Codex profile.store. Dropping that call closes
     /// its reply receiver; the owned metadata reader then stops and retains
     /// its launch slot until process-family cleanup is confirmed.
-    async fn launch_preparation_active(&self, id: &str, agent: &str) -> Result<bool> {
+    async fn pending_launch_active(&self, id: &str, agent: &str) -> Result<bool> {
         loop {
             let active = {
                 let store = self.inner.store.lock().await;
@@ -973,6 +964,12 @@ impl Router {
                     };
                     if !matches!(command.state, CommandState::Accepted | CommandState::Queued) {
                         return Ok(false);
+                    }
+                    // Ordinary chats and shared-checkout launches have no
+                    // managed workspace row. Their exact Stop decision
+                    // settles this command in the same Store transaction.
+                    if command.args.get("workspace_preparation").is_none() {
+                        return Ok(true);
                     }
                     let workspace = store.get_workspace(agent)?.ok_or_else(|| {
                         Error::new(
@@ -1004,7 +1001,7 @@ impl Router {
         }
     }
 
-    async fn wait_for_launch_preparation_cancel(
+    async fn wait_for_pending_launch_cancel(
         &self,
         id: &str,
         agent: &str,
@@ -1045,7 +1042,7 @@ impl Router {
                 }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if !self.launch_preparation_active(id, agent).await? {
+                    if !self.pending_launch_active(id, agent).await? {
                         return Ok(());
                     }
                 }
