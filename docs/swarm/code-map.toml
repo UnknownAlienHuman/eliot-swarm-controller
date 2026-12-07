@@ -2433,12 +2433,11 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspaces/legacy_reset_settlement.rs"
-fate = "keep"
+fate = "delete"
 stage = 12
-target = "operations.md"
-take = "Settle prior-version reset intents under their original Workspace fence using the retained writer identity."
-why = "Upgrade and rollback can expose outstanding reset rows. Keep custody readback and the fenced Owner Inbox release for those rows."
+why = "Startup checks that legacy reset custody has drained. Only exact historical release receipt reads remain."
 src = "checked"
+edits = [{ stage = 12, what = "Fence startup on any unsettled checkpoint restore and retain exact Owner release receipt readback in Store.", refs = ["crates/eliot-store/src/work_truth.rs:200", "crates/eliot-store/src/work_truth.rs:225"], symbols = ["require_legacy_checkpoint_restores_drained", "retained_checkpoint_restore_release"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/child_run.rs"

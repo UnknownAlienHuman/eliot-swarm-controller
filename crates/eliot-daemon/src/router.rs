@@ -708,7 +708,6 @@ enum DispatchTarget<'a> {
     InboxLogin,
     InboxSubmit,
     InboxTaskGoal(&'a eliot_core::api::OwnerAction),
-    InboxReleaseCheckpoint,
     InboxVerifyWorkCommit,
 }
 
@@ -1012,13 +1011,6 @@ impl Router {
             DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
             DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
             DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
-            DispatchTarget::InboxReleaseCheckpoint => {
-                require_owner(principal)?;
-                self.inner
-                    .workspaces
-                    .release_legacy_reset_fence(params)
-                    .await
-            }
             DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
         }
     }
