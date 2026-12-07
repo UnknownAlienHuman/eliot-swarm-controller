@@ -262,19 +262,27 @@ fn record_checkout_hook(committed: bool) {
     {
         return;
     }
-    let Some(branch) = input.lines().find_map(|line| {
+    let Some((new, receipt)) = input.lines().find_map(|line| {
         let mut fields = line.split(' ');
         let _old = fields.next()?;
         let new = fields.next()?;
-        (fields.next() == Some("HEAD") && fields.next().is_none())
-            .then(|| new.strip_prefix("ref:refs/heads/"))
-            .flatten()
+        if fields.next() != Some("HEAD") || fields.next().is_some() {
+            return None;
+        }
+        let receipt = if let Some(branch) = new.strip_prefix("ref:refs/heads/") {
+            (!branch.is_empty() && !branch.contains(['\t', '\r', '\n']))
+                .then(|| branch.to_owned())?
+        } else if (new.len() == 40 || new.len() == 64)
+            && new.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            String::new()
+        } else {
+            return None;
+        };
+        Some((new, receipt))
     }) else {
         return;
     };
-    if branch.is_empty() || branch.contains(['\t', '\r', '\n']) {
-        return;
-    }
     let Some(local) = git_hook_output(&["rev-parse", "--local-env-vars"], None, &[]) else {
         return;
     };
@@ -314,9 +322,30 @@ fn record_checkout_hook(committed: bool) {
     ) else {
         return;
     };
-    if row.is_empty() || !row.starts_with("checkout: moving from ") {
+    let Some((subject, _selector, commit)) = row.split_once('\t').and_then(|(subject, tail)| {
+        let (selector, commit) = tail.split_once('\t')?;
+        (!commit.contains(['\t', '\r', '\n'])).then_some((subject, selector, commit))
+    }) else {
+        return;
+    };
+    if !subject.starts_with("checkout: moving from ") {
         return;
     }
+    let branch = if !receipt.is_empty() {
+        receipt
+    } else {
+        let Some(destination) = subject.rsplit_once(" to ").map(|(_, token)| token) else {
+            return;
+        };
+        if !(7..=64).contains(&destination.len())
+            || !destination.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !new.starts_with(destination)
+            || commit != new
+        {
+            return;
+        }
+        destination.to_owned()
+    };
     let path = dir.join(format!("swarm-checkouts-{start}"));
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && metadata.len() < 65_536 => {}

@@ -34,7 +34,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
 /// adds bound launch frames, version 3 supports transferred Workspaces, and
 /// version 4 retains the bound launch's check policy on replay, and version 5
-/// can finish an active restart-clean Workspace release after rollback.
+/// distinguishes a verified detached HEAD from a symbolic branch grant.
 pub const CONTROL_READER_VERSION: u8 = 5;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
@@ -2107,6 +2107,16 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader < 5
+        && let Some(agent) = store.detached_workspace_agent()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Agent a{agent} retains a verified detached Workspace; rollback requires control journal compatibility version 5"
+            ),
+        ));
+    }
     if reader == 2
         && let Some(task) = store.transferred_workspace_task()?
     {

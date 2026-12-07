@@ -4582,7 +4582,7 @@ impl Store {
             else {
                 continue;
             };
-            if checkout.branch != branch
+            if !workspace::checkout_target_matches(&checkout, branch)
                 || core::workspace_path_key(&checkout.cwd) != core::workspace_path_key(workspace)
                 || checkout.started_at_ms > window_end
                 || checkout.completed_at_ms < window_start

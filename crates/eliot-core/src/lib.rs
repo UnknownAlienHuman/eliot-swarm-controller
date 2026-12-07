@@ -405,6 +405,18 @@ pub enum WorkspaceCreationOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_drift: Option<Box<WorkspaceBranchDrift>>,
     },
+    /// A retained Agent Resume may verify an attributed detached HEAD. The
+    /// original requested branch remains the Workspace cleanup identity.
+    VerifiedDetached {
+        repo_path: String,
+        repo_common_dir: String,
+        worktree_path: String,
+        head: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_identity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout_drift: Option<Box<WorkspaceDetachedDrift>>,
+    },
     Failed {
         code: String,
         message: String,
@@ -430,6 +442,35 @@ pub enum WorkspaceCreationOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin_evidence: Option<String>,
     },
+}
+
+/// Exact previously verified HEAD identity, distinct from the frozen cleanup
+/// branch. A detached OID is never interpreted as a branch or ref grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceHeadIdentity {
+    Symbolic { branch: String, head: String },
+    Detached { head: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDetachedDrift {
+    pub original_branch: String,
+    pub prior: WorkspaceHeadIdentity,
+    pub reflog_from: String,
+    pub reflog_to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_checkout: Option<WorkspaceGitCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_event_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_start_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_started_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

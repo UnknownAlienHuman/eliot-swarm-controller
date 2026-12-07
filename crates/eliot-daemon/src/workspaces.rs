@@ -2137,7 +2137,9 @@ impl WorkspaceManager {
             .as_ref()
             .filter(|outcome| outcome["reuse"].as_bool() == Some(true))
             .map(|outcome| &outcome["result"])
-            .filter(|result| result["branch_drift"].is_object());
+            .filter(|result| {
+                result["branch_drift"].is_object() || result["state"] == "verified_detached"
+            });
         let readback = if recorded_drift.is_some() {
             self.inspect_resume_git(git, preparation).await
         } else {
@@ -2146,18 +2148,25 @@ impl WorkspaceManager {
         if let Some(error) = workspace_creation_error(&readback) {
             return Err(error);
         }
-        if let Some(recorded) = recorded_drift
-            && let WorkspaceCreationOutcome::Verified { branch, head, .. } = &readback
-            && (recorded["branch"].as_str() != Some(branch)
-                || recorded["head"].as_str() != Some(head))
-        {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                &format!(
-                    "workspace changed after resume verification: original branch '{}' and observed branch '{}'",
-                    preparation.requested_branch, branch
-                ),
-            ));
+        if let Some(recorded) = recorded_drift {
+            let same = match &readback {
+                WorkspaceCreationOutcome::Verified { branch, head, .. } => {
+                    recorded["state"] == "verified"
+                        && recorded["branch"].as_str() == Some(branch)
+                        && recorded["head"].as_str() == Some(head)
+                }
+                WorkspaceCreationOutcome::VerifiedDetached { head, .. } => {
+                    recorded["state"] == "verified_detached"
+                        && recorded["head"].as_str() == Some(head)
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(problem(
+                    ErrorCode::SourceIntegrity,
+                    "workspace changed after resume verification",
+                ));
+            }
         }
         Ok(())
     }
@@ -3443,7 +3452,8 @@ fn creation_rollback_failed(
 
 fn workspace_creation_error(outcome: &WorkspaceCreationOutcome) -> Option<Error> {
     let (code, message, failure_where, origin, origin_evidence) = match outcome {
-        WorkspaceCreationOutcome::Verified { .. } => return None,
+        WorkspaceCreationOutcome::Verified { .. }
+        | WorkspaceCreationOutcome::VerifiedDetached { .. } => return None,
         WorkspaceCreationOutcome::Failed {
             code,
             message,
