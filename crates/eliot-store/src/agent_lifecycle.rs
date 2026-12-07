@@ -1083,10 +1083,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ));
     }
     delete_db!(delete_agent_tree_turns(tx));
-    delete_db!(tx.execute(
-        "DELETE FROM pending_requests WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(native_events::delete_agent_tree_pending_requests_tx(tx));
     delete_db!(delete_agent_tree_source_owners_tx(tx));
     delete_db!(crate::source_state::delete_agent_tree_rows(tx));
     for (table, column) in [
