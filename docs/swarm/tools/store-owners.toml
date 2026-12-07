@@ -689,7 +689,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "rule_history_coverage"
 owner = "src/retention.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/maintenance.rs"]
 
 [[table]]

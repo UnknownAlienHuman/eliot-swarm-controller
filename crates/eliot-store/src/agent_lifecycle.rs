@@ -1094,7 +1094,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(tx.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)",[]));
     // Mark a conservative history floor before removing individual retained events.
-    delete_db!(tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[]));
+    delete_db!(retention::advance_rule_history_for_deleted_agents_tx(tx));
     delete_db!(crate::event_coverage::record_event_pruning_tx(
         tx,
         "agent IN (SELECT id FROM deleted_agents)",

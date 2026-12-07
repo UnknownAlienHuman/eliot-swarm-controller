@@ -16,6 +16,12 @@ use eliot_core::ErrorCode;
 
 mod preview;
 
+pub(super) fn advance_rule_history_for_deleted_agents_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[])
+}
+
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
 const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
