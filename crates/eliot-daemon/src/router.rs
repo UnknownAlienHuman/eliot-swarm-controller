@@ -63,7 +63,7 @@ mod work_truth;
 pub(in crate::router) mod plugin_host;
 
 pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
-pub(crate) use plugin_host::{SecretSet, build_process_environment, minimal_plugin_environment};
+pub(crate) use plugin_host::{SecretSet, build_process_environment};
 
 use crate::harness_capabilities::HarnessCapabilities;
 use agent_reads::FleetObservationCache;
