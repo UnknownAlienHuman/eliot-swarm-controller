@@ -830,6 +830,22 @@ struct RuntimeRestorePoint {
 
 impl RuntimeRestorePoint {
     fn open(root: &Path, id: String) -> Result<Self> {
+        Self::open_with_manifest(root, id, verified_backup_manifest)
+    }
+
+    // Retirement uses this only to reject candidates cheaply. It reopens the
+    // exact restore points through open before repairing or retiring a journal.
+    fn open_unverified(root: &Path, id: String) -> Result<Self> {
+        Self::open_with_manifest(root, id, |root, id, _| {
+            BackupControlManifest::read(&root.join(backup_manifest_name(id)))
+        })
+    }
+
+    fn open_with_manifest(
+        root: &Path,
+        id: String,
+        read_manifest: impl FnOnce(&Path, &str, &Path) -> Result<BackupControlManifest>,
+    ) -> Result<Self> {
         let read_point = || -> Result<_> {
             let path = update_backup_path(root, &id)?;
             validate_private_file(&path)?;
@@ -841,7 +857,7 @@ impl RuntimeRestorePoint {
             if !existing_store_file(&root.join(backup_manifest_name(&id)))? {
                 return Err(restore_gap("no Runtime coverage manifest"));
             }
-            let manifest = verified_backup_manifest(root, &id, &path)?;
+            let manifest = read_manifest(root, &id, &path)?;
             if manifest.runtime_sources.is_none() {
                 return Err(restore_gap("no Runtime source watermarks"));
             }
