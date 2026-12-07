@@ -60,6 +60,11 @@ Session snapshots without a bus fact (`session/todoListChanged`,
 `session/statusChanged`, `session/branchChanged`) are explicitly ignored.
 `turn/foregroundCompleted` is a nonterminal foreground-work signal; the
 authoritative terminal is `turn/completed`, so it is also explicitly ignored.
+The durable, nonterminal `turn/modelRetryScheduled` fact maps to a bounded
+`turn.notice` of kind `retrying` only for the exact active session and turn. Its
+message uses the next native attempt, maximum and scheduled delay, without
+retaining provider prose. A delayed fact for an already terminal turn is ignored;
+the notice never settles a turn.
 A normalization failure names the
 method and the error code (`Muse {method} notification could not be normalized
 ({code})`, buffered frames likewise), so the rejection diagnostics and the retained

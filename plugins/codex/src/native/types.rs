@@ -174,12 +174,6 @@ pub struct NativeThreadConfigOverrides {
     )]
     pub agents_enabled: Option<bool>,
     #[serde(
-        rename = "features.multi_agent",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub multi_agent: Option<bool>,
-    #[serde(
         rename = "features.multi_agent_v2",
         default,
         skip_serializing_if = "Option::is_none"
@@ -223,7 +217,6 @@ impl NativeThreadConfigOverrides {
         .then_some(Self {
             model_reasoning_effort,
             agents_enabled: deny,
-            multi_agent: deny,
             multi_agent_v2: deny,
             shell_environment_policy,
             writable_roots,
