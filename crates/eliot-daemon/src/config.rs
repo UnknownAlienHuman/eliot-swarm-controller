@@ -31,7 +31,7 @@ pub(crate) mod recovery;
 pub(crate) mod settings;
 
 pub(crate) use automation::{
-    AutomationConfig, GitBaseNoticeConfig, load_automation_config, load_automation_config_snapshot,
+    AutomationConfig, load_automation_config, load_automation_config_snapshot,
 };
 use projects::{ProjectEntry, project_registrations_in};
 pub(crate) use projects::{

@@ -880,7 +880,9 @@ async fn spawn_workers(
         let monitoring = monitor_instance.clone();
         let reporter = monitor_reporter.clone();
         async move {
-            let result = monitoring.run(shutdown.clone(), reporter).await;
+            let result = monitoring
+                .run(shutdown.clone(), || reporter.running("monitor"))
+                .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };
@@ -902,7 +904,13 @@ async fn spawn_workers(
             let monitoring = git_monitoring.clone();
             let reporter = git_reporter.clone();
             async move {
-                let result = monitoring.run_git(shutdown.clone(), reporter).await;
+                let result = monitoring
+                    .run_git(
+                        shutdown.clone(),
+                        || reporter.running("git_sampler"),
+                        &|event| reporter.project_readback(event),
+                    )
+                    .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },

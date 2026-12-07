@@ -614,10 +614,6 @@ pub(super) const PENDING_TASK_DONE: &str = "
 
 pub(super) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
 
-fn local_manager_create(principal: &str, method: &str) -> bool {
-    method == "task.create" && principal.starts_with("agent:")
-}
-
 pub(super) struct TaskAdmission<'a> {
     principal: &'a str,
     id: &'a str,
@@ -627,7 +623,7 @@ pub(super) struct TaskAdmission<'a> {
     payload: Value,
     digest: Vec<u8>,
     trigger: Option<crate::TriggerAdmission<'a>>,
-    remote: Option<RemoteFence>,
+    delegation: Option<DelegatedTaskFence>,
     replay_adopt_outcome: Option<&'a str>,
 }
 
@@ -663,7 +659,7 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger: None,
-            remote: None,
+            delegation: None,
             replay_adopt_outcome: None,
         })
     }
@@ -701,7 +697,7 @@ impl<'a> TaskAdmission<'a> {
         db: &Connection,
     ) -> Result<Option<T>> {
         // Delegated receipts require the same transaction-level authority as a write.
-        if self.remote.is_some() || local_manager_create(self.principal, self.method) {
+        if self.delegation.is_some() {
             return Ok(None);
         }
         replay(db, self.id, self.principal, self.method, &self.digest)
@@ -721,35 +717,17 @@ impl<'a> TaskAdmission<'a> {
             payload,
             digest,
             trigger,
-            remote,
+            delegation,
             replay_adopt_outcome,
         } = self;
-        let receipt_principal = remote
+        let receipt_principal = delegation
             .as_ref()
-            .map_or_else(|| principal.to_owned(), RemoteFence::receipt_principal);
-        let verified_remote = remote
+            .map_or(principal, |fence| fence.receipt_principal(method));
+        let verified_scope = delegation
             .as_ref()
-            .map(|fence| fence.verify_tx(tx, method, RemoteScope::Task(&payload)))
+            .map(|fence| fence.verify_tx(tx, method, &payload))
             .transpose()?;
-        let local_project = if local_manager_create(principal, method) {
-            let definition = &payload["definition"];
-            let requested = definition["project_id"]
-                .as_str()
-                .ok_or_else(project_assignment::local_task_scope_refusal)?;
-            let project =
-                project_assignment::require_local_task_project_on(tx, principal, Some(requested))?;
-            for dependency in definition["depends"].as_array().into_iter().flatten() {
-                if task_project_on(tx, dependency.as_str().unwrap_or_default())?.as_ref()
-                    != Some(&project)
-                {
-                    return Err(project_assignment::local_task_scope_refusal());
-                }
-            }
-            Some(project)
-        } else {
-            None
-        };
-        let replayed = if let Some(fence) = &remote {
+        let replayed = if let Some(fence) = &delegation {
             fence.replay::<T>(tx, id, method, &digest)?
         } else {
             replay(tx, id, principal, method, &digest)?
@@ -760,19 +738,8 @@ impl<'a> TaskAdmission<'a> {
                 events: Vec::new(),
             });
         }
-        if let Some(verified) = &verified_remote {
+        if let Some(verified) = &verified_scope {
             verified.require_fresh_tx(tx)?;
-        }
-        if let Some(project) = &local_project {
-            project_transfer::require_no_intent(tx, project)?;
-            if payload["definition"]["review"] == Value::Bool(false)
-                && accepted_task_workflow(tx)?.1.review.enabled
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "A Project manager must preserve the workflow review requirement",
-                ));
-            }
         }
         if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
             return Err(Error::new(
@@ -793,8 +760,8 @@ impl<'a> TaskAdmission<'a> {
             ));
         }
         RemoteFence::refuse_unfenced(principal)?;
-        let remote = remote.zip(verified_remote.map(|verified| verified.primary_project));
-        let mut control = match remote {
+        let verified_delegation = delegation.as_ref().zip(verified_scope);
+        let mut control = match verified_delegation {
             Some(_) => None,
             None => task_control_context(tx, principal, method, &payload)?,
         };
@@ -811,11 +778,11 @@ impl<'a> TaskAdmission<'a> {
         {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
         }
-        insert_write_tx(tx, id, &receipt_principal, method, &digest, "null", now)?;
+        insert_write_tx(tx, id, receipt_principal, method, &digest, "null", now)?;
         insert_task_admission_tx(
             tx,
             id,
-            &receipt_principal,
+            receipt_principal,
             method,
             &digest,
             &task_id,
@@ -847,10 +814,10 @@ impl<'a> TaskAdmission<'a> {
             record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
         }
         events.push(event);
-        if let Some((fence, project)) = remote {
+        if let Some((fence, scope)) = verified_delegation {
             let outcome =
                 json!({"task_id": &task_id, "event": event_kind, "status": receipt.get("status")});
-            events.push(fence.audit_tx(tx, now, id, method, &project, outcome)?);
+            events.push(fence.audit_tx(tx, now, id, method, &scope.primary_project, outcome)?);
         }
         record_task_control_tx(
             tx,
@@ -960,6 +927,202 @@ pub(super) struct RemoteFence {
     load: std::sync::Arc<RemoteAccessGrantLoader>,
 }
 
+const LOCAL_MANAGER_MUTATION: &str = "task.manager_mutation";
+const LOCAL_MANAGER_ATTRIBUTION: &str = "task.manager_attribution";
+
+#[derive(Clone)]
+pub(super) enum DelegatedTaskFence {
+    Remote(RemoteFence),
+    Project {
+        actor: String,
+        lease: project_assignment::LocalTaskAssignment,
+    },
+}
+
+impl DelegatedTaskFence {
+    pub(super) fn verify_tx(
+        &self,
+        tx: &Transaction<'_>,
+        method: &str,
+        payload: &Value,
+    ) -> Result<VerifiedProjectScope> {
+        match self {
+            Self::Remote(fence) => fence.verify_tx(tx, method, RemoteScope::Task(payload)),
+            Self::Project { actor, lease } => {
+                let refuse = project_assignment::local_task_scope_refusal;
+                if !core::api::PROJECT_MANAGER_TASK_METHODS.contains(&method)
+                    || !core::api::discovery::method(method).is_some_and(|decl| decl.mutates)
+                    || project_assignment::local_task_assignment_on(tx, actor)?.as_ref()
+                        != Some(lease)
+                {
+                    return Err(refuse());
+                }
+                let (projects, disables_review) =
+                    task_projects_on(tx, method, payload, |_| refuse())?;
+                if projects.is_empty() || projects.iter().any(|project| project != &lease.project) {
+                    return Err(refuse());
+                }
+                Ok(VerifiedProjectScope {
+                    primary_project: lease.project.clone(),
+                    projects: vec![lease.project.clone()],
+                    task_id: payload["task_id"].as_str().map(str::to_owned),
+                    task_disables_review: disables_review,
+                    review_refusal: "A Project manager must preserve required Task review",
+                })
+            }
+        }
+    }
+
+    pub(super) fn receipt_principal(&self, method: &str) -> &str {
+        match self {
+            // Preserve the receipt identity shipped in the create-only slice.
+            Self::Project { actor, .. } if method == "task.create" => actor,
+            // Legacy pause, correction and Gate readers select Owner receipts.
+            _ => "owner",
+        }
+    }
+
+    pub(super) fn replay<T: serde::de::DeserializeOwned>(
+        &self,
+        conn: &Connection,
+        id: &str,
+        method: &str,
+        digest: &[u8],
+    ) -> Result<Option<T>> {
+        match self {
+            Self::Remote(fence) => fence.replay(conn, id, method, digest),
+            Self::Project { actor, lease } => replay_delegated_task(
+                conn,
+                id,
+                method,
+                digest,
+                |principal| {
+                    if method == "task.create" {
+                        return Ok(principal == actor);
+                    }
+                    Ok(principal == "owner"
+                        && project_manager_receipt_on(conn, id, method, Some((actor, lease)))?)
+                },
+                project_assignment::local_task_scope_refusal,
+            ),
+        }
+    }
+
+    pub(super) fn audit_tx(
+        &self,
+        tx: &Transaction<'_>,
+        now: i64,
+        id: &str,
+        method: &str,
+        project: &str,
+        outcome: Value,
+    ) -> Result<Event> {
+        match self {
+            Self::Remote(fence) => fence.audit_tx(tx, now, id, method, project, outcome),
+            Self::Project { actor, lease } => {
+                if method != "task.create" {
+                    record_project_manager_receipt_tx(tx, id, method, actor, lease)?;
+                }
+                insert_daemon_event(
+                    tx,
+                    now,
+                    LOCAL_MANAGER_MUTATION,
+                    "task",
+                    None,
+                    None,
+                    json!({"request_id": id, "actor": actor, "project_id": project, "method": method,
+                        "epoch": lease.epoch, "revision": lease.revision, "outcome": outcome}),
+                )
+            }
+        }
+    }
+}
+
+fn project_manager_attribution_id(id: &str) -> String {
+    format!("task-manager-attribution/{id}")
+}
+
+fn record_project_manager_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    method: &str,
+    actor: &str,
+    lease: &project_assignment::LocalTaskAssignment,
+) -> Result<()> {
+    // Rollback readers use the original Owner receipt. Keep attribution in a
+    // companion admission so it shares the receipt's retention, not the Event's.
+    let attribution = encode_json(&json!({"method": method, "project_id": lease.project,
+        "epoch": lease.epoch, "revision": lease.revision}))?;
+    let inserted = db!(tx.execute(
+        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
+         SELECT ?1,?2,?3,digest,task_id,?4,created_at FROM task_admissions
+         WHERE id=?5 AND method=?6 AND principal='owner'",
+        params![
+            project_manager_attribution_id(id),
+            actor,
+            LOCAL_MANAGER_ATTRIBUTION,
+            attribution,
+            id,
+            method
+        ],
+    ));
+    if inserted != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Delegated Task receipt is missing",
+        ));
+    }
+    Ok(())
+}
+
+fn project_manager_receipt_on(
+    conn: &Connection,
+    id: &str,
+    method: &str,
+    caller: Option<(&str, &project_assignment::LocalTaskAssignment)>,
+) -> Result<bool> {
+    let (actor, project, epoch, revision) = caller.map_or((None, None, 0, 0), |(actor, lease)| {
+        (
+            Some(actor),
+            Some(lease.project.as_str()),
+            lease.epoch,
+            lease.revision,
+        )
+    });
+    let attributed: Option<bool> = db!(conn
+        .query_row(
+            "SELECT (?4 IS NULL OR (json_extract(receipt,'$.method')=?3
+              AND principal=?4 AND json_extract(receipt,'$.project_id')=?5
+              AND json_extract(receipt,'$.epoch')=?6 AND json_extract(receipt,'$.revision')=?7))
+         FROM task_admissions WHERE id=?1 AND method=?2",
+            params![
+                project_manager_attribution_id(id),
+                LOCAL_MANAGER_ATTRIBUTION,
+                method,
+                actor,
+                project,
+                epoch,
+                revision
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    if let Some(attributed) = attributed {
+        return Ok(attributed);
+    }
+    // Review builds recorded only the Event. Use it while that evidence exists.
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE kind=?1
+         AND ts=(SELECT created_at FROM task_admissions WHERE id=?2 AND method=?3)
+         AND json_extract(data,'$.request_id')=?2
+         AND json_extract(data,'$.method')=?3
+         AND (?4 IS NULL OR (json_extract(data,'$.actor')=?4 AND json_extract(data,'$.project_id')=?5
+                           AND json_extract(data,'$.epoch')=?6 AND json_extract(data,'$.revision')=?7)))",
+        params![LOCAL_MANAGER_MUTATION, id, method, actor, project, epoch, revision],
+        |row| row.get(0),
+    ).map_err(sql_error!())
+}
+
 /// The Projects one remote mutation touches; all must be in the Grant.
 pub(super) enum RemoteScope<'a> {
     /// Task id, definition Project and dependencies named in the payload.
@@ -968,19 +1131,24 @@ pub(super) enum RemoteScope<'a> {
     Agents(&'a [String]),
 }
 
-pub(super) struct VerifiedRemoteScope {
+pub(super) struct VerifiedProjectScope {
     pub(super) primary_project: String,
     projects: Vec<String>,
+    task_id: Option<String>,
     task_disables_review: bool,
+    review_refusal: &'static str,
 }
 
-impl VerifiedRemoteScope {
+impl VerifiedProjectScope {
     pub(super) fn require_fresh_tx(&self, tx: &Transaction<'_>) -> Result<()> {
-        if self.task_disables_review && accepted_task_workflow(tx)?.1.review.enabled {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "A remote manager must preserve the workflow review requirement",
-            ));
+        if self.task_disables_review {
+            let task_requires_review = match self.task_id.as_deref() {
+                Some(task_id) => task_summary(tx, task_id)?.review,
+                None => false,
+            };
+            if task_requires_review || accepted_task_workflow(tx)?.1.review.enabled {
+                return Err(Error::new(ErrorCode::NotAllowed, self.review_refusal));
+            }
         }
         self.require_no_pending_transfer_tx(tx)
     }
@@ -1021,29 +1189,14 @@ impl RemoteFence {
         method: &str,
         digest: &[u8],
     ) -> Result<Option<T>> {
-        let binding: Option<(String, String, Vec<u8>)> = conn
-            .query_row(
-                "SELECT principal,method,digest FROM task_admissions WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((principal, bound_method, bound_digest)) = binding else {
-            return Ok(None);
-        };
-        if bound_method != method || !self.owns_binding(conn, id, method, &principal)? {
-            return Err(remote_scope_denial(
-                "Task receipt is outside the caller's method or identity scope",
-            ));
-        }
-        if bound_digest == digest {
-            return replay_bound_with(conn, id, &principal, method, digest, serde_json::from_value);
-        }
-        Err(Error::new(
-            ErrorCode::IdConflict,
-            "Task operation id is already bound to a different request",
-        ))
+        replay_delegated_task(
+            conn,
+            id,
+            method,
+            digest,
+            |principal| self.owns_binding(conn, id, method, principal),
+            || remote_scope_denial("Task receipt is outside the caller's method or identity scope"),
+        )
     }
 
     fn has_audit_provenance(&self, conn: &Connection, id: &str, method: &str) -> Result<bool> {
@@ -1120,7 +1273,7 @@ impl RemoteFence {
         agents: &[String],
         reply_to_delivery: Option<&str>,
         (id, digest): (&str, &[u8]),
-    ) -> Result<VerifiedRemoteScope> {
+    ) -> Result<VerifiedProjectScope> {
         // A denied Grant must return before any delivery or receipt lookup.
         let grant = self.verify_grant_tx(tx, method)?;
         let mut participants = agents.to_vec();
@@ -1161,7 +1314,7 @@ impl RemoteFence {
         tx: &Transaction<'_>,
         method: &str,
         scope: RemoteScope<'_>,
-    ) -> Result<VerifiedRemoteScope> {
+    ) -> Result<VerifiedProjectScope> {
         let grant = self.verify_grant_tx(tx, method)?;
         Self::verify_scope_tx(tx, method, scope, &grant)
     }
@@ -1221,37 +1374,17 @@ impl RemoteFence {
         method: &str,
         scope: RemoteScope<'_>,
         grant: &core::RemoteAccessGrant,
-    ) -> Result<VerifiedRemoteScope> {
-        let mut projects = Vec::new();
-        let mut task_disables_review = false;
-        match scope {
+    ) -> Result<VerifiedProjectScope> {
+        let task_id = match scope {
+            RemoteScope::Task(payload) => payload["task_id"].as_str().map(str::to_owned),
+            RemoteScope::Agents(_) => None,
+        };
+        let (mut projects, task_disables_review) = match scope {
             RemoteScope::Task(payload) => {
-                if let Some(task) = payload.get("task_id").and_then(Value::as_str) {
-                    projects.push(remote_task_project_tx(tx, task)?);
-                }
-                let definition = &payload["definition"];
-                if let Some(project) = definition.get("project_id").and_then(Value::as_str) {
-                    projects.push(project.to_owned());
-                }
-                for task in definition["depends"].as_array().into_iter().flatten() {
-                    projects.push(remote_task_project_tx(
-                        tx,
-                        task.as_str().unwrap_or_default(),
-                    )?);
-                }
-                task_disables_review = definition["review"] == Value::Bool(false);
-                if method == TASK_GATE_DECIDE
-                    && let (Some(task), Some(gate)) = (
-                        payload.get("task_id").and_then(Value::as_str),
-                        payload.get("gate_id").and_then(Value::as_str),
-                    )
-                {
-                    for dependency in dependency_gate_depends_tx(tx, task, gate)? {
-                        projects.push(remote_task_project_tx(tx, &dependency)?);
-                    }
-                }
+                task_projects_on(tx, method, payload, remote_scope_denial)?
             }
             RemoteScope::Agents(agents) => {
+                let mut projects = Vec::new();
                 for agent in agents {
                     let agent_id = core::parse_agent_id(agent)
                         .map_err(|_| remote_scope_denial("invalid Agent in mail scope"))?;
@@ -1265,8 +1398,9 @@ impl RemoteFence {
                     projects
                         .push(project.ok_or_else(|| remote_scope_denial("Agent does not exist"))?);
                 }
+                (projects, false)
             }
-        }
+        };
         let primary_project = projects
             .first()
             .cloned()
@@ -1290,10 +1424,12 @@ impl RemoteFence {
                 }
             })?;
         }
-        Ok(VerifiedRemoteScope {
+        Ok(VerifiedProjectScope {
             primary_project,
             projects,
+            task_id,
             task_disables_review,
+            review_refusal: "A remote manager must preserve required Task review",
         })
     }
 
@@ -1335,8 +1471,34 @@ impl RemoteFence {
     }
 }
 
-fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
-    task_project_on(tx, task)?.ok_or_else(|| remote_scope_denial("Task does not exist"))
+fn task_projects_on(
+    tx: &Transaction<'_>,
+    method: &str,
+    payload: &Value,
+    refuse: impl Fn(&'static str) -> Error,
+) -> Result<(Vec<String>, bool)> {
+    let lookup =
+        |task: &str| task_project_on(tx, task)?.ok_or_else(|| refuse("Task does not exist"));
+    let mut projects = Vec::new();
+    let task = payload["task_id"].as_str();
+    if let Some(task) = task {
+        projects.push(lookup(task)?);
+    }
+    let definition = &payload["definition"];
+    if let Some(project) = definition["project_id"].as_str() {
+        projects.push(project.to_owned());
+    }
+    for dependency in definition["depends"].as_array().into_iter().flatten() {
+        projects.push(lookup(dependency.as_str().unwrap_or_default())?);
+    }
+    if method == TASK_GATE_DECIDE
+        && let (Some(task), Some(gate)) = (task, payload["gate_id"].as_str())
+    {
+        for dependency in dependency_gate_depends_tx(tx, task, gate)? {
+            projects.push(lookup(&dependency)?);
+        }
+    }
+    Ok((projects, definition["review"] == Value::Bool(false)))
 }
 
 fn task_project_on(conn: &Connection, task: &str) -> Result<Option<String>> {
@@ -1396,23 +1558,56 @@ impl Store {
                 "remote access grants are unavailable",
             )
         })?;
-        self.remote_fence = Some(RemoteFence {
+        let fence = DelegatedTaskFence::Remote(RemoteFence {
             identity: remote.identity.clone(),
             expires_at: remote.expires_at,
             grant_revision,
             load,
         });
+        self.as_delegated_task_manager(fence, mutate)
+    }
+
+    pub fn as_project_task_manager<T>(
+        &mut self,
+        actor: &str,
+        mutate: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_committed_reads()?;
+        let lease = project_assignment::local_task_assignment_on(&self.connection, actor)?
+            .ok_or_else(project_assignment::local_task_scope_refusal)?;
+        self.as_delegated_task_manager(
+            DelegatedTaskFence::Project {
+                actor: actor.to_owned(),
+                lease,
+            },
+            mutate,
+        )
+    }
+
+    fn as_delegated_task_manager<T>(
+        &mut self,
+        fence: DelegatedTaskFence,
+        mutate: impl FnOnce(&mut Self, &str) -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.delegated_task_fence.replace(fence);
         let result = mutate(self, "owner");
-        self.remote_fence = None;
+        self.delegated_task_fence = previous;
         result
+    }
+
+    pub(super) fn delegated_task_fence(&self) -> Option<DelegatedTaskFence> {
+        self.delegated_task_fence.clone()
     }
 
     /// The fence of the remote manager mutation in progress, if any.
     pub(super) fn remote_fence(&self) -> Option<RemoteFence> {
-        self.remote_fence.clone()
+        match &self.delegated_task_fence {
+            Some(DelegatedTaskFence::Remote(fence)) => Some(fence.clone()),
+            _ => None,
+        }
     }
 
-    /// Prepare a Task admission; a remote manager's carries its fence.
+    /// Prepare a Task admission with the current delegated authority, if any.
     pub(super) fn task_admission<'a>(
         &self,
         principal: &'a str,
@@ -1422,8 +1617,13 @@ impl Store {
         secrets: &'a core::SecretPolicy,
         now: i64,
     ) -> Result<TaskAdmission<'a>> {
+        if principal.starts_with("agent:")
+            && core::api::PROJECT_MANAGER_TASK_METHODS.contains(&method)
+        {
+            return Err(project_assignment::local_task_scope_refusal());
+        }
         let mut admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
-        admission.remote = self.remote_fence();
+        admission.delegation = self.delegated_task_fence();
         Ok(admission)
     }
 
@@ -3871,14 +4071,48 @@ pub(super) fn replay_with<T>(
     digest: &[u8],
     decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
 ) -> Result<Option<T>> {
-    // A remote manager's receipt also carries `owner`; only that caller reads it back.
-    if principal == "owner" && super::remote_receipt_on(conn, id, method)? {
+    // A delegated receipt can carry `owner`; exact retry belongs to the delegate.
+    if principal == "owner"
+        && (super::remote_receipt_on(conn, id, method)?
+            || project_manager_receipt_on(conn, id, method, None)?)
+    {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "Task operation id is already bound to another principal, method or request",
         ));
     }
     replay_bound_with(conn, id, principal, method, digest, decode_response)
+}
+
+fn replay_delegated_task<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    id: &str,
+    method: &str,
+    digest: &[u8],
+    owns_binding: impl FnOnce(&str) -> Result<bool>,
+    refuse: impl FnOnce() -> Error,
+) -> Result<Option<T>> {
+    let binding: Option<(String, String, Vec<u8>)> = conn
+        .query_row(
+            "SELECT principal,method,digest FROM task_admissions WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((principal, bound_method, bound_digest)) = binding else {
+        return Ok(None);
+    };
+    if bound_method != method || !owns_binding(&principal)? {
+        return Err(refuse());
+    }
+    if bound_digest == digest {
+        return replay_bound_with(conn, id, &principal, method, digest, serde_json::from_value);
+    }
+    Err(Error::new(
+        ErrorCode::IdConflict,
+        "Task operation id is already bound to a different request",
+    ))
 }
 
 fn replay_bound_with<T>(
@@ -3932,6 +4166,9 @@ pub(super) fn owner_task_receipt(
     let Some(task) = action.args["task_id"].as_str() else {
         return Ok(None);
     };
+    if project_manager_receipt_on(conn, id, &action.method, None)? {
+        return Ok(None);
+    }
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions

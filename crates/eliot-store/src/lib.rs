@@ -1668,7 +1668,7 @@ pub struct Store {
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Armed only for one synchronous remote manager mutation.
-    remote_fence: Option<tasks::RemoteFence>,
+    delegated_task_fence: Option<tasks::DelegatedTaskFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -1772,7 +1772,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1870,7 +1870,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
         };
         store.migrate()?;
         // These partial indexes support refusal of case collisions with
