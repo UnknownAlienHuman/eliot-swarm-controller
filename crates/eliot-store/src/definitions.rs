@@ -486,9 +486,10 @@ impl Store {
             } else if revision(&tx, ROUTES)? == 0 {
                 if seed_retained_routes {
                     seed_retained_profiles(&tx, &mut routes)?;
+                } else {
+                    routes.require_retained_profile_routes(None)?;
                 }
                 routes.validate()?;
-                routes.require_retained_profile_routes(None)?;
                 capacity::migrate_account_bindings_tx(&tx, &routes)?;
                 provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
                 insert_definition(&tx, ROUTES, 1, &routes)?;
@@ -1225,15 +1226,6 @@ pub(super) fn resolve_route(
             });
             let first = matching.next()?;
             matching.next().is_none().then_some(first)
-        })
-        .or_else(|| {
-            agent.profile_snapshot["model"]
-                .as_str()
-                .is_none()
-                .then(|| {
-                    find(&agent.profile, NATIVE_DEFAULT_ROUTE_MODEL)
-                        .or_else(|| scoped_route(NATIVE_DEFAULT_ROUTE_MODEL))
-                })?
         })
         .ok_or_else(|| {
             Error::new(

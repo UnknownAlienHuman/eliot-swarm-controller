@@ -819,6 +819,8 @@ pub fn is_scoped_profile_route_id(id: &str) -> bool {
 impl RoutesDefinition {
     /// Seed a profile and its historical capacity principal, using only
     /// nonsecret fields. Retained routes stay available under their original IDs.
+    /// A native-default profile still needs its legacy binding so an older
+    /// daemon can dispatch an omitted model after rollback.
     pub fn seed_profile_route(
         &mut self,
         profile: &str,
@@ -855,21 +857,30 @@ impl RoutesDefinition {
         let family = model
             .and_then(super::model_family)
             .unwrap_or_else(|| harness.to_owned());
+        let native_default = model.is_none();
         let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL);
         let scoped = seeded_profile_route_id(harness, profile, &account, model);
         if self.route.iter().any(|route| {
+            let same_account = route.harness == harness && route.account == account;
+            if native_default {
+                return same_account && route.legacy_profile.as_deref() == Some(profile);
+            }
             route.id == scoped
-                || (route.id == profile || route.legacy_profile.as_deref() == Some(profile))
-                    && route.harness == harness
-                    && route.account == account
+                || same_account
                     && route.model == model
+                    && (route.id == profile || route.legacy_profile.as_deref() == Some(profile))
         }) {
             return;
         }
-        let id = if valid_id(profile)
+        let id = if native_default {
+            let digest =
+                super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
+            format!("legacy-route-{digest}")
+        } else if valid_id(profile)
             && self.route.iter().all(|route| {
                 route.id != profile && route.legacy_profile.as_deref() != Some(profile)
-            }) {
+            })
+        {
             profile.to_owned()
         } else {
             scoped
@@ -880,11 +891,11 @@ impl RoutesDefinition {
             model: model.to_owned(),
             family,
             account,
-            priority: 0,
+            priority: i64::from(native_default),
             fallback: Vec::new(),
             price: serde_json::Value::String("unknown".into()),
             verified_version: UNVERIFIED_ROUTE_VERSION.into(),
-            legacy_profile: None,
+            legacy_profile: native_default.then(|| profile.to_owned()),
         });
     }
 
