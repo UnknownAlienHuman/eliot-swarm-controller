@@ -40,6 +40,13 @@ const CLAIM_EXPIRY_PURGE_ROWS: i64 = 1_000;
 /// Conflict and list scans stop here; responses truncate honestly above it.
 const CLAIM_SCAN_ROWS: i64 = 1_001;
 
+pub(super) fn delete_agent_tree_claims_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM claims WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 /// One current non-terminal Agent in `who` scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhoWorkerRow {

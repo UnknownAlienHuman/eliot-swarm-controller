@@ -1020,13 +1020,13 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     for (table, column) in [
         ("goals", "agent"),
         ("goal_markers", "agent"),
-        ("claims", "agent"),
     ] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(attribution::delete_agent_tree_claims_tx(tx));
     delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));

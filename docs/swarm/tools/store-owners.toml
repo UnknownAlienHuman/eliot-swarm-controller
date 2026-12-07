@@ -225,7 +225,7 @@ callers = ["src/router/cleanup/delete.rs"]
 [[table]]
 name = "claims"
 owner = "src/attribution.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/attribution.rs", "src/router/child_run.rs", "src/router/patch_digest.rs"]
 
 [[table]]
