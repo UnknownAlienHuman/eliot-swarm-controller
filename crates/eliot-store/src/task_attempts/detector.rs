@@ -392,7 +392,7 @@ impl Store {
                 });
             }
             super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, None, now)?;
-            let input = corrections::pick_task_corrections_tx(
+            let input = corrections::freeze_task_corrections_tx(
                 tx,
                 &steer.scope,
                 &steer.op_id,
@@ -405,6 +405,7 @@ impl Store {
                     corrections: None,
                     correction_texts: Vec::new(),
                 },
+                false,
             )?;
             Ok(Change {
                 value: Some(input),

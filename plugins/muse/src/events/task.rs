@@ -136,6 +136,7 @@ impl TaskSource {
 
     pub(super) async fn retain_turn_correction(
         &self,
+        scope: &CommandScope,
         native_id: String,
         data: Value,
         input: &TaskInputCorrections,
@@ -167,10 +168,19 @@ impl TaskSource {
             data,
             ts: None,
         };
-        self.retain_events(vec![start, receipt]).await
+        self.retain_events_scoped(vec![start, receipt], Some(scope))
+            .await
     }
 
-    async fn retain_events(&self, mut events: Vec<NativeEvent>) -> Result<()> {
+    async fn retain_events(&self, events: Vec<NativeEvent>) -> Result<()> {
+        self.retain_events_scoped(events, None).await
+    }
+
+    async fn retain_events_scoped(
+        &self,
+        mut events: Vec<NativeEvent>,
+        exact_scope: Option<&CommandScope>,
+    ) -> Result<()> {
         if self.0.publisher.is_finished() {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -202,7 +212,16 @@ impl TaskSource {
             policy.redact_values(&mut event.data);
         }
         let native_id = events[0].native_id.clone();
-        let scope = self.scope();
+        let scope = exact_scope.unwrap_or_else(|| self.scope());
+        if scope.task != self.0.scope.task
+            || scope.r#gen != self.0.scope.r#gen
+            || scope.attempt_id != self.0.scope.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task event names a different Attempt",
+            ));
+        }
         let batch = TaskSourceBatch {
             scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(

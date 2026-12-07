@@ -116,12 +116,19 @@ impl CommandScope {
 }
 
 /// Business input from the authenticated Attempt. The caller retains the
-/// operation ID for replay; the daemon supplies the Task and revision fence.
+/// operation ID for replay and reports the revision of the definition it last
+/// acknowledged. Omitted revisions remain valid for pre-edit Attempts and
+/// historical receipts; the Store requires an explicit revision after an edit.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskFactRequest {
     pub id: String,
     pub text: Option<String>,
+    /// Task revision used for the acknowledged executor input, when available.
+    /// Absence is preserved in serialization for compatibility with old digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub rev: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_change: bool,
 }
@@ -160,6 +167,9 @@ impl TaskFactKind {
 impl TaskFactRequest {
     pub fn validate(&self, kind: TaskFactKind) -> Result<()> {
         crate::validate_command_id(&self.id)?;
+        if self.rev.is_some_and(|revision| revision <= 0) {
+            return Err(Error::invalid_field("rev", "positive Task revision"));
+        }
         if self.no_change && kind != TaskFactKind::Done {
             return Err(Error::invalid_field("no_change", "task.done only"));
         }

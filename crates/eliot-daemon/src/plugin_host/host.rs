@@ -587,6 +587,7 @@ async fn read_runtime_start(
 
 struct TaskPluginEntry {
     endpoint: PluginEndpoint,
+    live_edits: bool,
     process: Arc<AsyncMutex<TaskPluginProcess>>,
     identity: ProcessIdentity,
     instance_dir: PathBuf,
