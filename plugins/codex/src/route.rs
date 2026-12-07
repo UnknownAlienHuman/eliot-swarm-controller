@@ -468,18 +468,18 @@ fn push_override(args: &mut Vec<OsString>, key: &str, value: String) {
     args.push(OsString::from(format!("{key}={value}")));
 }
 
-/// Per-session native-subagent mapping for the installed Codex CLI
-/// (rust-v0.167.1 core/src/config/mod.rs, multi_agent_version_override).
-/// Model metadata can enable native agents despite multi_agent=false, so
-/// deny also needs agents.enabled=false and multi_agent_v2=false. The host
-/// repeats this mapping in each thread's config overlay. Allow adds nothing.
+/// Per-session native-subagent mapping for the installed Codex CLI.
+/// `agents.enabled=false` short-circuits `multi_agent_version_override` to
+/// Disabled on rust-v0.167.1 through rust-v0.174.0, so the deprecated
+/// `features.multi_agent` key is omitted: setting it only logs a deprecation
+/// warning per session. The host repeats this mapping in each thread's config
+/// overlay. Allow adds nothing.
 pub(super) fn native_subagents_argv(native_subagents: Option<&str>) -> Vec<OsString> {
     if native_subagents == Some("allow") {
         return Vec::new();
     }
-    let mut args = Vec::with_capacity(6);
+    let mut args = Vec::with_capacity(4);
     push_override(&mut args, "agents.enabled", "false".to_owned());
-    push_override(&mut args, "features.multi_agent", "false".to_owned());
     push_override(&mut args, "features.multi_agent_v2", "false".to_owned());
     args
 }

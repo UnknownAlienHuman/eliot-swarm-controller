@@ -617,6 +617,20 @@ pub struct NativeTurnModelAttemptStartedNotification {
     pub turn_id: String,
 }
 
+/// Durable, nonterminal model retry fact from Muse 1.4.25's session view.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTurnModelRetryScheduledNotification {
+    pub session_id: String,
+    pub turn_id: String,
+    pub view_cursor: String,
+    pub source_range: Value,
+    pub attempt: u64,
+    pub next_attempt: u64,
+    pub max_attempts: u64,
+    pub retry_delay_ms: u64,
+}
+
 /// Turn terminal vocabulary (SS4.5.1): completed | failed | cancelled.
 /// Wire-open: unknown values must not settle a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
