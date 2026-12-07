@@ -1371,7 +1371,6 @@ fn prune_write_select(plans: &str, has_triggers: bool) -> String {
         "SELECT id FROM writes WHERE {WRITE_AGE}
                AND {WRITE_INCLUDED}
                AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
-               AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)
                {trigger_pin}
                AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
                                AND c.state IN ('accepted','queued','dispatched','unknown'))

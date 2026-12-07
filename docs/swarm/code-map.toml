@@ -2426,7 +2426,6 @@ fate = "delete"
 stage = 12
 why = "Startup checks that legacy reset custody has drained. Only exact historical release receipt reads remain."
 src = "checked"
-edits = [{ stage = 12, what = "Fence startup on any unsettled checkpoint restore and retain exact Owner release receipt readback in Store.", refs = ["crates/eliot-store/src/work_truth.rs:200", "crates/eliot-store/src/work_truth.rs:225"], symbols = ["require_legacy_checkpoint_restores_drained", "retained_checkpoint_restore_release"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/child_run.rs"
@@ -3758,7 +3757,7 @@ take = "Source dedupe, legacy floor and exact live-generation/drain proof for pr
 why = "Folder-specific source admission and capacity give way to Tasks. Retain read and custody evidence for prior Agent generations until they drain."
 src = "checked"
 edits = [
-  { stage = 4, what = "Admit folder briefs through Task with exact dedupe and the legacy floor. Keep launch custody and startup readback for existing Agents and queued legacy launches.", symbols = ["record_folder_source_tx", "unadmitted_briefs", "assignment_generation_drained", "require_legacy_folder_intents_drained"] },
+  { stage = 4, what = "Admit folder briefs through Task with exact dedupe and the legacy floor.", symbols = ["record_folder_source_tx", "unadmitted_briefs"] },
 ]
 
 [[entry]]
@@ -4364,7 +4363,7 @@ src = "checked"
 target = "cli-mcp.md"
 edits = [
   { stage = 12, what = "Project committed daemon panic Envelopes through the existing supervisor Inbox and exact acknowledgement readback.", refs = ["crates/eliot-store/src/owner_inbox.rs:228", "crates/eliot-store/src/owner_inbox.rs:625", "crates/eliot-store/src/owner_inbox.rs:660"], symbols = ["project_supervisor_waits"] },
-  { stage = 4, what = "Project folder waits from committed Task and trigger state. Startup holds for stores with active legacy schedules or current assignment waits before retiring their projection.", symbols = ["project_task_owner_waits", "project_trigger_waits", "require_legacy_timer_waits_drained"] },
+  { stage = 4, what = "Project folder waits from committed Task and trigger state.", symbols = ["project_task_owner_waits", "project_trigger_waits"] },
   { stage = 3, what = "Project committed Task wait and provider Hold Envelopes with live probe timing. Preserve retained inbox subjects.", refs = ["crates/eliot-store/src/owner_inbox.rs:328", "crates/eliot-store/src/owner_inbox.rs:1565", "crates/eliot-store/src/owner_inbox.rs:2600"], symbols = ["project_held_tasks", "project_holds", "project_task_owner_waits"] },
   { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
   { stage = 5, what = "Keep unknown legacy obligation waits visible after moving the worker.", refs = ["crates/eliot-store/src/owner_inbox.rs:407"] },
@@ -4815,7 +4814,7 @@ why = "Ordinary Agent wake participants and retained receipts are paired with ro
 take = "Keep generation fencing and exact wake admission and settlement."
 src = "checked"
 edits = [
-  { stage = 12, what = "Keep exact Run wake admission receipts. Refuse fresh Run wakes and hold startup until prior Run wake delivery has drained.", symbols = ["require_legacy_run_wakes_drained"] },
+  { stage = 12, what = "Keep exact Run wake admission receipts and refuse fresh Run wakes.", symbols = ["agent_wake_arm"] },
 ]
 
 [[entry]]

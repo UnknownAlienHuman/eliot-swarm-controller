@@ -610,7 +610,7 @@ fn dispatch_worktree_remove_tx(
             "worktree removal binding changed",
         ));
     }
-    if repo_git_write_blocked_tx(tx, id, &workspace.repo_common_dir)? {
+    if repo_git_write_conflicts_tx(tx, id, &workspace.repo_common_dir)? {
         queue_repository_write_tx(tx, command, now, events)?;
         let queued = load_command(tx, id)?
             .ok_or_else(|| Error::new(ErrorCode::Internal, "queued removal disappeared"))?;
