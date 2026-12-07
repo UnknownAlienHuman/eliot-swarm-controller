@@ -34,16 +34,6 @@ use eliot_client::platform::linux_process::{
     LinuxProcessStat, parse_linux_process_stat_bytes, read_linux_process_stat,
 };
 
-pub(crate) fn check_execute_access(path: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let native = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: native is a NUL-terminated C string valid for this call.
-    if unsafe { libc::access(native.as_ptr(), libc::X_OK) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Whether the current account may create an entry in `dir`
 /// (`access(W_OK | X_OK)`), without creating anything.
 pub(crate) fn can_create_in(dir: &Path) -> bool {
