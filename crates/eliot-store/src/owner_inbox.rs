@@ -1,13 +1,14 @@
 //! Read-only owner decision and liveness projections over existing Store rows.
 
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
-use eliot_core::ErrorCode;
 use eliot_core::api::{
     LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
     SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
-use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
+use eliot_core::{ErrorCode, GitPathStatus};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(super) trait OwnerInboxItemSink {
@@ -2044,6 +2045,74 @@ fn project_cyber_policy_refusals(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct Observation {
+    head: String,
+    dirty_digest: Option<String>,
+    dirty: Vec<GitPathStatus>,
+}
+
+pub(crate) struct MissingWorkObservation {
+    pub seq: i64,
+    pub dirty: Vec<GitPathStatus>,
+    pub(super) head: String,
+    pub(super) digest: Option<String>,
+}
+
+impl MissingWorkObservation {
+    pub fn supports_reconciliation(&self) -> bool {
+        self.digest.is_some()
+            && !self.dirty.is_empty()
+            && self.dirty.iter().all(|entry| {
+                entry.original_path.is_none() && matches!(entry.status.as_str(), ".M" | ".D" | "??")
+            })
+    }
+}
+
+pub(crate) fn recorded_missing_work(
+    db: &Connection,
+    agent: i64,
+    generation: i64,
+    workspace: &str,
+    outcome: &Value,
+) -> eliot_core::Result<Option<MissingWorkObservation>> {
+    let marker = &outcome["last_available_git_observation"];
+    let Some(observed_at) = marker["observed_at"].as_i64() else {
+        return Ok(None);
+    };
+    let event: Option<(i64, String)> = db
+        .query_row(
+            "SELECT seq, data FROM events INDEXED BY project_overview_git
+             WHERE kind = 'git.changed' AND agent = ?1 AND generation = ?2
+               AND ts = ?3 AND source = 'git'
+               AND json_extract(data, '$.workspace') = ?4
+               AND json_extract(data, '$.complete') = 1
+             ORDER BY seq DESC LIMIT 1",
+            params![agent, generation, observed_at, workspace],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((seq, data)) = event else {
+        return Ok(None);
+    };
+    let Ok(observation) = serde_json::from_str::<Observation>(&data) else {
+        return Ok(None);
+    };
+    if marker["head"].as_str() != Some(&observation.head)
+        || marker["dirty_digest"].as_str() != observation.dirty_digest.as_deref()
+        || marker["dirty_path_count"].as_u64() != Some(observation.dirty.len() as u64)
+    {
+        return Ok(None);
+    }
+    Ok(Some(MissingWorkObservation {
+        seq,
+        dirty: observation.dirty,
+        head: observation.head,
+        digest: observation.dirty_digest,
+    }))
+}
+
 /// Work that a lost session or a removed directory could still cost.
 fn project_work_not_in_git(
     db: &Connection,
@@ -2161,9 +2230,7 @@ fn project_work_not_in_git(
         let (agent, generation, since, repo, worktree, branch, checkpoint, outcome, no_checkpoint) =
             row.map_err(sql_error!())?;
         let outcome: Value = super::decode_json(&outcome)?;
-        let observed = super::owner_decisions::recorded_missing_work(
-            db, agent, generation, &worktree, &outcome,
-        )?;
+        let observed = recorded_missing_work(db, agent, generation, &worktree, &outcome)?;
         let agent = format!("a{agent}");
         let mut choices = vec![action("inspect", "agent.get", json!({"id": &agent}))];
         if let Some(observed) = &observed
