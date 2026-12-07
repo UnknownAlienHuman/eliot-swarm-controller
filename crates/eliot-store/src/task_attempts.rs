@@ -5280,6 +5280,9 @@ mod workspaces {
             return Ok(None);
         }
         let scope = &start.scope;
+        let bound_branch = super::tasks::task_launch_binding_on(conn, &scope.task)?
+            .and_then(|binding| binding.branch)
+            .is_some();
         let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
             "SELECT a.gen,
                     (SELECT i.scope_json FROM task_runtime_intents i
@@ -5292,9 +5295,9 @@ mod workspaces {
                USING(task_id,gen,attempt_id)
              WHERE a.task_id=?1 AND a.gen<?2 AND a.role='executor'
                AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
-               AND (c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
+               AND (?3=1 OR c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
              ORDER BY a.gen DESC,a.n DESC LIMIT 1",
-            params![scope.task, scope.r#gen],
+            params![scope.task, scope.r#gen, bound_branch],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional());
         let Some((generation, source_scope, has_open_effect)) = source else {
@@ -5311,9 +5314,6 @@ mod workspaces {
             .map(parse_workspace_scope)
             .transpose()?
             .ok_or_else(unproven)?;
-        let bound_branch = super::tasks::task_launch_binding_on(conn, &scope.task)?
-            .and_then(|binding| binding.branch)
-            .is_some();
         if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
             if bound_branch && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
                 return Err(Error::new(
