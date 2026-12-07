@@ -23,7 +23,7 @@
 - send/follow_up для нетерминального Attempt: каждая durable Envelope имеет собственный id и Delivery, привязанные к текущему Attempt; provider idempotency/readback ключом служит именно Envelope.id. applied означает «провайдер принял запрос», не «модель выполнила его».
 - create с потерянным ответом даёт unknown. Плагин ищет сессию по полному LaunchMarker; использовать найденную сессию или повторить create можно лишь после надёжного устранения неопределённости, иначе автоматического повтора нет.
 - When a Copilot create receipt supplies only the provider Task ID, the original Start stays unknown and retains its account slot. Until the rollback release can settle Start on first session binding, Store leaves both IDs unset and polling reads back the exact LaunchMarker. Once a unique session matches that marker, Store binds both IDs and settles Start in the same transaction. The daemon also settles a retained Task ID with an unknown Start. Enable Task-ID-only persistence once the rollback release has that behavior, then poll by the retained ID. Later polls require the bound session ID.
-- For production qualification, the Owner can set `ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY` to the selected Task ULID when starting the daemon. Only an accepted create reply for that Task is discarded. The original start remains committed and recovery uses marker readback. Restart without the switch after capturing the unknown receipt.
+- The [live Stage 11 runbook](#live-stage-11-copilot-qualification) uses a Task-scoped create-reply fault to qualify marker recovery against the real provider.
 - follow_up с потерянным ответом тоже даёт unknown, но наличие session по LaunchMarker не доказывает применение сообщения. Нужен provider command id/receipt или readback конкретного сообщения с тем же Envelope.id. Если API не даёт проверяемого readback/deduplication — Delivery остаётся unknown и автоматически не отправляется повторно.
 - A proved `waiting_input` observation holds the current Task as `blocked:owner` and opens its normal Owner Inbox wait in the same transaction. The Attempt keeps its reserved account slot and Swarm polls its original session. The Owner can answer in Copilot or cancel the Task. A Task edit supersedes the wait and uses the existing scoped Stop. Exact active or terminal readback lifts only this input hold. An unconfirmed or unmapped state preserves it. Copilot Task and session states that map to different classes are unconfirmed. Terminal evidence closes that Attempt and frees its slot independently of result import. Provider failure or cancellation alone never marks the Task done. An orphan's terminal receipt releases only its original reservation.
 - Результат получают fetch ветки/PR провайдера в refs/swarm/cloud/<task-id>-g<generation>, немедленно запускают SecretScan, затем замораживают Candidate по OID. Проверки, review и merge выполняет наша система на этом OID.
@@ -48,6 +48,92 @@
 - При неизвестном state плагин не принимает Candidate и продолжает polling. Только авторитетный provider terminal state завершает удалённую сессию; отсутствие изменения само по себе не является terminal evidence.
 - SecretScan finding: Candidate не допускается, результат помещается в карантин, владелец получает уведомление без значения секрета и указание проверить/отозвать затронутый ключ. Удаление remote-ветки — только если это подтверждённая собственная ветка Swarm и пройден gate cleanup; чужая ветка/PR не удаляется автоматически.
 - Неоднозначный fetch, потерянный API ответ или отмена без подтверждения остаются unknown/orphan; положительный ответ без OID не считается Candidate.
+
+### Live Stage 11 Copilot qualification
+
+**Prepare the Owner window.** Use the registered production Project whose `git.publication.github_cli.repository` is `UnknownAlienHuman/eliot-swarm-controller` and whose base is `main`. Use the approved Windows daemon binary containing #1875 and #1942, the existing GitHub CLI user login through the forge process, and route `copilot-qualification` with its one-slot account. Obtain Owner approval for the live call, configuration window, and daemon replacements before changing anything.
+
+In the approved configuration window, record the previous settings, routes and workflow values and revisions. Set Claim and merge Gates to `owner` before enabling the cloud route, and approve only the qualification Task's exact Claim Gate. Retain `pull_request` publication, add `cloud:copilot-qualification` to the Project's profiles, and bind the approved numeric repository and user IDs in [`git.publication.hardened`](github.md). Make Copilot the unique highest-priority eligible executor for this Project, with an empty fallback list and a free account slot. Verify through policy readback that the applicable rules require a PR to `main`, forbid force-push and deletion, and give the provider no bypass.
+
+Apply the reviewed `projects` section through [Owner Settings](../config.md) using the current settings revision. Use `swarm routes edit --expected-rev <ROUTES_REV> <ROUTES_TOML>` and `swarm workflow edit --expected-rev <WORKFLOW_REV> <WORKFLOW_TOML>` with `--data-dir $data` for the reviewed route and Gate changes.
+
+```powershell
+$data = Join-Path $env:USERPROFILE 'swarm-data'
+$route = 'copilot-qualification'
+$repo = 'UnknownAlienHuman/eliot-swarm-controller'
+$daemonInfo = Get-Content -LiteralPath (Join-Path $data 'daemon.json') -Raw | ConvertFrom-Json
+$release = (Get-Process -Id $daemonInfo.pid -ErrorAction Stop).Path
+$projectRows = @(swarm --data-dir $data project list --json | ConvertFrom-Json |
+  Where-Object { $_.git.publication.github_cli.repository -eq $repo })
+if (-not $release -or $projectRows.Count -ne 1) { throw 'Expected the approved release and one registered production Project' }
+$project = $projectRows[0].id
+$task = @'
+import secrets, time
+n = (int(time.time()*1000) << 80) | secrets.randbits(80)
+alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+print("".join(alphabet[(n >> i) & 31] for i in range(125, -1, -5)))
+'@ | python -I -
+if ($LASTEXITCODE -ne 0 -or [string]$task -cnotmatch '^[0-7][0-9A-HJKMNP-TV-Z]{25}$') { throw 'Could not mint a Task ID' }
+$qualification = swarm --data-dir $data routes qualify $route --json | ConvertFrom-Json
+if ($qualification.binding.target.route_id -ne $route -or $qualification.refusal) { throw 'Copilot route qualification failed' }
+```
+
+**Exercise one Start.** After a `qualified` route receipt, use the Owner's approved maintenance window to replace only the daemon. Verify the prior daemon has exited and the normal supervisor will not start a competing instance. In the approved foreground launcher terminal, use the saved `$release`, `$data` and `$task` values. The Windows updater strips inherited `ELIOT_*` variables. Stop the run if the launcher cannot carry the scoped override safely.
+
+```powershell
+$env:ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY = $task
+try { & $release --data-dir $data daemon --foreground }
+finally { Remove-Item Env:ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY -ErrorAction SilentlyContinue }
+```
+
+From the separate Owner control terminal, use the same `$task` for create and let the Claim Gate appear before deciding it.
+
+```powershell
+@{project_id=$project; kind='change'; mode='direct'; review=$true;
+  source_request='Owner-approved Stage 11 Copilot qualification.';
+  goal='Inspect the cloud-agent runbook, then wait for Owner input. Do not edit, commit, or publish.';
+  criteria=@('C1: Leave the repository unchanged and wait for Owner input.');
+  scope=@('docs/swarm/implementation/plugins/cloud-agents.md')} | ConvertTo-Json -Compress |
+  swarm --data-dir $data task create --project $project --definition - --id $task --json
+```
+
+```powershell
+$gate = (swarm --data-dir $data task gate --task-id $task --json | ConvertFrom-Json).gate
+if ($gate.subject.kind -ne 'claim' -or $gate.subject.route_binding.route_id -ne $route `
+    -or $gate.subject.route_binding.harness -ne 'copilot') { throw 'Expected the Copilot Claim Gate' }
+swarm --data-dir $data task gate-decide --task-id $task --gate-id $gate.id --expected-rev $gate.rev --json
+```
+
+Retain the operation IDs printed by the CLI. First expect one committed `task.remote_start_sending` and `task.remote_poll_unconfirmed` with `reason=create_reply_dropped`, with Start `unknown` and the slot still occupied. From an Owner shell without the override, run `swarm --data-dir $data daemon update $release --wait-seconds 60 --json` on the same release and Store. If the drain defers, let it settle or use `swarm --data-dir $data daemon update --cancel $prepareId --json` with the returned preparation ID before commit. Keep the original Task and Start. After restart expect the same `op_id`, Attempt and LaunchMarker, both provider IDs bound, Start `applied`, and a higher `poll_cursor`. If marker readback already settled before restart, record a bound-session restart only. Do not create a second Task to force the missed window.
+
+For exact receipts use `swarm --data-dir $data task get --task-id $task --section detail --json` and the following query through a read-only SQLite connection to `$data/eliot.db`, binding `?1` to `$task`.
+
+```sql
+SELECT r.op_id,r.attempt_id,r.rev,r.gen,r.launch_marker,r.task_id,r.session_id,
+       r.poll_cursor,r.last_observation,r.provider_state,r.state_class,r.orphan,
+       r.terminal_id,i.state AS start_state,a.status,a.native_work,a.budget_charge
+FROM task_remote_runtimes r JOIN task_runtime_intents i ON i.op_id=r.op_id
+JOIN task_attempts a ON a.attempt_id=r.attempt_id
+WHERE r.swarm_task_id=?1;
+
+SELECT kind,json_extract(data,'$.reason') AS reason FROM events
+WHERE kind IN ('task.remote_start_sending','task.remote_poll_unconfirmed',
+               'task.remote_orphaned','task.remote_terminal')
+  AND COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'))=?1
+ORDER BY seq;
+```
+
+**Abort and settle.** Run this after recovery while the provider is nonterminal, or immediately if the run diverges.
+
+```powershell
+$current = (swarm --data-dir $data task get --task-id $task --section detail --json | ConvertFrom-Json).task
+if ($current.task_id -ne $task -or $current.rev -lt 1) { throw 'Read the exact Task before cancelling' }
+swarm --data-dir $data task cancel --task-id $task --expected-rev $current.rev --reason 'End Stage 11 Copilot qualification' --json
+```
+
+Keep the cancel ID for exact replay. The Task should become `cancelled` immediately. The adapter returns `unsupported` for provider cancel, so expect `task.remote_orphaned`, an Owner Inbox wait, and the original slot held until `task.remote_terminal` matches both bound provider IDs. Then the Attempt settles and the wait closes. Keep polling on the approved binding, and leave the cancelled Task's output out of the Candidate path. If the provider settles too early, record the terminal evidence and leave the orphan case open. After exact settlement, restore the temporary routing and publication settings before restoring the Gates. Use the current revisions to preserve intervening changes.
+
+Review the exact live receipts before checking the lifecycle item. Live Candidate/OID qualification requires a separately approved non-cancelled result from the bound provider session.
 
 ## Провайдеры и проверенность
 
