@@ -1063,20 +1063,18 @@ fn record_child_unavailable_gap_tx(
         Some(generation),
         data,
     )?;
-    let changed = db!(tx.execute(
-        "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3,
-             gap_to = NULL, gap_seq = ?4, updated_at = ?5
-         WHERE agent = ?6 AND generation = ?7 AND source = ?8",
-        params![
-            gap_id,
-            digest,
-            from,
-            event.seq,
-            now,
-            child,
+    let changed = db!(source_state::record_child_gap(
+        tx,
+        source_state::OpenEndedGap {
+            id: &gap_id,
+            digest: digest.as_slice(),
+            from: from.as_deref(),
+            seq: event.seq,
+            updated_at: now,
+            agent: child,
             generation,
-            INITIAL_SOURCE
-        ],
+            source: INITIAL_SOURCE,
+        }
     ));
     if changed != 1 {
         return Err(Error::new(
