@@ -232,6 +232,7 @@ impl Router {
                         detail: None,
                     }],
                     worktree_caches: Vec::new(),
+                    held_worktrees: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,

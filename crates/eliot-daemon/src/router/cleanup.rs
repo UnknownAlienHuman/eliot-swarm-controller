@@ -1973,6 +1973,21 @@ impl Router {
                 CleanupPlanRequest::validate,
             )
         })?;
+        if request.stopped_worktree_holds {
+            if !matches!(principal, Principal::Owner) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "stopped worktree diagnostics require the Owner",
+                ));
+            }
+            #[cfg(windows)]
+            return cleanup_reply(self.stopped_worktree_holds_page(&request).await?);
+            #[cfg(not(windows))]
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "tagged worktree cache diagnostics require Windows",
+            ));
+        }
         if let Some(agent) = &request.retire_native_store {
             if !matches!(principal, Principal::Owner) {
                 return Err(Error::new(
@@ -2052,6 +2067,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,
@@ -3152,6 +3168,7 @@ impl Router {
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: inventory_issue.into_iter().collect(),
             continuation: None,
         };
@@ -5036,6 +5053,8 @@ fn cleanup_plan_request_binding(
         age_order: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         worktree_cache_boot: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped_worktree_holds: bool,
     }
     let value = serde_json::to_value(PlanBinding {
         principal,
@@ -5045,6 +5064,7 @@ fn cleanup_plan_request_binding(
         bulk,
         age_order,
         worktree_cache_boot: request.worktree_cache_boot.as_deref(),
+        stopped_worktree_holds: request.stopped_worktree_holds,
     })
     .map_err(|_| {
         Error::new(
@@ -5380,6 +5400,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,

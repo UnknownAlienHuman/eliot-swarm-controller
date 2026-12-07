@@ -2448,6 +2448,42 @@ impl Store {
         Ok((workspaces, total, more))
     }
 
+    /// List stopped owners of retained managed worktrees for the read-only diagnostics page.
+    pub fn stopped_workspaces_page(
+        &self,
+        after: Option<&str>,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<WorkspacePreparation>, bool)> {
+        self.ensure_committed_reads()?;
+        validate_limit(limit)?;
+        let after = after.map(parse_agent_id).transpose()?.unwrap_or(0);
+        let mut stmt = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT {WORKSPACE_COLUMNS} FROM workspaces
+             WHERE agent > ?1 AND phase <> 'removed' AND EXISTS (
+                 SELECT 1 FROM agents a WHERE a.id = workspaces.agent AND a.state = 'stopped'
+                   AND (?2 IS NULL OR a.project = ?2)
+             ) ORDER BY agent LIMIT ?3"
+            ))
+            .map_err(sql_error!())?;
+        let mut rows = stmt
+            .query_map(
+                params![after, project, limit as i64 + 1],
+                workspace_from_row,
+            )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let mut more = rows.len() > limit;
+        rows.truncate(limit);
+        let fetched = rows.len();
+        enforce_page_bytes(&mut rows)?;
+        more |= rows.len() < fetched;
+        Ok((rows, more))
+    }
+
     /// Runtime recovery/cleanup candidates only; settled workspace history stays
     /// durable without allocating an operation slot in the daemon.
     pub fn list_pending_workspace_preparations(
