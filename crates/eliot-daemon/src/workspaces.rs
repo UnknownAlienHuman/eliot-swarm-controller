@@ -1168,7 +1168,7 @@ impl WorkspaceManager {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<u64>> {
-        use crate::platform::script_file::{CleanupPath, CleanupTree, Directory};
+        use crate::platform::script_file::{CleanupTree, Directory};
 
         require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
         let slot = self.register_slot(preparation).await?;
@@ -1180,37 +1180,23 @@ impl WorkspaceManager {
             agent_id: preparation.agent.clone(),
             generation: preparation.target_generation,
         };
-        let (profile, creation_identity) = {
+        let (profile, binding) = {
             let store = self.inner.store.lock().await;
             let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
                 return Ok(None);
             };
-            let Some(identity) =
-                store.worktree_cache_identity(&scope, &preparation.worktree_path)?
-            else {
+            let Some(binding) = store.worktree_scratch_binding(preparation)? else {
                 return Ok(None);
             };
-            (profile, identity)
+            (profile, binding)
         };
         let scratch = frozen_scratch(&profile)?;
         if scratch.is_empty() {
             return Ok(Some(0));
         }
-        let binding = CleanupPath::open(Path::new(&preparation.worktree_path))?;
-        if !matches!(
-            binding.creation_identity(),
-            Ok(ref current) if current == &creation_identity
-        ) {
-            return Ok(None);
-        }
         let git = WorkspaceGit::new()?;
         let scan = git
-            .scratch_reclaim_scan(
-                preparation,
-                &scratch,
-                &creation_identity,
-                Instant::now() + GIT_TIME,
-            )
+            .scratch_reclaim_scan(preparation, &scratch, &binding, Instant::now() + GIT_TIME)
             .await?;
         let mut reclaimed = 0_u64;
         let mut first_error = None;
@@ -1237,7 +1223,6 @@ impl WorkspaceManager {
             let deadline = Instant::now() + GIT_TIME;
             git.confirm_scratch_reclaim(preparation, &scan, deadline)
                 .await?;
-            scan.git.require_creation_identity(&creation_identity)?;
             let reservation = {
                 let _gate = slot.gate.clone().lock_owned().await;
                 let _startup = self.inner.startup_gate.lock().await;
@@ -1248,11 +1233,7 @@ impl WorkspaceManager {
                 if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
                     return Ok(None);
                 }
-                let Some(reservation) = store.reserve_worktree_cache(
-                    &preparation.worktree_path,
-                    &scope,
-                    &creation_identity,
-                )?
+                let Some(reservation) = store.reserve_worktree_scratch(preparation, &binding)?
                 else {
                     return Ok(None);
                 };
@@ -1283,9 +1264,11 @@ impl WorkspaceManager {
                 }
             };
             let git = Arc::clone(&scan.git);
+            let binding = binding.clone();
             let removed = tokio::task::spawn_blocking(move || {
                 let _reservation = reservation;
                 let _git_locks = git.lock_for_removal()?;
+                git.require_scratch_binding(&binding)?;
                 tree.remove(|| Instant::now() >= deadline)
             })
             .await
@@ -1330,9 +1313,7 @@ impl WorkspaceManager {
         store: &eliot_store::Store,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<Value>> {
-        if !store.managed_worktree_scratch_reclaim_allowed(preparation)?
-            || store.has_open_git_sources_within(&preparation.worktree_path)?
-        {
+        if store.has_open_git_sources_within(&preparation.worktree_path)? {
             return Ok(None);
         }
         let agent = store
