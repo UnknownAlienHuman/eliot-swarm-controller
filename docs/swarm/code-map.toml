@@ -1042,8 +1042,8 @@ path = "crates/eliot-core/src/api/git.rs"
 fate = "rewrite"
 stage = 7
 target = "integrator.md"
-take = "Keep fetch, diff, and the project-check event and publication-subject validators."
-why = "Task publication uses admitted Candidates and recorded steps. Historical git.publish commands read back through generic command arguments and outcomes."
+take = "Keep fetch, diff, and the Task publication-subject validator."
+why = "Task publication uses admitted Candidates and recorded steps. Generic command and event reads retain historical publication receipts and check payloads."
 src = "checked"
 
 [[entry]]
