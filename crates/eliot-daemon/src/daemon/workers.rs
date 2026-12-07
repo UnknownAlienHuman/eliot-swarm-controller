@@ -1,4 +1,4 @@
-use crate::{logging, router::Router};
+use crate::{logging, router::Router, workspace_git::ProjectReadbackEvent};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
@@ -60,7 +60,18 @@ impl WorkerReporter {
         self.router.note_worker_task_stopped(name);
     }
 
-    pub(crate) fn project_read_failed(&self, repository: &str, error: &Error) {
+    pub(crate) fn project_readback(&self, event: ProjectReadbackEvent<'_>) {
+        match event {
+            ProjectReadbackEvent::Failed { repository, error } => {
+                self.project_read_failed(repository, error);
+            }
+            ProjectReadbackEvent::RevisionSettled { repository, count } => {
+                self.project_revision_settled(repository, count);
+            }
+        }
+    }
+
+    fn project_read_failed(&self, repository: &str, error: &Error) {
         logging::record(
             &self.router.secret_policy_snapshot(),
             "daemon.worker_observation_failed",
@@ -69,7 +80,7 @@ impl WorkerReporter {
         );
     }
 
-    pub(crate) fn project_revision_settled(&self, repository: &str, count: u64) {
+    fn project_revision_settled(&self, repository: &str, count: u64) {
         logging::record_debug(
             &self.router.secret_policy_snapshot(),
             "daemon.project_git_revision_settled",

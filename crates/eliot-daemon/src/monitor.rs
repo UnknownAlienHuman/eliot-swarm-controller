@@ -3,13 +3,12 @@
 use crate::platform::unix::{LinuxProcessSweep, enumerate_process_sweep};
 use crate::{
     bus::Bus,
-    common::now_ms,
-    config::GitBaseNoticeConfig,
+    common::{PAGE_MAX, now_ms},
     fs_invalidation::WorkspaceInvalidation,
     git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
-    router::SecretSet,
-    workspace_git::{DiffCheckout, ProjectReadbackEvent, watch_checkout},
+    redaction::SecretSet,
+    workspace_git::{DiffCheckout, ProjectReadbackReporter, watch_checkout},
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -28,6 +27,7 @@ use eliot_plugin::{
     sync::LockExt,
 };
 use eliot_store::{Store, TurnStallEvidence};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -53,6 +53,22 @@ const GIT_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const WATCH_RETRY: Duration = Duration::from_secs(30);
 
 type Key = (String, i64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub(crate) struct GitBaseNoticeConfig {
+    pub(crate) enabled: bool,
+    pub(crate) wake: bool,
+}
+
+impl Default for GitBaseNoticeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            wake: true,
+        }
+    }
+}
 
 pub(crate) struct ObservationFacts {
     pub(crate) id: String,
@@ -324,20 +340,6 @@ struct GitGroup {
     inputs: Vec<GitBindingInput>,
     edited_paths: Vec<String>,
     paths_complete: bool,
-}
-
-fn report_project_readback(
-    reporter: &crate::daemon::workers::WorkerReporter,
-    event: ProjectReadbackEvent<'_>,
-) {
-    match event {
-        ProjectReadbackEvent::Failed { repository, error } => {
-            reporter.project_read_failed(repository, error);
-        }
-        ProjectReadbackEvent::RevisionSettled { repository, count } => {
-            reporter.project_revision_settled(repository, count);
-        }
-    }
 }
 
 impl Monitoring {
@@ -1499,11 +1501,11 @@ impl Monitoring {
     pub(crate) async fn run(
         self,
         mut shutdown: watch::Receiver<bool>,
-        reporter: crate::daemon::workers::WorkerReporter,
+        running: impl FnOnce(),
     ) -> Result<()> {
         let mut ticks = interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        reporter.running("monitor");
+        running();
         loop {
             if *shutdown.borrow() {
                 break;
@@ -1542,7 +1544,7 @@ impl Monitoring {
         registrations: &mut [eliot_core::api::ProjectRegistrationView],
         single: bool,
         include_git_state: bool,
-        reporter: &crate::daemon::workers::WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) {
         let unavailable = self.inner.git_unavailable.lock_recover().is_some();
         self.inner
@@ -1552,7 +1554,7 @@ impl Monitoring {
                 single,
                 include_git_state,
                 unavailable,
-                &|event| report_project_readback(reporter, event),
+                report,
             )
             .await;
     }
@@ -1560,20 +1562,20 @@ impl Monitoring {
     pub(crate) async fn run_git(
         self,
         shutdown: watch::Receiver<bool>,
-        reporter: crate::daemon::workers::WorkerReporter,
+        running: impl FnOnce(),
+        report: ProjectReadbackReporter<'_>,
     ) -> Result<()> {
         tokio::try_join!(
-            self.clone()
-                .run_workspace_git(shutdown.clone(), reporter.clone()),
-            self.run_project_readbacks(shutdown, reporter),
+            self.clone().run_workspace_git(shutdown.clone(), running),
+            self.run_project_readbacks(shutdown, report),
         )?;
         Ok(())
     }
 
-    pub(crate) async fn run_project_readbacks(
+    async fn run_project_readbacks(
         &self,
         mut shutdown: watch::Receiver<bool>,
-        reporter: crate::daemon::workers::WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) -> Result<()> {
         let mut ticks = interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1593,15 +1595,16 @@ impl Monitoring {
             }
             next = Instant::now() + SAMPLE_INTERVAL;
             let refresh = async {
-                let registrations = self.inner.store.lock().await.list_project_registrations(
-                    "owner",
-                    None,
-                    crate::router::PAGE_MAX,
-                )?;
+                let registrations = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .list_project_registrations("owner", None, PAGE_MAX)?;
                 crate::workspace_git::WorkspaceGit::refresh_project_readbacks(
                     cache,
                     &registrations,
-                    &|event| report_project_readback(&reporter, event),
+                    report,
                 )
                 .await;
                 Ok::<_, Error>(())
@@ -1618,7 +1621,7 @@ impl Monitoring {
     async fn run_workspace_git(
         self,
         mut shutdown: watch::Receiver<bool>,
-        reporter: crate::daemon::workers::WorkerReporter,
+        running: impl FnOnce(),
     ) -> Result<()> {
         let mut ticks = interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1627,7 +1630,7 @@ impl Monitoring {
         // source closes (and `agent.delete` stops answering busy) promptly.
         let mut committed = Some(self.inner.bus.subscribe());
         self.mark_git_available();
-        reporter.running("git_sampler");
+        running();
         loop {
             if *shutdown.borrow() {
                 break;

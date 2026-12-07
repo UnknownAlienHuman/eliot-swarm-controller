@@ -38,7 +38,7 @@ pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
 
 pub(super) fn decode_coordination_request<T>(
     params: &Value,
-    secrets: &crate::router::plugin_host::SecretSet,
+    secrets: &crate::redaction::SecretSet,
     method: &str,
     validate: fn(&T) -> Result<()>,
 ) -> Result<T>

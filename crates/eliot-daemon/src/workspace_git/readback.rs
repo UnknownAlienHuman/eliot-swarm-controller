@@ -36,7 +36,8 @@ pub(crate) enum ProjectReadbackEvent<'a> {
     },
 }
 
-type ProjectReadbackReporter<'a> = &'a (dyn for<'event> Fn(ProjectReadbackEvent<'event>) + Sync);
+pub(crate) type ProjectReadbackReporter<'a> =
+    &'a (dyn for<'event> Fn(ProjectReadbackEvent<'event>) + Sync);
 
 #[derive(Default)]
 pub(crate) struct ProjectReadCache {
