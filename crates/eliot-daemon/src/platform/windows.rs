@@ -1535,7 +1535,7 @@ pub(crate) fn resolve_heavy_category(pid: u32) -> Option<CommandClass> {
     }
 }
 
-fn process_image_path(process: HANDLE) -> Option<String> {
+pub(crate) fn process_image_path(process: HANDLE) -> Option<String> {
     let mut size: u32 = 32_768;
     let mut name = vec![0u16; size as usize];
     // SAFETY: the buffer holds size UTF-16 units; the kernel writes at most

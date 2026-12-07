@@ -280,7 +280,7 @@ impl PendingCommandEvent {
         if self.data["outcome"]["delivery"] == "moved" {
             "context.moved".to_owned()
         } else {
-            format!("command.{}", command_state_name(self.state))
+            format!("command.{}", self.state.as_str())
         }
     }
 

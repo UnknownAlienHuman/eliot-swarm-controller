@@ -1065,23 +1065,21 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
             break;
         }
     }
+    // A deleted terminal successor still proves that a surviving source
+    // generation handed off. Keep that no-FK row as its durable fence.
     delete_db!(tx.execute(
-        "DELETE FROM agent_successors WHERE agent IN (SELECT id FROM deleted_agents)
-             OR successor IN (SELECT id FROM deleted_agents)",
+        "DELETE FROM agent_successors WHERE agent IN (SELECT id FROM deleted_agents)",
         []
     ));
     delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
-    for (table, column) in [
-        ("agent_edits", "agent"),
-        ("workspaces", "agent"),
-        ("agent_wakes", "agent"),
-        ("background_process_wakes", "agent"),
-    ] {
+    delete_db!(agent_edits::delete_agent_tree_edits_tx(tx));
+    for (table, column) in [("workspaces", "agent"), ("agent_wakes", "agent")] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(background_wakes::delete_agent_tree_background_wakes_tx(tx));
     delete_db!(delete_agent_tree_turns(tx));
     delete_db!(native_events::delete_agent_tree_pending_requests_tx(tx));
     delete_db!(delete_agent_tree_source_owners_tx(tx));
@@ -1099,9 +1097,12 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ));
     }
     delete_db!(coordination::delete_agent_tree_notices(tx));
+    delete_db!(tx.execute(
+        "DELETE FROM attention_wakes WHERE recipient IN (SELECT id FROM deleted_agents)",
+        []
+    ));
+    delete_db!(digests::delete_agent_tree_digests_tx(tx));
     for (table, column) in [
-        ("attention_wakes", "recipient"),
-        ("completion_digests", "parent"),
         ("artifacts", "agent"),
         ("chat_organization", "agent"),
         ("git_checkpoints", "agent"),
@@ -1122,10 +1123,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         "agent IN (SELECT id FROM deleted_agents)",
         [],
     ));
-    delete_db!(tx.execute(
-        "DELETE FROM events WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(delete_agent_tree_events_tx(tx));
     // Keep every surviving child and its original ordinal. Readback must
     // report a gap for the parent whose admitted expansion is now incomplete.
     delete_db!(mark_deleted_children_pruned(tx));
