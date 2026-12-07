@@ -767,7 +767,7 @@ callers = ["src/router/switch.rs"]
 [[table]]
 name = "switch_child_id_reservations"
 owner = "src/switch.rs"
-legacy_writers = ["src/switch/recovery.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]
