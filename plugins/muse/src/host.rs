@@ -27,16 +27,16 @@ use crate::{
         },
     },
 };
-use eliot_core::ErrorCode;
 use eliot_core::{
     ContextOutcome, Error, ExecutionScope, FailureOrigin, InjectArgs, InjectPoint, Result,
     SecretPolicy, StderrSnapshot, TaskAttemptStartParams,
 };
+use eliot_core::{ErrorCode, api::TurnResolveStatus};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, MAX_TEXT_BYTES, Peer, PeerClient, PluginManifest, RpcRequest,
     peer::journal::{self, Binding, Journal},
-    protocol::stream_sources,
+    protocol::{NativeTurnEvidenceRequest, stream_sources},
     resume::ResumePreflight,
     session::{
         ModelSelection, attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
@@ -643,12 +643,12 @@ impl MusePlugin {
             .is_some_and(|instance| instance.credential.is_empty())
             && !matches!(
                 request.method.as_str(),
-                "discover.initialize" | "task.external_probe" | "shutdown"
+                "discover.initialize" | "task.external_probe" | "native.turn_evidence" | "shutdown"
             )
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
-                "The credentialless Muse reader only supports the external-session probe and shutdown",
+                "The credentialless Muse reader only supports metadata probes and shutdown",
             ));
         }
         if self
@@ -675,6 +675,7 @@ impl MusePlugin {
             "agent.stop" => self.stop(&request.params, deadline).await,
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.external_probe" => self.task_external_probe(&request.params).await,
+            "native.turn_evidence" => self.historical_turn_evidence(&request.params).await,
             "task.start_readback"
             | "task.input_ready"
             | "task.initial_send"
@@ -3313,6 +3314,137 @@ fn parse_configure_request(args: &Value) -> Result<eliot_core::ConfigureCommandA
 }
 
 impl MusePlugin {
+    /// Recover only a terminal record for the retained native session and run.
+    /// A fresh metadata host never resumes the session or sends a turn.
+    async fn historical_turn_evidence(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Muse",
+            "native.turn_evidence",
+        )?;
+        let request: NativeTurnEvidenceRequest =
+            decode(raw, "Muse native turn evidence binding is invalid")?;
+        ensure_reader_harness(&request.profile, "muse", "Muse", "native.turn_evidence")?;
+        if request.detector_op_id.is_some()
+            || !eliot_plugin::turn_readback::is_native_uuid(&request.native_ref)
+            || !eliot_plugin::turn_readback::is_native_uuid(&request.turn_id)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Muse historical turn requires native session and run IDs",
+            ));
+        }
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Muse"))?;
+        let program = required_native_cmd(
+            &request.profile,
+            "Muse native turn evidence requires a discovered native cmd",
+        )?;
+        let environment = target_environment(
+            Some(&request.target_environment),
+            request.profile.get("pass_env"),
+            "Muse",
+        )?;
+        let launch = NativeLaunch {
+            program: OsString::from(program),
+            args: vec![OsString::from("serve")],
+            cwd: Path::new(&initialized.instance_dir).to_path_buf(),
+            environment: environment.variables,
+        };
+        let policy = SecretPolicy::new(environment.secrets.iter());
+        let mut native = NativeProcess::spawn(launch, policy).await?;
+        let client = native.client();
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let read = async {
+            let identity_value = client
+                .call(
+                    "initialize",
+                    serde_json::to_value(native_initialize_params(true, None)).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Muse initialize params could not be encoded",
+                        )
+                    })?,
+                    deadline,
+                )
+                .await?;
+            let identity: crate::native::types::NativeInitializeResult =
+                serde_json::from_value(identity_value.clone()).map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse initialize response was invalid",
+                    )
+                })?;
+            if identity.schema.fingerprint.trim().is_empty()
+                || identity_value
+                    .pointer("/serverInfo/version")
+                    .and_then(Value::as_str)
+                    != Some("1.4.25")
+                || identity_value
+                    .get("sessionDurability")
+                    .and_then(Value::as_str)
+                    != Some("durable")
+                || muse_scope(&identity.muse_home) != request.native_scope
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "Muse history reader did not prove the retained native scope and durable protocol",
+                ));
+            }
+            client.notify("initialized", None, deadline).await?;
+            let session = read_owned_session_at(&client, &request.native_ref, deadline).await?;
+            if session.history.unavailable_reason().is_some() {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse retained session history is unavailable",
+                ));
+            }
+            let turn = read_owned_turn_history(
+                &client,
+                &request.native_ref,
+                &request.turn_id,
+                None,
+                &[],
+                false,
+            )
+            .await?;
+            let terminal = turn.and_then(|turn| turn.status).or_else(|| {
+                session
+                    .last_turn
+                    .filter(|last| last.turn_id == request.turn_id)
+                    .and_then(|last| match last.terminal {
+                        NativeTurnTerminal::Completed => Some("completed".to_owned()),
+                        NativeTurnTerminal::Failed => Some("failed".to_owned()),
+                        NativeTurnTerminal::Cancelled => Some("interrupted".to_owned()),
+                        NativeTurnTerminal::Other => None,
+                    })
+            });
+            let outcome = match terminal.as_deref() {
+                Some("completed") => Some(TurnResolveStatus::Completed),
+                Some("failed") => Some(TurnResolveStatus::Failed),
+                Some("interrupted") => Some(TurnResolveStatus::Interrupted),
+                _ => None,
+            };
+            Ok(json!({"native_scope":request.native_scope,
+                "native_ref":request.native_ref,"turn_id":request.turn_id,"outcome":outcome}))
+        };
+        let result = tokio::time::timeout_at(deadline, read)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Muse history reader exceeded its deadline",
+                ))
+            });
+        let close = native
+            .terminate(false, Instant::now() + std::time::Duration::from_secs(3))
+            .await;
+        close?;
+        result
+    }
+
     /// Read-only native model catalogue for `harness.models`. A dedicated
     /// reader instance queries `model/list` on a transient `muse serve`
     /// and refreshes only an empty snapshot. No session, no turn, no input

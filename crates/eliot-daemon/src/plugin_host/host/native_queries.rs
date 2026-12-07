@@ -1690,7 +1690,9 @@ fn history_environment(profile: &Value) -> Value {
         )
         .chain(native.store_paths.iter().copied())
         .chain(native.legacy_captured_paths.iter().copied())
-        .chain(native.credential_directory);
+        .chain(native.credential_directory)
+        // A protected native home can be redirected independently of HOME.
+        .chain(native.protected_env.iter().copied());
     let mut environment = serde_json::Map::new();
     for name in names {
         let captured = profile["native_route_home"]
