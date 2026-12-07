@@ -323,8 +323,10 @@ fn retained_digest_write_binding(
 /// Retained pre-fix subject copies match no bound incident event (those events
 /// carry no Agent binding) and never wake, however long they stay unread.
 /// Child incidents can outlive their evidence while a parent is busy. Recheck
-/// the child's generation at wake admission: an open turn still needs notice,
-/// while a retained successful terminal with no open turn does not.
+/// the registered child generation at wake admission. A successful terminal
+/// suppresses the wake only when no later gap or turn activity leaves that
+/// generation's observation unsettled. `turns.insertion_seq` is separate from
+/// Store event sequence, so order later evidence against the terminal event.
 const ATTENTION_WAKING_THREAD_SQL: &str = "COALESCE(m.thread, '') LIKE 'attention-%'
     AND COALESCE(m.thread, '') NOT LIKE 'attention-%-advisory'
     AND NOT EXISTS (
@@ -363,18 +365,42 @@ const ATTENTION_WAKING_THREAD_SQL: &str = "COALESCE(m.thread, '') LIKE 'attentio
                          AND ((failed.outcome IS NOT NULL AND failed.outcome != 'success')
                               OR (failed.outcome IS NULL
                                   AND COALESCE(failed.status, '') != 'completed'))
-                   ) OR NOT EXISTS (
-                       SELECT 1 FROM turns latest
-                       WHERE latest.agent = r.child
-                         AND latest.generation = json_extract(r.ack, '$.agent.generation')
-                         AND latest.insertion_seq = (
-                             SELECT MAX(t.insertion_seq) FROM turns t
-                             WHERE t.agent = latest.agent AND t.generation = latest.generation)
-                         AND latest.state = 'completed'
-                         AND latest.resolution_source IS NULL
-                         AND (latest.outcome = 'success'
-                              OR (latest.outcome IS NULL AND latest.status = 'completed'))
-                   )
+                    ) OR NOT EXISTS (
+                        SELECT 1 FROM turns latest
+                        JOIN events terminal
+                          ON terminal.agent = latest.agent
+                         AND terminal.generation = latest.generation
+                         AND terminal.kind = 'turn.completed'
+                         AND terminal.native_id IS NOT NULL
+                         AND json_extract(terminal.data, '$.turn_id') = latest.turn_id
+                        JOIN source_state stream
+                          ON stream.agent = latest.agent
+                         AND stream.generation = latest.generation
+                         AND stream.source = 'stream'
+                        WHERE latest.agent = r.child
+                          AND latest.generation = json_extract(r.ack, '$.agent.generation')
+                          AND latest.insertion_seq = (
+                              SELECT MAX(t.insertion_seq) FROM turns t
+                              WHERE t.agent = latest.agent AND t.generation = latest.generation)
+                          AND latest.state = 'completed'
+                          AND latest.resolution_source IS NULL
+                          AND (latest.outcome = 'success'
+                               OR (latest.outcome IS NULL AND latest.status = 'completed'))
+                          AND terminal.seq = (
+                              SELECT MIN(first_terminal.seq) FROM events first_terminal
+                              WHERE first_terminal.agent = latest.agent
+                                AND first_terminal.generation = latest.generation
+                                AND first_terminal.kind = 'turn.completed'
+                                AND json_extract(first_terminal.data, '$.turn_id') = latest.turn_id)
+                          AND (stream.gap_id IS NULL OR stream.gap_seq <= terminal.seq)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM events later
+                              WHERE later.agent = latest.agent
+                                AND later.generation = latest.generation
+                                AND later.seq > terminal.seq
+                                AND later.kind IN ('turn.started', 'turn.completed', 'turn.unknown', 'source.gap')
+                          )
+                    )
                ))
     )";
 
