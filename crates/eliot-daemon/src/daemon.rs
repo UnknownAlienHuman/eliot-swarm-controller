@@ -427,6 +427,7 @@ struct DaemonRuntime {
 /// shutdown drain. Task sets precede their shutdown senders so abort-on-drop
 /// preserves ownership if normal draining cannot complete.
 struct DaemonSupervision {
+    store: crate::rpc_latency::StoreHandle,
     connections: JoinSet<()>,
     overload_responders: JoinSet<()>,
     progress: watch::Receiver<u64>,
@@ -512,6 +513,59 @@ async fn initialize_runtime(
         }
         return Err(Error::new(error.code, message));
     }
+    let retirement = store.goal_retirement_status()?;
+    if !retirement.drained {
+        let counts = [
+            (
+                "legacy_launch_intents_without_plain",
+                retirement.legacy_launch_intents_without_plain,
+            ),
+            (
+                "frozen_goal_launch_commands",
+                retirement.frozen_goal_launch_commands,
+            ),
+            ("live_goals", retirement.live_goals),
+            ("pending_goal_rounds", retirement.pending_goal_rounds),
+            (
+                "unknown_goal_round_records",
+                retirement.unknown_goal_round_records,
+            ),
+            ("unsettled_goal_markers", retirement.unsettled_goal_markers),
+            (
+                "goal_continuation_commands",
+                retirement.goal_continuation_commands,
+            ),
+            (
+                "pending_goal_audit_cycles",
+                retirement.pending_goal_audit_cycles,
+            ),
+            ("audit_eligible_goals", retirement.audit_eligible_goals),
+            ("goal_audit_commands", retirement.goal_audit_commands),
+            ("goal_auditor_custody", retirement.goal_auditor_custody),
+            ("unknown_goal_states", retirement.unknown_goal_states),
+            ("missing_goal_commands", retirement.missing_goal_commands),
+        ];
+        let details = counts
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        logging::record(
+            &policy,
+            "daemon.goal_retirement_blocked",
+            &[],
+            Some(&Error::new(
+                ErrorCode::BadState,
+                format!("legacy Agent Goal work remains: {details}"),
+            )),
+        );
+        return Err(Error::new(
+            ErrorCode::BadState,
+            format!("daemon startup blocked by legacy Agent Goal work: {details}"),
+        ));
+    }
+    logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
+    store.require_legacy_checkpoint_restores_drained()?;
     store.require_legacy_publication_drained()?;
     store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
@@ -644,7 +698,6 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    workspaces.settle_legacy_reset_fences(None).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
@@ -731,13 +784,28 @@ async fn spawn_workers(
         let _publication = attempt
             .map(|id| crate::update_backup::lock_update_publication(data_dir.path(), id))
             .transpose()?;
+        let prior_publication = eliot_client::daemon_info(data_dir.path()).ok().flatten();
         // This durable endpoint change is the admission boundary. Boot
         // recovery workers, automation and RPC handling all follow it.
-        data_dir.publish_daemon(
+        let info = data_dir.publish_daemon(
             daemon_lock,
             listener.endpoint(),
             env!("ELIOT_BUILD_VERSION"),
-        )?
+        )?;
+        if let Err(error) = crate::update_backup::publish_worktree_acl_writer(
+            data_dir.path(),
+            attempt,
+            prior_publication.as_ref(),
+            &info,
+        ) {
+            logging::record(
+                &policy,
+                "daemon.worktree_acl_writer_legacy_limit",
+                &[],
+                Some(&error),
+            );
+        }
+        info
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
 
@@ -824,20 +892,13 @@ async fn spawn_workers(
     ));
     let attention_router = router.clone();
     let attention_reporter = worker_reporter.clone();
-    let attention_workspaces = workspaces.clone();
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
-        let workspaces = attention_workspaces.clone();
         async move {
-            let result = crate::router::run_attention(
-                router,
-                workspaces,
-                attention_config,
-                shutdown.clone(),
-                reporter,
-            )
-            .await;
+            let result =
+                crate::router::run_attention(router, attention_config, shutdown.clone(), reporter)
+                    .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };
@@ -932,6 +993,20 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         mail_factory,
+    ));
+    let project_check_router = router.clone();
+    let project_check_factory = move |shutdown: watch::Receiver<bool>| {
+        let router = project_check_router.clone();
+        async move {
+            let result = crate::router::run_project_checks(router, shutdown.clone()).await;
+            crate::daemon::workers::from_result(result, &shutdown)
+        }
+    };
+    workers.spawn(crate::daemon::workers::supervise(
+        "project_checks",
+        worker_reporter.clone(),
+        worker_stop.subscribe(),
+        project_check_factory,
     ));
     let wake_router = router.clone();
     let wake_reporter = worker_reporter.clone();
@@ -1040,41 +1115,6 @@ async fn spawn_workers(
         },
     ));
 
-    let goal_router = router.clone();
-    let goal_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = goal_router.clone();
-        async move {
-            let result = crate::router::run_goal_driver(
-                router,
-                crate::router::real_goal_check,
-                shutdown.clone(),
-            )
-            .await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "goal_driver",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        goal_factory,
-    ));
-
-    let project_check_router = router.clone();
-    let project_check_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = project_check_router.clone();
-        async move {
-            let result = crate::router::run_project_checks(router, shutdown.clone()).await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "project_checks",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        project_check_factory,
-    ));
-
     let switch_router = router.clone();
     let switch_reporter = worker_reporter.clone();
     workers.spawn(crate::daemon::workers::supervise(
@@ -1137,6 +1177,7 @@ async fn spawn_workers(
     let progress = router.progress_receiver();
     let connections = JoinSet::new();
     Ok(DaemonSupervision {
+        store,
         connections,
         overload_responders: JoinSet::new(),
         progress,
@@ -1531,6 +1572,7 @@ async fn shutdown_supervision(
     outcome: Result<()>,
 ) -> Result<()> {
     let DaemonSupervision {
+        store,
         router,
         policy,
         workers,
@@ -1550,7 +1592,7 @@ async fn shutdown_supervision(
     if outcome.is_err() {
         router.request_force().await;
     }
-    router.finish_var_writes().await;
+    store.finish_var_writes().await;
     cloud_mcp_shutdown.cancel();
     while let Some(joined) = cloud_mcp_tasks.join_next().await {
         match joined {
@@ -1811,13 +1853,32 @@ async fn serve_connection_with_write_timeout(
                             // rate-limited, at the refusal site; a line per
                             // poll would bury the log.
                             if !crate::router::is_interactive_desktop_refusal(&error) {
+                                let mut ids = [
+                                    ("principal", context.principal.as_str()),
+                                    ("method", context.method.as_str()),
+                                    ("", ""),
+                                ];
+                                let id_count = if context.method == "command.get"
+                                    && context.principal != "unauthenticated"
+                                    && let Some(command_id) = request
+                                        .params
+                                        .pointer("/_payload/id")
+                                        .and_then(Value::as_str)
+                                        .filter(|id| {
+                                            ulid::Ulid::from_string(
+                                                id.strip_suffix("/send").unwrap_or(id),
+                                            )
+                                            .is_ok()
+                                        }) {
+                                    ids[2] = ("command_id", command_id);
+                                    3
+                                } else {
+                                    2
+                                };
                                 logging::record(
                                     &policy,
                                     "rpc.error",
-                                    &[
-                                        ("principal", context.principal.as_str()),
-                                        ("method", context.method.as_str()),
-                                    ],
+                                    &ids[..id_count],
                                     Some(&error),
                                 );
                             }

@@ -12,10 +12,10 @@ use super::{
     PendingSnapshotFuture, PendingSteerFuture, PluginClient, PluginCommandCompletion,
     PluginSnapshotCompletion, RPC_GRACE, RuntimeMessage, STOP_GRACE, agent_command_params,
     cleanup_actor, cleanup_startup, complete_plugin_command, custody_label, deadline,
-    fence_command_routing, fence_runtime_generation, initialize_agent, is_failed_start_result,
-    mark_lost_state, mark_lost_state_with_exit, prepare_queued_stop_call, record_plugin_error,
-    redact_native_error, resolve_commit_roots, resolve_resume_config, resolve_send_config,
-    retire_failed_start, settle_drained_source_exit, settle_owned_source_exit,
+    drain_owned_source_reader, fence_command_routing, fence_runtime_generation, initialize_agent,
+    is_failed_start_result, mark_lost_state, mark_lost_state_with_exit, prepare_queued_stop_call,
+    record_plugin_error, redact_native_error, resolve_commit_roots, resolve_resume_config,
+    resolve_send_config, retire_failed_start, settle_drained_source_exit, settle_owned_source_exit,
     shutdown_and_wait_child, snapshot_future, start_deadline, validate_applied,
     validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
@@ -75,6 +75,64 @@ pub(super) fn arbitrate_reader_close(root_exited: bool, reader_ok: bool) -> (&'s
     } else {
         ("stream_task_failed", false)
     }
+}
+
+/// The monitor may prove Job exit after the actor's bounded wait. The event
+/// only wakes the Store readback for the exact generation.
+#[cfg(windows)]
+async fn wait_for_late_family_exit(
+    state: &Weak<super::HostState>,
+    key: &super::AgentKey,
+) -> Option<eliot_store::OwnedExitProof> {
+    let host = state.upgrade()?;
+    let mut events = host.bus.subscribe();
+    drop(host);
+    loop {
+        {
+            let host = state.upgrade()?;
+            let store = host.store.lock().await;
+            if !matches!(store.get_agent(&key.id), Ok(Some(agent))
+                if agent.generation == key.generation && !agent.is_terminal())
+            {
+                return None;
+            }
+            match store.owned_exit_proof(&key.id, key.generation) {
+                Ok(proof) if proof.process_custody_exited => return Some(proof),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        loop {
+            match events.recv().await {
+                Ok(event) if event.agent.as_deref() == Some(key.id.as_str()) => break,
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+async fn settle_unplanned_source_exit(
+    state: &Weak<super::HostState>,
+    key: &super::AgentKey,
+    drained: bool,
+    exited: bool,
+    reason: &'static str,
+) -> Result<()> {
+    let initial = settle_drained_source_exit(state, key, drained, exited, reason).await;
+    #[cfg(windows)]
+    if drained
+        && !exited
+        && let Some(proof) = wait_for_late_family_exit(state, key).await
+    {
+        if proof.native_source_drained {
+            return Ok(());
+        }
+        // Producer-owned frames can need exit proof before they can be replayed.
+        return settle_drained_source_exit(state, key, true, true, reason).await;
+    }
+    initial
 }
 
 /// Shared spontaneous root-exit settlement: custody drain, then source and
@@ -171,8 +229,8 @@ pub(super) async fn settle_observed_root_exit(
     let control_gone = match child.wait_family_empty(Duration::ZERO).await {
         Ok(true) => true,
         Ok(false) => {
-            child.terminate().is_ok()
-                && matches!(child.wait_family_empty(STOP_GRACE).await, Ok(true))
+            let _ = child.terminate();
+            matches!(child.wait_family_empty(STOP_GRACE).await, Ok(true))
         }
         Err(_) => false,
     };
@@ -185,10 +243,11 @@ pub(super) async fn settle_observed_root_exit(
     if control_gone {
         let _ = monitoring.sample_generation(agent).await;
     }
-    let source_settled = settle_drained_source_exit(state, key, drained, control_gone, gap_reason)
-        .await
-        .is_ok();
-    if source_settled && control_gone {
+    let source_settled =
+        settle_unplanned_source_exit(state, key, drained, control_gone, gap_reason)
+            .await
+            .is_ok();
+    if source_settled {
         // A crash report bound to this spawn attributes the exit to Swarm.
         let crash = super::plugin_crash_marker(&stderr_tail, stderr.crash_line_prefix());
         if let Some(marker) = crash.as_ref() {
@@ -859,12 +918,14 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     settle_observed_root_exit(state, key, child, monitoring, agent, event_task, Some(event_result), stderr).await;
                     break;
                 }
-                let control_gone = child.terminate().is_ok()
-                    && wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
-                let source_settled = settle_drained_source_exit(
+                // A Runtime can exit between the EOF check and termination.
+                // Read back the family even when the signal reports an error.
+                let _ = child.terminate();
+                let control_gone = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
+                let source_settled = settle_unplanned_source_exit(
                     state, key, true, control_gone, gap_reason,
                 ).await.is_ok();
-                if source_settled && control_gone {
+                if source_settled {
                     mark_lost_state(state, key, gap_reason).await;
                 }
                 break;
@@ -897,12 +958,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
             }
             message = messages.recv() => {
                 let Some(message) = message else {
-                    let exited = child.terminate().is_ok()
-                        && wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
-                    if settle_owned_source_exit(
-                        state, key, Some(&mut *event_task), exited,
-                        "plugin_owner_closed_without_session_terminal",
-                    ).await.is_ok() {
+                    let _ = child.terminate();
+                    let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
+                    let (reason, drained) = drain_owned_source_reader(
+                        event_task, "plugin_owner_closed_without_session_terminal",
+                    ).await;
+                    if settle_unplanned_source_exit(state, key, drained, exited, reason).await.is_ok() {
                         mark_lost_state(state, key, "plugin_owner_closed_without_session_terminal").await;
                     }
                     break;

@@ -6,7 +6,7 @@ use crate::{
     common::now_ms,
     config::GitBaseNoticeConfig,
     fs_invalidation::WorkspaceInvalidation,
-    git_monitor::{GitProbe, normalize_hint},
+    git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
     router::SecretSet,
     workspace_git::DiffCheckout,
@@ -136,6 +136,8 @@ pub(crate) struct Monitoring {
     inner: Arc<State>,
 }
 
+mod patch_reads;
+
 struct State {
     store: crate::rpc_latency::StoreHandle,
     bus: Bus,
@@ -146,6 +148,7 @@ struct State {
     git_workspaces: Mutex<HashMap<String, Arc<GitWorkspace>>>,
     git_unavailable: Mutex<Option<String>>,
     project_readbacks: crate::workspace_git::ProjectReadCache,
+    patch_reads: patch_reads::PatchReadCache,
     git_base_notices: Mutex<GitBaseNoticeConfig>,
     heavy_thresholds: Mutex<eliot_core::HeavyThresholds>,
 }
@@ -284,6 +287,7 @@ struct GitCache {
     backoff: Duration,
     watched: bool,
     observed_bindings: HashSet<Key>,
+    history_cursor: Option<GitHistoryCursor>,
 }
 
 impl Default for GitCache {
@@ -296,6 +300,7 @@ impl Default for GitCache {
             backoff: SAMPLE_INTERVAL,
             watched: false,
             observed_bindings: HashSet::new(),
+            history_cursor: None,
         }
     }
 }
@@ -322,7 +327,7 @@ struct GitGroup {
 }
 
 impl Monitoring {
-    pub(crate) fn git_watch_revision(
+    fn git_watch_revision(
         &self,
         workspace: &str,
     ) -> Option<crate::fs_invalidation::FilesystemRevision> {
@@ -355,6 +360,7 @@ impl Monitoring {
                 git_workspaces: Mutex::new(HashMap::new()),
                 git_unavailable: Mutex::new(None),
                 project_readbacks: Default::default(),
+                patch_reads: Default::default(),
                 git_base_notices: Mutex::new(GitBaseNoticeConfig::default()),
                 heavy_thresholds: Mutex::new(eliot_core::HeavyThresholds::default()),
             }),
@@ -700,17 +706,13 @@ impl Monitoring {
         }
     }
 
-    /// Close the OS source even if the reader has retired and there is no
-    /// final complete process sample. A drained reader and exited process
-    /// records still need independent readback of the exact local Job.
+    /// Close the OS source after independent readback of the exact local
+    /// Job and its exited process records. The reader may still be draining.
     #[cfg(windows)]
-    pub(crate) async fn close_drained_generation_job(&self, agent: &Agent) -> Result<bool> {
+    pub(crate) async fn close_exited_generation_job(&self, agent: &Agent) -> Result<bool> {
         let namespace = {
             let store = self.inner.store.lock().await;
             let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
-            if !proof.native_source_drained {
-                return Ok(false);
-            }
             if proof.process_custody_exited {
                 return Ok(true);
             }
@@ -736,9 +738,6 @@ impl Monitoring {
             .exited_agent_job_namespace(&agent.id, agent.generation)?
             .as_deref()
             != Some(namespace.as_str())
-            || !store
-                .owned_exit_proof(&agent.id, agent.generation)?
-                .native_source_drained
         {
             return Ok(false);
         }
@@ -1911,7 +1910,7 @@ impl Monitoring {
                 group.common_dir.as_deref(),
                 live_workspaces.contains(&workspace),
             );
-            let (due, earliest, quiet) = {
+            let (due, earliest, quiet, history_cursor) = {
                 let mut cache = target.cache.lock_recover();
                 let earliest = cache.last_attempt.map(|at| at + SAMPLE_INTERVAL);
                 if dirty && cache.error.is_none() {
@@ -1928,7 +1927,13 @@ impl Monitoring {
                     && group.inputs.iter().all(|input| {
                         input.page.events.is_empty() && cache.observed_bindings.contains(&input.key)
                     });
-                (cache.next_attempt, earliest, quiet)
+                let same_bindings = cache.observed_bindings.len() == group.inputs.len()
+                    && group
+                        .inputs
+                        .iter()
+                        .all(|input| cache.observed_bindings.contains(&input.key));
+                let history_cursor = cache.history_cursor.clone().filter(|_| same_bindings);
+                (cache.next_attempt, earliest, quiet, history_cursor)
             };
             // A binding's final read (terminal generation, native stream
             // closed) is what closes its Git source. Like the shutdown flush
@@ -1963,15 +1968,16 @@ impl Monitoring {
                 if probe.is_none() {
                     *probe = Some(GitProbe::new()?);
                 }
-                let mut snapshot = probe
+                let (mut snapshot, next_history) = probe
                     .as_ref()
                     .expect("initialized Git probe")
-                    .probe(
+                    .probe_history_page(
                         &workspace,
                         group.baseline.as_ref(),
                         group.base_oid.as_deref(),
                         &edited_paths,
                         now_ms(),
+                        history_cursor.as_ref(),
                     )
                     .await?;
                 if !paths_complete {
@@ -2005,19 +2011,21 @@ impl Monitoring {
                 self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
                     Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
                 })?)?;
-                Ok::<_, Error>(snapshot)
+                Ok::<_, Error>((snapshot, next_history))
             }
             .await;
             let slow = started.elapsed() >= SAMPLE_INTERVAL;
             match result {
-                Ok(snapshot) => {
+                Ok((snapshot, next_history)) => {
                     let mut failed = None;
                     let mut observed_bindings = HashSet::new();
-                    for input in group.inputs {
+                    let binding_count = group.inputs.len();
+                    for (index, input) in group.inputs.into_iter().enumerate() {
                         let final_binding = (input.terminal || final_flush) && input.native_closed;
                         let key = input.key.clone();
+                        let checkpoint = index + 1 == binding_count && failed.is_none();
                         if let Err(error) = self
-                            .commit_git_pages(&snapshot, input, final_binding, slow)
+                            .commit_git_pages(&snapshot, input, final_binding, slow, checkpoint)
                             .await
                         {
                             let _ = self.git_source_status(&key, "error", false).await;
@@ -2046,6 +2054,8 @@ impl Monitoring {
                         && snapshot.complete
                         && snapshot.history_complete;
                     cache.observed_bindings = observed_bindings;
+                    cache.history_cursor = next_history
+                        .filter(|_| failed.is_none() && snapshot.complete && !cache_rejected);
                     cache.backoff = if slow || failed.is_some() {
                         cache.backoff.saturating_mul(2).min(GIT_MAX_BACKOFF)
                     } else {
@@ -2108,6 +2118,7 @@ impl Monitoring {
         mut input: GitBindingInput,
         final_binding: bool,
         slow_probe: bool,
+        checkpoint: bool,
     ) -> Result<()> {
         loop {
             let (hints, metadata_gap) = verified_file_hints(&snapshot.workspace, &input);
@@ -2151,6 +2162,7 @@ impl Monitoring {
                     &hints,
                     input.page.through,
                     now_ms(),
+                    checkpoint && (!final_binding || input.page.through >= input.barrier),
                 )?;
                 self.inner.bus.publish(&events);
             }
@@ -2232,6 +2244,7 @@ impl Monitoring {
                 &[],
                 input.page.through,
                 now_ms(),
+                false,
             )?;
             self.inner.bus.publish(&events);
             if input.page.through >= input.barrier {

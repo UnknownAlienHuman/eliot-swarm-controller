@@ -147,17 +147,53 @@ pub(super) fn sync_owner_wait_tx(
     Ok(())
 }
 
-/// Close notices left open by versions that committed exact restart custody
-/// release without closing the matching Envelope.
+const EXACT_RUNTIME_RELEASE: &str = "kind='capacity.released' AND source='daemon'
+    AND json_extract(data,'$.reason') IN (
+        'restart_custody_closed','owned_control_exit','owned_exit_os_closed')
+    AND json_extract(data,'$.orphan_possible')=0";
+
+pub(super) fn runtime_adoption_custody_released(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+) -> Result<bool> {
+    tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM events
+            WHERE agent=?1 AND generation=?2 AND {EXACT_RUNTIME_RELEASE})"
+        ),
+        params![agent, generation],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
+/// Close notices left open despite an exact release of their Runtime custody.
 pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
     db!(tx.execute(
-        "UPDATE messages SET owner_wait_closed_at=?1
+        &format!(
+            "UPDATE messages SET owner_wait_closed_at=?1
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND thread IN (
              SELECT 'runtime-adoption:agent:a' || agent || ':' || generation FROM events
-             WHERE kind='capacity.released'
-               AND json_extract(data, '$.reason')='restart_custody_closed'
-               AND json_extract(data, '$.orphan_possible')=0
+             WHERE {EXACT_RUNTIME_RELEASE}
+           )"
+        ),
+        [now],
+    ));
+    Ok(())
+}
+
+/// Reconcile route Envelopes left open by older analysis subject writers.
+pub(super) fn close_settled_analysis_route_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'task-analysis-route:*'
+           AND EXISTS (
+             SELECT 1 FROM task_analysis_subjects s
+              WHERE s.packet_digest=substr(messages.thread,length('task-analysis-route:')+1)
+                AND s.closed_at IS NOT NULL
            )",
         [now],
     ));
@@ -1464,21 +1500,6 @@ impl Store {
         result
     }
 
-    /// Read the bound command even after settlement cleared the open claim.
-    pub fn is_notice_cause(&self, recipient: &str, generation: i64, id: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let recipient = parse_agent_id(recipient)?;
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND target = ?2
-                  AND generation = ?3 AND principal = 'owner' AND verb = 'send'
-                  AND json_extract(args, '$.notice_kind') IN ('mail', 'claim'))",
-                params![id, recipient, generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
     /// Page recipients due a normal mail notice or a restart-closed parent
     /// with its exact unread child completion. An idle recipient can also
     /// be due during cooldown for a fresh, self-registered completion.
@@ -2673,31 +2694,6 @@ impl Store {
             recipients.push(agent);
         }
         Ok(recipients)
-    }
-
-    /// Validate one rule `mail.send` definition literally (no templates) and
-    /// freeze its recipient scope under the saved originating principal. Runs
-    /// inside the admission transaction so the check and the parent/child
-    /// insert commit atomically.
-    pub(super) fn validate_rule_mail_definition_tx(
-        tx: &Transaction<'_>,
-        principal: &str,
-        definition: &MailDefinitionArgs,
-    ) -> Result<()> {
-        definition.validate()?;
-        Self::load_rule_mail_recipients_tx(tx, principal, &definition.to)?;
-        Ok(())
-    }
-
-    /// Validate one rule `var.set` definition literally and freeze its scope
-    /// under the saved originating principal. Runs inside the admission
-    /// transaction.
-    pub(super) fn validate_rule_var_definition_tx(
-        principal: &str,
-        definition: &VarDefinitionArgs,
-    ) -> Result<String> {
-        definition.validate()?;
-        Self::resolve_rule_var_scope(principal, definition.scope.as_deref())
     }
 
     fn notice_claim_inner(

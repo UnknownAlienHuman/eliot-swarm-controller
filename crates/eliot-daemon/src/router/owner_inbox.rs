@@ -1,12 +1,14 @@
-use super::{Principal, Router, SubmissionContext, require_owner};
+use super::{
+    DispatchTarget, Principal, Router, SubmissionContext, registered_method, require_owner,
+};
 use super::{RpcParams, RpcReply};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{
         LIVENESS_MAIL_THREAD_PREFIX, MailMode, MailSendRequest, OwnerDecideRequest,
-        OwnerDecideResponse, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
-        SWARM_MAIL_SENDER, discovery::decode_params,
+        OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
+        OwnerInboxResponse, SWARM_MAIL_SENDER, discovery::decode_params,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -34,6 +36,11 @@ pub(crate) fn check_binding(store: &Store) -> Result<()> {
 
 pub(super) fn current_binding() -> Option<DecisionBinding> {
     OWNER_DECISION.try_with(Clone::clone).ok()
+}
+
+fn decision_reply(snoozed: bool, result: Option<Value>) -> Result<RpcReply<OwnerDecideResponse>> {
+    RpcReply::encode(OwnerDecideResponse { snoozed, result })
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner decision could not be encoded"))
 }
 
 impl Router {
@@ -137,43 +144,87 @@ impl Router {
         )?;
         let (id, mut action) = match admission {
             OwnerDecisionAdmission::Action { id, action } => (id, action),
-            OwnerDecisionAdmission::Snoozed => {
-                return RpcReply::encode(OwnerDecideResponse {
-                    snoozed: true,
-                    result: None,
-                })
-                .map_err(|_| {
-                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
-                });
-            }
+            OwnerDecisionAdmission::Snoozed => return decision_reply(true, None),
             OwnerDecisionAdmission::Acknowledged { delivery_id } => {
-                return RpcReply::encode(OwnerDecideResponse {
-                    snoozed: false,
-                    result: Some(json!({"acknowledged": delivery_id})),
-                })
-                .map_err(|_| {
-                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
-                });
+                return decision_reply(false, Some(json!({"acknowledged": delivery_id})));
             }
         };
-        let inspect_allowlisted = matches!(
-            action.method.as_str(),
-            "agent.get"
-                | "command.get"
-                | "goal.get"
-                | "launch.intent.get"
-                | "launch.queue"
-                | "task.get"
-                | "task.gate.get"
-                | "provider.holds"
-                | "settings.read"
-                | "diagnose"
-        );
-        let read_only =
-            inspect_allowlisted && eliot_core::api::discovery::is_read_only(action.method.as_str());
-        if !read_only && action.method != "auth.login" {
+        let method = action.method.as_str();
+        if method == "checkpoint.restore.release" {
+            let restore_id = action.args["restore_id"].as_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "retained restore release has no restore ID",
+                )
+            })?;
+            let receipt = self
+                .inner
+                .store
+                .lock()
+                .await
+                .retained_checkpoint_restore_release(&id, restore_id)?;
+            return decision_reply(false, Some(receipt));
+        }
+        let registered = registered_method(method);
+        let read_only = registered.is_some_and(|entry| !entry.mutates)
+            && matches!(
+                method,
+                "agent.get"
+                    | "command.get"
+                    | "goal.get"
+                    | "launch.intent.get"
+                    | "launch.queue"
+                    | "task.get"
+                    | "task.gate.get"
+                    | "provider.holds"
+                    | "settings.read"
+                    | "diagnose"
+            );
+        if !read_only && method != "auth.login" {
             action.args["id"] = json!(id);
         }
+        // Only Store-admitted choices in this list can enter the dispatcher.
+        // Adding a public Owner RPC does not make it an Inbox action.
+        let target = match method {
+            "auth.login" => Some(DispatchTarget::InboxLogin),
+            "command.submit"
+                if matches!(
+                    action.args["verb"].as_str(),
+                    Some("approve" | "deny" | "answer" | "resume" | "stop")
+                ) =>
+            {
+                Some(DispatchTarget::InboxSubmit)
+            }
+            "task.edit" => Some(DispatchTarget::InboxTaskGoal(&action)),
+            "workspace.verify_work_commit" => Some(DispatchTarget::InboxVerifyWorkCommit),
+            _ if read_only
+                || matches!(
+                    method,
+                    "command.resolve"
+                        | "command.cancel"
+                        | "command.settle_stopped"
+                        | "turn.resolve"
+                        | "task.gate.decide"
+                        | "task.cancel"
+                        | "task.stop"
+                        | "task.resume"
+                        | "provider.clear_hold"
+                        | "artifact.reconcile"
+                        | "goal.resume"
+                        | "goal.clear"
+                        | "goal.round"
+                ) =>
+            {
+                registered.map(|entry| DispatchTarget::Registered(entry.handler))
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "owner inbox produced an unsupported action",
+            )
+        })?;
         let result = OWNER_DECISION
             .scope(
                 DecisionBinding {
@@ -182,122 +233,36 @@ impl Router {
                 },
                 async {
                     if read_only {
-                        {
-                            let store = self.inner.store.lock().await;
-                            check_binding(&store)?;
-                        }
-                        // Inspection choices remain useful when no correction
-                        // has a safe existing mutation.
-                        return self
-                            .owner_inbox_inspect(action.method.as_str(), &action.args, principal)
-                            .await;
+                        let store = self.inner.store.lock().await;
+                        check_binding(&store)?;
                     }
-                    match action.method.as_str() {
-                        "auth.login" => {
-                            if context.remote.is_some()
-                                || context
-                                    .owner_process
-                                    .and_then(|process| process.pid)
-                                    .is_none()
-                            {
-                                return Err(Error::new(
-                                    ErrorCode::NotAllowed,
-                                    "vendor sign-in requires a local Owner connection",
-                                ));
-                            }
-                            let request = decode_params(action.args)?;
-                            Ok(json!(self.request_auth_login(request, true).await?))
-                        }
-                        "command.submit"
-                            if matches!(
-                                action.args["verb"].as_str(),
-                                Some("approve" | "deny" | "answer" | "resume" | "stop")
-                            ) =>
-                        {
-                            self.submit_bound(&action.args, principal, context).await
-                        }
-                        "command.resolve" => self
-                            .command_resolve(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "checkpoint.restore.release" => {
-                            require_owner(principal)?;
-                            self.inner
-                                .workspaces
-                                .release_legacy_reset_fence(&action.args)
-                                .await
-                        }
-                        "workspace.verify_work_commit" => {
-                            let request = serde_json::from_value(action.args).map_err(|_| {
-                                Error::new(ErrorCode::Invalid, "invalid work commit choice")
-                            })?;
-                            self.verify_work_commit(request).await
-                        }
-                        "command.cancel" => self
-                            .command_cancel(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "command.settle_stopped" => self
-                            .command_settle_stopped(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "turn.resolve" => self
-                            .turn_resolve(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "task.gate.decide" => self
-                            .task_gate_decide(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "task.edit" => self.edit_task_goal(&action, principal).await,
-                        "task.cancel" => self
-                            .task_cancel(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "task.stop" => self
-                            .task_stop(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "task.resume" => self
-                            .task_resume(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "provider.clear_hold" => self
-                            .provider_clear_hold(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "artifact.reconcile" => self
-                            .artifact_reconcile(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "goal.resume" => self
-                            .goal_resume(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "goal.clear" => self
-                            .goal_clear(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        "goal.round" => self
-                            .goal_round(RpcParams::new(&action.args), principal)
-                            .await
-                            .map(RpcReply::into_value),
-                        _ => Err(Error::new(
-                            ErrorCode::Internal,
-                            "owner inbox produced an unsupported action",
-                        )),
-                    }
+                    // The generated dispatcher also contains the outer owner.decide RPC.
+                    Box::pin(self.dispatch(target, &action.args, principal, context)).await
                 },
             )
             .await?;
-        RpcReply::encode(OwnerDecideResponse {
-            snoozed: false,
-            result: Some(result),
-        })
-        .map_err(|_| Error::new(ErrorCode::Internal, "owner decision could not be encoded"))
+        decision_reply(false, Some(result))
     }
 
-    async fn verify_work_commit(&self, request: WorkCommitRequest) -> Result<Value> {
+    pub(super) async fn inbox_login(
+        &self,
+        params: &Value,
+        context: SubmissionContext<'_>,
+    ) -> Result<Value> {
+        let owner_pid = context.owner_process.and_then(|process| process.pid);
+        if context.remote.is_some() || owner_pid.is_none() {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "vendor sign-in requires a local Owner connection",
+            ));
+        }
+        let request = decode_params(params.clone())?;
+        Ok(json!(self.request_auth_login(request, true).await?))
+    }
+
+    pub(super) async fn verify_work_commit(&self, params: &Value) -> Result<Value> {
+        let request: WorkCommitRequest = serde_json::from_value(params.clone())
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid work commit choice"))?;
         let item = OWNER_DECISION.with(|binding| binding.item.clone());
         let work = {
             let store = self.inner.store.lock().await;
@@ -326,60 +291,6 @@ impl Router {
             .lock()
             .await
             .settle_work_commit(&request, &item, &proof, super::now_ms())
-    }
-
-    async fn owner_inbox_inspect(
-        &self,
-        method: &str,
-        params: &Value,
-        principal: &Principal,
-    ) -> Result<Value> {
-        match method {
-            "agent.get" => self
-                .agent_get(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "command.get" => self
-                .command_get(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "goal.get" => self
-                .goal_get(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "launch.intent.get" => self
-                .read_launch_intent(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "launch.queue" => self
-                .read_launch_queue(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "task.get" => self
-                .task_get(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "task.gate.get" => self
-                .task_gate_get(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "provider.holds" => self
-                .provider_holds(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "settings.read" => self
-                .settings_read(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            "diagnose" => self
-                .diagnose(RpcParams::new(params), principal)
-                .await
-                .map(RpcReply::into_value),
-            _ => Err(Error::new(
-                ErrorCode::Internal,
-                "owner inbox produced an unsupported read",
-            )),
-        }
     }
 
     pub(super) async fn sweep_liveness(&self) -> Result<StuckStates> {
@@ -482,4 +393,10 @@ impl Router {
         self.mail_send_finish(&request, change).await?;
         Ok(())
     }
+}
+
+pub(super) fn active_decision_scope() -> Option<(OwnerInboxItemRef, String)> {
+    OWNER_DECISION
+        .try_with(|binding| (binding.item.clone(), binding.action_id.clone()))
+        .ok()
 }

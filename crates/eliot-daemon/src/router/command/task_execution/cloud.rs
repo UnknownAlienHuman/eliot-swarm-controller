@@ -264,12 +264,12 @@ impl Router {
                 return Err(provider_unknown());
             }
             let binding = cloud.request_binding(scope);
-            let (method, params) = match (&runtime.task_id, &runtime.session_id) {
-                (Some(task), Some(session)) => (
+            let (method, params) = match &runtime.task_id {
+                Some(task) => (
                     "cloud.poll",
-                    json!({"binding":binding,"task_id":task,"session_id":session}),
+                    json!({"binding":binding,"task_id":task,"session_id":runtime.session_id}),
                 ),
-                _ => ("cloud.readback", binding),
+                None => ("cloud.readback", binding),
             };
             self.call_copilot(&cloud, scope, method, params, shutdown)
                 .await
@@ -355,7 +355,7 @@ impl Router {
         match observation {
             Some(observed) => {
                 let state = match observed.state.as_str() {
-                    "active" | "created_unresolved" => State::Active,
+                    "active" => State::Active,
                     "waiting_input" => State::WaitingInput,
                     "terminal_ok" | "terminal_result_unverified" => State::TerminalOk,
                     "terminal_fail" => State::TerminalFail,
@@ -368,7 +368,13 @@ impl Router {
                     observed.session_id.as_deref(),
                     cursor,
                     observed.last_observation.as_deref(),
-                    observed.provider_state.as_deref().or(Some("unmapped")),
+                    observed.provider_state.as_deref().or(Some(
+                        if observed.state == "created_unresolved" {
+                            "create_readback_required"
+                        } else {
+                            "unmapped"
+                        },
+                    )),
                     state,
                     now.saturating_add(ACTIVE_POLL_MS),
                     now,

@@ -214,6 +214,9 @@ fn reconcile_command_tx(
     if generation > agent.generation {
         return Ok(());
     }
+    if settle_proven_owner_stop_tx(tx, record, now, events)? {
+        return Ok(());
+    }
     if let Some(evidence) = retained_pre_write_refusal(record, &agent.harness, outcome)
         && (!matches!(evidence, CommandEvidence::ClaudeSteerContextRefusal)
             || has_unclaimed_steer_dispatch(tx, record, target, generation)?)
@@ -326,6 +329,63 @@ fn reconcile_command_tx(
         apply_native_receipt_tx(tx, record, outcome, &evidence, now, events)?;
     }
     Ok(())
+}
+
+/// Resolve a standalone Stop from committed custody without repeating the effect.
+pub(crate) fn settle_proven_owner_stop_tx(
+    tx: &Transaction<'_>,
+    record: &CommandRecord,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<bool> {
+    use super::super::{capacity, lifecycle};
+
+    if !matches!(
+        record.state,
+        CommandState::Dispatched | CommandState::Unknown
+    ) || !lifecycle::is_standalone_owner_stop_on(tx, record)?
+    {
+        return Ok(false);
+    }
+    let (Some(target), Some(generation)) = (record.target, record.command.generation) else {
+        return Ok(false);
+    };
+    if !capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
+        || !load_agent_by_num(tx, target)?
+            .is_some_and(|agent| !agent.observe_only && generation <= agent.generation)
+    {
+        return Ok(false);
+    }
+    let mut outcome = json!({
+        "state": "applied",
+        "process_custody_exit_proven": true,
+        "native_source_drain_proven": true,
+    });
+    if let Some(turn) = lifecycle::unproven_stop_turn_on(tx, record)? {
+        outcome["unproven_turn_id"] = json!(turn);
+    }
+    let evidence = capacity::exact_restart_custody_receipt_on(tx, target, generation)?
+        .map_or(CommandEvidence::OwnedExitAndReaderDrain, |seq| {
+            CommandEvidence::RestartCustodyClosed { seq }
+        });
+    events.push(settle_evidence_tx(
+        tx,
+        record,
+        CommandState::Applied,
+        outcome,
+        &evidence,
+        now,
+    )?);
+    lifecycle::stop_agent_tx(
+        tx,
+        target,
+        generation,
+        &record.command.id,
+        now,
+        events,
+        lifecycle::StopSettlement::ProvenExit,
+    )?;
+    Ok(true)
 }
 
 /// Apply the Stop after its exact restart receipt and closed sources were

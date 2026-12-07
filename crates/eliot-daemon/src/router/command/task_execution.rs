@@ -1,7 +1,7 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
-use crate::router::{Principal, Router};
+use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
@@ -1128,16 +1128,8 @@ impl Router {
                 )
                 .await;
         };
-        let card_digest = eliot_core::task_revision_digest(task_md.as_bytes());
         let request = match self
-            .task_attempt_runtime(
-                intent,
-                qualification,
-                executable,
-                workspace,
-                card_digest,
-                resume_session,
-            )
+            .task_attempt_runtime(intent, qualification, executable, workspace, resume_session)
             .await
         {
             Ok(request) => request,
@@ -1388,110 +1380,102 @@ impl Router {
     }
 
     async fn dispatch_task_revision(&self, intent: TaskRuntimeIntent) -> Result<()> {
-        let scope = intent.scope.clone();
-        if intent.dispatch_state == eliot_store::TaskDispatchState::Applied {
-            return self.send_task_revision_initial_turn(&scope).await;
+        use eliot_store::TaskDispatchState;
+        let scope = &intent.scope;
+        if intent.dispatch_state == TaskDispatchState::Planned {
+            if self.inner.plugin_host.task_runtime_lacks_live_edits(scope) {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Dispatch,
+                        "task.revision_runtime_unsupported",
+                        &Error::new(
+                            ErrorCode::Unsupported,
+                            "This Runtime predates live correction edits. Stop and resume the Task to use the revised definition.",
+                        ),
+                    )
+                    .await;
+            }
+            let ready = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_revision_input_ready(scope)?;
+            if !ready {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Dispatch,
+                        "task.revision_boundary_pending",
+                        &Error::new(
+                            ErrorCode::Busy,
+                            "Waiting for the prior Task input to settle",
+                        ),
+                    )
+                    .await;
+            }
+            let card = self.task_card_for_intent(&intent).await?;
+            self.inner
+                .workspaces
+                .refresh_task_workspace_card(&intent, &card)
+                .await?;
+            return self
+                .send_task_revision_initial_turn(scope, Some(&card))
+                .await;
+        }
+        if intent.revision_input_operation.is_some() {
+            if matches!(
+                intent.dispatch_state,
+                TaskDispatchState::Sending | TaskDispatchState::Unknown
+            ) {
+                let runtime = self.inner.store.lock().await.task_source_runtime(scope)?;
+                if let Some(runtime) = runtime
+                    && self
+                        .inner
+                        .plugin_host
+                        .settle_unsent_task_revision(&runtime, false)
+                        .await?
+                {
+                    return Ok(());
+                }
+                // The source receipt settles a reserved send. Missing receipt
+                // alone cannot authorize another native input.
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Readback,
+                        "task.revision_input_unconfirmed",
+                        &Error::new(
+                            ErrorCode::Unknown,
+                            "Waiting for the original correction receipt",
+                        ),
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+        if intent.dispatch_state == TaskDispatchState::Applied {
+            return self.send_task_revision_initial_turn(scope, None).await;
         }
         if !matches!(
             intent.dispatch_state,
-            eliot_store::TaskDispatchState::Planned
-                | eliot_store::TaskDispatchState::Sending
-                | eliot_store::TaskDispatchState::Unknown
+            TaskDispatchState::Sending | TaskDispatchState::Unknown
         ) {
             return Ok(());
         }
-        let params = if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
-            let budget = intent.revision_boundary_deadline_ms.map(|deadline| {
-                Duration::from_millis(deadline.saturating_sub(now_ms()).max(0).unsigned_abs())
-            });
-            let readiness = if budget == Some(Duration::ZERO) {
-                Ok(false)
-            } else {
-                self.inner
-                    .plugin_host
-                    .task_revision_ready(&scope, budget)
-                    .await
-            };
-            let error = match readiness {
-                Ok(true) => None,
-                Ok(false) => Some(Error::new(
-                    ErrorCode::Busy,
-                    "Waiting for the prior native turn to drain",
-                )),
-                Err(error) => Some(error),
-            };
-            if let Some(error) = error {
-                return self
-                    .defer_task_intent(
-                        &scope,
-                        TaskIntentWork::RevisionBoundary,
-                        "task.revision_readiness_deferred",
-                        &error,
-                    )
-                    .await;
-            }
-            let task_md = match self.task_card_for_intent(&intent).await {
-                Ok(task_md) => task_md,
-                Err(error) => {
-                    return self
-                        .defer_task_intent(
-                            &scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_card_deferred",
-                            &error,
-                        )
-                        .await;
-                }
-            };
-            if let Err(error) = self
-                .inner
-                .workspaces
-                .refresh_task_workspace_card(&intent, &task_md)
-                .await
-            {
-                return self
-                    .defer_task_intent(
-                        &scope,
-                        TaskIntentWork::Dispatch,
-                        "task.revision_workspace_deferred",
-                        &error,
-                    )
-                    .await;
-            }
-            let params = TaskRevisionChangedParams {
-                scope: scope.clone(),
-                task_md_digest: eliot_core::task_revision_digest(task_md.as_bytes()),
-            };
-            let sending = {
-                let mut store = self.inner.store.lock().await;
-                store.ensure_task_control_durable()?;
-                store.begin_task_revision(&params, now_ms())?
-            };
-            if !sending {
-                return Ok(());
-            }
-            params
-        } else {
-            TaskRevisionChangedParams {
-                scope: scope.clone(),
-                task_md_digest: intent.revision_digest.clone().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task revision intent has no frozen card digest",
-                    )
-                })?,
-            }
+        // Older daemons could send a revision RPC before freezing any native
+        // input. Read that exact RPC back before using the new delivery path.
+        let params = TaskRevisionChangedParams {
+            scope: scope.clone(),
+            task_md_digest: intent.revision_digest.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Retained Task revision has no card digest",
+                )
+            })?,
         };
-
-        let result = if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
-            self.inner
-                .plugin_host
-                .apply_task_revision(&params)
-                .await
-                .map(Some)
-        } else {
-            self.inner.plugin_host.read_task_revision(&params).await
-        };
+        let result = self.inner.plugin_host.read_task_revision(&params).await;
         let outcome = match &result {
             Ok(Some(ack)) => TaskRevisionOutcome::Acknowledged(ack),
             Ok(None) => TaskRevisionOutcome::Absent,
@@ -1501,7 +1485,7 @@ impl Router {
             Err(error) => {
                 return self
                     .defer_task_intent(
-                        &scope,
+                        scope,
                         TaskIntentWork::Readback,
                         "task.revision_unconfirmed",
                         error,
@@ -1509,44 +1493,24 @@ impl Router {
                     .await;
             }
         };
-        self.settle_task_revision(&params, outcome).await
-    }
-
-    async fn settle_task_revision(
-        &self,
-        params: &TaskRevisionChangedParams,
-        outcome: TaskRevisionOutcome<'_>,
-    ) -> Result<()> {
-        if let TaskRevisionOutcome::Acknowledged(ack) = outcome
-            && (ack.scope != params.scope || ack.task_md_digest != params.task_md_digest)
-        {
-            let error = Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task revision receipt does not match its committed operation",
-            );
-            return self
-                .defer_task_intent(
-                    &params.scope,
-                    TaskIntentWork::Readback,
-                    "task.revision_unconfirmed",
-                    &error,
-                )
-                .await;
-        }
         let change =
             self.inner
                 .store
                 .lock()
                 .await
-                .settle_task_revision(params, outcome, now_ms())?;
+                .settle_task_revision(&params, outcome, now_ms())?;
         self.publish_locked(&change.events);
         if change.value {
-            self.send_task_revision_initial_turn(&params.scope).await?;
+            self.send_task_revision_initial_turn(scope, None).await?;
         }
         Ok(())
     }
 
-    async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
+    async fn send_task_revision_initial_turn(
+        &self,
+        scope: &CommandScope,
+        card: Option<&str>,
+    ) -> Result<()> {
         let workspace = {
             let store = self.inner.store.lock().await;
             store
@@ -1561,15 +1525,52 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
+        if card.is_some() {
+            match self.inner.plugin_host.task_input_ready(scope).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_input_preflight_pending",
+                            &Error::new(
+                                ErrorCode::Busy,
+                                "Waiting for Muse to prove the exact idle Task session",
+                            ),
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            "task.revision_input_preflight_deferred",
+                            &error,
+                        )
+                        .await;
+                }
+            }
+        }
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
-            let text = self.inner.plugin_host.prepare_task_input_context(
-                &store,
-                scope,
-                TASK_INITIAL_INPUT,
-            );
+            let prompt = if card.is_some() {
+                format!(
+                    "The Owner revised this Task to revision {}. Use the definition below. \
+                         Pass --rev {} to task done, note, or blocked (rev={} over MCP). \
+                         If the input receipt is still settling, retry the same result operation ID.",
+                    scope.rev, scope.rev, scope.rev,
+                )
+            } else {
+                TASK_INITIAL_INPUT.to_owned()
+            };
+            let text = self
+                .inner
+                .plugin_host
+                .prepare_task_input_context(&store, scope, &prompt, card);
             store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
         let Some((turn_op_id, input)) = input else {
@@ -1581,6 +1582,9 @@ impl Router {
             .send_task_input(&turn_op_id, &input)
             .await
         {
+            // New edits commit from the existing source receipt. Leave the
+            // successful transport response available only as native evidence.
+            Ok(_) if card.is_some() => return Ok(()),
             Ok(turn_id) => turn_id,
             Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => return Ok(()),
             Err(error) => {
@@ -1710,7 +1714,6 @@ impl Router {
             std::path::PathBuf,
             Option<eliot_store::TaskWorkspaceHandoff>,
         ),
-        card_digest: String,
         resume_session: Option<TaskNativeSession>,
     ) -> Result<TaskAttemptRuntime> {
         let workflow = self
@@ -1774,14 +1777,13 @@ impl Router {
         )?;
         let handoff = handoff.filter(|_| intent.continuation.is_none() && resume_session.is_none());
         let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
-            let (subject, artifact) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_review_packet(&intent.scope)?;
-            self.build_task_review_input(&workspace, &subject, artifact.as_deref())
-                .await?
+            task_review_input(
+                &self.inner.store,
+                &self.inner.secrets,
+                &workspace,
+                &intent.scope,
+            )
+            .await?
         } else if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
             let context = self
@@ -1882,7 +1884,6 @@ impl Router {
             executable,
             profile,
             workspace,
-            card_digest,
             target_environment,
             initial_turn_op_id: operation_id(),
             stop_op_id: operation_id(),

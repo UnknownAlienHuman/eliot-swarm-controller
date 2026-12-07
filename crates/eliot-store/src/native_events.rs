@@ -1747,13 +1747,14 @@ fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -
 /// deliveries can never inflate or regress the readback. No history rows and
 /// no rollups: only the latest snapshot reads back.
 fn persist_session_usage(scope: EffectScope<'_, '_>, usage: &SessionUsage) -> Result<()> {
-    persist_session_usage_snapshot(
-        scope.tx,
-        scope.agent_num,
-        scope.generation,
-        scope.now,
-        usage,
-    )?;
+    let EffectScope {
+        tx,
+        agent_num,
+        generation,
+        now,
+        ..
+    } = scope;
+    let _ = persist_session_usage_snapshot(tx, agent_num, generation, now, usage)?;
     Ok(())
 }
 

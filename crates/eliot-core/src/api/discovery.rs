@@ -43,6 +43,10 @@ pub struct MethodsRequest {
     /// Include one-line method summaries.
     #[serde(default)]
     pub full: bool,
+    /// Include request and response JSON Schemas. Requires api.help authority.
+    /// The response byte bound may shorten the page and return a cursor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_schemas: bool,
 }
 
 impl MethodsRequest {
@@ -149,6 +153,10 @@ pub struct MethodSummary {
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -676,7 +684,7 @@ macro_rules! swarm_methods {
                 "Read the current state of a queued interactive launch intent.", {"id":$crate::api::discovery::EXAMPLE_ID};
             LaunchQueue: "launch.queue", $crate::api::LaunchQueueListRequest => $crate::api::LaunchQueueView,
                 false, [Owner, Agent], false, 30, direct read_launch_queue(request, principal),
-                "Read scoped interactive launch intents and assignment wait reasons.", {};
+                "Read scoped interactive launch intents and their wait reasons.", {};
             ProjectBudgetSet: "project.budget.set", $crate::api::ManagerBudgetRequest => $crate::api::ManagerBudgetView,
                 true, [Owner, Agent], false, 30, direct set_manager_budget(request, principal),
                 "Change free budget or priority within the current manager's Owner grant.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_revision":1,"max_live":2};
@@ -1011,21 +1019,24 @@ macro_rules! swarm_methods {
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};
+            GoalRetirementStatus: "goal.retirement_status", $crate::api::GoalRetirementStatusRequest => $crate::api::GoalRetirementStatus,
+                false, [Owner], false, 30, direct goal_retirement_status(request, principal),
+                checked, "Read the durable Agent Goal retirement gate; unknown or pending evidence keeps it undrained.", {};
             GoalPause: "goal.pause", $crate::api::GoalPauseRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_pause(request, principal),
-                checked, "Pause an Eliot Goal without replaying an uncertain round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};
+                checked, "Replay an exact retained Owner pause receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","reason":"Owner pause."};
             GoalClear: "goal.clear", $crate::api::GoalClearRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_clear(request, principal),
-                checked, "Clear one Eliot Goal.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Replay an exact retained Owner clear receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalResume: "goal.resume", $crate::api::GoalResumeRequest => $crate::api::GoalView,
                 true, [Owner], false, 30, direct goal_resume(request, principal),
-                checked, "Resume a retained Eliot Goal, including one blocked by legacy cost accounting.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
+                checked, "Replay an exact retained Owner resume receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1"};
             GoalRound: "goal.round", $crate::api::GoalRoundRequest => $crate::api::GoalRoundResponse,
                 true, [Owner], false, 30, direct goal_round(request, principal),
-                "Request one exact idle-event or cadence-slot Goal round.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};
+                "Replay an exact retained Owner Goal round receipt; fresh Agent Goal rounds are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","idle_seq":1};
             GoalRoundClose: "goal.round.close", $crate::api::GoalRoundCloseRequest => $crate::api::GoalRoundCloseResponse,
                 true, [Owner], false, 30, direct goal_round_close(request, principal),
-                "Assert that the checker for a burned historical Eliot Goal round has no remaining process custody.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
+                "Replay an exact retained Owner Goal round-close receipt; fresh Agent Goal mutations are retired.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a1","round":"idle:1"};
             MailSend: "mail.send", $crate::api::MailSendRequest => $crate::api::MailSendResponse,
                 true, [Owner, Agent, RemoteManager], true, 30, direct mail_send(request, principal),
                 checked, "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":$crate::api::discovery::EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."};

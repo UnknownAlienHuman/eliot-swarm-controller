@@ -1349,12 +1349,6 @@ pub(crate) struct DaemonConfig {
     pub(crate) artifact_roots: Vec<String>,
     #[serde(default)]
     pub(crate) retention: RetentionConfig,
-    #[serde(
-        default,
-        rename = "agent_retirement",
-        deserialize_with = "ignore_retired_setting"
-    )]
-    _legacy_agent_retirement: bool,
     /// Daemon log verbosity: `standard` (working mode) or `debug`
     /// (everything mode). Hot-reloadable through `settings.save`; changing
     /// only this key never requires a restart. See
@@ -1434,7 +1428,6 @@ impl Default for DaemonConfig {
             chats_root: None,
             artifact_roots: Vec::new(),
             retention: RetentionConfig::default(),
-            _legacy_agent_retirement: false,
             log_level: default_log_level(),
             limits: core::api::HierarchyLimits::default(),
             attention_suspicion_secs: default_attention_suspicion_secs(),
@@ -1544,7 +1537,6 @@ impl DaemonConfig {
             on_restart: self.on_restart,
             artifact_roots: self.artifact_roots,
             retention: self.retention.validate()?,
-            _legacy_agent_retirement: self._legacy_agent_retirement,
             limits: self.limits,
             attention_suspicion_secs: self.attention_suspicion_secs,
             attention,

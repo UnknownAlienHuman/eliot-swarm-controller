@@ -43,6 +43,7 @@ pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'st
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_route_minimum: Some([1, 4, 25]),
+        task_input_readiness_probe: true,
         task_external_adoption: cfg!(windows),
         task_route_requires_shell_identity: true,
         task_route_qualified_permissions: Some(&["danger-full-access"]),

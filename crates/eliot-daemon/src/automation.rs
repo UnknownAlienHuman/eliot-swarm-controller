@@ -47,6 +47,7 @@ pub(crate) async fn check_legacy_automation_cutover(
     data_root: &Path,
     store: &eliot_store::Store,
 ) -> Result<()> {
+    store.require_legacy_run_wakes_drained()?;
     let unresolved = store.pending_legacy_automation()?;
     if !unresolved.is_empty() {
         let examples = unresolved
@@ -64,25 +65,8 @@ pub(crate) async fn check_legacy_automation_cutover(
         ));
     }
 
-    let automation_config = crate::config::load_automation_config(data_root)?;
-    if let Some((assignment, _)) = automation_config
-        .assignments
-        .iter()
-        .find(|(_, assignment)| assignment.enabled)
-    {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "legacy automation cutover is blocked by enabled assignment `{assignment}`. Move it to a supported accepted trigger before restarting"
-            ),
-        ));
-    }
-    if !automation_config.run.interpreters.is_empty() || !automation_config.run.run_env.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "legacy automation cutover is blocked by automation Run grants in config.toml",
-        ));
-    }
+    store.require_legacy_timer_waits_drained()?;
+    crate::config::load_automation_config(data_root)?;
 
     if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {
         return Err(Error::new(
@@ -94,15 +78,6 @@ pub(crate) async fn check_legacy_automation_cutover(
     }
 
     for project in crate::config::load_project_registration_config(data_root)? {
-        if !project.interpreters.is_empty() || !project.run_env.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "legacy automation cutover is blocked by Run grants for project `{}`",
-                    project.id
-                ),
-            ));
-        }
         let registration = projects::legacy_rule_registration(data_root, &project.id).await?;
         if let Some(file) = legacy_rule_file(
             &Path::new(&registration.checkout)

@@ -1,5 +1,6 @@
 use super::task_checks::{CheckPhase, FrozenCheckInput};
 use super::*;
+use crate::store_task_controls::{TaskControlCaller, TaskControlContext};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
@@ -631,24 +632,12 @@ impl Router {
         params: RpcParams<'_, TaskStopRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskControlResponse>> {
-        let request = params.decode()?;
-        let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
-        // Like cancellation, an explicit pause must reach the Store behind
-        // any earlier pending record and wake the scoped Stop dispatcher.
-        let change = crate::rpc_latency::measure_admission(|| {
-            super::auth::store_as(&mut store, principal, |store, name| {
-                store.stop_task(name, &request, &policy, now_ms())
-            })
-        })?;
-        let durability = self.flush_task_controls(&mut store);
-        if durability.is_ok() {
-            crate::rpc_latency::record_owner_ack();
-        }
-        self.publish_locked(&change.events);
-        durability?;
-        task_reply(change.value)
+        let response = self
+            .inner
+            .store
+            .commit_task_stop(params.decode()?, self.task_control_context(principal))
+            .await?;
+        task_reply(response)
     }
 
     pub(super) async fn task_resume(
@@ -656,20 +645,29 @@ impl Router {
         params: RpcParams<'_, TaskResumeRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskControlResponse>> {
-        let request = params.decode()?;
-        let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
-        self.flush_task_controls(&mut store)?;
-        let change = crate::rpc_latency::measure_admission(|| {
-            super::auth::store_as(&mut store, principal, |store, name| {
-                store.resume_task(name, &request, &policy, now_ms())
-            })
-        })?;
-        self.flush_task_controls(&mut store)?;
-        crate::rpc_latency::record_owner_ack();
-        self.publish_locked(&change.events);
-        task_reply(change.value)
+        let response = self
+            .inner
+            .store
+            .commit_task_resume(params.decode()?, self.task_control_context(principal))
+            .await?;
+        task_reply(response)
+    }
+
+    fn task_control_context(&self, principal: &Principal) -> TaskControlContext {
+        let caller = match principal {
+            Principal::RemoteAccess(grant, call) => TaskControlCaller::Remote {
+                call: call.clone(),
+                grant_revision: grant.revision,
+            },
+            _ => TaskControlCaller::Local(principal_name(principal)),
+        };
+        TaskControlContext {
+            caller,
+            inbox_decision: super::owner_inbox::active_decision_scope(),
+            data_root: self.inner.data_root.clone(),
+            secrets: Arc::clone(&self.inner.secrets),
+            bus: self.inner.bus.clone(),
+        }
     }
 
     pub(super) async fn task_steer(
@@ -732,7 +730,9 @@ impl Router {
             self.flush_task_controls(&mut store)?;
             let change = admit(&mut store, &policy)?;
             self.flush_task_controls(&mut store)?;
-            store.ensure_task_control_durable()?;
+            store
+                .ensure_task_control_durable()
+                .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))?;
             self.publish_locked(&change.events);
             change
         };
@@ -756,7 +756,10 @@ impl Router {
                 Some(&error),
             );
         }
-        task_reply(self.read_task_turn_control(&change.value, None).await?)
+        self.read_task_turn_control(&change.value, None)
+            .await
+            .and_then(task_reply)
+            .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
     }
 
     pub(super) async fn task_turn_control_get(
@@ -889,16 +892,11 @@ impl Router {
     }
 
     pub(super) fn flush_task_controls(&self, store: &mut eliot_store::Store) -> Result<()> {
-        crate::update_backup::drain_task_controls(&self.inner.data_root, store).map_err(|error| {
-            let message = format!(
-                "{}. Task dispatch is paused. The daemon will retry the pending record. If the journal remains unavailable, restore journal access or supply the matching files and restart.",
-                error.message,
-            );
-            if let Err(notice) = store.record_task_control_notice(&message, now_ms()) {
-                crate::logging::record(&self.secret_policy_snapshot(), "task.control_notice_failed", &[], Some(&notice));
-            }
-            Error::new(ErrorCode::AdmissionUnknown, message)
-        })
+        crate::store_task_controls::flush_task_controls(
+            &self.inner.data_root,
+            store,
+            &self.inner.secrets,
+        )
     }
 
     pub(super) async fn task_get(

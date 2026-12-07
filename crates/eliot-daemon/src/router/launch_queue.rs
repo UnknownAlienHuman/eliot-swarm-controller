@@ -235,10 +235,17 @@ impl Router {
         let task_intake = take_task_launch_intake(&mut original.args, principal);
         let mut request = original.command();
         let caller = principal_name(principal);
+        // A matching Task admission already exists in both branches below.
+        let task_intent_reply = |store: &eliot_store::Store| {
+            store
+                .launch_intent(&caller, &original.id)
+                .and_then(encode)
+                .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
+        };
         {
             let store = self.inner.store.lock().await;
             if task_intake && store.launch_task_receipt(&request)?.is_some() {
-                return encode(store.launch_intent(&caller, &original.id)?);
+                return task_intent_reply(&store);
             }
             if let Some(view) = store.replay_launch_intent(&caller, &original)? {
                 return encode(view);
@@ -266,7 +273,7 @@ impl Router {
             .is_some()
         {
             let store = self.inner.store.lock().await;
-            return encode(store.launch_intent(&caller, &original.id)?);
+            return task_intent_reply(&store);
         }
         // Use the same workspace and authority lookup as a regular launch.
         // Profile selection is deferred until this project is visited.
@@ -278,8 +285,8 @@ impl Router {
             require_owner(principal)?;
         }
         let project = self.queued_launch_project(&request).await?;
-        // The managed launch decision was made at admission. A Project policy
-        // edit while this waits must not create an Agent Goal at dispatch.
+        // Task classification was made at admission. A Project policy edit
+        // while this waits must not reinterpret the request at dispatch.
         request.args[PLAIN_AGENT_LAUNCH] = Value::Bool(true);
         let view = {
             let mut store = self.inner.store.lock().await;
@@ -414,11 +421,9 @@ impl Router {
                 "queued launch workspace is unavailable",
             ));
         }
-        let plain_agent_launch = request
-            .args
-            .as_object_mut()
-            .and_then(|args| args.remove(PLAIN_AGENT_LAUNCH))
-            == Some(Value::Bool(true));
+        if let Some(args) = request.args.as_object_mut() {
+            args.remove(PLAIN_AGENT_LAUNCH);
+        }
         self.prepare_submission_with_routing(
             request,
             principal,
@@ -429,7 +434,6 @@ impl Router {
                 owner_automation,
                 ..Default::default()
             },
-            !plain_agent_launch,
         )
         .await
     }

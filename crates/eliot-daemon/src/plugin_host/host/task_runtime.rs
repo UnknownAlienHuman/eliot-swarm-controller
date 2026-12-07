@@ -39,7 +39,6 @@ pub(crate) struct TaskAttemptRuntime {
     /// The process profile accepted by route qualification.
     pub profile: Value,
     pub workspace: PathBuf,
-    pub card_digest: String,
     /// Caller-prepared explicit process environment from the approved profile.
     pub target_environment: Value,
     /// First business input, kept separate until native session custody commits.
@@ -82,6 +81,7 @@ pub(crate) struct TaskRuntimeError {
 }
 
 struct TaskPluginAttachment {
+    live_edits: bool,
     command: crate::platform::OwnedChild,
     connection: super::PluginConnection,
     capture: eliot_plugin::StderrCapture,
@@ -136,6 +136,7 @@ fn current_task_input_context(
     store: &Store,
     scope: &CommandScope,
     runtime: &ProcessIdentity,
+    preparing: bool,
 ) -> Result<(CommandScope, TaskDefinition, AttemptRole)> {
     let unauthorized = || {
         Error::new(
@@ -160,14 +161,20 @@ fn current_task_input_context(
             attempt.status,
             AttemptStatus::Starting | AttemptStatus::Running
         )
-        || !matches!(
-            (intent.intent_kind, intent.dispatch_state),
-            (
-                TaskIntentKind::Start,
-                TaskDispatchState::Sending | TaskDispatchState::Applied
-            ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
-        )
-        || !store.task_input_uses_current_source(&intent.scope)?
+        || !match (intent.intent_kind, intent.dispatch_state) {
+            (TaskIntentKind::Start, TaskDispatchState::Sending | TaskDispatchState::Applied)
+            | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied) => {
+                store.task_input_uses_current_source(&intent.scope)?
+            }
+            (TaskIntentKind::RevisionChanged, TaskDispatchState::Sending) => {
+                intent.revision_input_operation.is_some()
+                    && store.task_input_uses_current_source(&intent.scope)?
+            }
+            (TaskIntentKind::RevisionChanged, TaskDispatchState::Planned) if preparing => {
+                store.task_source_runtime(&intent.scope)?.is_some()
+            }
+            _ => false,
+        }
     {
         return Err(unauthorized());
     }
@@ -181,6 +188,56 @@ impl PluginHost {
             .lock_recover()
             .task(&scope.execution_scope())
             .is_some()
+    }
+
+    pub(crate) fn task_runtime_lacks_live_edits(&self, scope: &CommandScope) -> bool {
+        self.state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .is_some_and(|entry| !entry.live_edits)
+    }
+
+    /// Ask Muse to prove that its retained native Task turn is still the exact
+    /// idle boundary before the daemon reserves a correction input.
+    pub(crate) async fn task_input_ready(&self, scope: &CommandScope) -> Result<bool> {
+        scope.validate()?;
+        let intent = self
+            .state
+            .store
+            .lock()
+            .await
+            .task_runtime_intent(scope)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Task input readiness has no retained Runtime intent",
+                )
+            })?;
+        if !eliot_core::api::HarnessCapabilities::of(&intent.attempt.route_binding.harness)
+            .task_input_readiness_probe
+        {
+            return Ok(true);
+        }
+        let ready = self
+            .retained_task_plugin(scope)?
+            .call(
+                "task.input_ready",
+                serde_json::to_value(scope).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task input readiness scope could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        ready.get("ready").and_then(Value::as_bool).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Muse Task readiness omitted its exact idle-boundary result",
+            )
+        })
     }
 
     fn task_plugin(&self, scope: &CommandScope) -> Option<PluginEndpoint> {
@@ -350,79 +407,6 @@ impl PluginHost {
         Ok(change.value)
     }
 
-    /// Read whether the retained native runtime has drained the old turn.
-    /// This is a read-only Task-scoped call and never changes Store state.
-    pub(crate) async fn task_revision_ready(
-        &self,
-        scope: &CommandScope,
-        budget: Option<Duration>,
-    ) -> Result<bool> {
-        let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call(
-                "task.revision_ready",
-                serde_json::to_value(scope).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task revision-ready scope could not be encoded",
-                    )
-                })?,
-                Instant::now()
-                    + budget
-                        .unwrap_or(super::START_TIMEOUT)
-                        .min(super::START_TIMEOUT),
-            )
-            .await?;
-        value.as_bool().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Task revision readiness omitted its drained result",
-            )
-        })
-    }
-
-    /// Apply one Store-authorized revision at the native safe boundary.
-    pub(crate) async fn apply_task_revision(
-        &self,
-        request: &TaskRevisionChangedParams,
-    ) -> Result<TaskRevisionAck> {
-        request.validate()?;
-        let client = self.retained_task_plugin(&request.scope)?;
-        let mut params = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task revision params could not be encoded",
-            )
-        })?;
-        let rotate = self
-            .state
-            .store
-            .lock()
-            .await
-            .task_runtime_intent(&request.scope)?
-            .is_some_and(|intent| {
-                intent.intent_kind == eliot_store::TaskIntentKind::RevisionChanged
-            });
-        if rotate {
-            self.state
-                .store
-                .lock()
-                .await
-                .bind_task_source_revision(&request.scope)?;
-            params["task_credential"] =
-                Value::String(self.issue_task_credential(&request.scope).await?);
-        }
-        let value = client
-            .call_task_effect(
-                &request.scope,
-                &request.scope.op_id,
-                "task.revision_changed",
-                params,
-            )
-            .await?;
-        Self::decode_task_revision_ack(request, value)
-    }
-
     async fn issue_task_credential(&self, scope: &CommandScope) -> Result<String> {
         let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
@@ -504,7 +488,7 @@ impl PluginHost {
             // An edit or revoke can win while the effect journal is being synced.
             {
                 let store = self.state.store.lock().await;
-                current_task_input_context(&store, scope, &runtime)?;
+                current_task_input_context(&store, scope, &runtime, false)?;
             }
             client.call(METHOD, params, deadline).await
         })
@@ -515,7 +499,7 @@ impl PluginHost {
             .is_err_and(eliot_core::api::harness::is_codex_account_fence)
         {
             let mut store = self.state.store.lock().await;
-            current_task_input_context(&store, scope, &runtime)?;
+            current_task_input_context(&store, scope, &runtime, false)?;
             let events = store.hold_task_provider_auth(scope, now_ms())?;
             self.state.bus.publish(&events);
         }
@@ -539,9 +523,10 @@ impl PluginHost {
         store: &Store,
         scope: &CommandScope,
         text: &str,
+        revised_card: Option<&str>,
     ) -> Result<String> {
         let (client, runtime) = self.task_input_runtime(scope)?;
-        let (scope, definition, role) = current_task_input_context(store, scope, &runtime)?;
+        let (scope, definition, role) = current_task_input_context(store, scope, &runtime, true)?;
         let policy = SecretPolicy::new(
             self.state
                 .secrets
@@ -549,17 +534,22 @@ impl PluginHost {
                 .iter()
                 .chain(client.source_credentials.iter()),
         );
-        let evidence = store.task_result(&scope.task)?;
         let mut text = text.to_owned();
         if role == AttemptRole::Executor && definition.kind == TaskKind::Report {
             text.push_str(REPORT_SUBMISSION_GUIDANCE);
         }
-        text.push_str(&crate::work_truth::render_task_input_context(
-            &scope,
-            &definition,
-            evidence.as_ref(),
-            &policy,
-        )?);
+        if let Some(card) = revised_card {
+            text.push_str("\n\n");
+            text.push_str(&policy.redact_text(card));
+        } else {
+            let evidence = store.task_result(&scope.task)?;
+            text.push_str(&crate::work_truth::render_task_input_context(
+                &scope,
+                &definition,
+                evidence.as_ref(),
+                &policy,
+            )?);
+        }
         Ok(text)
     }
 
@@ -592,6 +582,7 @@ impl PluginHost {
                     &store,
                     &steer.scope,
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
+                    None,
                 );
                 // Store can still supersede a stale steer if no context was renderable.
                 let change =
@@ -640,14 +631,46 @@ impl PluginHost {
         else {
             return Ok(false);
         };
+        self.prove_task_input_unsent(runtime, &steer.op_id).await
+    }
+
+    async fn prove_task_input_unsent(
+        &self,
+        runtime: &CommandScope,
+        operation: &str,
+    ) -> Result<bool> {
         let Some(journal) =
             open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
         else {
             return Ok(false);
         };
         journal
-            .proves_unsent_task_input(runtime.op_id.clone(), steer.op_id.clone())
+            .proves_unsent_task_input(runtime.op_id.clone(), operation.to_owned())
             .await
+    }
+
+    pub(crate) async fn settle_unsent_task_revision(
+        &self,
+        runtime: &CommandScope,
+        exited: bool,
+    ) -> Result<bool> {
+        let pending = self
+            .state
+            .store
+            .lock()
+            .await
+            .pending_task_revision_input(runtime)?;
+        let Some((scope, operation)) = pending else {
+            return Ok(false);
+        };
+        if !self.prove_task_input_unsent(runtime, &operation).await? {
+            return Ok(false);
+        }
+        self.state
+            .store
+            .lock()
+            .await
+            .settle_unsent_task_revision_input(runtime, &scope, &operation, exited, now_ms())
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -1060,6 +1083,7 @@ impl PluginHost {
         let client = self.install_task_plugin(
             &request.scope,
             TaskPluginAttachment {
+                live_edits: false,
                 command,
                 connection,
                 capture,
@@ -1084,7 +1108,16 @@ impl PluginHost {
                 Instant::now() + Duration::from_secs(30),
             )
             .await?;
-        super::compatible_manifest(manifest, harness)?;
+        let manifest = super::compatible_manifest(manifest, harness)?;
+        if let Some(RunningPlugin::Task(entry)) = self
+            .state
+            .running
+            .lock_recover()
+            .0
+            .get_mut(&request.scope.execution_scope())
+        {
+            entry.live_edits = manifest.features.task_live_edits;
+        }
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
             deadlines: request.deadlines,
@@ -1161,16 +1194,6 @@ impl PluginHost {
             return Ok(());
         }
 
-        if request.resume_session.is_some() {
-            // A replacement endpoint starts with the current fence. Verify its
-            // card at the native boundary before reusing or starting a turn.
-            self.apply_task_revision(&TaskRevisionChangedParams {
-                scope: request.scope.clone(),
-                task_md_digest: request.card_digest.clone(),
-            })
-            .await?;
-        }
-
         match (intent.initial_turn_state, intent.turn_id.as_deref()) {
             (Some(eliot_store::TaskDispatchState::Applied), Some(turn_id))
                 if !turn_id.trim().is_empty() =>
@@ -1234,7 +1257,12 @@ impl PluginHost {
         let send = {
             let mut store = self.state.store.lock().await;
             let text = if request.resume_session.is_some() {
-                self.prepare_task_input_context(&store, &request.scope, &request.initial_input)
+                self.prepare_task_input_context(
+                    &store,
+                    &request.scope,
+                    &request.initial_input,
+                    None,
+                )
             } else if intent.attempt.role == AttemptRole::Executor {
                 store
                     .task_definition(&request.scope.task)
@@ -1504,6 +1532,7 @@ impl PluginHost {
         attachment: TaskPluginAttachment,
     ) -> Result<super::PluginClient> {
         let TaskPluginAttachment {
+            live_edits,
             command,
             connection,
             capture,
@@ -1537,6 +1566,7 @@ impl PluginHost {
                 Entry::Vacant(slot) => {
                     slot.insert(RunningPlugin::Task(TaskPluginEntry {
                         endpoint: endpoint.clone(),
+                        live_edits,
                         process: Arc::clone(&process),
                         identity: identity.clone(),
                         instance_dir: instance_dir.clone(),
@@ -1726,6 +1756,7 @@ impl PluginHost {
         self.install_task_plugin(
             scope,
             TaskPluginAttachment {
+                live_edits: value["manifest"]["features"]["task_live_edits"] == true,
                 command,
                 connection,
                 capture,
@@ -1823,37 +1854,8 @@ impl PluginHost {
                 )
             })??;
         let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
-        let mut pending = Vec::new();
-        if let Some(journal) = &journal {
-            for (frame, digest, batch) in journal.pending().await? {
-                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task journal contains an unrelated source",
-                    ));
-                };
-                pending.push((frame, digest, batch));
-            }
-        }
-        self.recover_task_detector_after_exit(scope, runtime, exited)
-            .await?;
-        let store = self.state.store.lock().await;
-        let source_proof = store.prove_task_stop_turn(
-            scope,
-            Some(runtime),
-            legacy
-                .iter()
-                .chain(pending.iter().map(|(_, _, batch)| batch)),
-        );
-        if let Err(error) = source_proof
-            && (error.code != ErrorCode::ProcessCustodyUnproven
-                || store
-                    .task_terminal_readback(scope, Some(runtime), exited)?
-                    .is_none())
-        {
-            return Err(error);
-        }
-        drop(store);
+        // Family exit is already proven. A retained correction receipt can
+        // settle the send and identify the exact turn for terminal proof.
         if let Some(batch) = legacy {
             let change =
                 self.state
@@ -1873,7 +1875,13 @@ impl PluginHost {
             }
         }
         if let Some(journal) = journal {
-            for (frame, digest, batch) in pending {
+            for (frame, digest, batch) in journal.pending().await? {
+                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task journal contains an unrelated source",
+                    ));
+                };
                 let change = self.state.store.lock().await.put_task_batch(
                     runtime,
                     batch,
@@ -1889,6 +1897,9 @@ impl PluginHost {
             false,
             now_ms(),
         )?;
+        self.settle_unsent_task_revision(runtime, true).await?;
+        self.recover_task_detector_after_exit(scope, runtime, exited)
+            .await?;
         self.prove_task_terminal_or_readback(scope, Some(runtime), exited)
             .await
     }
@@ -1938,7 +1949,7 @@ impl PluginHost {
     ) -> Result<()> {
         let (target, missing) = {
             let store = self.state.store.lock().await;
-            match store.prove_task_stop_turn(scope, runtime, []) {
+            match store.prove_task_stop_turn(scope) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
                     (store.task_terminal_readback(scope, runtime, exited)?, error)

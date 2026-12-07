@@ -149,11 +149,12 @@ pub(super) fn queue_correction_tx(
     Ok(())
 }
 
-pub(super) fn pick_task_corrections_tx(
+pub(super) fn freeze_task_corrections_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     operation_id: &str,
     mut request: TaskAttemptInitialSendParams,
+    revision_input: bool,
 ) -> Result<TaskAttemptInitialSendParams> {
     let mut outboxes = outboxes_on(tx, &scope.execution_scope())?;
     let mut pending = Vec::new();
@@ -166,7 +167,7 @@ pub(super) fn pick_task_corrections_tx(
             }
         }
     }
-    if pending.is_empty() {
+    if pending.is_empty() && !revision_input {
         return Ok(request);
     }
     // The admission sequence is unique and committed by both admission paths.
@@ -178,7 +179,26 @@ pub(super) fn pick_task_corrections_tx(
     let mut changed = std::collections::BTreeSet::new();
     let mut bindings = Vec::new();
     let mut bytes = 0;
-    for (_, _, row, index, text) in pending.into_iter().take(32) {
+    let edit = if revision_input {
+        let digest = core::canonical_json_sha256(&json!({
+            "scope": scope,
+            "input": request.text,
+        }))
+        .map_err(|_| invalid_receipt())?;
+        Some(TaskCorrectionBinding {
+            envelope_id: scope.op_id.clone(),
+            envelope_digest: digest,
+        })
+    } else {
+        None
+    };
+    if let Some(binding) = &edit {
+        let text = "The Owner revised this Task. Use the definition in this input.";
+        request.correction_texts.push(text.to_owned());
+        bindings.push(binding.clone());
+        bytes += text.len();
+    }
+    for (_, _, row, index, text) in pending.into_iter().take(32 - bindings.len()) {
         bytes += text.len();
         if bytes > core::limits::MAX_TEXT_BYTES {
             break;
@@ -213,6 +233,17 @@ pub(super) fn pick_task_corrections_tx(
         let (id, reason) = &outboxes[row];
         write_task_intent_reason_tx(tx, id, reason)?;
     }
+    if let Some(envelope) = edit {
+        let mut reason = task_intent_reason_on(tx, &input.runtime.op_id)?;
+        reason.corrections.push(CorrectionDelivery {
+            envelope,
+            rev: scope.rev,
+            state: DeliveryState::Sending {
+                input: input.clone(),
+            },
+        });
+        write_task_intent_reason_tx(tx, &input.runtime.op_id, &reason)?;
+    }
     Ok(request)
 }
 
@@ -236,7 +267,8 @@ pub(super) fn release_unsent_task_corrections_tx(
                 && input.scope == *scope
                 && input.operation_id == operation_id
             {
-                delivery.state = if still_authorized {
+                delivery.state = if still_authorized && delivery.envelope.envelope_id != scope.op_id
+                {
                     DeliveryState::Stored
                 } else {
                     DeliveryState::Superseded
@@ -256,9 +288,11 @@ pub(crate) fn settle_task_input_corrections(
     runtime: &CommandScope,
     scope: &CommandScope,
     event: &core::NativeEvent,
-) -> Result<()> {
+    now: i64,
+) -> Result<Vec<Event>> {
     let receipt = InputReceipt::decode(event)?;
     let mut count = 0;
+    let mut acknowledge_revision = false;
     for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
         let mut changed = false;
         for delivery in &mut reason.corrections {
@@ -280,6 +314,7 @@ pub(crate) fn settle_task_input_corrections(
             }
             count += 1;
             if applied.is_none() {
+                acknowledge_revision |= delivery.envelope.envelope_id == scope.op_id;
                 delivery.state = DeliveryState::Applied {
                     input: input.clone(),
                     turn_id: receipt.turn_id.clone(),
@@ -294,7 +329,18 @@ pub(crate) fn settle_task_input_corrections(
     if count != receipt.input.deliveries.len() {
         return Err(invalid_receipt());
     }
-    Ok(())
+    if acknowledge_revision {
+        let change = Store::record_task_turn_tx(
+            tx,
+            scope,
+            &receipt.input.operation_id,
+            &receipt.turn_id,
+            &format!("edit-stop-{}", scope.op_id),
+            now,
+        )?;
+        return Ok(change.events);
+    }
+    Ok(Vec::new())
 }
 
 /// A positive readback of the original initial-send operation proves that

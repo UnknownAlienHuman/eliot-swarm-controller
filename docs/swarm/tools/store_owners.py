@@ -31,6 +31,7 @@ MIGRATION_HELPERS = {
 # are projections maintained by triggers installed during migration.
 WITHOUT_DIRECT_WRITER = {
     "git_checkpoint_intents": "src/schema.rs",  # Retained for compatible rollback.
+    "checkpoint_restore_intents": "src/schema.rs",  # Retained for legacy reset custody and rollback.
     "agent_result_reads": "src/schema.rs",
     # Pre-cutover automation tables remain available for historical readback.
     "assignment_waits": "src/schema.rs",
@@ -41,6 +42,7 @@ WITHOUT_DIRECT_WRITER = {
     "timers": "src/schema.rs",
     "assignment_legacy_floors": "src/assignment.rs",
     "repeat_failure_alerts": "src/schema.rs",
+    "goal_check_history": "src/schema.rs",  # Historical Agent Goal check timing.
     "schema_migrations": "src/schema.rs",
     "store_identity": "src/capacity.rs",
     "git_work_task_revisions": "src/work_truth/task_records.rs",

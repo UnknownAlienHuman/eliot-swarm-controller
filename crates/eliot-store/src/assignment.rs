@@ -403,13 +403,7 @@ impl Store {
             return Ok(false);
         }
         match kind.as_str() {
-            // One-turn work retires on its completed turn, unless a
-            // Goal-owned assignment Goal still owns this generation's work.
-            "turn.completed" => {
-                if goals::assignment_goal_open(&self.connection, agent_num, generation)? {
-                    return Ok(false);
-                }
-            }
+            "turn.completed" => {}
             // Goal-owned work retires on its Goal's terminal fact.
             "goal.changed" => {}
             _ => return Ok(false),

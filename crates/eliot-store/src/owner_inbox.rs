@@ -3,8 +3,8 @@
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
+    LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
+    SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -180,7 +180,6 @@ pub(super) fn project_into(
 
     project_requests(connection, now, items, &mut liveness, &[])?;
     project_unknown_commands(connection, now, items, &mut liveness, &[])?;
-    project_unknown_restores(connection, now, items, &mut liveness, &[])?;
     project_unknown_turns(connection, now, items, &mut liveness, &[])?;
     project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
@@ -188,16 +187,13 @@ pub(super) fn project_into(
     project_harness_auth(connection, now, items, &mut liveness, &[])?;
     project_agents(connection, now, items, &mut liveness, &[])?;
     project_resume_failures(connection, now, items, &mut liveness, &[])?;
-    project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None, None)?;
     project_supervisor_waits(connection, now, items, None)?;
-    project_assignment_waits(connection, now, items, &mut liveness, &[])?;
-    project_folder_timer_waits(connection, now, items, None)?;
-    project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
+    project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
@@ -238,13 +234,6 @@ pub(crate) fn project_item(
     {
         let mut items = Vec::new();
         project_supervisor_waits(db, now, &mut items, Some(subject))?;
-        return Ok(items.pop());
-    }
-    if kind == OwnerInboxKind::LaunchQueue
-        && let Some(rule) = subject.strip_prefix("folder_timer:")
-    {
-        let mut items = Vec::new();
-        project_folder_timer_waits(db, now, &mut items, Some(rule))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::UnknownCommand && subject == ARCHIVED_UNKNOWN_COMMANDS_SUBJECT {
@@ -297,16 +286,19 @@ pub(crate) fn project_item(
         }
         OwnerInboxKind::ProjectCheck => (project_unknown_project_checks, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
-        OwnerInboxKind::UnknownCommand => match subject.strip_prefix("checkpoint_restore:") {
-            Some(id) => (project_unknown_restores, id),
-            None => (project_unknown_commands, subject),
-        },
+        OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
         OwnerInboxKind::Hold => (project_holds, subject),
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
         OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
         OwnerInboxKind::Agent => (project_resume_failures, subject),
-        OwnerInboxKind::BlockedGoal => (project_goals, subject),
+        OwnerInboxKind::BlockedGoal => return Ok(None),
+        OwnerInboxKind::Handoff if subject.starts_with("refusal:") => {
+            let Some((_, seq)) = subject.rsplit_once(':') else {
+                return Ok(None);
+            };
+            (project_cyber_policy_refusals, seq)
+        }
         OwnerInboxKind::Handoff => (project_handoffs, subject),
         OwnerInboxKind::WorkNotInGit => (project_work_not_in_git, subject),
         OwnerInboxKind::LaunchQueue | OwnerInboxKind::Stuck => match subject.split_once(':') {
@@ -315,8 +307,6 @@ pub(crate) fn project_item(
             }
             Some(("switch", id)) if kind == OwnerInboxKind::Stuck => (project_switch_fences, id),
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
-            Some(("goal", goal)) if kind == OwnerInboxKind::Stuck => (project_goals, goal),
-            Some(("timer", timer)) if kind == OwnerInboxKind::Stuck => (project_timers, timer),
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
             }
@@ -324,7 +314,6 @@ pub(crate) fn project_item(
                 (project_restart_capacity, key)
             }
             Some(("launch", id)) => (project_launch_intents, id),
-            Some(("assignment", timer)) => (project_assignment_waits, timer),
             Some((agent, generation))
                 if kind == OwnerInboxKind::Stuck
                     && generation.starts_with('g')
@@ -400,28 +389,6 @@ pub(crate) fn project_item(
             };
             projector(db, now, &mut items, &mut stats, &[&seq])?;
         }
-        "blocked_goal" | "goal" => {
-            let Some((agent, mode)) = key.split_once(':') else {
-                return Ok(None);
-            };
-            let Ok(agent) = eliot_core::parse_agent_id(agent) else {
-                return Ok(None);
-            };
-            projector(db, now, &mut items, &mut stats, &[&agent, &mode])?;
-        }
-        "timer" => {
-            let principal_len = if let Some(rest) = key.strip_prefix("project:") {
-                rest.find(':').map(|len| len + "project:".len())
-            } else {
-                key.find(':')
-            };
-            let Some(index) = principal_len else {
-                return Ok(None);
-            };
-            let (principal, rule) = key.split_at(index);
-            let rule = &rule[1..];
-            projector(db, now, &mut items, &mut stats, &[&principal, &rule])?;
-        }
         "agent" => {
             let Ok(agent) = eliot_core::parse_agent_id(key) else {
                 return Ok(None);
@@ -440,6 +407,42 @@ pub(crate) fn project_item(
 }
 
 impl crate::Store {
+    /// Hold cutover if a restored Store still has a legacy timer or assignment wait.
+    pub fn require_legacy_timer_waits_drained(&self) -> eliot_core::Result<()> {
+        self.ensure_committed_reads()?;
+        let live: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT t.principal, t.rule FROM timers t
+                 JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
+                 LEFT JOIN paused_assignment_timers p ON t.principal='owner' AND p.rule=t.rule
+                 WHERE (r.enabled=1 AND p.rule IS NULL AND (
+                     (r.paused_reason IS NULL AND t.next_due_at IS NOT NULL)
+                     OR (t.principal='owner' AND EXISTS (
+                         SELECT 1 FROM messages m WHERE m.recipient=0
+                         AND m.thread='folder-timer:' || t.rule AND m.owner_wait_closed_at IS NULL
+                     ))
+                 )) OR (t.principal='owner' AND EXISTS (
+                     SELECT 1 FROM assignment_waits w WHERE w.timer=t.rule
+                     AND w.revision=t.schedule_revision AND w.due=t.next_due_at
+                 ))
+                 ORDER BY t.principal,t.rule LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some((principal, rule)) = live {
+            return Err(crate::Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "legacy timer {principal}/{rule} still owns a schedule or wait. Use a compatible previous daemon to settle it and move the schedule to an accepted trigger before retrying startup"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn task_decisions(
         &self,
         task_id: &str,
@@ -1467,82 +1470,6 @@ fn project_unknown_commands(
     Ok(())
 }
 
-fn project_unknown_restores(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut statement = projection_query(
-        db,
-        "SELECT r.id,r.workspace,r.common_dir,w.created_at,r.applying,
-                r.writer_boot IS NOT NULL,r.custody_error
-         FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id
-         WHERE w.result <> 'null'",
-        "r.id = ?1",
-        bindings,
-    )?;
-    let rows = statement
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, bool>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (id, workspace, common_dir, created_at, applying, armed, custody_error) =
-            row.map_err(sql_error!())?;
-        let reason = if custody_error.is_some() {
-            "checkpoint_restore_writer_custody_check_failed"
-        } else if armed {
-            "checkpoint_restore_writer_exit_unproven"
-        } else {
-            "checkpoint_restore_needs_owner_inspection"
-        };
-        let choices = vec![action(
-            "release_after_inspection",
-            "checkpoint.restore.release",
-            json!({"restore_id": id}),
-        )];
-        tally(stats, &Mover::Parked { reason });
-        let mut restore = item(
-            OwnerInboxKind::UnknownCommand,
-            format!("checkpoint_restore:{id}"),
-            format!("applying:{applying}:armed:{armed}:custody:{custody_error:?}"),
-            now,
-            created_at,
-            reason,
-            None,
-            choices,
-        );
-        let workspace = eliot_core::display_path(&workspace);
-        restore.detail = Some(match custody_error {
-            Some(code) => format!(
-                "{workspace}; Git common directory {} ({code})",
-                eliot_core::display_path(&common_dir)
-            ),
-            None => format!(
-                "{workspace}; Git common directory {}",
-                eliot_core::display_path(&common_dir)
-            ),
-        });
-        restore.instructions = Some(if armed {
-            "Inspect the original checkout and its Git common directory. Release the reservation only after the original restore writer is proven closed and the worktree and index have been inspected."
-        } else {
-            "Inspect the original checkout and its Git common directory, including the worktree and index, before releasing the restore reservation."
-        }.to_owned());
-        items.push(restore);
-    }
-    Ok(())
-}
-
 fn project_unknown_turns(
     db: &Connection,
     now: i64,
@@ -1813,7 +1740,7 @@ fn project_handoffs(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
-    _stats: &mut SwarmLiveness,
+    stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
@@ -1872,7 +1799,17 @@ fn project_handoffs(
                 a.harness, a.profile,
                 CASE WHEN json_type(a.profile_snapshot,'$.account') = 'text'
                     THEN json_extract(a.profile_snapshot,'$.account') END,
-                json_extract(e.data,'$.switch_command')
+                json_extract(e.data,'$.switch_command'),
+                CASE WHEN json_extract(e.data,'$.reason') = 'cyber_policy' THEN COALESCE(
+                    CASE WHEN json_type(e.data,'$.refusal_event_seq') = 'integer'
+                        THEN json_extract(e.data,'$.refusal_event_seq') END,
+                    (SELECT json_extract(queued.data,'$.refusal_event_seq')
+                       FROM events queued INDEXED BY events_agent
+                      WHERE queued.agent = e.agent AND queued.generation = e.generation
+                        AND queued.kind = 'handoff.queued' AND queued.seq < e.seq
+                        AND json_type(queued.data,'$.refusal_event_seq') = 'integer'
+                        AND json_extract(queued.data,'$.switch_command') = json_extract(e.data,'$.switch_command')
+                      ORDER BY queued.seq DESC LIMIT 1)) END
          FROM events e INDEXED BY events_kind
          JOIN agents a ON a.id = e.agent AND a.generation = e.generation
          WHERE e.kind = 'handoff.waiting' AND a.archived = 0
@@ -1894,13 +1831,9 @@ fn project_handoffs(
                           AND json_extract(withheld.data,'$.turn_id') <> ''
                           AND json_type(withheld.data,'$.task_command') = 'text'
                           AND json_extract(withheld.data,'$.task_command') <> ''
-                          AND withheld.seq < e.seq))
+                           AND withheld.seq < e.seq))
                 OR (json_extract(e.data,'$.reason') = 'cyber_policy'
-                    AND a.state IN ('idle','lost','failed')
-                    AND EXISTS(SELECT 1 FROM events refused INDEXED BY events_agent
-                        WHERE refused.agent = e.agent AND refused.generation = e.generation
-                          AND refused.kind = 'provider.cyber_policy_refused'
-                          AND refused.seq < e.seq)))
+                     AND e.source = 'daemon' AND a.state IN ('idle','lost','failed','stopped')))
            AND NOT EXISTS(SELECT 1 FROM events newer INDEXED BY events_agent
                WHERE newer.agent = a.id AND newer.generation = a.generation AND newer.seq > e.seq
                  AND newer.kind IN ('handoff.waiting','handoff.queued','handoff.settled'))
@@ -1956,12 +1889,34 @@ fn project_handoffs(
                 r.get::<_, String>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (seq, since, agent, generation, message, reason, harness, profile, account, switch) =
-            row.map_err(sql_error!())?;
+        let (
+            seq,
+            since,
+            agent,
+            generation,
+            message,
+            reason,
+            harness,
+            profile,
+            account,
+            switch,
+            refusal,
+        ) = row.map_err(sql_error!())?;
+        if let Some(refusal) = refusal {
+            // Both kinds of wait can outlive the refusal event in the journal.
+            // Reuse the exact projection so a link alone never hides a wait.
+            let mut replacement = Vec::new();
+            project_cyber_policy_refusals(db, now, &mut replacement, stats, &[&refusal])?;
+            let subject = format!("refusal:a{agent}:g{generation}:{refusal}");
+            if replacement.iter().any(|item| item.subject == subject) {
+                continue;
+            }
+        }
         if reason == "provider_hold" && switch.is_none() {
             let Some(agent) = crate::load_agent_by_num(db, agent)? else {
                 continue;
@@ -1999,6 +1954,129 @@ fn project_handoffs(
             affected: 1,
         });
         items.push(projected);
+    }
+    Ok(())
+}
+
+/// A later turn changes handoff eligibility, but it does not answer the refusal.
+fn project_cyber_policy_refusals(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    _stats: &mut SwarmLiveness,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    let mut stmt = projection_query(
+        db,
+        "SELECT e.seq, e.ts, e.agent, e.generation, a.generation,
+                json_extract(e.data,'$.turn_id'), json_extract(e.data,'$.message'),
+                json_extract(wait.data,'$.message'), sw.state, json_extract(sw.outcome,'$.error_reason'),
+                EXISTS(SELECT 1 FROM goal_markers g WHERE g.agent = e.agent
+                       AND (g.state = 'running' OR (g.state = 'unknown'
+                            AND a.state NOT IN ('stopped','failed','lost')))),
+                later.seq IS NOT NULL, later_send.id,
+                (SELECT c.id FROM commands c INDEXED BY commands_target
+                 WHERE c.target = e.agent AND c.generation = e.generation
+                   AND c.verb = 'send' AND c.principal = 'owner' AND c.state IN ('accepted','queued')
+                   AND c.id IS NOT json_extract(e.data,'$.task_command')
+                 ORDER BY c.created_at, c.rowid LIMIT 1)
+         FROM events e INDEXED BY events_kind
+         JOIN agents a ON a.id = e.agent
+         LEFT JOIN events later ON later.seq = (
+             SELECT next.seq FROM events next INDEXED BY events_agent
+             WHERE next.agent = e.agent AND next.generation = e.generation AND next.seq > e.seq
+               AND next.kind IN ('turn.started','turn.completed')
+               AND json_extract(next.data,'$.turn_id') <> json_extract(e.data,'$.turn_id')
+             ORDER BY next.seq LIMIT 1)
+         LEFT JOIN commands later_send ON later_send.id = COALESCE(json_extract(later.data,'$.command_id'),
+                                                                    json_extract(later.cause,'$.command_id'))
+           AND later_send.target = e.agent AND later_send.generation = e.generation
+           AND later_send.turn_id = json_extract(later.data,'$.turn_id')
+           AND later_send.verb = 'send' AND later_send.principal = 'owner'
+           AND later_send.id IS NOT json_extract(e.data,'$.task_command')
+         LEFT JOIN events queued ON queued.seq = (
+             SELECT q.seq FROM events q INDEXED BY events_handoff_generation
+             WHERE q.agent = e.agent AND q.generation = e.generation AND q.seq > e.seq
+               AND q.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+               AND q.kind = 'handoff.queued' AND json_extract(q.data,'$.refusal_event_seq') = e.seq
+             ORDER BY q.seq DESC LIMIT 1)
+         LEFT JOIN commands sw ON sw.id = json_extract(queued.data,'$.switch_command')
+         LEFT JOIN events wait ON wait.seq = (
+             SELECT w.seq FROM events w INDEXED BY events_handoff_generation
+             WHERE w.agent = e.agent AND w.generation = e.generation AND w.seq > e.seq
+               AND w.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+               AND w.kind = 'handoff.waiting' AND json_extract(w.data,'$.reason') = 'cyber_policy'
+               AND (json_extract(w.data,'$.refusal_event_seq') = e.seq
+                    OR (json_extract(w.data,'$.refusal_event_seq') IS NULL
+                        AND json_extract(w.data,'$.switch_command') = json_extract(queued.data,'$.switch_command')))
+             ORDER BY w.seq DESC LIMIT 1)
+         WHERE e.kind = 'provider.cyber_policy_refused' AND e.source = 'daemon' AND a.archived = 0
+           AND json_type(e.data,'$.turn_id') = 'text'
+           AND NOT EXISTS(SELECT 1 FROM events settled INDEXED BY events_handoff_generation
+               WHERE settled.agent = e.agent AND settled.generation = e.generation
+                 AND settled.seq > queued.seq
+                 AND settled.kind IN ('handoff.queued','handoff.settled','handoff.waiting')
+                 AND settled.kind = 'handoff.settled' AND json_extract(settled.data,'$.state') = 'applied'
+                 AND json_extract(settled.data,'$.switch_command') = json_extract(queued.data,'$.switch_command'))",
+        "e.seq = CAST(?1 AS INTEGER)",
+        bindings,
+    )?;
+    let mut rows = stmt.query(bindings).map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let seq: i64 = row.get(0).map_err(sql_error!())?;
+        let since: i64 = row.get(1).map_err(sql_error!())?;
+        let agent = super::format_agent_id(row.get(2).map_err(sql_error!())?);
+        let generation: i64 = row.get(3).map_err(sql_error!())?;
+        let current_generation: i64 = row.get(4).map_err(sql_error!())?;
+        let turn: String = row.get(5).map_err(sql_error!())?;
+        let native_message: Option<String> = row.get(6).map_err(sql_error!())?;
+        let wait_message: Option<String> = row.get(7).map_err(sql_error!())?;
+        let switch_state: Option<String> = row.get(8).map_err(sql_error!())?;
+        let switch_error: Option<String> = row.get(9).map_err(sql_error!())?;
+        let goal_round_open: bool = row.get(10).map_err(sql_error!())?;
+        let later_turn: bool = row.get(11).map_err(sql_error!())?;
+        let later_command: Option<String> = row.get(12).map_err(sql_error!())?;
+        let pending_send: Option<String> = row.get(13).map_err(sql_error!())?;
+        let (reason, blocks_work) = match switch_state.as_deref() {
+            Some("accepted" | "queued" | "dispatched") => {
+                ("Automatic handoff is in progress", false)
+            }
+            Some("unknown") => ("The automatic handoff outcome is unknown", true),
+            _ if later_turn => ("A later turn started on the source Agent", true),
+            _ if generation != current_generation => {
+                ("The source Agent moved to another generation", true)
+            }
+            _ if goal_round_open => ("The source Agent has an unresolved legacy Goal round", true),
+            _ => match wait_message.as_deref().or(switch_error.as_deref()) {
+                Some(message) => (message, true),
+                None if pending_send.is_some() => (
+                    "An independent Owner SEND is queued on the source Agent",
+                    false,
+                ),
+                None => ("No automatic handoff outcome has been recorded", false),
+            },
+        };
+        let mut choices = vec![action("inspect", "agent.get", json!({"id": agent}))];
+        if let Some(id) = pending_send.or(later_command) {
+            choices.push(action("inspect_command", "command.get", json!({"id": id})));
+        }
+        let mut notice = item(
+            OwnerInboxKind::Handoff,
+            format!("refusal:{agent}:g{generation}:{seq}"),
+            format!("event:{seq}"),
+            now,
+            since,
+            &format!("Provider cyber-policy refusal. {reason}"),
+            None,
+            choices,
+        );
+        notice.detail = Some(match native_message {
+            Some(message) => format!("{agent} generation {generation}, turn {turn}. {message}"),
+            None => format!("{agent} generation {generation}, turn {turn}"),
+        });
+        notice.blocks_work = blocks_work;
+        notice.outcome_unknown = switch_state.as_deref() == Some("unknown");
+        items.push(notice);
     }
     Ok(())
 }
@@ -3021,205 +3099,8 @@ fn agent_wait_evidence(
             let due_at = created_at?.checked_add(wait_ms)?;
             (due_at > now).then_some(AgentWaitEvidence::Timer)
         }
-        "file_appears" | "process_exit" | "argv_exit0" | "child_completion" => {
-            Some(AgentWaitEvidence::SelfWake)
-        }
+        "file_appears" | "process_exit" | "child_completion" => Some(AgentWaitEvidence::SelfWake),
         _ => None,
-    }
-}
-
-fn project_goals(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let deferral_limit_reason = crate::goals::COMPLETION_DEFERRAL_LIMIT_REASON;
-    let sql = format!("SELECT g.agent,g.mode,g.generation,g.revision,json_extract(g.state,'$.status'),g.updated_at,
-       a.generation=g.generation AND a.state IN ('idle','busy','waiting')
-         AND NOT EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-            AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'),
-       EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode AND m.generation=g.generation AND m.revision=g.revision AND m.state='running'),
-       a.state IN ('busy','waiting') AND a.generation=g.generation AND EXISTS(
-         SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
-           AND t.turn_id=a.active_turn AND t.state='running'
-       ) AND (
-         EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id AND s.generation=a.generation
-           AND s.state='open' AND s.health IN ('ok','slow')
-           AND s.source NOT IN ('daemon','os','git','workspace_process'))
-         OR EXISTS(SELECT 1 FROM processes p WHERE p.owner IN (
-           'agent:a'||a.id||'#'||a.generation,'workspace:a'||a.id||'#'||a.generation)
-           AND p.state='running')
-       ),
-       COALESCE((SELECT MAX(e.seq) FROM events e WHERE e.agent=g.agent AND e.generation=g.generation AND e.kind='goal.changed'),0),
-       json_extract(g.state,'$.cadence_anchor_ms') + json_extract(g.definition,'$.cadence_ms')
-           * (COALESCE(json_extract(g.state,'$.last_committed_slot'),0) + 1),
-       COALESCE(json_extract(g.state,'$.paused_reason') = '{deferral_limit_reason}',0),
-       EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-            AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'),
-       json_extract(g.state,'$.audit_history'),
-       COALESCE(json_extract(g.state,'$.audit_cycle.blocked_reason'),
-                json_extract(g.state,'$.audit_retry_reason'))
-       FROM goals g JOIN agents a ON a.id=g.agent WHERE (json_extract(g.state,'$.status') IN ('active','blocked')
-         OR (json_extract(g.state,'$.status') = 'paused'
-             AND json_extract(g.state,'$.paused_reason') = '{deferral_limit_reason}'))
-         AND ((a.archived=0 AND a.generation=g.generation
-                 AND a.state NOT IN ('stopped','lost','failed')
-                 AND NOT EXISTS(SELECT 1 FROM agent_successors s
-                   WHERE s.agent=g.agent AND s.generation=g.generation))
-              OR EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-                   AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'))");
-    let mut stmt = projection_query(db, &sql, "g.agent=?1 AND g.mode=?2", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, bool>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, bool>(11)?,
-                r.get::<_, bool>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<String>>(14)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            agent,
-            raw_mode,
-            generation,
-            revision,
-            raw_state,
-            since,
-            reconciler_active,
-            round_active,
-            turn_active,
-            event_seq,
-            timer_due,
-            deferral_paused,
-            unknown,
-            raw_audit_history,
-            audit_reason,
-        ) = row.map_err(sql_error!())?;
-        let audit_history = raw_audit_history
-            .as_deref()
-            .map(serde_json::from_str::<Vec<eliot_core::api::GoalAuditHistoryEntry>>)
-            .transpose()
-            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid Goal audit history"))?
-            .unwrap_or_default();
-        if audit_history.len() > 8 {
-            return Err(crate::Error::new(
-                ErrorCode::Corrupt,
-                "Goal audit history exceeds its retained bound",
-            ));
-        }
-        let state = match raw_state.as_str() {
-            "active" => GoalStatus::Active,
-            "blocked" => GoalStatus::Blocked,
-            "paused" => GoalStatus::Paused,
-            "cleared" => GoalStatus::Cleared,
-            "completed" => GoalStatus::Completed,
-            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal status")),
-        };
-        let status = match state {
-            GoalStatus::Active | GoalStatus::Blocked | GoalStatus::Paused => state,
-            GoalStatus::Cleared | GoalStatus::Completed => continue,
-        };
-        let result = liveness::mover(
-            &LivenessObject::Goal {
-                state: status,
-                since,
-                owner_item: status == GoalStatus::Blocked || deferral_paused || unknown,
-                round_active: round_active
-                    || (!turn_active && reconciler_active && timer_due.is_none()),
-                turn_active: turn_active && reconciler_active,
-                timer_due: timer_due.filter(|_| reconciler_active),
-            },
-            now,
-        );
-        tally(stats, &result);
-        let mode = match raw_mode.as_str() {
-            "eliot" => GoalMode::Eliot,
-            "native" => GoalMode::Native,
-            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal mode")),
-        };
-        let subject = format!("a{agent}:{}", mode_name(mode));
-        if status == GoalStatus::Blocked || deferral_paused || unknown {
-            let reason = if unknown {
-                "goal_round_outcome_unknown"
-            } else if deferral_paused {
-                deferral_limit_reason
-            } else {
-                audit_reason.as_deref().unwrap_or("goal_blocked")
-            };
-            let clear = action(
-                "clear",
-                "goal.clear",
-                json!({"agent":format!("a{agent}"),"mode":mode_name(mode)}),
-            );
-            let mut projected = item(
-                OwnerInboxKind::BlockedGoal,
-                subject,
-                format!(
-                    "g{generation}:goal:{revision}:event:{event_seq}:audit:{}",
-                    eliot_core::api::inference::sha256_hex(
-                        serde_json::to_string(&audit_history)
-                            .map_err(|_| crate::Error::new(
-                                ErrorCode::Internal,
-                                "serialize Goal audit history"
-                            ))?
-                            .as_bytes()
-                    )
-                ),
-                now,
-                since,
-                reason,
-                None,
-                vec![clear],
-            );
-            projected.outcome_unknown = unknown;
-            projected.audit_history = (!audit_history.is_empty()).then_some(audit_history);
-            items.push(projected);
-        } else if let Mover::Stuck { reason } = result {
-            let inspect = action(
-                "inspect",
-                "goal.get",
-                json!({"agent":format!("a{agent}"),"mode":mode_name(mode)}),
-            );
-            let round = crate::goals::stuck_goal_round_args(db, agent, mode_name(mode), now)?
-                .map(|args| action("round", "goal.round", args));
-            let (recommended, choices) = if let Some(round) = round {
-                (Some(round.clone()), vec![round, inspect])
-            } else {
-                (None, vec![inspect])
-            };
-            items.push(item(
-                OwnerInboxKind::Stuck,
-                format!("goal:{subject}"),
-                format!("g{generation}:goal:{revision}:event:{event_seq}"),
-                now,
-                since,
-                reason,
-                recommended,
-                choices,
-            ));
-        }
-    }
-    Ok(())
-}
-fn mode_name(mode: GoalMode) -> &'static str {
-    match mode {
-        GoalMode::Eliot => "eliot",
-        GoalMode::Native => "native",
     }
 }
 
@@ -3596,110 +3477,6 @@ fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
     )
 }
 
-fn project_assignment_waits(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(db,
-        "SELECT w.timer,w.revision,w.due,w.project,w.reason,t.next_due_at,r.enabled,r.paused_reason,
-                p.rule IS NOT NULL,w.route
-         FROM assignment_waits w JOIN timers t ON t.principal='owner' AND t.rule=w.timer
-             AND t.schedule_revision=w.revision AND t.next_due_at=w.due
-         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule WHERE 1",
-        "w.timer=?1", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, Option<String>>(9)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            timer,
-            revision,
-            due,
-            project,
-            raw_reason,
-            next_due,
-            enabled,
-            paused_reason,
-            explicitly_paused,
-            route,
-        ) = row.map_err(sql_error!())?;
-        let reason: eliot_core::api::LaunchWaitReason =
-            serde_json::from_str(&raw_reason).map_err(|e| {
-                crate::Error::new(
-                    ErrorCode::Corrupt,
-                    format!("invalid assignment wait reason: {e}"),
-                )
-            })?;
-        let owner_linked = matches!(
-            reason.changed_by.as_str(),
-            "owner" | "owner_or_delegated_manager"
-        );
-        let active =
-            enabled && paused_reason.is_none() && !explicitly_paused && next_due == Some(due);
-        let result = liveness::mover(
-            &LivenessObject::AssignmentWait {
-                since: due,
-                due,
-                timer_active: active,
-                owner_linked,
-            },
-            now,
-        );
-        tally(stats, &result);
-        if owner_linked {
-            let read = action(
-                "inspect",
-                "launch.queue",
-                json!({"project":project,"after":format!("a:{timer}")}),
-            );
-            items.push(item(
-                OwnerInboxKind::LaunchQueue,
-                format!("assignment:{timer}"),
-                format!("{revision}:{due}:{raw_reason}:{route:?}"),
-                now,
-                due,
-                "assignment_wait_needs_owner_change",
-                None,
-                vec![read],
-            ));
-        } else if let Mover::Stuck { reason } = result {
-            let inspect = action(
-                "inspect",
-                "launch.queue",
-                json!({"project":project,"after":format!("a:{timer}")}),
-            );
-            items.push(item(
-                OwnerInboxKind::Stuck,
-                format!("assignment:{timer}"),
-                format!("{revision}:{due}:{raw_reason}:{route:?}"),
-                now,
-                due,
-                reason,
-                None,
-                vec![inspect],
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn project_trigger_waits(
     db: &Connection,
     now: i64,
@@ -3734,117 +3511,6 @@ fn project_trigger_waits(
         entry.envelope = Some(envelope);
         entry.blocks_work = true;
         items.push(entry);
-    }
-    Ok(())
-}
-
-fn project_folder_timer_waits(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    rule: Option<&str>,
-) -> eliot_core::Result<()> {
-    let mut statement = db
-        .prepare_cached(
-            "SELECT t.rule,m.delivery_id,m.admitted_at,m.text FROM timers t
-         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         JOIN messages m ON m.recipient=0 AND m.thread='folder-timer:' || t.rule
-             AND m.owner_wait_closed_at IS NULL
-         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule
-         WHERE t.principal='owner' AND r.enabled AND p.rule IS NULL
-           AND (?1 IS NULL OR t.rule=?1)",
-        )
-        .map_err(sql_error!())?;
-    let mut rows = statement.query([rule]).map_err(sql_error!())?;
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        let rule: String = row.get(0).map_err(sql_error!())?;
-        let delivery: String = row.get(1).map_err(sql_error!())?;
-        let admitted: i64 = row.get(2).map_err(sql_error!())?;
-        let raw: String = row.get(3).map_err(sql_error!())?;
-        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "Folder timer wait Envelope is invalid")
-        })?;
-        let mut entry = item(
-            OwnerInboxKind::LaunchQueue,
-            format!("folder_timer:{rule}"),
-            delivery.clone(),
-            now,
-            admitted,
-            &wait.reason,
-            None,
-            Vec::new(),
-        );
-        entry.instructions = Some(format!(
-            "Review the configured folder timer rule {rule} and its recorded wait."
-        ));
-        apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
-        items.push(entry);
-    }
-    Ok(())
-}
-
-fn project_timers(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(db,
-        "SELECT t.principal,t.rule,t.schedule_revision,COALESCE(t.last_key,t.anchor),t.next_due_at,
-                COALESCE((SELECT MAX(e.seq) FROM events e
-                   WHERE e.kind IN ('rule.fired','rule.skipped','rule.rejected')
-                   AND CAST(json_extract(e.data,'$.rule') AS TEXT)=t.rule
-                   AND json_extract(e.data,'$.schedule_revision')=t.schedule_revision),0)
-         FROM timers t JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         LEFT JOIN paused_assignment_timers p ON t.principal='owner' AND p.rule=t.rule
-         WHERE t.next_due_at IS NOT NULL AND r.enabled=1 AND r.paused_reason IS NULL AND p.rule IS NULL", "t.principal=?1 AND t.rule=?2", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (principal, rule, revision, anchor, due, event_seq) = row.map_err(sql_error!())?;
-        let due = due.ok_or_else(|| {
-            crate::Error::new(ErrorCode::Corrupt, "timer query returned a null due time")
-        })?;
-        let result = liveness::mover(
-            &LivenessObject::Timer {
-                since: anchor,
-                due: Some(due),
-                active: true,
-            },
-            now,
-        );
-        tally(stats, &result);
-        if let Mover::Stuck { reason } = result {
-            let subject = format!("{principal}:{rule}");
-            let mut overdue = item(
-                OwnerInboxKind::Stuck,
-                format!("timer:{subject}"),
-                format!("timer:{revision}:due:{due}:event:{event_seq}"),
-                now,
-                due,
-                reason,
-                None,
-                Vec::new(),
-            );
-            overdue.detail = Some(format!(
-                "Timer rule {rule} for {principal} is overdue since {due}."
-            ));
-            overdue.instructions = Some(format!(
-                "Review the configured timer rule {rule} and its firing history."
-            ));
-            items.push(overdue);
-        }
     }
     Ok(())
 }

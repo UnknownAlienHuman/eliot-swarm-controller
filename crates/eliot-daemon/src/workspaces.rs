@@ -45,7 +45,6 @@ use tokio::{
 };
 use ulid::Ulid;
 
-mod legacy_reset_settlement;
 mod task;
 
 const OUTPUT_BYTES: usize = 128 * 1024;
@@ -1168,7 +1167,7 @@ impl WorkspaceManager {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<u64>> {
-        use crate::platform::script_file::{CleanupPath, CleanupTree, Directory};
+        use crate::platform::script_file::{CleanupTree, Directory};
 
         require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
         let slot = self.register_slot(preparation).await?;
@@ -1176,44 +1175,38 @@ impl WorkspaceManager {
         if !workspace_git_effect_quiescent(&slot) {
             return Ok(None);
         }
-        let (profile, creation_identity) = {
+        let scope = eliot_core::ExecutionScope::AgentGeneration {
+            agent_id: preparation.agent.clone(),
+            generation: preparation.target_generation,
+        };
+        let (profile, binding) = {
             let store = self.inner.store.lock().await;
             let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
                 return Ok(None);
             };
-            let scope = eliot_core::ExecutionScope::AgentGeneration {
-                agent_id: preparation.agent.clone(),
-                generation: preparation.target_generation,
-            };
-            let Some(identity) =
-                store.worktree_cache_identity(&scope, &preparation.worktree_path)?
-            else {
+            let Some(binding) = store.worktree_scratch_binding(preparation)? else {
                 return Ok(None);
             };
-            (profile, identity)
+            (profile, binding)
         };
         let scratch = frozen_scratch(&profile)?;
         if scratch.is_empty() {
             return Ok(Some(0));
         }
-        let binding = CleanupPath::open(Path::new(&preparation.worktree_path))?;
-        if !matches!(
-            binding.creation_identity(),
-            Ok(ref current) if current == &creation_identity
-        ) {
-            return Ok(None);
-        }
         let git = WorkspaceGit::new()?;
         let scan = git
-            .scratch_reclaim_scan(
-                preparation,
-                &scratch,
-                &creation_identity,
-                Instant::now() + GIT_TIME,
-            )
+            .scratch_reclaim_scan(preparation, &scratch, &binding, Instant::now() + GIT_TIME)
             .await?;
         let mut reclaimed = 0_u64;
         let mut first_error = None;
+        let policy = SecretPolicy::new(
+            self.inner
+                .secrets
+                .lock_recover()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         for (index, directory) in scan.directories.iter().enumerate() {
             if self.inner.startup_closed.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -1224,11 +1217,11 @@ impl WorkspaceManager {
                 }
                 return Ok(None);
             }
+            let path = policy.redact_bounded(&directory.to_string_lossy(), 4096);
             let directory = directory.clone();
             let deadline = Instant::now() + GIT_TIME;
             git.confirm_scratch_reclaim(preparation, &scan, deadline)
                 .await?;
-            scan.git.require_creation_identity(&creation_identity)?;
             let reservation = {
                 let _gate = slot.gate.clone().lock_owned().await;
                 let _startup = self.inner.startup_gate.lock().await;
@@ -1239,15 +1232,7 @@ impl WorkspaceManager {
                 if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
                     return Ok(None);
                 }
-                let scope = eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: preparation.agent.clone(),
-                    generation: preparation.target_generation,
-                };
-                let Some(reservation) = store.reserve_worktree_cache(
-                    &preparation.worktree_path,
-                    &scope,
-                    &creation_identity,
-                )?
+                let Some(reservation) = store.reserve_worktree_scratch(preparation, &binding)?
                 else {
                     return Ok(None);
                 };
@@ -1278,9 +1263,11 @@ impl WorkspaceManager {
                 }
             };
             let git = Arc::clone(&scan.git);
+            let binding = binding.clone();
             let removed = tokio::task::spawn_blocking(move || {
                 let _reservation = reservation;
                 let _git_locks = git.lock_for_removal()?;
+                git.require_scratch_binding(&binding)?;
                 tree.remove(|| Instant::now() >= deadline)
             })
             .await
@@ -1291,7 +1278,18 @@ impl WorkspaceManager {
                 )
             })?;
             match removed {
-                Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+                Ok(bytes) => {
+                    let item = eliot_core::api::CleanupWorktreeCache {
+                        owner: scope.clone(),
+                        worktree: policy.redact_bounded(&preparation.worktree_path, 4096),
+                        path,
+                        bytes: Some(bytes),
+                    };
+                    let mut store = self.inner.store.lock().await;
+                    let event = store.record_automatic_cache_cleanup(&[item], now_ms())?;
+                    self.publish(&[event]);
+                    reclaimed = reclaimed.saturating_add(bytes);
+                }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -1314,9 +1312,7 @@ impl WorkspaceManager {
         store: &eliot_store::Store,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<Value>> {
-        if !store.managed_worktree_scratch_reclaim_allowed(preparation)?
-            || store.has_open_git_sources_within(&preparation.worktree_path)?
-        {
+        if store.has_open_git_sources_within(&preparation.worktree_path)? {
             return Ok(None);
         }
         let agent = store
@@ -1475,7 +1471,8 @@ impl WorkspaceManager {
                 Ok(guard) => guard,
                 Err(error) => return removal_preflight_error(&error, "write_guard"),
             };
-        let journal = match write_guard.journal() {
+        let write_limit = crate::update_backup::worktree_acl_write_limit(&self.inner.data_root);
+        let journal = match write_guard.journal(write_limit) {
             Ok(journal) => journal,
             Err(error) => return removal_preflight_error(&error, "write_guard_journal"),
         };
@@ -2136,10 +2133,12 @@ impl WorkspaceManager {
     }
 
     async fn pending_start(&self, preparation: &WorkspacePreparation) -> Result<bool> {
-        if !matches!(
+        if !(matches!(
             preparation.phase,
             WorkspacePhase::Ready | WorkspacePhase::SetupReady
-        ) || cancelled(preparation)
+        ) || (preparation.phase == WorkspacePhase::Creating
+            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)))
+            || cancelled(preparation)
         {
             return Ok(false);
         }
@@ -2180,6 +2179,11 @@ impl WorkspaceManager {
             // Recovery may restore directory protections recorded by the
             // removal write guard. A copied Store carries those records too.
             return Ok(None);
+        }
+        if preparation.phase == WorkspacePhase::Creating
+            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)
+        {
+            return Ok(Some(preparation.start_command_id.clone()));
         }
         let slot = self.register_slot(preparation).await?;
         let _operation = slot.operation.lock().await;

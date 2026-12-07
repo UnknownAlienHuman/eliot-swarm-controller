@@ -8,7 +8,7 @@ use eliot_client::{CheckedCallError, CheckedReplyShape};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     Checked, CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
-    CommandSubmitResponse, TurnGetRequest,
+    CommandSubmitResponse, SwarmWaitRequest, SwarmWaitResponse, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
 use eliot_core::{
@@ -193,7 +193,8 @@ impl Failure {
         }
         if matches!(
             code,
-            "id_conflict"
+            "busy"
+                | "id_conflict"
                 | "id_expired"
                 | "stale_item"
                 | "stale_revision"
@@ -460,9 +461,10 @@ pub(super) async fn call_mutation(
     .await
     {
         Ok(Ok(value)) => return Ok(value),
+        // A lost reply or an unsettled admission can still have a receipt.
         Ok(Err(error))
-            if error.failure_where.as_deref() == Some("client.rpc.before_send")
-                || Failure::mutation_exit_code(error.code.as_str()) != 4 =>
+            if !matches!(error.code, ErrorCode::Unknown | ErrorCode::AdmissionUnknown)
+                || error.failure_where.as_deref() == Some("client.rpc.before_send") =>
         {
             return Err(error);
         }
@@ -601,14 +603,37 @@ async fn read_receipt(
     params: Value,
     deadline: Instant,
 ) -> eliot_core::Result<Value> {
+    let probe = if name == "command.get"
+        && let Some(id) = params["id"].as_str()
+    {
+        Some(SwarmWaitRequest::new(
+            vec![id.to_owned()],
+            Vec::new(),
+            "all",
+            0,
+        ))
+    } else {
+        None
+    };
     loop {
-        match timeout_at(
-            deadline,
-            eliot_client::client_call(data_dir, name, params.clone()),
-        )
-        .await
-        {
-            Ok(Ok(value)) => return Ok(value),
+        let read = async {
+            if let Some(probe) = &probe {
+                // Admission may still commit after the caller lost its reply.
+                // A wait snapshot represents an absent command as a status.
+                let snapshot: SwarmWaitResponse =
+                    eliot_client::client_call_typed(data_dir, "swarm.wait", probe).await?;
+                probe.validate_response(&snapshot)?;
+                if snapshot.results[0].status == "not_found" {
+                    return Ok(None);
+                }
+            }
+            eliot_client::client_call(data_dir, name, params.clone())
+                .await
+                .map(Some)
+        };
+        match timeout_at(deadline, read).await {
+            Ok(Ok(Some(value))) => return Ok(value),
+            Ok(Ok(None)) => {}
             Ok(Err(error))
                 if error.code == ErrorCode::NotFound
                     || super::waits::retryable_wait_read(&error) => {}

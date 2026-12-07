@@ -86,7 +86,7 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
-                let verdict_replay = if method == "task.verdict" {
+                let replay = if method == "task.verdict" {
                     let store = self.inner.store.lock().await;
                     payload
                         .get("id")
@@ -94,10 +94,22 @@ impl Router {
                         .map(|id| store.task_verdict_replay_scope(&digest, id))
                         .transpose()?
                         .flatten()
+                } else if matches!(method, "task.done" | "task.note" | "task.blocked") {
+                    if let Ok(request) =
+                        serde_json::from_value::<eliot_core::TaskFactRequest>(payload.clone())
+                    {
+                        self.inner
+                            .store
+                            .lock()
+                            .await
+                            .task_fact_replay_scope(&digest, method, &request)?
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                let scope = match verdict_replay {
+                let scope = match replay {
                     Some(scope) => scope,
                     None => {
                         let current = {
@@ -317,6 +329,16 @@ impl Router {
         let Principal::RemoteAccess(_, remote) = principal else {
             return Ok(None);
         };
+        let grant = self.current_remote_grant(remote, method)?;
+        Self::authorize_remote_scope_on(store, &grant, method, params)?;
+        Ok(Some(grant))
+    }
+
+    pub(super) fn current_remote_grant(
+        &self,
+        remote: &eliot_core::RemoteCallContext,
+        method: &str,
+    ) -> Result<RemoteAccessGrant> {
         let now = crate::common::now_ms();
         if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
             return Err(Error::new(
@@ -327,8 +349,7 @@ impl Router {
         let grant =
             crate::config::active_cloud_access_grant(&self.inner.data_root, &remote.identity)?;
         authorize_remote_method(&grant, eliot_core::api::discovery::method(method), now)?;
-        Self::authorize_remote_scope_on(store, &grant, method, params)?;
-        Ok(Some(grant))
+        Ok(grant)
     }
 
     /// Check the Project scope of a remote manager call before its handler.

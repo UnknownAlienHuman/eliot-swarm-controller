@@ -17,7 +17,6 @@ mod diagnose;
 mod digests;
 pub(crate) mod discovery;
 mod disk_usage;
-mod goal_audit;
 mod goal_scope;
 mod goals;
 mod handoff;
@@ -71,7 +70,7 @@ pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
 use eliot_core::{is_attachment_verb, is_start_verb, is_user_event_verb};
-pub(crate) use goals::{real_goal_check, run_goal_driver, run_project_checks};
+pub(crate) use goals::run_project_checks;
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
@@ -296,8 +295,6 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    var_writes: Arc<Mutex<crate::rpc_latency::variable_writes::VarWriteQueue>>,
-    var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
     workspaces: WorkspaceManager,
@@ -343,18 +340,12 @@ struct RouterInner {
     /// corruption finding forever. Entries only exist for corrupt rows, so
     /// the set stays tiny; a restart re-reports whatever is still fenced.
     digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
-    /// Bumped by `goal.set`/`goal.resume` when the Goal ends up active and
-    /// idle-keyed. The goal driver sweeps the retained idle subjects on
-    /// every change; reads never bump it. Startup performs no sweep: the
-    /// restart marks every owned session lost, so nothing is eligible.
-    goal_reconcile: watch::Sender<u64>,
     /// Bumped when queued launch arbitration inputs change (enqueued intent,
     /// budget, settings, assignment, hold clear, or admitted slot) so `stop`
     /// acceptance never wakes arbitration ahead of committed `capacity.released`.
     launch_arbitration: watch::Sender<u64>,
     direct_launches: Mutex<launch_queue::DirectLaunches>,
     usage_summary_cache: Mutex<UsageSummaryCache>,
-    recent_patch_reads: patch_digest::PatchReadCache,
 }
 
 const USAGE_SUMMARY_CACHE_CAPACITY: usize = 8;
@@ -475,7 +466,7 @@ enum SubmissionScope {
 }
 
 use eliot_core::api::discovery::{
-    Method, MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
+    MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
 };
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
@@ -712,6 +703,14 @@ macro_rules! dispatch_rpc {
     }};
 }
 
+enum DispatchTarget<'a> {
+    Registered(MethodHandler),
+    InboxLogin,
+    InboxSubmit,
+    InboxTaskGoal(&'a eliot_core::api::OwnerAction),
+    InboxVerifyWorkCommit,
+}
+
 impl Router {
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
@@ -728,7 +727,6 @@ impl Router {
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
         let (operation_cancellation, _) = watch::channel(false);
-        let (goal_reconcile, _) = watch::channel(0_u64);
         let (launch_arbitration, _) = watch::channel(0_u64);
         let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
         let acl_notices = Arc::new(crate::acl_notice::AclNotices::default());
@@ -791,8 +789,6 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                var_writes: Arc::default(),
-                var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
                 workspaces: workspaces.clone(),
@@ -828,11 +824,9 @@ impl Router {
                 digest_poll_cursor: Mutex::new(None),
                 digest_sweep_end: Mutex::new(None),
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
-                goal_reconcile,
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
-                recent_patch_reads: Default::default(),
             }),
         };
         Ok((router, workspaces))
@@ -1001,15 +995,24 @@ impl Router {
         RpcReply::from_stored(result?)
     }
 
-    async fn dispatch_registered(
+    async fn dispatch(
         &self,
-        operation: &Method,
+        target: DispatchTarget<'_>,
         params: &Value,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        let binding = operation.handler;
-        eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+        // Bound choices can have narrower inputs or authority than a public RPC.
+        // Only the Inbox can select these entry points.
+        match target {
+            DispatchTarget::Registered(binding) => {
+                eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+            }
+            DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
+            DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
+            DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
+            DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
+        }
     }
 
     async fn task_fact(
@@ -1133,14 +1136,17 @@ impl Router {
             invocation_id: request.id.clone(),
             deadline_ms: request.deadline_ms,
         };
-        let readback = self
-            .inner
-            .store
-            .lock()
-            .await
-            .read_live_task_stop_callback(&callback, live_until.into_std())?;
-        let decision = if let Some(retained) = readback {
-            retained
+        let without_capture = {
+            let mut store = self.inner.store.lock().await;
+            let change =
+                store.decide_task_stop_without_capture(&callback, live_until.into_std())?;
+            if let Some(change) = change.as_ref().filter(|change| !change.events.is_empty()) {
+                self.publish_locked(&change.events);
+            }
+            change.map(|change| change.value)
+        };
+        let decision = if let Some(decision) = without_capture {
+            decision
         } else {
             let capture = plugin_host::task_turn_capture(
                 &self.inner.store,
@@ -1254,9 +1260,8 @@ impl Router {
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let result = self
-            .dispatch_registered(operation, &params, &principal, context)
-            .await;
+        let target = DispatchTarget::Registered(operation.handler);
+        let result = self.dispatch(target, &params, &principal, context).await;
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && method == "agent.get" {
                 let id = match &principal {
@@ -1641,10 +1646,14 @@ impl Router {
                     continue;
                 };
                 if preparation.start_command_id != id
-                    || !matches!(
+                    || !(matches!(
                         preparation.phase,
                         WorkspacePhase::Ready | WorkspacePhase::SetupReady
-                    )
+                    ) || (command.verb == "resume"
+                        && preparation.phase == WorkspacePhase::Creating
+                        && eliot_store::Store::resume_workspace_preflight_unperformed(
+                            &preparation,
+                        )))
                 {
                     continue;
                 }
@@ -2403,7 +2412,6 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -2436,13 +2444,10 @@ impl Router {
             Ok(admission) => admission,
             Err(error) => {
                 let mut retry = replay_request;
-                if let Some(result) = self
+                let replay = self
                     .replay_command_submission(&mut retry, principal, remote)
-                    .await?
-                {
-                    return Ok(result);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         // Grouped admission already published, noted, scheduled and
@@ -2837,13 +2842,10 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_integrate_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         self.inner.bus.note_unknown_command(&admission.command);
@@ -3095,13 +3097,10 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_fetch_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         self.inner.bus.note_unknown_command(&admission.command);
@@ -3315,7 +3314,6 @@ impl Router {
                 SubmissionScope::Verify
             },
             routing::LaunchRouting::default(),
-            false,
         )
         .await
     }
@@ -3327,7 +3325,6 @@ impl Router {
         project_authority_preverified: bool,
         submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
-        legacy_queued_goal: bool,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
@@ -3441,11 +3438,6 @@ impl Router {
                             routing,
                         )
                         .await?;
-                    if legacy_queued_goal {
-                        // Only launch intents queued before Task classification
-                        // still need to resolve a legacy launch Goal.
-                        goals::launch::freeze_launch_goal(self, &mut request, principal).await?;
-                    }
                     Ok(input)
                 }
                 .await;
@@ -3754,12 +3746,6 @@ impl Router {
         let profile = LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?;
         self.refresh_model_hold(profile, &request.args["profile_snapshot"])
             .await;
-        if let Some(source) = routing.audit_source {
-            // The auditor uses the already prepared checkout of this Goal.
-            // It gets a single linked input and no project Goal or setup.
-            request.args["registered_project"] = json!(source.project);
-            return Ok(None);
-        }
         // A switch that requests neither a workspace nor a branch keeps its
         // source checkout: reuse was selected before preparation, so no
         // worktree is minted even under the automatic policy.
@@ -5106,7 +5092,7 @@ impl Router {
             profile_first_calls_truncated,
             profile_native_child_usage,
             profile_native_child_usage_truncated,
-            goal_check_deadlines: self.goal_check_deadlines().await?,
+            goal_check_deadlines: Vec::new(),
             attention_thresholds: Some(self.attention_thresholds().await?),
             owner_rules_drift,
             owner_rules_check_unavailable,
@@ -5295,6 +5281,27 @@ impl Router {
             .map(Some)
     }
 
+    async fn agent_patch_digest(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentPatchDigestRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentPatchDigestResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let digest = patch_digest::read_agent_patch_digest(
+            &self.inner.store,
+            &self.inner.monitoring,
+            &request,
+            principal,
+        )
+        .await?;
+        let mut reply = RpcReply::encode(digest)
+            .map_err(|_| Error::new(ErrorCode::Internal, "patch digest could not be encoded"))?;
+        self.secret_policy_snapshot()
+            .redact_values(reply.as_value_mut());
+        Ok(reply)
+    }
+
     async fn agent_get(
         &self,
         params: RpcParams<'_, eliot_core::api::AgentGetRequest>,
@@ -5303,6 +5310,9 @@ impl Router {
         let request: AgentGetRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
+        // Keep the Agent's Project and every Store-backed detail in one read.
+        let store = self.inner.store.lock().await;
+        self.reauthorize_remote_on(&store, principal, "agent.get", params.as_value())?;
         let (
             agent,
             source_states,
@@ -5315,7 +5325,6 @@ impl Router {
             first_owner_message,
             default_goal_objective,
         ) = {
-            let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
@@ -5396,16 +5405,16 @@ impl Router {
                 "persisted Agent state has no live source owner",
             ));
         }
-        let observation = self.observation_view(&agent).await;
-        let source_states = source_states
-            .into_iter()
-            .map(|value| {
-                serde_json::from_value::<SourceState>(value)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let session_usage = self.session_usage(&agent).await?;
-        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
+        let observation_facts = Monitoring::read_observation_facts(&store, &agent);
+        let session_usage = match self
+            .inner
+            .monitoring
+            .live_session_usage(&agent.id, agent.generation)
+        {
+            Some(usage) => Some(usage),
+            None => store.get_session_usage(&agent.id, agent.generation)?,
+        };
+        let (heavy, work) = Self::advisory_agent_readbacks(&store, &agent);
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -5415,7 +5424,6 @@ impl Router {
         // `resume` generation's `inherited_from` row. Absent when no
         // overlay ever applied to this generation.
         let (config, pending_background_wake) = {
-            let store = self.inner.store.lock().await;
             let pending_background_wake =
                 store.pending_background_wake(&agent.id, agent.generation)?;
             let overlay = store.get_agent_config_current(&agent.id, agent.generation)?;
@@ -5443,12 +5451,21 @@ impl Router {
             });
             (config, pending_background_wake)
         };
-        let work_truth = {
-            let store = self.inner.store.lock().await;
-            store
-                .agent_work_truth(&agent.id, agent.generation)
-                .unwrap_or(None)
+        let work_truth = store
+            .agent_work_truth(&agent.id, agent.generation)
+            .unwrap_or(None);
+        drop(store);
+        let observation = match observation_facts {
+            Ok(facts) => self.inner.monitoring.render_observation(&facts),
+            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
         };
+        let source_states = source_states
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value::<SourceState>(value)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut response = AgentGetResponse {
             agent,
             observation,
@@ -5491,11 +5508,10 @@ impl Router {
 
     /// Heavy-process and work readbacks are advisory: a degraded
     /// journal yields `None` instead of failing the Agent view.
-    async fn advisory_agent_readbacks(
-        &self,
+    fn advisory_agent_readbacks(
+        store: &eliot_store::Store,
         agent: &Agent,
     ) -> (Option<HeavySummaryView>, Option<WorkSummaryView>) {
-        let store = self.inner.store.lock().await;
         (
             store
                 .heavy_rollup(&agent.id, agent.generation)
@@ -5700,7 +5716,10 @@ impl Router {
         }
         let observation = self.observation_view(&agent).await;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = {
+            let store = self.inner.store.lock().await;
+            Self::advisory_agent_readbacks(&store, &agent)
+        };
         RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
@@ -5727,9 +5746,9 @@ impl Router {
         request.validate()?;
         let response = {
             let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(&store, principal, "usage.summary", params.as_value())?;
             store.ensure_committed_reads()?;
             let (pairs, agents_included, truncated) = match principal {
-                // A remote manager's usage scope was checked before dispatch.
                 Principal::Owner | Principal::RemoteAccess(..) => {
                     let resolved = store.resolve_usage_scope(&request)?;
                     (resolved.pairs, resolved.agents_included, resolved.truncated)
@@ -5835,7 +5854,6 @@ impl Router {
         let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
-            // A remote manager's `project` filter was checked before dispatch.
             Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
             Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
@@ -5860,6 +5878,23 @@ impl Router {
         let limit = request.limit;
         let observations = request.observations;
         let after = request.after.clone();
+        let remote_scope = matches!(principal, Principal::RemoteAccess(..))
+            .then(|| Arc::new((principal.clone(), params.as_value().clone())));
+        let router = self.clone();
+        let page_scope = remote_scope.clone();
+        let read_page = move |store: &eliot_store::Store| {
+            if let Some((principal, params)) = page_scope.as_deref() {
+                router.reauthorize_remote_on(store, principal, "agent.list", params)?;
+            }
+            Self::read_agent_list_page_from_store(
+                store,
+                agent_caller.as_deref(),
+                &filter,
+                after.as_deref(),
+                limit,
+                now_ms(),
+            )
+        };
         let page = if !observations {
             let permit = self
                 .inner
@@ -5869,32 +5904,15 @@ impl Router {
                 .await
                 .map_err(|_| Error::new(ErrorCode::Unavailable, "agent list readers are closed"))?;
             let readers = Arc::clone(&self.inner.projection_readers);
-            let filter_clone = filter.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                readers.read(|store| {
-                    Self::read_agent_list_page_from_store(
-                        store,
-                        agent_caller.as_deref(),
-                        &filter_clone,
-                        after.as_deref(),
-                        limit,
-                        now_ms(),
-                    )
-                })
+                readers.read(read_page)
             })
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
         } else {
             let store = self.inner.store.lock().await;
-            Self::read_agent_list_page_from_store(
-                &store,
-                agent_caller.as_deref(),
-                &filter,
-                after.as_deref(),
-                limit,
-                now_ms(),
-            )?
+            read_page(&store)?
         };
         if !observations {
             return RpcReply::encode(AgentListResponse {
@@ -5934,6 +5952,7 @@ impl Router {
                 request.order,
                 page.truncated,
                 cached,
+                remote_scope,
             )
             .await?;
         if let Some(revision) = revision {
@@ -5952,6 +5971,7 @@ impl Router {
                         request.order,
                         page.truncated,
                         Arc::default(),
+                        None,
                     )
                     .await?;
             }
@@ -5977,6 +5997,7 @@ impl Router {
         order: eliot_core::api::AgentListOrder,
         truncated: bool,
         cached: Arc<FleetObservationFacts>,
+        remote_scope: Option<Arc<(Principal, Value)>>,
     ) -> Result<ObservedFleetPage> {
         use futures_util::{StreamExt, stream};
 
@@ -5988,6 +6009,7 @@ impl Router {
         let reads = stream::iter(batches)
             .map(|batch| {
                 let cached = Arc::clone(&cached);
+                let remote_scope = remote_scope.clone();
                 async move {
                     let permit = self
                         .inner
@@ -6000,13 +6022,14 @@ impl Router {
                         })?;
                     let readers = Arc::clone(&self.inner.projection_readers);
                     let monitoring = self.inner.monitoring.clone();
+                    let router = self.clone();
                     let mut read = tokio::task::JoinSet::new();
                     read.spawn_blocking(move || {
                         let _permit = permit;
                         let all_cached = batch
                             .iter()
                             .all(|summary| fleet_observation(&cached, summary).is_some());
-                        if all_cached {
+                        if remote_scope.is_none() && all_cached {
                             Ok(Self::render_fleet_batch(
                                 &monitoring,
                                 None,
@@ -6016,6 +6039,26 @@ impl Router {
                             ))
                         } else {
                             readers.read(|store| {
+                                if let Some((principal, params)) = remote_scope.as_deref() {
+                                    router.reauthorize_remote_on(
+                                        store,
+                                        principal,
+                                        "agent.list",
+                                        params,
+                                    )?;
+                                    // A Project transfer can preserve the generation between reads.
+                                    for summary in &batch {
+                                        if store
+                                            .get_agent(&summary.id)?
+                                            .is_some_and(|agent| agent.project != summary.project)
+                                        {
+                                            return Err(Error::new(
+                                                ErrorCode::NotAllowed,
+                                                "Agent Project changed during read",
+                                            ));
+                                        }
+                                    }
+                                }
                                 Ok(Self::render_fleet_batch(
                                     &monitoring,
                                     Some(store),
@@ -6148,8 +6191,9 @@ impl Router {
         let request: AgentResultRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
-        let mut response = {
+        let response = {
             let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(&store, principal, "agent.result", params.as_value())?;
             let child_generation =
                 hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
@@ -6173,9 +6217,10 @@ impl Router {
                     "result cursor generation is outside the requested generation scope",
                 ));
             }
-            store.agent_result_page(&agent, generation_filter, &request)?
+            let mut response = store.agent_result_page(&agent, generation_filter, &request)?;
+            self.mask_unknown_turns(&store, id, &mut response.turns)?;
+            response
         };
-        self.mask_unknown_turns(id, &mut response.turns).await?;
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
@@ -6197,7 +6242,7 @@ impl Router {
         let agent = request.agent.as_str();
         let generation = request.generation;
         let turn_id = request.turn_id.as_str();
-        let mut turn = {
+        let turn = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, agent, Some(generation))?;
             let agent_row = store.get_agent(agent)?.ok_or_else(|| {
@@ -6209,10 +6254,9 @@ impl Router {
             // Historical configuration from the turn's exact retained
             // generation and revision, never the current overlay.
             store.fill_turn_readback(&agent_row, &mut turn)?;
+            self.mask_unknown_turns(&store, agent, std::slice::from_mut(&mut turn))?;
             turn
         };
-        self.mask_unknown_turns(agent, std::slice::from_mut(&mut turn))
-            .await?;
         RpcReply::encode(turn)
             .map_err(|error| Error::new(ErrorCode::Internal, format!("encode turn: {error}")))
     }
@@ -7167,7 +7211,7 @@ impl Router {
             }),
         };
         self.inner.plugin_host.close_discovery_admission();
-        self.finish_var_writes().await;
+        self.inner.store.finish_var_writes().await;
         self.signal_progress();
         RpcReply::encode(response?)
             .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))
@@ -7201,7 +7245,12 @@ impl Router {
         let blocker = if self.inner.restart_writes.try_write().is_err() {
             Some(RESTART_WRITES_BUSY.to_owned())
         } else if let Ok(store) = self.inner.store.try_lock() {
-            self.restart_blocker(&store, lossless)?
+            let exited = if lossless {
+                store.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
+            } else {
+                Vec::new()
+            };
+            self.restart_blocker(&store, lossless, &exited)?
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
@@ -7216,11 +7265,12 @@ impl Router {
         &self,
         store: &eliot_store::Store,
         lossless: bool,
+        exited: &[(String, i64)],
     ) -> Result<Option<String>> {
         if self.inner.cleanup_worker.lock_recover().is_some() {
             return Ok(Some("admitted cleanup is still running".to_owned()));
         }
-        if !store.has_restart_work(lossless)?
+        if !store.has_restart_work(lossless, exited)?
             && !self.inner.workspaces.has_owned_processes()
             && !self.inference_workers_active()
         {
@@ -7273,12 +7323,19 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<DaemonShutdownResponse>> {
         // Older updaters use bound restart attempts as their heartbeat.
-        if request.mode == ShutdownMode::Restart
-            && let Some(lease) = self.inner.restart_lease.lock_recover().as_mut()
-            && request.restart_id.as_deref() == Some(lease.id.as_str())
-        {
-            lease.refresh(tokio::time::Instant::now());
-        }
+        let lossless_commit = {
+            let mut lease = self.inner.restart_lease.lock_recover();
+            if request.mode == ShutdownMode::Restart
+                && let Some(lease) = lease.as_mut()
+                && request.restart_id.as_deref() == Some(lease.id.as_str())
+            {
+                let now = tokio::time::Instant::now();
+                lease.refresh(now);
+                lease.lossless && now < lease.expires
+            } else {
+                false
+            }
+        };
         // In-flight RPC mutations may write settings as well as the Store.
         // Keep the backup behind their completion boundary.
         let _write_barrier = if request.backup || request.drain_seconds.is_some() {
@@ -7291,6 +7348,23 @@ impl Router {
         } else {
             None
         };
+        // Freeze startup ownership through journal readback and seal. The
+        // Store writer is acquired only after the readback has finished.
+        let (_startup, exited) =
+            if lossless_commit {
+                let startup = self.inner.plugin_host.try_restart_startup_gate()?;
+                let exited =
+                    self.inner.store.lock().await.restart_exited_agents(
+                        &self.inner.plugin_host.restart_owned_generations(),
+                    )?;
+                self.inner
+                    .plugin_host
+                    .replay_exited_restart_sources(&exited)
+                    .await?;
+                (Some(startup), exited)
+            } else {
+                (None, Vec::new())
+            };
         let mut store = self.inner.store.lock().await;
         let mut lease = self.inner.restart_lease.lock_recover();
         let mode = self.inner.mode.load(Ordering::SeqCst);
@@ -7319,7 +7393,7 @@ impl Router {
         }
         let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
         if action == ShutdownMode::Restart
-            && let Some(blocker) = self.restart_blocker(&store, lossless)?
+            && let Some(blocker) = self.restart_blocker(&store, lossless, &exited)?
         {
             return Err(Error::new(ErrorCode::RestartBusy, blocker));
         }
@@ -7348,7 +7422,10 @@ impl Router {
                 &payload,
                 &result,
                 now_ms(),
-                &self.inner.plugin_host.live_source_generations(),
+                eliot_store::RestartSources {
+                    live: &self.inner.plugin_host.live_source_generations(),
+                    exited: &exited,
+                },
             )
         } else {
             store
@@ -7837,41 +7914,45 @@ impl Router {
     }
 
     pub(crate) async fn clear_terminal_unknown_cache(&self) {
-        let ids = self.inner.bus.unknown_ids();
+        let mut ids = self.inner.bus.unknown_ids();
         if ids.is_empty() {
             return;
         }
-        let terminal = {
-            let store = self.inner.store.lock().await;
-            ids.into_iter()
-                .filter(|id| {
-                    store
-                        .get_command(id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|command| command.state.is_terminal())
-                })
-                .collect::<Vec<_>>()
-        };
-        for id in terminal {
-            self.inner.bus.clear_unknown_id(&id);
-        }
+        let store = self.inner.store.lock().await;
+        self.clear_terminal_unknowns_on(&store, &mut ids);
     }
 
-    async fn mask_unknown_turns(&self, agent: &str, turns: &mut [Turn]) -> Result<()> {
-        self.clear_terminal_unknown_cache().await;
+    fn clear_terminal_unknowns_on(&self, store: &eliot_store::Store, ids: &mut Vec<String>) {
+        ids.retain(|id| {
+            let terminal = store
+                .get_command(id)
+                .ok()
+                .flatten()
+                .is_some_and(|command| command.state.is_terminal());
+            if terminal {
+                self.inner.bus.clear_unknown_id(id);
+            }
+            !terminal
+        });
+    }
+
+    fn mask_unknown_turns(
+        &self,
+        store: &eliot_store::Store,
+        agent: &str,
+        turns: &mut [Turn],
+    ) -> Result<()> {
+        let mut memory_unknown = self.inner.bus.unknown_ids();
+        self.clear_terminal_unknowns_on(store, &mut memory_unknown);
         if turns.is_empty() {
             return Ok(());
         }
-        let memory_unknown = self.inner.bus.unknown_ids();
         let turn_keys = turns
             .iter()
             .map(|turn| (turn.generation, turn.turn_id.clone()))
             .collect::<Vec<_>>();
-        let unknown_turns = {
-            let store = self.inner.store.lock().await;
-            store.turns_with_unknown_commands_for_page(agent, &turn_keys, &memory_unknown)?
-        };
+        let unknown_turns =
+            store.turns_with_unknown_commands_for_page(agent, &turn_keys, &memory_unknown)?;
         for turn in turns {
             if unknown_turns.contains(&(turn.generation, turn.turn_id.clone())) {
                 turn.state = TurnState::Unknown;
@@ -9201,6 +9282,22 @@ fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
         .and_then(|args| args.remove("task_intake"))
         .is_some_and(|flag| flag == Value::Bool(true))
         && matches!(principal, Principal::Owner)
+}
+
+fn settle_admission_reply(admission_error: Error, replay: Result<Option<Value>>) -> Result<Value> {
+    match replay {
+        Ok(receipt) => receipt.ok_or(admission_error),
+        // A failed read cannot resolve an unconfirmed admission.
+        Err(_)
+            if matches!(
+                admission_error.code,
+                ErrorCode::Unknown | ErrorCode::AdmissionUnknown
+            ) =>
+        {
+            Err(admission_error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

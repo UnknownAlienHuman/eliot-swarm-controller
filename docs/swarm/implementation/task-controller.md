@@ -12,7 +12,9 @@
 
 **Инварианты.**
 - Агенту не верим: «готово» принимается только от аутентифицированной команды текущего Attempt и только вместе с проверками, которые запускает демон.
-- Правка задачи (rev+1) снимает допуски кандидата прежней ревизии.
+- Правка задачи (rev+1) снимает допуски кандидата прежней ревизии. Running executor получает её через существующий correction input после доказанного terminal boundary. Если точный Runtime journal не содержит записи dispatch, controller восстанавливает предыдущий terminal turn и возвращает актуальную правку в `planned`; после доказанного exit такая отправка снимается до проверки terminal custody. При наличии записи dispatch исход разрешается по исходной квитанции. Edit во время интеграции ждёт publication reconcile и существующего follow-up/cancel решения.
+- Выпуск, который отправляет live edits, разворачивается после выпуска, который восстанавливает сохранённые квитанции correction до проверки terminal custody. Этот выпуск-читатель должен оставаться целью отката. До включения отправки Stop и Resume применяют сохранённую редакцию.
+- Attached adapters compare the correction predecessor with the exact terminal turn they retain. An idle or source preflight that refuses a fresh operation before native input returns `NativeNotDispatched`; the previous turn stays bound for the next eligible send. A resumed OpenCode session proves native idle at attachment and uses the Store predecessor until it observes its first locally bound turn.
 - Качество и повторное ложное «готово» требуют вердикта разбора перед заменой. Проверенный отказ маршрута допускает явно настроенный fallback через тот же gate replace_executor; смерть процесса сначала восстанавливает то же исполнение.
 - Разбор всегда через held(analysis): во время разбора в worktree нет второго писателя.
 - done ставят интегратор по доказательству опубликованного дерева/OID либо приёмка report/no_change по gate accept_review. Завершение всех дочерних запускает проверку исходной цели по report, а не подменяет её.
@@ -40,7 +42,12 @@ Stage 8 callback and committed continuation evidence — [existing false-done co
 - Attempt: ревизия Task, роль, номер (у роли executor номер и есть поколение), Runtime, worktree, id команды запуска, привязка нативной сессии. Команды и нативные ходы остаются своими фактами, внутрь Task не копируются.
 - В строке Task в Store хранятся поля автомата (automata.md), исходный запрос владельца и область записи (нужна условию claim); полный снимок определения сохраняется транзакционно для экспорта, затем доступен как task.md в work-truth.git ([store.md](store.md)). Сбой до экспорта не теряет критерии.
 
-Проверяются замороженные критерии, scope и входы проверок. Правка повышает ревизию, снимает допуски и требует нового результата. Изменения, внесённые check runner, не считаются прогрессом агента. Таймер периодического Goal не переносится в Task: controller реагирует на события и ближайшие дедлайны.
+Проверяются замороженные критерии, scope и входы проверок. Правка повышает ревизию, снимает допуски и требует нового результата. Если текущий executor может продолжить, обновлённое определение становится следующим ordinary correction input ????? ?????????? ???????. Attempt, generation, credential ? native session ???????????. ?????? committed receipt
+????? input ?????????? acknowledged rev. ????? ??????? ??????????????? edit executor ???? ????????? ?? ? result,
+? Store ????????? ?????????? ??? ??????????? rev. ???? manifest ??????????? Runtime ?? ????????? ????????? live edits,
+controller ????????? input ? planned ? ???????? ?????????, ??? ??? ????? definition ????????? stop ? resume.
+?????????, ????????? check runner, ?? ????????? ?????????? ??????. ?????? ?????????????? Goal ?? ??????????? ? Task:
+controller ????????? ?? ??????? ? ????????? ????????.
 
 ### Folder intake
 
@@ -74,12 +81,17 @@ admission. A queued plain launch stays plain if Project policy changes while
 it waits. Previously accepted launches and rounds keep their existing IDs,
 execution path and receipts.
 
-`goal.set` reads back accepted Agent Goal writes by their original ID and
-definition. New managed work uses Task admission. Existing Agent Goals can
-finish their retained rounds while the legacy driver drains.
-Provider quota governs admission. Goal usage is accounting only. Legacy cost
-caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
-blocked by old cost accounting while retaining its definition and usage history.
+`goal.get` reads historical Agent Goals. Goal mutations and checks read back
+their accepted receipts with the original ID and payload. New managed work
+uses Task admission and the Task controller.
+
+Before enabling dispatch, startup verifies that the settled Store has drained
+legacy launch intents, live Goals, Goal rounds and their process custody,
+continuation commands, and audit cycles. The auditor's frozen profile
+identifies its pending Stops and custody even after Goal Clear removes the
+audit cycle. `swarm goal retirement-status` reads the same Store counts.
+A blocked startup reports the outstanding categories and leaves the previous
+release available to settle them under their original IDs.
 
 The ProjectAssignment launch owns a manager lease for the project team. For
 managed planning, create an aggregate Task and call `task.manager.start`
@@ -88,15 +100,10 @@ returns `unsupported` before Workspace preparation. The Owner can
 choose a plain manager with an explicit policy opt-out. Exact retries of
 previously accepted manager launches return the original assignment receipt.
 
-Agent switch and Project transfer continue retained Agent work. A successor
-keeps a Goal already frozen in its admitted launch, and the same handoff or
-transfer Commit can move the retained source Goal. Preparing a successor
-does not create a Goal from current Project policy. An Agent switch into a
-different Project with a Goal check returns `unsupported` before dispatching
-the source Stop. Create a Task in the destination Project for checked work.
-The queue can still recover a launch intent accepted before the plain Agent
-decision was persisted. Its original admission and frozen successor launch
-remain under their existing IDs.
+Agent switch and Project transfer continue ordinary Agent work. An Agent
+switch into a different Project with a Goal check returns `unsupported`
+before dispatching the source Stop. Create a Task in the destination Project
+for checked work.
 
 Control journal compatibility version 2 accepts bound launch controls. A managed
 launch can bind the registered checkout, Git common directory, approved qualified

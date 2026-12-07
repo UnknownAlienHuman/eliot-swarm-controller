@@ -1,56 +1,15 @@
 use super::{Principal, Router};
 use eliot_core::{
-    Error, ErrorCode, Result, SubmitCommand,
+    Error, ErrorCode, Result,
     api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCostLimit, GoalDefinition},
 };
 use serde_json::{Map, Value, json};
-
-const LEGACY_AGENT_GOAL_ROUNDS: i64 = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GoalTarget {
-    Agent,
-    Task,
-}
-
-/// Resolve policy after project selection and before transactional launch admission.
-/// Keep the caller's fields intact for replay and retain the resolved Goal beside them.
-pub(in crate::router) async fn freeze_launch_goal(
-    router: &Router,
-    request: &mut SubmitCommand,
-    principal: &Principal,
-) -> Result<()> {
-    let Some((goal, policy_applied)) =
-        resolve_launch_goal(router, &request.args, principal, GoalTarget::Agent).await?
-    else {
-        return Ok(());
-    };
-    request.args[eliot_core::PROJECT_CHECK_GOAL_ARG] = serde_json::to_value(goal)
-        .map_err(|_| Error::new(ErrorCode::Internal, "launch Goal could not be encoded"))?;
-    if policy_applied {
-        request.args[eliot_core::PROJECT_POLICY_APPLIED_ARG] = Value::Bool(true);
-    }
-    Ok(())
-}
 
 pub(in crate::router) async fn resolve_task_launch_goal(
     router: &Router,
     args: &Value,
     principal: &Principal,
 ) -> Result<Option<GoalDefinition>> {
-    Ok(
-        resolve_launch_goal(router, args, principal, GoalTarget::Task)
-            .await?
-            .map(|(goal, _)| goal),
-    )
-}
-
-async fn resolve_launch_goal(
-    router: &Router,
-    args: &Value,
-    principal: &Principal,
-    target: GoalTarget,
-) -> Result<Option<(GoalDefinition, bool)>> {
     let owner = matches!(principal, Principal::Owner);
     validate_launch_inputs(args, owner)?;
     let explicit = args
@@ -78,7 +37,7 @@ async fn resolve_launch_goal(
             .lock()
             .await
             .get_project_registration("owner", project_id)?;
-        if target == GoalTarget::Task && registration.is_none() {
+        if registration.is_none() {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "Project registration is unavailable for managed launch classification",
@@ -111,11 +70,6 @@ async fn resolve_launch_goal(
                     defaults.insert("check_timeout_retry_safe".to_owned(), json!(true));
                     retry_approval_identity = Some((approved_argv, None));
                 }
-                if target == GoalTarget::Agent {
-                    // Only the retained Agent Goal driver uses a round cap.
-                    let max_rounds = policy.budget.max_rounds.unwrap_or(LEGACY_AGENT_GOAL_ROUNDS);
-                    defaults.insert("max_rounds".to_owned(), json!(max_rounds));
-                }
                 if let Some(max_cost) = policy.budget.max_cost {
                     defaults.insert("max_cost".to_owned(), json!(max_cost));
                 }
@@ -132,9 +86,6 @@ async fn resolve_launch_goal(
     if defaults.is_empty() && explicit.is_none() {
         return Ok(None);
     }
-    let policy_applied = defaults
-        .keys()
-        .any(|field| explicit.is_none_or(|goal| !goal.contains_key(field)));
     if let Some(explicit) = explicit {
         if owner || defaults.is_empty() {
             defaults.extend(explicit.clone());
@@ -160,10 +111,7 @@ async fn resolve_launch_goal(
     let goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
     goal.validate()?;
-    if target == GoalTarget::Agent {
-        goal.require_auto_bound()?;
-    }
-    Ok(Some((goal, policy_applied)))
+    Ok(Some(goal))
 }
 
 fn merge_tighter_goal_fields(

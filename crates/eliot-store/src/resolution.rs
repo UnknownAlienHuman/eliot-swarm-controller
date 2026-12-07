@@ -21,6 +21,7 @@
 mod evidence;
 use eliot_core::ErrorCode;
 pub use evidence::RemovalEvidence;
+pub(super) use evidence::settle_proven_owner_stop_tx;
 
 use super::{
     Change, CommandRecord, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
@@ -340,7 +341,6 @@ impl Store {
                 })),
                 now,
             )?);
-            super::goals::continue_stop_paused_goal_tx(&tx, agent_num, now, &mut events)?;
         }
         value.applied = true;
         insert_resolution_write(
@@ -840,9 +840,6 @@ impl Store {
             .map_err(sql_error!())?;
             super::close_drained_workspace_process_source(&tx, agent_num, 1, now, &mut events)?;
         }
-        if let Some(agent_num) = record.target {
-            super::goals::continue_stop_paused_goal_tx(&tx, agent_num, now, &mut events)?;
-        }
         let value = CommandResolveResponse {
             id: request.id.clone(),
             command_id: request.command_id.clone(),
@@ -981,8 +978,7 @@ impl Store {
                 "turn resolution needs a stored terminal generation or a native readback proving the turn inactive",
             ));
         }
-        let mut events = vec![resolve_turn_tx(&tx, agent_num, request, now)?];
-        super::goals::continue_stop_paused_goal_tx(&tx, agent_num, now, &mut events)?;
+        let events = vec![resolve_turn_tx(&tx, agent_num, request, now)?];
         let value = TurnResolveResponse {
             id: request.id.clone(),
             agent: request.agent.clone(),

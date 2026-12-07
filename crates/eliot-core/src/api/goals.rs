@@ -24,13 +24,8 @@ pub const MAX_GOAL_CHECK_ARGS: usize = 32;
 pub const MIN_GOAL_CHECK_TIMEOUT_MS: i64 = 1_000;
 pub const MAX_GOAL_CHECK_TIMEOUT_MS: i64 = 600_000;
 pub const DEFAULT_GOAL_CHECK_TIMEOUT_MS: i64 = 60_000;
-/// Number of recent successful runs retained for one project/check identity.
-pub const GOAL_CHECK_HISTORY_LIMIT: usize = 20;
-/// A deadline is history-derived only after this many successful runs.
-pub const GOAL_CHECK_HISTORY_MIN_SAMPLES: usize = 3;
 /// Upper bound for the internal status view of known Goal checks.
 pub const MAX_GOAL_CHECK_DEADLINE_STATUS: usize = 256;
-const GOAL_CHECK_DEADLINE_MULTIPLIER: i128 = 5;
 /// Upper bound for every Goal turn/round/progress limit.
 pub const MAX_GOAL_LIMIT: i64 = 1_000_000;
 /// Cadence bounds in milliseconds. Below a minute a cadence would spin
@@ -69,48 +64,6 @@ pub struct GoalCheckDeadlineStatus {
     pub history_size: u64,
     pub source: GoalCheckDeadlineSource,
     pub timeout_retry_safe: bool,
-}
-
-/// Use an explicit deadline when present; otherwise derive five times the
-/// median of the newest 20 successful runs, with a 60-second short-history
-/// fallback and a 60-to-600-second derived range. `history_ms` is newest first.
-pub fn derive_goal_check_deadline_ms(
-    explicit_timeout_ms: Option<i64>,
-    history_ms: &[i64],
-) -> (i64, GoalCheckDeadlineSource) {
-    if let Some(timeout_ms) = explicit_timeout_ms {
-        return (timeout_ms, GoalCheckDeadlineSource::Explicit);
-    }
-
-    let sample = &history_ms[..history_ms.len().min(GOAL_CHECK_HISTORY_LIMIT)];
-    if sample.len() < GOAL_CHECK_HISTORY_MIN_SAMPLES {
-        return (
-            DEFAULT_GOAL_CHECK_TIMEOUT_MS,
-            GoalCheckDeadlineSource::Fallback,
-        );
-    }
-
-    let mut sorted = sample.to_vec();
-    sorted.sort_unstable();
-    let middle = sorted.len() / 2;
-    let median_ms = if sorted.len().is_multiple_of(2) {
-        (i128::from(sorted[middle - 1]) + i128::from(sorted[middle])) / 2
-    } else {
-        i128::from(sorted[middle])
-    };
-    let deadline_ms = (median_ms * GOAL_CHECK_DEADLINE_MULTIPLIER).clamp(
-        i128::from(DEFAULT_GOAL_CHECK_TIMEOUT_MS),
-        i128::from(MAX_GOAL_CHECK_TIMEOUT_MS),
-    ) as i64;
-    (deadline_ms, GoalCheckDeadlineSource::History)
-}
-
-/// Stable identity for a check's argv and optional working-directory override.
-/// The normal Agent worktree is implicit, so linked worktrees share history.
-pub fn goal_check_digest(check: &[String], cwd: Option<&str>) -> Result<String> {
-    let encoded = serde_json::to_vec(&(check, cwd))
-        .map_err(|_| Error::new(ErrorCode::Internal, "goal check argv could not be encoded"))?;
-    Ok(crate::api::inference::sha256_hex(&encoded))
 }
 
 fn is_false(value: &bool) -> bool {
@@ -177,57 +130,6 @@ impl GoalStatus {
                 "invalid stored goal status",
             )),
         }
-    }
-}
-
-/// Goal-owned work for a folder assignment. The brief's Agent keeps working
-/// under this check until its Goal completes or blocks, and only then
-/// retires. The check runs in the Agent's own workspace.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AssignmentGoal {
-    pub check: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_timeout_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub check_timeout_retry_safe: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_without_progress: Option<i64>,
-}
-
-impl AssignmentGoal {
-    /// The Goal frozen for one selected brief.
-    pub fn definition(&self, brief: &str) -> GoalDefinition {
-        GoalDefinition {
-            text: format!(
-                "Finish the assigned brief {brief}. The Goal check decides when it is done."
-            ),
-            check: self.check.clone(),
-            check_cwd: None,
-            check_timeout_ms: self.check_timeout_ms,
-            check_timeout_retry_safe: self.check_timeout_retry_safe,
-            max_turns: self.max_turns,
-            max_rounds: self.max_rounds,
-            max_without_progress: self.max_without_progress,
-            cadence_ms: None,
-            scope: Vec::new(),
-            policy_scope: Vec::new(),
-            check_inputs: Vec::new(),
-            max_cost: None,
-            escalation: None,
-        }
-    }
-
-    /// Assignment Goals drive automatically on idle, so they need a turn or
-    /// round budget like any cadence-less Goal.
-    pub fn validate(&self) -> Result<()> {
-        let definition = self.definition("brief.md");
-        definition.validate()?;
-        definition.require_auto_bound()
     }
 }
 
@@ -884,6 +786,65 @@ pub struct GoalGetRequest {
     pub agent: String,
     #[serde(default = "default_mode")]
     pub mode: GoalMode,
+}
+
+/// Empty request for the Owner-only readback that checks whether the retired
+/// Agent Goal driver has no remaining durable launch, round, custody, or
+/// continuation work.
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRetirementStatusRequest {}
+
+impl GoalRetirementStatusRequest {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn validate_response(&self, response: &GoalRetirementStatus) -> Result<()> {
+        let clear = response.legacy_launch_intents_without_plain == 0
+            && response.frozen_goal_launch_commands == 0
+            && response.live_goals == 0
+            && response.pending_goal_rounds == 0
+            && response.unknown_goal_round_records == 0
+            && response.unsettled_goal_markers == 0
+            && response.goal_continuation_commands == 0
+            && response.pending_goal_audit_cycles == 0
+            && response.audit_eligible_goals == 0
+            && response.goal_audit_commands == 0
+            && response.goal_auditor_custody == 0
+            && response.unknown_goal_states == 0
+            && response.missing_goal_commands == 0;
+        if response.drained != clear {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "goal retirement status has an inconsistent drained flag",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Counts of durable Goal work that must be absent before retiring the old
+/// Goal driver. Any nonzero count, or unknown evidence, keeps `drained` false.
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalRetirementStatus {
+    pub drained: bool,
+    pub legacy_launch_intents_without_plain: u64,
+    pub frozen_goal_launch_commands: u64,
+    pub live_goals: u64,
+    pub pending_goal_rounds: u64,
+    pub unknown_goal_round_records: u64,
+    pub unsettled_goal_markers: u64,
+    pub goal_continuation_commands: u64,
+    pub pending_goal_audit_cycles: u64,
+    pub audit_eligible_goals: u64,
+    pub goal_audit_commands: u64,
+    pub goal_auditor_custody: u64,
+    pub unknown_goal_states: u64,
+    pub missing_goal_commands: u64,
 }
 
 impl GoalGetRequest {

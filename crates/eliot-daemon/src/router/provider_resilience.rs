@@ -335,12 +335,7 @@ impl Router {
         candidate: &ProviderProbeCandidate,
         hold: &eliot_core::ProviderHold,
     ) -> Result<ProviderProbeWork> {
-        let profile_id = candidate.profile.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "provider probe has no exact profile target",
-            )
-        })?;
+        let profile_id = candidate.profile.as_str();
         let retained = if candidate.route.is_none()
             && let Some(source) = &hold.source
             && profile_id == crate::adhoc::adhoc_profile_name(&source.harness)

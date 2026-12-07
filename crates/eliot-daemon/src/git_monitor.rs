@@ -36,6 +36,7 @@ const CONFIG_PAIRS: usize = 256;
 const CONFIG_BYTES: usize = 16 * 1024;
 const HISTORY_COMMITS: usize = 64;
 const WORK_DIFF_MAX_FILES: usize = 1_000;
+const WORK_TRACKED_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const WORK_UNTRACKED_MAX_BYTES_PER_FILE: u64 = 512 * 1024;
 const WORK_UNTRACKED_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const WORK_MAX_COMMITS_AHEAD: u64 = 10_000;
@@ -134,8 +135,13 @@ const SCOPE_STATUS_ARGS: &[&str] = &[
     "--no-ahead-behind",
     "--no-renames",
 ];
-/// Most bytes read to digest the paths one scope comparison names.
-const SCOPE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct GitHistoryCursor {
+    from: Option<String>,
+    through: String,
+    offset: usize,
+}
 
 #[derive(Clone)]
 pub(crate) struct GitProbe {
@@ -166,8 +172,7 @@ pub(crate) struct PatchRead {
     pub complete: bool,
 }
 
-/// HEAD and the paths that differ from it (index, worktree and untracked
-/// files; ignored files excluded), for a Goal's change scope.
+/// HEAD and the paths that differ from it in a Task checkout.
 pub(crate) struct ScopeState {
     pub root: PathBuf,
     pub head: Option<String>,
@@ -175,8 +180,6 @@ pub(crate) struct ScopeState {
 }
 
 pub(crate) struct WorkObservation {
-    pub(crate) head: Option<String>,
-    pub(crate) dirty: bool,
     pub(crate) fingerprint: Result<String>,
 }
 
@@ -184,6 +187,7 @@ struct Status {
     head: Option<String>,
     branch: Option<String>,
     dirty: Vec<GitPathStatus>,
+    staged_index: BTreeMap<String, Vec<String>>,
     renamed_from: BTreeSet<String>,
 }
 
@@ -225,8 +229,30 @@ impl GitProbe {
         edited_paths: &[String],
         now: i64,
     ) -> Result<GitSnapshot> {
-        self.probe_with_gitlinks(workspace, baseline, base_oid, edited_paths, now, false)
+        self.probe_history_page(workspace, baseline, base_oid, edited_paths, now, None)
             .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    pub(crate) async fn probe_history_page(
+        &self,
+        workspace: &str,
+        baseline: Option<&GitBaseline>,
+        base_oid: Option<&str>,
+        edited_paths: &[String],
+        now: i64,
+        cursor: Option<&GitHistoryCursor>,
+    ) -> Result<(GitSnapshot, Option<GitHistoryCursor>)> {
+        self.probe_with_gitlinks(
+            workspace,
+            baseline,
+            base_oid,
+            edited_paths,
+            now,
+            false,
+            cursor,
+        )
+        .await
     }
 
     pub(crate) async fn probe_cleanup(
@@ -235,10 +261,15 @@ impl GitProbe {
         base_oid: &str,
         now: i64,
     ) -> Result<GitSnapshot> {
-        self.probe_with_gitlinks(workspace, None, Some(base_oid), &[], now, true)
+        self.probe_with_gitlinks(workspace, None, Some(base_oid), &[], now, true, None)
             .await
+            .map(|(snapshot, _)| snapshot)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One bounded Git observation includes its history position"
+    )]
     async fn probe_with_gitlinks(
         &self,
         workspace: &str,
@@ -247,7 +278,8 @@ impl GitProbe {
         edited_paths: &[String],
         now: i64,
         for_cleanup: bool,
-    ) -> Result<GitSnapshot> {
+        cursor: Option<&GitHistoryCursor>,
+    ) -> Result<(GitSnapshot, Option<GitHistoryCursor>)> {
         let edit_root = eliot_plugin::edit_path::CanonicalEditRoot::new(workspace)?;
         let root = edit_root.as_path();
         let root_text = root
@@ -379,8 +411,15 @@ impl GitProbe {
             }
         }
 
-        let (commits, history_complete, history_gap) = self
-            .history(root, baseline, status.head.as_deref(), &overrides, deadline)
+        let (commits, history_complete, history_gap, next_history) = self
+            .history(
+                root,
+                baseline,
+                status.head.as_deref(),
+                &overrides,
+                deadline,
+                cursor,
+            )
             .await?;
         let (committed_paths, base_complete, work) = if for_cleanup {
             // Cleanup only consumes tracked cleanliness and checkout identity.
@@ -394,7 +433,7 @@ impl GitProbe {
                     root,
                     base_oid,
                     status.head.as_deref(),
-                    &status.dirty,
+                    &status,
                     complete,
                     &overrides,
                     deadline,
@@ -422,7 +461,7 @@ impl GitProbe {
                     .any(|changed| related_path(changed, path))
             });
         }
-        Ok(GitSnapshot {
+        let snapshot = GitSnapshot {
             workspace: root_text.to_owned(),
             head: status.head,
             branch: status.branch,
@@ -439,7 +478,8 @@ impl GitProbe {
             upstream: None,
             upstream_dependency: None,
             work,
-        })
+        };
+        Ok((snapshot, next_history))
     }
 
     async fn index_snapshot(
@@ -589,15 +629,16 @@ impl GitProbe {
         head: Option<&str>,
         overrides: &[(String, String)],
         deadline: Instant,
-    ) -> Result<(Vec<GitCommit>, bool, bool)> {
+        cursor: Option<&GitHistoryCursor>,
+    ) -> Result<(Vec<GitCommit>, bool, bool, Option<GitHistoryCursor>)> {
         let Some(baseline) = baseline else {
-            return Ok((Vec::new(), false, true));
+            return Ok((Vec::new(), false, true, None));
         };
         if baseline.head.as_deref() == head {
-            return Ok((Vec::new(), true, false));
+            return Ok((Vec::new(), true, false, None));
         }
         let Some(head) = head else {
-            return Ok((Vec::new(), false, baseline.head.is_some()));
+            return Ok((Vec::new(), false, baseline.head.is_some(), None));
         };
         if !is_git_oid(head) {
             return Err(unavailable("Git HEAD is malformed"));
@@ -630,6 +671,10 @@ impl GitProbe {
         } else {
             head.to_owned()
         };
+        let offset = cursor
+            .filter(|cursor| !gap && baseline.head == cursor.from && cursor.through == head)
+            .map_or(0, |cursor| cursor.offset);
+        let skip = format!("--skip={offset}");
         let limit = format!("--max-count={}", HISTORY_COMMITS + 1);
         let output = self
             .checked(
@@ -643,6 +688,7 @@ impl GitProbe {
                     "--no-show-signature",
                     "--format=%H",
                     "-z",
+                    &skip,
                     &limit,
                     &range,
                     "--",
@@ -707,7 +753,12 @@ impl GitProbe {
                     .collect(),
             });
         }
-        Ok((commits, complete && !gap, gap))
+        let next = (!complete && !gap).then(|| GitHistoryCursor {
+            from: baseline.head.clone(),
+            through: head.to_owned(),
+            offset: offset + commits.len(),
+        });
+        Ok((commits, complete && !gap, gap, next))
     }
 
     async fn committed_paths(
@@ -776,11 +827,12 @@ impl GitProbe {
         root: &Path,
         base: Option<&str>,
         head: Option<&str>,
-        dirty: &[GitPathStatus],
+        status: &Status,
         complete: bool,
         overrides: &[(String, String)],
         deadline: Instant,
     ) -> Result<GitWorkProbe> {
+        let dirty = status.dirty.as_slice();
         let unavailable_work =
             |error: &str, dirty_digest: Option<String>, has_changes: bool| GitWorkProbe {
                 available: false,
@@ -796,7 +848,7 @@ impl GitProbe {
         if !complete {
             return Ok(unavailable_work("partial_status", None, !dirty.is_empty()));
         }
-        let dirty_result = dirty_worktree_digest(root, dirty);
+        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index);
         let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
         let Some(base) = base else {
             return Ok(unavailable_work(
@@ -1151,11 +1203,7 @@ impl GitProbe {
             .await?;
         let fingerprint = dirty_result
             .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
-        Ok(WorkObservation {
-            head: status.head,
-            dirty: !status.dirty.is_empty(),
-            fingerprint,
-        })
+        Ok(WorkObservation { fingerprint })
     }
 
     async fn bounded_status_dirty(
@@ -1184,13 +1232,13 @@ impl GitProbe {
             })
             .cloned()
             .collect();
-        let dirty_digest = dirty_worktree_digest(root, &dirty)
+        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index)
             .map(|(digest, _)| digest)
             .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
         Ok((status, dirty_digest))
     }
 
-    /// HEAD and the changed paths of a Goal's workspace.
+    /// HEAD and the changed paths of a Task checkout.
     pub(crate) async fn scope_state(&self, workspace: &str) -> Result<ScopeState> {
         let root = canonical_root(workspace)?;
         let deadline = Instant::now() + PROBE_TIME;
@@ -2271,6 +2319,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
     let mut seen_head = false;
     let mut seen_branch = false;
     let mut dirty = Vec::new();
+    let mut staged_index = BTreeMap::new();
     let mut renamed_from = BTreeSet::new();
     while let Some(record) = records.next() {
         if let Some(oid) = record.strip_prefix("# branch.oid ") {
@@ -2334,8 +2383,26 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
             } else {
                 None
             };
+            let path = git_path(parts[fields - 1])?;
+            // Keep the old digest for an index entry identical to HEAD. A
+            // staged mode or blob change can change a check that reads Git.
+            let index_identity = if parts[0] == "u" {
+                Some(
+                    [parts[3], parts[4], parts[5], parts[7], parts[8], parts[9]]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            } else if parts[3] != parts[4] || parts[6] != parts[7] {
+                Some(vec![parts[4].to_owned(), parts[7].to_owned()])
+            } else {
+                None
+            };
+            if let Some(identity) = index_identity {
+                staged_index.insert(path.clone(), identity);
+            }
             dirty.push(GitPathStatus {
-                path: git_path(parts[fields - 1])?,
+                path,
                 status: parts[1].to_owned(),
                 original_path,
             });
@@ -2349,6 +2416,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
         head,
         branch,
         dirty,
+        staged_index,
         renamed_from,
     })
 }
@@ -2616,21 +2684,44 @@ fn unavailable(message: &str) -> Error {
 fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
+    staged_index: &BTreeMap<String, Vec<String>>,
 ) -> std::result::Result<(String, BTreeMap<String, u64>), &'static str> {
     if dirty.len() > WORK_DIFF_MAX_FILES {
         return Err("cap_exceeded");
     }
     let mut hasher = Sha256::new();
     let mut untracked_lines = BTreeMap::new();
-    let mut total_bytes = 0_u64;
+    let mut tracked_bytes = 0_u64;
+    let mut untracked_bytes = 0_u64;
     for entry in dirty {
         hash_dirty_entry(&mut hasher, entry);
+        if let Some(identity) = staged_index.get(&entry.path) {
+            hash_digest_part(&mut hasher, b"index");
+            for part in identity {
+                hash_digest_part(&mut hasher, part.as_bytes());
+            }
+        }
+        let (max_file_bytes, max_total_bytes, total_bytes) = if entry.status == "??" {
+            (
+                WORK_UNTRACKED_MAX_BYTES_PER_FILE,
+                WORK_UNTRACKED_MAX_TOTAL_BYTES,
+                &mut untracked_bytes,
+            )
+        } else {
+            // Tracked edits have their own bounded budget; do not charge
+            // them against the smaller untracked-content budget.
+            (
+                WORK_TRACKED_MAX_BYTES,
+                WORK_TRACKED_MAX_BYTES,
+                &mut tracked_bytes,
+            )
+        };
         match read_path_content(
             root,
             &entry.path,
-            WORK_UNTRACKED_MAX_BYTES_PER_FILE,
-            WORK_UNTRACKED_MAX_TOTAL_BYTES,
-            &mut total_bytes,
+            max_file_bytes,
+            max_total_bytes,
+            total_bytes,
         )? {
             PathContent::Link(target) => {
                 hash_digest_part(&mut hasher, b"symlink");
@@ -2721,40 +2812,6 @@ pub(crate) fn read_path_content(
         return Ok(PathContent::File(bytes));
     }
     Err("unavailable")
-}
-
-/// Content digest of each path for a Goal's change scope: the file bytes,
-/// the link target, `other` or `missing`. Equal digests mean equal content.
-pub(crate) fn scope_digests<'a>(
-    root: &Path,
-    paths: impl IntoIterator<Item = &'a str>,
-) -> Result<BTreeMap<String, String>> {
-    let mut total_bytes = 0_u64;
-    let mut digests = BTreeMap::new();
-    for path in paths {
-        let path = git_path(path)?;
-        let digest = match read_path_content(
-            root,
-            &path,
-            SCOPE_READ_MAX_BYTES,
-            SCOPE_READ_MAX_BYTES,
-            &mut total_bytes,
-        )
-        .map_err(|reason| unavailable(&format!("scope content read failed: {reason}")))?
-        {
-            PathContent::Missing => "missing".to_owned(),
-            PathContent::Other => "other".to_owned(),
-            PathContent::Link(target) => format!(
-                "link:{}",
-                &hex_digest(&Sha256::digest(target.to_string_lossy().as_bytes()))[..32]
-            ),
-            PathContent::File(bytes) => {
-                format!("file:{}", &hex_digest(&Sha256::digest(&bytes))[..32])
-            }
-        };
-        digests.insert(path, digest);
-    }
-    Ok(digests)
 }
 
 fn count_text_lines(bytes: &[u8]) -> u64 {

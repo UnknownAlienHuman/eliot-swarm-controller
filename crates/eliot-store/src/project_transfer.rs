@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    GoalStatus, HandoffRequest, HierarchyLimits, PROJECT_TRANSFER_METHOD, ProjectAssignment,
+    HandoffRequest, HierarchyLimits, PROJECT_TRANSFER_METHOD, ProjectAssignment,
     ProjectManagerIdentity, ProjectTransferAction, ProjectTransferBlocker, ProjectTransferOutcome,
     ProjectTransferRequest, ProjectTransferResult, ReparentRequest,
 };
@@ -622,16 +622,6 @@ fn blockers(
         found.push(blocker(code, Some(id)));
     }
 
-    let mut goals = tx.prepare(
-        "SELECT CAST(round_key AS TEXT) FROM goal_markers WHERE agent IN (?1,?2) AND state IN ('running','unknown')
-         ORDER BY round_key LIMIT ?3",
-    ).map_err(sql_error!())?;
-    read_blockers(&mut found, &mut goals, managers, limit, |id| {
-        blocker("goal_round_unresolved", Some(id))
-    })?;
-    if goals::eliot_goal_status(tx, from_num)? == Some(GoalStatus::Blocked) {
-        found.push(blocker("source_goal_blocked", Some(from.id.clone())));
-    }
     Ok(found)
 }
 
@@ -848,29 +838,21 @@ fn stage_launch(
         "UPDATE project_transfers SET launch_command=?1 WHERE project=?2",
         params![launch.id, from.project],
     ));
-    let admission = match admission::submit_tx(
-        tx,
-        "owner",
-        launch,
-        None,
-        now,
-        false,
-        limits,
-        capacity_policy,
-    ) {
-        Ok(admission) => admission,
-        Err(error) if error.code == ErrorCode::CapacityUnavailable => {
-            db!(tx.execute_batch(
-                "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
-            ));
-            value.outcome = ProjectTransferOutcome::WaitingCapacity;
-            value
-                .blockers
-                .push(blocker(error.code.as_str(), Some(*error.message)));
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
+    let admission =
+        match admission::submit_tx(tx, "owner", launch, None, now, limits, capacity_policy) {
+            Ok(admission) => admission,
+            Err(error) if error.code == ErrorCode::CapacityUnavailable => {
+                db!(tx.execute_batch(
+                    "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
+                ));
+                value.outcome = ProjectTransferOutcome::WaitingCapacity;
+                value
+                    .blockers
+                    .push(blocker(error.code.as_str(), Some(*error.message)));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
     db!(tx.execute_batch("RELEASE project_transfer_launch"));
     events.extend(admission.events);
     value.launch_command = Some(admission.command.id);
@@ -944,7 +926,6 @@ fn commit_transfer(
             now,
         )?);
     }
-    let goal_revision = goals::transfer_goal_tx(tx, from, to, policy, false, now, &mut events)?;
     let (claims, _, _) = attribution::transfer_claims_tx(tx, from, to, policy, now, &mut events)?;
     if let Some(path) = &value.assignment.workspace {
         workspace::transfer_workspace_custody(tx, path, from, to, now, &mut events)?;
@@ -978,7 +959,7 @@ fn commit_transfer(
     value.assignment = assignment;
     value.moved = moved.value.moved;
     value.claims = claims;
-    value.goal_revision = goal_revision;
+    value.goal_revision = None;
     Ok(events)
 }
 
@@ -1014,20 +995,6 @@ pub(super) fn fence(
         return Err(Error::new(
             ErrorCode::TransferInProgress,
             "project manager is draining for transfer",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn check_automation_target(conn: &Connection, target: &Agent) -> Result<()> {
-    let assignment = read_assignment(conn, &target.project)?;
-    if let Some(ProjectManagerIdentity::Local { agent, .. }) = assignment.manager
-        && (target.root != agent
-            || (target.id == agent && intent(conn, &target.project)?.is_some()))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "automation target is outside the current project assignment",
         ));
     }
     Ok(())

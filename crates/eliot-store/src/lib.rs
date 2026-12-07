@@ -70,7 +70,8 @@ pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
-    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, WorktreeScratchBinding,
+    cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;
@@ -90,9 +91,7 @@ pub use capacity::{
 };
 pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
-pub use context::{
-    ContextDispatch, SendInput, TurnInsertionEvidence, observe_context_digest_warnings,
-};
+pub use context::{ContextDispatch, SendInput, observe_context_digest_warnings};
 pub use coordination::{
     GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAudit, VarSetGroupOutcome,
 };
@@ -103,12 +102,6 @@ pub use digests::{
 pub use failed_custody::FailedGenerationExitSnapshot;
 pub use fleet::{AgentListFilter, AgentListPage};
 pub use git::CodeProgressState;
-pub use goals::{
-    GOAL_AUDIT_HISTORY_LIMIT, GoalAuditEvidence, GoalAuditHistoryEntry, GoalAuditStep,
-    GoalCheckCustody, GoalCheckDeadlineTarget, GoalCheckHistoryEntry, GoalCheckResult,
-    GoalCommitOutcome, GoalContinuation, GoalRoundClaim, GoalRoundCommit, GoalRoundCommitResult,
-    GoalRoundDecision, GoalRoundKey, GoalRoundProbe,
-};
 pub use handoff::{
     AGENT_HANDED_OFF, BriefFacts, CompactedTaskOmissions, HandoffAdmission, MAX_HANDOFF_TASK_BYTES,
     TaskInputs, TaskInstruction, TaskOmissionObservation,
@@ -123,7 +116,9 @@ pub use turn_recovery::{
     TurnStallEvidence,
 };
 pub use usage::ResolvedUsageScope;
-pub use workspace::StandWorkspaceRecord;
+pub use workspace::{
+    MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
+};
 
 /// A retained command whose legacy automation effect still needs reconciliation.
 /// The command ID is the original admission ID used for readback and settlement.
@@ -247,31 +242,73 @@ pub struct RestartCommandBlocker {
     pub workspace_stop: Option<String>,
 }
 
-fn has_restart_work_on(connection: &Connection, lossless: bool) -> Result<bool> {
+fn restart_exited_agents_on(
+    connection: &Connection,
+    owned: &[(String, i64)],
+) -> Result<Vec<(String, i64)>> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT id,generation FROM agents
+             WHERE observe_only=0 AND state IN ('busy','waiting') AND generation>0 ORDER BY id",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(sql_error!())?;
+    let mut exited = Vec::new();
+    for row in rows {
+        let (agent, generation) = row.map_err(sql_error!())?;
+        let key = (format_agent_id(agent), generation);
+        if !owned.contains(&key)
+            && capacity::has_process_custody_exit_tx(connection, agent, generation)?
+        {
+            exited.push(key);
+        }
+    }
+    Ok(exited)
+}
+
+fn has_restart_work_on(
+    connection: &Connection,
+    lossless: bool,
+    exited: &[(String, i64)],
+) -> Result<bool> {
     let needs_idle = core::api::SUPPORTED_HARNESSES
         .iter()
         .filter(|harness| core::api::HarnessCapabilities::of(harness).restart_requires_idle)
         .collect::<Vec<_>>();
+    let exited = encode_json(&exited)?;
     let active: bool = connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE observe_only=0 AND
            (state IN ('created','starting') OR
             ((active_turn IS NOT NULL OR state IN ('busy','waiting'))
-              AND (?1 OR harness IN (SELECT value FROM json_each(?2))))))",
+              AND (?1 OR harness IN (SELECT value FROM json_each(?2)))))
+           AND NOT EXISTS (SELECT 1 FROM json_each(?3)
+               WHERE json_extract(value,'$[0]')='a'||agents.id
+                 AND json_extract(value,'$[1]')=agents.generation))",
         )
         .map_err(sql_error!())?
-        .query_row(params![lossless, encode_json(&needs_idle)?], |row| {
-            row.get(0)
-        })
+        .query_row(
+            params![lossless, encode_json(&needs_idle)?, exited],
+            |row| row.get(0),
+        )
         .map_err(sql_error!())?;
     if active {
         return Ok(true);
     }
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM commands WHERE {RESTART_COMMANDS_WHERE})");
+    // The advisory gate may skip exact generations the seal will settle.
+    // The seal reruns this gate after settlement with an empty list.
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE ({RESTART_COMMANDS_WHERE})
+         AND NOT EXISTS (SELECT 1 FROM json_each(?1)
+             WHERE json_extract(value,'$[0]')='a'||commands.target
+               AND json_extract(value,'$[1]')=commands.generation))"
+    );
     connection
         .prepare_cached(&sql)
         .map_err(sql_error!())?
-        .query_row([], |row| row.get(0))
+        .query_row([exited], |row| row.get(0))
         .map_err(sql_error!())
 }
 const COMMAND_RECORD_SELECT: &str = command_record_select!();
@@ -499,13 +536,11 @@ pub use tasks::{
     read_task_control_store,
 };
 mod work_truth;
-pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
+pub use work_truth::{GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
-pub use wakes::{
-    AgentWakeRecord, AgentWakeRunReceipt, AgentWakeTurnReadiness, agent_wake_delivery_args,
-};
+pub use wakes::{AgentWakeRecord, AgentWakeTurnReadiness, agent_wake_delivery_args};
 mod background_wakes;
 pub use background_wakes::{
     BackgroundWakeArmContext, BackgroundWakeArmInput, BackgroundWakeRecord,
@@ -852,7 +887,7 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: Option<String>,
+    pub profile: String,
     pub route: Option<core::AcceptedRouteBinding>,
 }
 
@@ -967,7 +1002,14 @@ pub enum StoreOpenPhase {
 
 enum ReceiptWrite<'a> {
     Ordinary(&'a str),
-    SealedRestart(&'a [(String, i64)]),
+    SealedRestart(RestartSources<'a>),
+}
+
+#[derive(Default)]
+pub struct RestartSources<'a> {
+    pub live: &'a [(String, i64)],
+    /// Generations whose host read back the retained journal under the startup fence.
+    pub exited: &'a [(String, i64)],
 }
 
 impl Store {
@@ -1549,7 +1591,6 @@ impl Store {
             submission,
             preparation,
             now,
-            false,
             hierarchy_limits,
             capacity_policy,
         )?;
@@ -1994,13 +2035,13 @@ impl Store {
         semantic_payload: &Value,
         result: &Value,
         now: i64,
-        native_sources: &[(String, i64)],
+        sources: RestartSources<'_>,
     ) -> Result<(WriteAdmission, Vec<Event>)> {
         self.ensure_writer_healthy()?;
         let outcome = self.record_write_inner(
             id,
             principal,
-            ReceiptWrite::SealedRestart(native_sources),
+            ReceiptWrite::SealedRestart(sources),
             semantic_payload,
             result,
             now,
@@ -2018,11 +2059,9 @@ impl Store {
         result: &Value,
         now: i64,
     ) -> Result<(WriteAdmission, Vec<Event>)> {
-        let (method, seal, native_sources) = match intent {
-            ReceiptWrite::Ordinary(method) => (method, false, &[][..]),
-            ReceiptWrite::SealedRestart(native_sources) => {
-                ("daemon.shutdown", true, native_sources)
-            }
+        let (method, seal, sources) = match intent {
+            ReceiptWrite::Ordinary(method) => (method, false, RestartSources::default()),
+            ReceiptWrite::SealedRestart(sources) => ("daemon.shutdown", true, sources),
         };
         require_nonempty(principal, "principal")?;
         require_nonempty(method, "method")?;
@@ -2098,7 +2137,24 @@ impl Store {
         if seal {
             // Recheck under the immediate transaction before gaps and receipt.
             let lossless = semantic_payload["lossless_drain"] == true;
-            if has_restart_work_on(&tx, lossless)? {
+            if lossless && !sources.exited.is_empty() {
+                let proven = restart_exited_agents_on(&tx, sources.live)?;
+                for (agent, generation) in proven
+                    .into_iter()
+                    .filter(|key| sources.exited.contains(key))
+                {
+                    lifecycle::transition_lost_tx(
+                        &tx,
+                        parse_agent_id(&agent)?,
+                        generation,
+                        now,
+                        core::DAEMON_RESTART_REASON,
+                        &AgentLossEvidence::default(),
+                        &mut restart_events,
+                    )?;
+                }
+            }
+            if has_restart_work_on(&tx, lossless, &[])? {
                 return Err(Error::new(
                     ErrorCode::RestartBusy,
                     "admitted work is still running",
@@ -2108,7 +2164,7 @@ impl Store {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
                 restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
             }
-            for (agent, generation) in native_sources {
+            for (agent, generation) in sources.live {
                 let agent_num = parse_agent_id(agent)?;
                 let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "restart gap Agent was not found")
@@ -2859,9 +2915,15 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Cheap preflight before backing up. The seal repeats it in its own transaction.
-    pub fn has_restart_work(&self, lossless: bool) -> Result<bool> {
-        has_restart_work_on(&self.connection, lossless)
+    /// Candidates for journal readback. The seal rechecks process exit within its transaction.
+    pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
+        self.ensure_committed_reads()?;
+        restart_exited_agents_on(&self.connection, owned)
+    }
+
+    /// Advisory gate before backing up. The seal repeats it after settling the candidates.
+    pub fn has_restart_work(&self, lossless: bool, exited: &[(String, i64)]) -> Result<bool> {
+        has_restart_work_on(&self.connection, lossless, exited)
     }
 
     pub fn restart_command_blockers(&self, limit: i64) -> Result<Vec<RestartCommandBlocker>> {
@@ -3929,6 +3991,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {
@@ -4010,8 +4073,10 @@ impl Store {
         ));
         let mut dispatched_statement = tx
             .prepare(&format!(
-                "SELECT id, target, generation, verb, outcome FROM commands
-                 WHERE state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
+                "SELECT id, target, generation, verb, outcome, state = 'dispatched' FROM commands
+                 WHERE (state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
+                    OR (state = 'unknown' AND verb = 'stop' AND principal = 'owner'
+                        AND parent_command IS NULL)
                  ORDER BY created_at, rowid"
             ))
             .map_err(sql_error!())?;
@@ -4023,6 +4088,7 @@ impl Store {
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             })
             .map_err(sql_error!())?;
@@ -4036,7 +4102,16 @@ impl Store {
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
         Self::recover_lost_native_children_tx(&tx, now, &mut events)?;
-        for (command_id, target, generation, verb, encoded_outcome) in dispatched_commands {
+        let mut stops = Vec::new();
+        for (command_id, target, generation, verb, encoded_outcome, dispatched) in
+            dispatched_commands
+        {
+            if verb == "stop" {
+                stops.push(command_id.clone());
+            }
+            if !dispatched {
+                continue;
+            }
             let previous_outcome = encoded_outcome.as_deref().map(decode_json).transpose()?;
             let outcome = if verb == "switch" {
                 previous_outcome.unwrap_or_else(|| json!({}))
@@ -4062,6 +4137,11 @@ impl Store {
                 &command_id,
                 json!({"command_id": command_id, "reason": "daemon_restart"}),
             )?);
+        }
+        for command_id in stops {
+            if let Some(record) = load_command_record(&tx, &command_id)? {
+                resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
+            }
         }
 
         // A generation-0 Created Agent still has its accepted initial launch:
@@ -4110,6 +4190,7 @@ impl Store {
             }
             if let Some(reason) = refusals.get(&key)
                 && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
+                && !coordination::runtime_adoption_custody_released(&tx, agent_num, generation)?
             {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),
@@ -4153,7 +4234,6 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
-        goals::pause_terminal_active_goals_tx(&tx, now, &mut events)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
@@ -4792,6 +4872,10 @@ impl Store {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git commit carries the source and workspace checkpoint boundaries"
+    )]
     pub fn record_git_observation(
         &mut self,
         agent: &str,
@@ -4800,10 +4884,12 @@ impl Store {
         hints: &[FileChangeHint],
         through: u64,
         now: i64,
+        checkpoint: bool,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result =
-            self.record_git_observation_inner(agent, generation, snapshot, hints, through, now);
+        let result = self.record_git_observation_inner(
+            agent, generation, snapshot, hints, through, now, checkpoint,
+        );
         self.fault_on_persistence_error(&result);
         result
     }
@@ -6388,6 +6474,13 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
 }
 
 fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<Command>> {
+    Ok(load_linked_command_record(connection, parent)?.map(|record| record.command))
+}
+
+fn load_linked_command_record(
+    connection: &Connection,
+    parent: &str,
+) -> Result<Option<CommandRecord>> {
     let child_id: Option<String> = connection
         .query_row(
             "SELECT id FROM commands
@@ -6398,7 +6491,7 @@ fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<C
         .optional()
         .map_err(sql_error!())?;
     match child_id {
-        Some(id) => load_command(connection, &id),
+        Some(id) => load_command_record(connection, &id),
         None => Ok(None),
     }
 }
@@ -8831,7 +8924,6 @@ fn fail_unstarted_launch_tx(
             "initial launch Agent changed before failure settlement",
         ));
     }
-    goals::pause_for_failed_start_tx(tx, agent_num, 0, now, events)?;
     events.push(insert_daemon_event_for_command(
         tx,
         command_id,

@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 use super::is_retained_runtime;
-use super::{AgentKey, PluginHost, replay_agent_source};
+use super::{AgentKey, AgentSourceReplay, PluginHost, replay_agent_source};
 use crate::{
     common::now_ms,
     logging,
@@ -69,7 +69,8 @@ impl PluginHost {
         Ok(Retirement::read(&self.state.data_root, &key)?.is_some())
     }
 
-    pub(super) async fn retire_refused_agent(&self, agent: &Agent) -> Result<()> {
+    /// True only after the retained Runtime is stopped and its source is drained.
+    pub(super) async fn retire_refused_agent(&self, agent: &Agent) -> Result<bool> {
         let key = AgentKey {
             id: agent.id.clone(),
             generation: agent.generation,
@@ -79,15 +80,15 @@ impl PluginHost {
             let namespace = store.generation_custody_namespace(&key.id, key.generation)?;
             #[cfg(windows)]
             if namespace.as_deref() != Some(store.custody_namespace()?.as_str()) {
-                return Ok(());
+                return Ok(false);
             }
             namespace.unwrap_or_default()
         };
         let identity = match self.agent_plugin_identity(agent).await {
             #[cfg(target_os = "linux")]
-            Ok(Some(identity)) if !is_retained_runtime(&identity)? => return Ok(()),
+            Ok(Some(identity)) if !is_retained_runtime(&identity)? => return Ok(false),
             Ok(Some(identity)) => identity,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(error) => {
                 logging::record(
                     &SecretPolicy::default(),
@@ -95,7 +96,7 @@ impl PluginHost {
                     &[("agent", &key.id)],
                     Some(&error),
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         let mut retirement = Retirement {
@@ -107,16 +108,16 @@ impl PluginHost {
         };
         retirement.save(&self.state.data_root, &key)?;
         if let Err(error) = self.try_refused_runtime_stop(&key, &retirement).await {
-            return self
-                .note_retirement_failure(&key, &mut retirement, &error)
-                .await;
+            self.note_retirement_failure(&key, &mut retirement, &error)
+                .await?;
+            return Ok(false);
         }
         if let Err(error) = self.finish_retirement(&key).await {
             self.report_runtime_custody(&key.execution_scope(), &retirement.identity, &error)
                 .await?;
             return Err(error);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// True holds restart-capacity release until exact exit and source drain.
@@ -199,7 +200,13 @@ impl PluginHost {
     }
 
     async fn finish_retirement(&self, key: &AgentKey) -> Result<()> {
-        replay_agent_source(&self.state, &key.id, key.generation, true).await?;
+        replay_agent_source(
+            &self.state,
+            &key.id,
+            key.generation,
+            AgentSourceReplay::ProducerExited,
+        )
+        .await?;
         Retirement::remove(&self.state.data_root, key)
     }
 
