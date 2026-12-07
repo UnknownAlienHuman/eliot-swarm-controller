@@ -1145,7 +1145,7 @@ fn fingerprint_deadline_elapsed(error: &Error) -> bool {
 enum FingerprintWait {
     Clear,
     Retry,
-    Refused(String),
+    Refused { detail: String, check_ran: bool },
     Stuck,
 }
 
@@ -1162,13 +1162,23 @@ async fn sync_fingerprint_wait(router: &Router, key: &WorkKey, state: Fingerprin
             next_at_ms: None,
             owner_action: None,
         }),
-        FingerprintWait::Refused(detail) => Some(eliot_core::api::OwnerWait {
+        FingerprintWait::Refused { detail, check_ran } => Some(eliot_core::api::OwnerWait {
             reason: format!(
-                "Project check refused: workspace fingerprint failed for {} generation {}: {detail}",
-                key.agent, key.generation
+                "Project check refused: workspace fingerprint failed for {} generation {}{}: {detail}",
+                key.agent,
+                key.generation,
+                if check_ran {
+                    " after the check exited"
+                } else {
+                    ""
+                },
             ),
-            next_step: "The check did not run and will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
-                .to_owned(),
+            next_step: if check_ran {
+                "The check ran and its reported exit was recorded, but the post-state readback failed, so no pass was recorded and it will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
+            } else {
+                "The check did not run and will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
+            }
+            .to_owned(),
             next_at_ms: None,
             owner_action: None,
         }),
@@ -1339,7 +1349,8 @@ async fn handle_fingerprint_error(
             retry: true,
         };
     }
-    if (failure.is_some() || fast_check.is_some())
+    let check_ran = failure.is_some() || fast_check.is_some();
+    if check_ran
         && let Err(delivery) = update_failure_context(router, key, failure, fast_check).await
     {
         log_error(
@@ -1352,7 +1363,7 @@ async fn handle_fingerprint_error(
     }
     settle_project_check_obligations(router, review, "refused").await;
     let (detail, _) = eliot_core::api::truncate_bytes(&error.to_string(), 200);
-    sync_fingerprint_wait(router, key, FingerprintWait::Refused(detail)).await;
+    sync_fingerprint_wait(router, key, FingerprintWait::Refused { detail, check_ran }).await;
     log_error(
         router,
         "daemon.project_check_fingerprint_failed",
