@@ -53,9 +53,7 @@
 
 **Prepare the Owner window.** Use the registered production Project whose `git.publication.github_cli.repository` is `UnknownAlienHuman/eliot-swarm-controller` and whose base is `main`. Use the approved Windows daemon binary containing #1875 and #1942, the existing GitHub CLI user login through the forge process, and route `copilot-qualification` with its one-slot account. Obtain Owner approval for the live call, configuration window, and daemon replacements before changing anything.
 
-In the approved configuration window, record the previous settings, routes and workflow values and revisions. Set Claim and merge Gates to `owner` before enabling the cloud route, and approve only the qualification Task's exact Claim Gate. Retain `pull_request` publication, add `cloud:copilot-qualification` to the Project's profiles, and bind the approved numeric repository and user IDs in [`git.publication.hardened`](github.md). Make Copilot the unique highest-priority eligible executor for this Project, with an empty fallback list and a free account slot. Verify through policy readback that the applicable rules require a PR to `main`, forbid force-push and deletion, and give the provider no bypass.
-
-Apply the reviewed `projects` section through [Owner Settings](../config.md) using the current settings revision. Use `swarm routes edit --expected-rev <ROUTES_REV> <ROUTES_TOML>` and `swarm workflow edit --expected-rev <WORKFLOW_REV> <WORKFLOW_TOML>` with `--data-dir $data` for the reviewed route and Gate changes.
+Run setup in the Owner control terminal and keep it open. Record the previous settings, routes and workflow values and revisions for restoration. Retain `pull_request` publication, add `cloud:copilot-qualification` to the Project's profiles, and bind the approved numeric repository and user IDs in [`git.publication.hardened`](github.md). Make Copilot the unique highest-priority eligible executor for this Project, with an empty fallback list and a free account slot. Verify through policy readback that the applicable rules require a PR to `main`, forbid force-push and deletion, and give the provider no bypass.
 
 ```powershell
 $data = Join-Path $env:USERPROFILE 'swarm-data'
@@ -63,10 +61,24 @@ $route = 'copilot-qualification'
 $repo = 'UnknownAlienHuman/eliot-swarm-controller'
 $daemonInfo = Get-Content -LiteralPath (Join-Path $data 'daemon.json') -Raw | ConvertFrom-Json
 $release = (Get-Process -Id $daemonInfo.pid -ErrorAction Stop).Path
-$projectRows = @(swarm --data-dir $data project list --json | ConvertFrom-Json |
-  Where-Object { $_.git.publication.github_cli.repository -eq $repo })
-if (-not $release -or $projectRows.Count -ne 1) { throw 'Expected the approved release and one registered production Project' }
-$project = $projectRows[0].id
+if (-not $release) { throw 'Expected the approved release path' }
+$projects = swarm --data-dir $data project list --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not read registered Projects' }
+$projectRows = @($projects | Where-Object {
+    $_.git.publication.github_cli.repository -eq $repo -and
+    $_.git.publication.github_cli.base_ref -ceq 'main'
+})
+if ($projectRows.Count -ne 1) { throw 'Expected one registered Project for this repository and base' }
+$project = [string]$projectRows[0].id
+$workflowBefore = swarm --data-dir $data workflow get --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not read workflow' }
+$routesBefore = swarm --data-dir $data routes get --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not read routes' }
+$settingsBefore = swarm --data-dir $data settings read --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'Could not read Owner Settings' }
+$workflowRev = $workflowBefore.workflow_rev
+$routesRev = $routesBefore.routes_rev
+$settingsRev = $settingsBefore.revision
 $task = @'
 import secrets, time
 n = (int(time.time()*1000) << 80) | secrets.randbits(80)
@@ -74,19 +86,37 @@ alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 print("".join(alphabet[(n >> i) & 31] for i in range(125, -1, -5)))
 '@ | python -I -
 if ($LASTEXITCODE -ne 0 -or [string]$task -cnotmatch '^[0-7][0-9A-HJKMNP-TV-Z]{25}$') { throw 'Could not mint a Task ID' }
-$qualification = swarm --data-dir $data routes qualify $route --json | ConvertFrom-Json
-if ($qualification.binding.target.route_id -ne $route -or $qualification.refusal) { throw 'Copilot route qualification failed' }
 ```
 
-**Exercise one Start.** After a `qualified` route receipt, use the Owner's approved maintenance window to replace only the daemon. Verify the prior daemon has exited and the normal supervisor will not start a competing instance. In the approved foreground launcher terminal, use the saved `$release`, `$data` and `$task` values. The Windows updater strips inherited `ELIOT_*` variables. Stop the run if the launcher cannot carry the scoped override safely.
+Set `$workflowFile`, `$routesFile`, and `$settingsFile` to the paths of the reviewed workflow TOML, routes TOML, and [Owner Settings](../config.md) JSON. In the settings JSON, set `expected_revision` to `$settingsRev`, `client` to `"cli"`, and `dry_run` to `false`. Include the complete merged `sections.projects` from `$settingsBefore.sections.projects` with the qualification Project changes applied. `swarm --data-dir $data settings save $settingsFile --dry-run --json` can validate the request before saving it. Apply the workflow first and verify both Owner Gates before enabling the route or the Project selector.
 
 ```powershell
+swarm --data-dir $data workflow edit --expected-rev $workflowRev $workflowFile --json
+if ($LASTEXITCODE -ne 0) { throw 'Workflow edit failed' }
+$workflow = swarm --data-dir $data workflow get --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $workflow.definition.gate.claim -cne 'owner' `
+    -or $workflow.definition.gate.merge -cne 'owner') { throw 'Expected Owner Claim and merge Gates' }
+swarm --data-dir $data routes edit --expected-rev $routesRev $routesFile --json
+if ($LASTEXITCODE -ne 0) { throw 'Routes edit failed' }
+swarm --data-dir $data settings save $settingsFile --json
+if ($LASTEXITCODE -ne 0) { throw 'Project settings write failed' }
+$qualification = swarm --data-dir $data routes qualify $route --json | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $qualification.binding.target.route_id -ne $route `
+    -or $qualification.refusal) { throw 'Copilot route qualification failed' }
+```
+
+**Exercise one Start.** After a `qualified` route receipt, use the Owner's approved maintenance window to replace only the daemon. Verify the prior daemon has exited and the normal supervisor will not start a competing instance. In the separate foreground launcher terminal, set these three values from setup. Keep the override in this terminal. The Windows updater strips inherited `ELIOT_*` variables. Stop the run if the launcher cannot carry the scoped override safely.
+
+```powershell
+$data = '<saved data directory>'
+$release = '<saved absolute release path>'
+$task = '<saved Task ULID>'
 $env:ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY = $task
 try { & $release --data-dir $data daemon --foreground }
 finally { Remove-Item Env:ELIOT_COPILOT_QUALIFICATION_DROP_CREATE_REPLY -ErrorAction SilentlyContinue }
 ```
 
-From the separate Owner control terminal, use the same `$task` for create and let the Claim Gate appear before deciding it.
+Return to the Owner control terminal from setup, where `$data`, `$project`, `$route`, `$task`, and `$release` are set. Use the same `$task` for create and wait for its Claim Gate.
 
 ```powershell
 @{project_id=$project; kind='change'; mode='direct'; review=$true;
@@ -99,26 +129,37 @@ From the separate Owner control terminal, use the same `$task` for create and le
 
 ```powershell
 $gate = (swarm --data-dir $data task gate --task-id $task --json | ConvertFrom-Json).gate
-if ($gate.subject.kind -ne 'claim' -or $gate.subject.route_binding.route_id -ne $route `
+if ($LASTEXITCODE -ne 0 -or $gate.task_id -cne $task -or $gate.state -cne 'open' `
+    -or $gate.subject.kind -ne 'claim' -or $gate.subject.route_binding.route_id -ne $route `
     -or $gate.subject.route_binding.harness -ne 'copilot') { throw 'Expected the Copilot Claim Gate' }
 swarm --data-dir $data task gate-decide --task-id $task --gate-id $gate.id --expected-rev $gate.rev --json
 ```
 
-Retain the operation IDs printed by the CLI. First expect one committed `task.remote_start_sending` and `task.remote_poll_unconfirmed` with `reason=create_reply_dropped`, with Start `unknown` and the slot still occupied. From an Owner shell without the override, run `swarm --data-dir $data daemon update $release --wait-seconds 60 --json` on the same release and Store. If the drain defers, let it settle or use `swarm --data-dir $data daemon update --cancel $prepareId --json` with the returned preparation ID before commit. Keep the original Task and Start. After restart expect the same `op_id`, Attempt and LaunchMarker, both provider IDs bound, Start `applied`, and a higher `poll_cursor`. If marker readback already settled before restart, record a bound-session restart only. Do not create a second Task to force the missed window.
+**Separate lost-reply and restart evidence.** Retain the operation IDs printed by the CLI. Expect one `task.remote_start_sending` and a `task.remote_poll_unconfirmed` with `reason=create_reply_dropped`. Save the read-only snapshot below before starting the update. Record the old daemon's PID and boot ID, the Start state and both provider IDs, the exact `op_id`, Attempt and LaunchMarker, and the poll cursor. The dropped reply leaves Start `unknown` and the account slot occupied. The first marker poll is due in 20 seconds and can bind both IDs during Windows update preflight.
 
-For exact receipts use `swarm --data-dir $data task get --task-id $task --section detail --json` and the following query through a read-only SQLite connection to `$data/eliot.db`, binding `?1` to `$task`.
+From the Owner control terminal, run `swarm --data-dir $data daemon update $release --wait-seconds 60 --json` on the same release and Store. During the drain, take a late read-only Store snapshot if the window permits. If the drain defers, let it settle or cancel before commit. Copy `$prepareId` from the live `Update drain <ULID>. Cancel with …` diagnostic on stderr, then run `swarm --data-dir $data daemon update --cancel $prepareId --json` from another Owner shell with the same `$data`. The final JSON `restart_id` appears after the drain.
+
+Capture a second snapshot after the replacement boots. Use the ordered events and the replacement daemon's `daemon.ready` log entry for its boot ID to place the first `task.remote_observed` with both provider IDs bound. Qualify unknown-Start recovery across restart only when the evidence shows the exact Start was still `unknown` with both IDs unset when the old daemon exited and first bound after the replacement boot. Require the same `op_id`, Attempt and LaunchMarker, an `applied` Start and a higher `poll_cursor`. If binding preceded the old daemon's exit, record lost-reply recovery and a bound-session restart. If the event timing cannot prove which daemon bound the IDs, leave unknown-Start restart coverage open. Keep the original Task and Start through the run.
+
+For each snapshot, run `swarm --data-dir $data task get --task-id $task --section detail --json` and the following queries through a read-only SQLite connection to `$data/eliot.db`, binding `?1` to `$task`.
 
 ```sql
 SELECT r.op_id,r.attempt_id,r.rev,r.gen,r.launch_marker,r.task_id,r.session_id,
-       r.poll_cursor,r.last_observation,r.provider_state,r.state_class,r.orphan,
+       r.poll_cursor,r.updated_at_ms,r.last_observation,r.provider_state,r.state_class,r.orphan,
        r.terminal_id,i.state AS start_state,a.status,a.native_work,a.budget_charge
 FROM task_remote_runtimes r JOIN task_runtime_intents i ON i.op_id=r.op_id
 JOIN task_attempts a ON a.attempt_id=r.attempt_id
 WHERE r.swarm_task_id=?1;
 
-SELECT kind,json_extract(data,'$.reason') AS reason FROM events
+SELECT seq,ts,kind,json_extract(data,'$.scope.op_id') AS op_id,
+       json_extract(data,'$.scope.attempt_id') AS attempt_id,
+       json_extract(data,'$.poll_cursor') AS poll_cursor,
+       json_extract(data,'$.provider_task_id') AS provider_task_id,
+       json_extract(data,'$.session_id') AS session_id,
+       json_extract(data,'$.reason') AS reason
+FROM events
 WHERE kind IN ('task.remote_start_sending','task.remote_poll_unconfirmed',
-               'task.remote_orphaned','task.remote_terminal')
+               'task.remote_observed','task.remote_orphaned','task.remote_terminal')
   AND COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'))=?1
 ORDER BY seq;
 ```
@@ -131,9 +172,9 @@ if ($current.task_id -ne $task -or $current.rev -lt 1) { throw 'Read the exact T
 swarm --data-dir $data task cancel --task-id $task --expected-rev $current.rev --reason 'End Stage 11 Copilot qualification' --json
 ```
 
-Keep the cancel ID for exact replay. The Task should become `cancelled` immediately. The adapter returns `unsupported` for provider cancel, so expect `task.remote_orphaned`, an Owner Inbox wait, and the original slot held until `task.remote_terminal` matches both bound provider IDs. Then the Attempt settles and the wait closes. Keep polling on the approved binding, and leave the cancelled Task's output out of the Candidate path. If the provider settles too early, record the terminal evidence and leave the orphan case open. After exact settlement, restore the temporary routing and publication settings before restoring the Gates. Use the current revisions to preserve intervening changes.
+Keep the cancel ID for exact replay. The Task should become `cancelled` immediately. The adapter returns `unsupported` for provider cancel. While exact terminal custody is unproved, expect `task.remote_orphaned`, an Owner Inbox wait, and the original slot held. If terminal evidence arrives before orphaning, record the exact `task.remote_terminal` and mark orphan retention unexercised. If it arrives after orphaning, verify both bound provider IDs match, the wait closes, and the original slot is released. While custody remains inconclusive, keep the wait and slot open and continue polling the approved binding. Keep cancelled output outside the Candidate path. After exact settlement, restore the temporary routing and publication settings before restoring the Gates. Use the current revisions to preserve intervening changes.
 
-Review the exact live receipts before checking the lifecycle item. Live Candidate/OID qualification requires a separately approved non-cancelled result from the bound provider session.
+Leave the Stage 11 qualification checkbox open until a separately approved run proves the checked Candidate by OID from a non-cancelled result of the bound provider session.
 
 ## Провайдеры и проверенность
 
