@@ -926,12 +926,6 @@ impl Store {
             Ok(events)
         })
     }
-    /// Read a passing receipt for the exact range and scanner inputs.
-    pub fn clean_secret_scan_receipt(&self, key: &SecretScanKey) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        clean_secret_scan_receipt_on(&self.connection, key)
-    }
-
     /// Admit the analyst and read its scan receipt under the same write fence.
     pub fn admit_task_analyst(
         &mut self,

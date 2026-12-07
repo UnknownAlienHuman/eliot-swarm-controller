@@ -453,15 +453,6 @@ impl Store {
         )
     }
 
-    pub fn select_task_executor_route(
-        &self,
-        task: &str,
-        project: &str,
-    ) -> Result<Option<(i64, RouteDefinition)>> {
-        self.ensure_committed_reads()?;
-        selected_for_task_on(&self.connection, task, project)
-    }
-
     pub fn select_initial_task_executor_route(
         &self,
         project: &str,

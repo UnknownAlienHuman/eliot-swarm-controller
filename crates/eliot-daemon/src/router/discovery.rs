@@ -336,10 +336,6 @@ impl Router {
             "chat.tag" => &["swarm chat tag"],
             "chat.group" => &["swarm chat group"],
             "command.cancel" => &["swarm cmd cancel"],
-            "rule.list" => &["swarm rule list"],
-            "rule.read" => &["swarm rule read"],
-            "rule.save" => &["swarm rule save"],
-            "rule.delete" => &["swarm rule delete"],
             _ => &[],
         };
         let mut unsupported = vec!["A method listing grants no additional authority. Unsupported native verbs reject; inspect agent.get for the exact target generation's capabilities.".to_owned()];
@@ -786,9 +782,6 @@ fn method_limits(name: &str) -> &'static str {
         }
         "events.read" | "events.subscribe" => {
             "At most 1000 events per page and the encoded event-page byte budget; subscribe waits at most 30000 ms. Agent events remain self-scoped. History gaps do not authorize replay."
-        }
-        "rule.read" | "rule.save" | "rule.delete" => {
-            "Owner only. Use a top-level .toml filename in the global or registered project rule root. A null expected revision on save means create only. Replace and delete require the revision from rule.read."
         }
         "goal.set" | "goal.round" => {
             "Eliot mode only. Automatic idle driving requires max_turns or max_rounds unless a cadence is set. A round names exactly one idle_seq or slot; unknown effects are not replayed."

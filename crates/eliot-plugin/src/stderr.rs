@@ -17,7 +17,6 @@ use tokio::{
 };
 
 const TAIL_BYTES: usize = MAX_STDERR_BYTES;
-const PREFIX_BYTES: usize = 4 * 1024;
 const READ_BYTES: usize = 8192;
 
 pub fn harness_diagnostic(
@@ -36,7 +35,6 @@ pub fn harness_diagnostic(
 struct CaptureState {
     // Only bytes already emitted by the shared policy are retained here.
     bytes: VecDeque<u8>,
-    keep_prefix: bool,
     truncated: bool,
     eof: bool,
     read_error: bool,
@@ -45,12 +43,6 @@ struct CaptureState {
 
 impl CaptureState {
     fn append(&mut self, sanitized: &[u8]) {
-        if self.keep_prefix {
-            let available = PREFIX_BYTES.saturating_sub(self.bytes.len());
-            self.bytes.extend(sanitized.iter().take(available));
-            self.truncated |= sanitized.len() > available;
-            return;
-        }
         let excess = self
             .bytes
             .len()
@@ -94,11 +86,10 @@ impl StderrView {
     }
 
     pub fn snapshot(&self) -> StderrSnapshot {
-        let (bytes, keep_prefix, mut truncated, eof, read_error) = {
+        let (bytes, truncated, eof, read_error) = {
             let state = self.state.lock_recover();
             (
                 state.bytes.iter().copied().collect::<Vec<_>>(),
-                state.keep_prefix,
                 state.truncated,
                 state.eof,
                 state.read_error,
@@ -107,24 +98,13 @@ impl StderrView {
         // Redaction happened on bytes before any lossy conversion. Lossy UTF-8
         // may expand invalid bytes, so enforce the rendered byte cap as well.
         let rendered = String::from_utf8_lossy(&bytes);
-        let text = if keep_prefix {
-            let mut end = rendered.len().min(PREFIX_BYTES);
-            while !rendered.is_char_boundary(end) {
-                end -= 1;
-            }
-            truncated |= end < rendered.len();
-            rendered[..end].to_owned()
-        } else {
-            let mut start = rendered.len().saturating_sub(TAIL_BYTES);
-            while !rendered.is_char_boundary(start) {
-                start += 1;
-            }
-            truncated |= start != 0;
-            rendered[start..].to_owned()
-        };
+        let mut start = rendered.len().saturating_sub(TAIL_BYTES);
+        while !rendered.is_char_boundary(start) {
+            start += 1;
+        }
         StderrSnapshot {
-            text,
-            truncated,
+            text: rendered[start..].to_owned(),
+            truncated: truncated || start != 0,
             eof,
             read_error,
         }
@@ -186,7 +166,7 @@ pub fn spawn_stderr<R>(reader: R, policy: Arc<SecretPolicy>) -> StderrCapture
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    spawn_stderr_inner(reader, policy, None, false, None, None)
+    spawn_stderr_inner(reader, policy, None, None, None)
 }
 
 /// Observe one exact native line without publishing it or interrupting capture.
@@ -204,15 +184,7 @@ where
         position: 0,
         notify: Box::new(notify),
     };
-    spawn_stderr_inner(reader, policy, None, false, None, Some(signal))
-}
-
-/// Retain the beginning of sanitized stderr while draining the entire pipe.
-pub fn spawn_stderr_prefix<R>(reader: R, policy: Arc<SecretPolicy>) -> StderrCapture
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    spawn_stderr_inner(reader, policy, None, true, None, None)
+    spawn_stderr_inner(reader, policy, None, None, Some(signal))
 }
 
 /// Plugin-owned telemetry channel. Filter before the diagnostic tail, including
@@ -233,7 +205,6 @@ where
         reader,
         policy,
         Some(Box::new(telemetry)),
-        false,
         Some(crash_line_prefix.into()),
         None,
     )
@@ -272,7 +243,6 @@ fn spawn_stderr_inner<R>(
     reader: R,
     policy: Arc<SecretPolicy>,
     telemetry: Option<Telemetry>,
-    keep_prefix: bool,
     crash_line_prefix: Option<Arc<str>>,
     signal: Option<LineSignal>,
 ) -> StderrCapture
@@ -280,10 +250,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let view = StderrView {
-        state: Arc::new(Mutex::new(CaptureState {
-            keep_prefix,
-            ..CaptureState::default()
-        })),
+        state: Arc::new(Mutex::new(CaptureState::default())),
         crash_line_prefix,
     };
     let state = Arc::clone(&view.state);

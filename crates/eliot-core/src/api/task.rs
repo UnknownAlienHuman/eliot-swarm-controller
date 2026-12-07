@@ -546,7 +546,6 @@ impl TaskInfraFixedRequest {
 }
 
 pub const MAX_TASK_REASON_BYTES: usize = 4096;
-pub const MAX_TASK_GATE_ID_BYTES: usize = 256;
 
 /// Read the current owner Gate by its Task.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]

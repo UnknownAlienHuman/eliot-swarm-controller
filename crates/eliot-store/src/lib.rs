@@ -535,7 +535,7 @@ pub use tasks::{
     read_task_control_store,
 };
 mod work_truth;
-pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
+pub use work_truth::{CheckpointRestoreIntent, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
