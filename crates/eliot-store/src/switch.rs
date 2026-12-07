@@ -685,14 +685,19 @@ fn switch_blocker(
         .optional()
         .map_err(sql_error!())?;
     if let Some(successor) = successor {
-        return Ok(Some(Error::new(
-            ErrorCode::BadState,
+        let detail = if load_agent_by_num(tx, successor)?.is_some() {
             format!(
                 "Agent {} already handed this checkout to {}; switch that Agent instead",
                 source.id,
                 format_agent_id(successor)
-            ),
-        )));
+            )
+        } else {
+            format!(
+                "Agent {} already handed this checkout to a successor that was deleted; switch is not allowed",
+                source.id
+            )
+        };
+        return Ok(Some(Error::new(ErrorCode::BadState, detail)));
     }
     if let Some(checkout_key) = checkout_key
         && let Some((owner, generation, active_switch)) = checkout_fence(tx, checkout_key)?

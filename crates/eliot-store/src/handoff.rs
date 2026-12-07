@@ -1382,13 +1382,20 @@ pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<O
 /// now owns, so it is refused with the Agent to use instead.
 pub(crate) fn require_not_handed_off(connection: &Connection, agent: i64) -> Result<()> {
     match current_successor(connection, agent)? {
-        Some(successor) => Err(Error::new(
-            ErrorCode::HandedOff,
-            format!(
-                "Agent {} handed its work to {successor}; send to {successor} instead",
-                format_agent_id(agent)
-            ),
-        )),
+        Some(successor) => {
+            let detail = if load_agent_by_num(connection, parse_agent_id(&successor)?)?.is_some() {
+                format!(
+                    "Agent {} handed its work to {successor}; send to {successor} instead",
+                    format_agent_id(agent)
+                )
+            } else {
+                format!(
+                    "Agent {} already handed off; its successor was deleted and this Agent cannot resume",
+                    format_agent_id(agent)
+                )
+            };
+            Err(Error::new(ErrorCode::HandedOff, detail))
+        }
         None => Ok(()),
     }
 }
