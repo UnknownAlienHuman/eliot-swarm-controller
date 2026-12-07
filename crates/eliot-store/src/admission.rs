@@ -545,18 +545,6 @@ fn submit_head_tx(
             "run commands must be admitted by an event-rule firing",
         ));
     }
-    if !derived_rule
-        && request
-            .args
-            .get("assignment")
-            .and_then(|assignment| assignment.get("include"))
-            .is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "brief inclusion requires an Owner timer run",
-        ));
-    }
     if !request.args.is_object() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -574,6 +562,9 @@ fn submit_head_tx(
     let payload_digest = command_payload_digest(request)?;
     if let Some(admission) = replay_command_binding(tx, principal, request, &payload_digest)? {
         return Ok((payload_digest, Some(admission)));
+    }
+    if request.verb == "launch" {
+        core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
     }
     super::wakes::require_wake_delivery_command(tx, principal, request)?;
     if write_exists(tx, &request.id)? {
@@ -1155,7 +1146,6 @@ fn admit_launch_tx(
             params![encode_json(choice)?, agent_num]
         ));
     }
-    let _ = assignment::record_admission_tx(tx, principal, request, now)?;
     let root_num = parent_link
         .as_ref()
         .map_or(agent_num, |parent| parent.root_num);

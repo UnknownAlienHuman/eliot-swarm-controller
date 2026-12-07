@@ -267,6 +267,7 @@ impl Router {
         {
             return Ok(Some(receipt));
         }
+        LaunchCommandArgs::require_current_folder_intake(&launch.args)?;
         reject_launch_derived_keys(&launch.args)?;
         self.check_command_admission_mode("launch")?;
         self.reject_secret_command_args(launch)?;
@@ -314,8 +315,8 @@ impl Router {
         else {
             return unmapped_goal("the checkout has no registered Git Project");
         };
-        if launch.args.get("parent").is_some() || launch.args.get("assignment").is_some() {
-            return unmapped_goal("the launch is bound to an Agent parent or assignment");
+        if launch.args.get("parent").is_some() {
+            return unmapped_goal("the launch is bound to an Agent parent");
         }
         if !task_intake {
             return unmapped_goal("the caller has not opted in to Task launch receipts");

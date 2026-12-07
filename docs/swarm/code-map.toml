@@ -3734,13 +3734,12 @@ fate = "keep"
 stage = 2
 target = "store.md"
 take = "Reuse request digest/replay and one-transaction ownership checks for Task admission."
-why = "The Store submit pipeline calls folder record_admission_tx before linking a legacy Goal, and calls reserve_tx in admit_start_postlude_tx."
+why = "The Store submit pipeline replays exact Agent launch receipts and reserves ordinary Agent starts. Folder briefs are admitted through the Task intake owner."
 src = "checked"
 edits = [
   { stage = 2, what = "Reuse the committed digest and replay pattern; the Task Store owner writes Task admission, revision and export in one transaction.", refs = ["crates/eliot-store/src/admission.rs:53", "crates/eliot-store/src/admission.rs:119", "crates/eliot-store/src/admission.rs:2260", "crates/eliot-store/src/admission.rs:2308"], symbols = ["command_payload_digest", "replay_command_binding", "submit_tx", "admit_start_postlude_tx"] },
-  { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths. Legacy launch admission calls assignment::record_admission_tx and goals::install_assignment_goal_tx; ordinary goal installation remains live.", refs = ["crates/eliot-store/src/admission.rs:1211", "crates/eliot-store/src/admission.rs:1213", "crates/eliot-store/src/admission.rs:1224"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
+  { stage = 4, what = "Refuse fresh legacy folder launches after command receipt replay. The sole folder writer admits a Task and records its brief source.", symbols = ["submit_head_tx", "replay_command_binding"] },
   { stage = 4, what = "Keep legacy local integration admission and same-ID command readback separate from Task queue and Step admission. The router calls Store admission after freezing the legacy branch inputs.", refs = ["crates/eliot-store/src/admission.rs:720-743", "crates/eliot-daemon/src/router.rs:2398"] },
-  { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths. Legacy launch admission calls assignment::record_admission_tx and goals::install_assignment_goal_tx; ordinary goal installation remains live.", refs = ["crates/eliot-store/src/admission.rs:1211", "crates/eliot-store/src/admission.rs:1213", "crates/eliot-store/src/admission.rs:1224"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
   { stage = 7, what = "Retire new legacy GitPublish command admission after cutover while retaining receipts.", refs = ["crates/eliot-store/src/admission.rs:2531", "crates/eliot-store/src/admission.rs:747"], symbols = ["GitPublish", "admit_git_publish_tx"] },
 ]
 
@@ -3772,7 +3771,7 @@ take = "Source dedupe, legacy floor and exact live-generation/drain proof for pr
 why = "Folder-specific source admission and capacity give way to Tasks. Retain read and custody evidence for prior Agent generations until they drain."
 src = "checked"
 edits = [
-  { stage = 4, what = "Import source dedupe and floor evidence, remove new folder Agent writes and the folder-specific slot gate after cutover. Keep assignment identity, Goal-open and drain readback for existing Agents until safe retirement. Folder preparation, Store admission, rule completion and Agent cleanup are the readers or writers. The floor is a selection guard alongside exact dedupe.", refs = ["crates/eliot-store/src/assignment.rs:22", "crates/eliot-store/src/assignment.rs:118", "crates/eliot-store/src/assignment.rs:150", "crates/eliot-store/src/assignment.rs:181", "crates/eliot-store/src/assignment.rs:194", "crates/eliot-store/src/assignment.rs:207", "crates/eliot-store/src/assignment.rs:264", "crates/eliot-store/src/assignment.rs:365", "crates/eliot-store/src/assignment.rs:404"], symbols = ["require_assignment_slot", "unadmitted_briefs", "record_admission_tx", "assignment_generation_drained", "is_assignment_event", "assignment_key_for_agent"] },
+  { stage = 4, what = "Admit folder briefs through Task with exact dedupe and the legacy floor. Keep launch custody and startup readback for existing Agents and queued legacy launches.", symbols = ["record_folder_source_tx", "unadmitted_briefs", "assignment_generation_drained", "require_legacy_folder_intents_drained"] },
 ]
 
 [[entry]]
