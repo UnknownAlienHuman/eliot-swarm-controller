@@ -1699,30 +1699,6 @@ impl TriggersEditRequest {
     }
 }
 
-impl super::discovery::Checked for RoutesGetRequest {
-    type Reply = RoutesGetResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::RoutesGet as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
-impl super::discovery::Checked for RoutesEditRequest {
-    type Reply = RoutesEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::RoutesEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
 impl super::discovery::Checked for RoutesQualificationRequest {
     type Reply = RoutesQualificationResponse;
     const METHOD: &'static str = super::discovery::METHODS
@@ -1765,30 +1741,6 @@ impl super::discovery::Checked for RouteQualifyRequest {
             ));
         }
         Ok(())
-    }
-}
-
-impl super::discovery::Checked for WorkflowGetRequest {
-    type Reply = WorkflowGetResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowGet as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
-impl super::discovery::Checked for WorkflowEditRequest {
-    type Reply = WorkflowEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
     }
 }
 

@@ -993,10 +993,10 @@ macro_rules! swarm_methods {
                 checked, "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
             RoutesGet: "routes.get", $crate::api::RoutesGetRequest => $crate::api::RoutesGetResponse,
                 false, [Owner], false, 30, direct routes_get(request, principal),
-                "Read the accepted routes definition and revision.", {};
+                checked, "Read the accepted routes definition and revision.", {};
             RoutesEdit: "routes.edit", $crate::api::RoutesEditRequest => $crate::api::RoutesEditResponse,
                 true, [Owner], false, 30, direct routes_edit(request, principal),
-                "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
+                checked, "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
             RoutesQualification: "routes.qualification", $crate::api::RoutesQualificationRequest => $crate::api::RoutesQualificationResponse,
                 false, [Owner], false, 30, direct routes_qualification(request, principal),
                 "Read qualification and refusal reasons for accepted routes.", {};
@@ -1005,10 +1005,10 @@ macro_rules! swarm_methods {
                 "Qualify one selected local route for Task launch.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"default"};
             WorkflowGet: "workflow.get", $crate::api::WorkflowGetRequest => $crate::api::WorkflowGetResponse,
                 false, [Owner], false, 30, direct workflow_get(request, principal),
-                "Read the accepted workflow definition and revision.", {};
+                checked, "Read the accepted workflow definition and revision.", {};
             WorkflowEdit: "workflow.edit", $crate::api::WorkflowEditRequest => $crate::api::WorkflowEditResponse,
                 true, [Owner], false, 30, direct workflow_edit(request, principal),
-                "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
+                checked, "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
             TriggersGet: "triggers.get", $crate::api::TriggersGetRequest => $crate::api::TriggersGetResponse,
                 false, [Owner], false, 30, direct triggers_get(request, principal),
                 "Read the accepted trigger definitions and bounded firing checkpoints.", {};
