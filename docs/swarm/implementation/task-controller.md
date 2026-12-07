@@ -112,6 +112,13 @@ the exact rejected Candidate can seed the replacement after Git proves that
 it descends from the pinned comparison base. Store retains the source and both
 commit identities for retry and Start readback.
 
+An accepted `restart_clean` releases the exact stopped predecessor's bound
+Workspace through the journaled cleanup sequence after process exit and source
+drain. Archive, worktree removal, and branch removal retain their sender and
+readback fences. The old custody row becomes removed only when the final branch
+removal settles in Store; a successor then recreates the branch from the frozen
+base. An admitted cleanup step remains recoverable after a later Task edit.
+
 Deploy bound launch writes only after a release with control journal compatibility version 2.
 Readers 0 and 1 reject bound controls during rollback preflight. A transferred
 Workspace requires compatibility version 3 until its successor releases custody.
