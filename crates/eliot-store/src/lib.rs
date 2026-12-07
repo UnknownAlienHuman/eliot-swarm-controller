@@ -172,7 +172,671 @@ use std::{
 use ulid::Ulid;
 use workspace::recover_workspaces;
 
+struct InsertObservedChildArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    parent: i64,
+    root: i64,
+    depth: i64,
+    created_at: i64,
+    chat: bool,
+    project_scope: Option<&'a str>,
+}
+struct ResumeGenerationArgs<'a> {
+    generation: i64,
+    token: &'a str,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    clear_native: bool,
+    profile_snapshot: Option<&'a str>,
+}
+struct CreateAgentArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    workspace: &'a str,
+    parent: Option<i64>,
+    depth: i64,
+    control: &'a str,
+    profile_inherited: i64,
+    created_at: i64,
+    project_scope: Option<&'a str>,
+    policy_applied: bool,
+    policy_opt_out_reason: Option<&'a str>,
+}
+
+fn assign_worktree_path(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET workspace = ?1 WHERE id = ?2",
+        params![workspace, id],
+    )
+}
+fn set_initial_workspace_state(
+    c: &Connection,
+    state: &str,
+    updated_at: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'", params![state, updated_at, id])
+}
+fn move_agent_tree_node(
+    c: &Connection,
+    id: i64,
+    parent: Option<i64>,
+    root: i64,
+    depth: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
+        params![id, parent, root, depth],
+    )
+}
+fn unarchive_observer(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived = 0, updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND archived = 1",
+        params![updated_at, id, generation],
+    )
+}
+fn advance_observer_generation(
+    c: &Connection,
+    generation: i64,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
+        WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
+        params![generation, updated_at, id, previous_generation],
+    )
+}
+fn mark_observer_unknown(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1", params![updated_at, id, generation])
+}
+fn clear_native_wake_interruption(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = NULL
+             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
+        params![id, generation],
+    )
+}
+fn insert_observed_child(
+    c: &Connection,
+    a: InsertObservedChildArgs<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
+                 native_scope, native_ref, state, origin, observe_only, token,
+                 parent, root, depth, control, created_at, updated_at, chat, project_scope)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
+                 ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
+        params![
+            a.project,
+            a.harness,
+            a.profile,
+            a.profile_snapshot,
+            a.native_scope,
+            a.native_ref,
+            a.parent,
+            a.root,
+            a.depth,
+            a.created_at,
+            a.chat,
+            a.project_scope
+        ],
+    )
+}
+fn stop_observed_child(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
+        params![updated_at, id, generation],
+    )
+}
+fn clear_custody_namespace(c: &Connection, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
+        params![id, generation],
+    )
+}
+fn stop_idle_native(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents AS a SET state = 'stopped', updated_at = ?1
+         WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
+           AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
+           AND a.active_turn IS NULL AND a.pending = '[]'
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
+               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
+           AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
+               AND r.generation = a.generation AND r.state = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
+             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
+               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))", params![updated_at, id, generation])
+}
+fn mark_lost(c: &Connection, updated_at: i64, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn mark_failed(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn mark_stopped(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        params![updated_at, id, generation],
+    )
+}
+fn start_first_generation(
+    c: &Connection,
+    token: &str,
+    updated_at: i64,
+    profile_snapshot: Option<&str>,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET generation = 1, state = 'starting', token = ?1,
+                                 updated_at = ?2,
+                                 custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
+                                 profile_snapshot = COALESCE(?3, profile_snapshot)
+             WHERE id = ?4 AND generation = 0 AND state = 'created'", params![token, updated_at, profile_snapshot, id])
+}
+fn resume_generation(c: &Connection, a: ResumeGenerationArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents
+         SET generation = ?1, state = 'starting', active_turn = NULL,
+             pending = '[]', token = ?2, updated_at = ?3,
+             native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
+             native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
+             profile_snapshot = COALESCE(?9, profile_snapshot),
+             custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
+         WHERE id = ?4 AND generation = ?5
+           AND state IN ('stopped', 'failed', 'lost')
+           AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
+        params![
+            a.generation,
+            a.token,
+            a.updated_at,
+            a.id,
+            a.previous_generation,
+            a.native_scope,
+            a.native_ref,
+            a.clear_native,
+            a.profile_snapshot
+        ],
+    )
+}
+fn record_native_wake_interruption(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
+        params![generation, id],
+    )
+}
+fn set_legacy_routing_account(c: &Connection, account: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+        params![account, id],
+    )
+}
+fn set_accepted_routing_account(
+    c: &Connection,
+    account: &str,
+    binding: &str,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1,
+             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
+         WHERE id = ?3",
+        params![account, binding, id],
+    )
+}
+fn reserve_capacity_generation(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+    expected: Option<i64>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = ?1
+             WHERE id = ?2 AND capacity_generation IS ?3",
+        params![generation, id, expected],
+    )
+}
+fn release_capacity_generation(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = NULL
+         WHERE id = ?1 AND capacity_generation = ?2",
+        params![id, generation],
+    )
+}
+fn set_archived(
+    c: &Connection,
+    archived: bool,
+    updated_at: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
+        params![archived, updated_at, id],
+    )
+}
+fn clear_deleted_agent_links(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn delete_selected_agents(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn create_agent(c: &Connection, a: CreateAgentArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute("INSERT INTO agents(generation, project, harness, profile,
+                                profile_snapshot, workspace, state,
+                                parent, depth, control, profile_inherited,
+                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)", params![a.project, a.harness, a.profile, a.profile_snapshot, a.workspace, a.parent, a.depth, a.control, a.profile_inherited, a.created_at, a.project_scope, a.policy_applied, a.policy_opt_out_reason])
+}
+fn inherit_chat(c: &Connection, id: i64) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET chat=1 WHERE id=?1", params![id])
+}
+fn set_private_chat_workspace(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
+        params![workspace, id],
+    )
+}
+fn set_profile_choice(c: &Connection, choice: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET profile_choice=?1 WHERE id=?2",
+        params![choice, id],
+    )
+}
+fn set_root(c: &Connection, root: i64, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET root = ?1 WHERE id = ?2",
+        params![root, id],
+    )
+}
+
 const MAX_PAGE_ENTRIES: usize = 1_000;
+
+fn mark_deleted_children_pruned(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET children_pruned=1 WHERE id IN (
+             SELECT c.parent_command FROM deleted_commands d JOIN commands c ON c.id=d.id
+             WHERE c.parent_command NOT IN (SELECT id FROM deleted_commands))",
+        [],
+    )
+}
+
+fn set_command_config_revision(c: &Connection, revision: i64, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = ?1 WHERE id = ?2",
+        params![revision, id],
+    )
+}
+
+fn inherit_command_config_revision(c: &Connection, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = 1 WHERE id = ?1",
+        [id],
+    )
+}
+
+fn stamp_send_command_config(
+    c: &Connection,
+    revision: i64,
+    assignment_usage: Option<&str>,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = ?1, assignment_usage = ?2 WHERE id = ?3",
+        params![revision, assignment_usage, id],
+    )
+}
+
+fn move_steer_to_next_input(
+    c: &Connection,
+    id: &str,
+    outcome: &str,
+    updated_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args = json_set(args, '$.point', 'next_input'),
+            turn_id = NULL, state = 'accepted', outcome = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, outcome, updated_at],
+    )
+}
+
+fn set_command_turn_id(c: &Connection, turn_id: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET turn_id = ?1 WHERE id = ?2",
+        params![turn_id, id],
+    )
+}
+
+fn capture_stop_expected_turn(c: &Connection, turn_id: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET expected_turn_id = ?1
+             WHERE id = ?2 AND state IN ('accepted', 'queued')",
+        params![turn_id, id],
+    )
+}
+
+fn link_interrupt_fallback_stop(
+    c: &Connection,
+    interrupt_id: &str,
+    stop_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command = ?1, link_kind = 'interrupt_stop', ordinal = 0
+                 WHERE id = ?2",
+        params![interrupt_id, stop_id],
+    )
+}
+
+fn set_command_outcome(c: &Connection, outcome: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET outcome=?1 WHERE id=?2",
+        params![outcome, id],
+    )
+}
+
+fn link_handoff_child(
+    c: &Connection,
+    parent: &str,
+    ordinal: i64,
+    child: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='handoff',ordinal=?2 WHERE id=?3",
+        params![parent, ordinal, child],
+    )
+}
+
+fn refresh_handoff_parent(
+    c: &Connection,
+    brief_state: &str,
+    successor_gate: &str,
+    updated_at: i64,
+    parent: &str,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,successor_gate,updated_at,parent])
+}
+
+fn link_selector_child(
+    c: &Connection,
+    parent: &str,
+    link_kind: &str,
+    ordinal: i64,
+    child: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands
+                 SET parent_command = ?1, link_kind = ?2, ordinal = ?3
+                 WHERE id = ?4 AND parent_command IS NULL
+                   AND link_kind IS NULL AND ordinal IS NULL",
+        params![parent, link_kind, ordinal, child],
+    )
+}
+
+fn bind_owner_stop_to_send_turn(
+    c: &Connection,
+    turn_id: &str,
+    agent: i64,
+    generation: i64,
+    send_command_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET expected_turn_id = ?1
+         WHERE target = ?2 AND generation = ?3 AND verb = 'stop' AND principal = 'owner'
+           AND state IN ('dispatched','unknown') AND expected_turn_id IS NULL
+           AND EXISTS (
+             SELECT 1 FROM events AS stop_dispatch
+             WHERE stop_dispatch.agent=?2 AND stop_dispatch.generation=?3
+               AND stop_dispatch.kind='command.dispatched'
+               AND json_extract(stop_dispatch.data,'$.command_id')=commands.id
+               AND stop_dispatch.seq > (
+                 SELECT MAX(send_dispatch.seq) FROM events AS send_dispatch
+                 WHERE send_dispatch.agent=?2 AND send_dispatch.generation=?3
+                   AND send_dispatch.kind='command.dispatched'
+                   AND json_extract(send_dispatch.data,'$.command_id')=?4
+               )
+           )",
+        params![turn_id, agent, generation, send_command_id],
+    )
+}
+
+fn apply_send_turn(
+    c: &Connection,
+    turn_id: &str,
+    outcome: &str,
+    updated_at: i64,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET state = 'applied', turn_id = ?1, outcome = ?2,
+                             updated_at = ?3 WHERE id = ?4",
+        params![turn_id, outcome, updated_at, id],
+    )
+}
+
+fn reject_unqueued_send(
+    c: &Connection,
+    outcome: &str,
+    updated_at: i64,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
+        params![outcome, updated_at, id],
+    )
+}
+
+fn promote_deferred_sends(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    updated_at: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = tx.prepare_cached(
+        "UPDATE commands SET generation=?2, updated_at=?3
+         WHERE target=?1 AND generation<?2 AND verb='send' AND state IN ('accepted','queued')
+           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
+               JOIN agents a ON a.id=?1 AND a.generation=?2
+                 AND a.state IN ('idle','busy','waiting')
+                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
+               WHERE d.command_id=commands.id)
+         RETURNING id",
+    )?;
+    statement
+        .query_map(params![agent, generation, updated_at], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect()
+}
+
+fn detach_first_message_commands<'a>(
+    tx: &Transaction<'_>,
+    ids: impl Iterator<Item = &'a str> + Clone,
+) -> rusqlite::Result<()> {
+    let mut pinned = ids.peekable();
+    if pinned.peek().is_none() {
+        return Ok(());
+    }
+    let mut mark = tx.prepare(
+        "UPDATE commands SET children_pruned = 1 WHERE id = ?1
+           AND EXISTS (SELECT 1 FROM commands child WHERE child.parent_command = ?1)",
+    )?;
+    let mut detach = tx.prepare(
+        "UPDATE commands SET parent_command = NULL, link_kind = NULL, ordinal = NULL
+         WHERE id = ?1 AND parent_command IS NOT NULL",
+    )?;
+    for id in pinned.clone() {
+        mark.execute([id])?;
+    }
+    for id in pinned {
+        detach.execute([id])?;
+    }
+    Ok(())
+}
+
+struct CommandDeleter<'a> {
+    statement: rusqlite::Statement<'a>,
+}
+
+impl CommandDeleter<'_> {
+    fn delete(&mut self, id: &str) -> rusqlite::Result<usize> {
+        self.statement.execute([id])
+    }
+}
+
+fn prepare_command_deleter<'a>(tx: &'a Transaction<'_>) -> rusqlite::Result<CommandDeleter<'a>> {
+    Ok(CommandDeleter {
+        statement: tx.prepare("DELETE FROM commands WHERE id=?1")?,
+    })
+}
+
+fn record_switch_source_stop(
+    c: &Connection,
+    stop_id: &str,
+    switch_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args=json_set(args, '$.switch_source_stop_command', ?1)
+                 WHERE id=?2",
+        params![stop_id, switch_id],
+    )
+}
+
+fn link_switch_source_stop(
+    c: &Connection,
+    switch_id: &str,
+    stop_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=3 WHERE id=?2",
+        params![switch_id, stop_id],
+    )
+}
+
+fn set_switch_checkout_args(
+    c: &Connection,
+    args: &str,
+    switch_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args=?1 WHERE id=?2",
+        params![args, switch_id],
+    )
+}
+
+fn link_switch_launch(c: &Connection, switch_id: &str, launch_id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=0 WHERE id=?2",
+        params![switch_id, launch_id],
+    )
+}
+
+fn link_switch_handoff(
+    c: &Connection,
+    switch_id: &str,
+    handoff_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2",
+        params![switch_id, handoff_id],
+    )
+}
+
+fn link_switch_disposal(
+    c: &Connection,
+    switch_id: &str,
+    disposal_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=2 WHERE id=?2",
+        params![switch_id, disposal_id],
+    )
+}
+
+fn refresh_disposal_parent_command(
+    c: &Connection,
+    command_id: &str,
+    state: CommandState,
+    updated_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET outcome=json_set(outcome,'$.disposal_state',?2,'$.disposal_reason',
+             (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
+         WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
+           AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
+        params![command_id, command_state_name(state), updated_at],
+    )
+}
 /// Legacy subject copies have the daemon's thread and report or recovery
 /// envelope for this recipient. A matching thread alone can be ordinary mail.
 const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
@@ -331,8 +995,10 @@ macro_rules! agent_record_columns {
 const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
 const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
     concat!("SELECT ", agent_record_columns!(), " FROM agents");
-// A rebound SEND was admitted before its generation's applied Resume. A
-// later SEND can have a sealed marker from a separate drain of that generation.
+// Startup scans after Runtime adoption and loss reconciliation. A live Agent
+// can recover a planned-update SEND for its exact native binding even when
+// adoption kept its generation. A process-loss SEND still needs an applied
+// Resume admitted after it.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
     "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
        (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
@@ -355,10 +1021,12 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
                JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
                  AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
                  AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               JOIN commands resumed ON resumed.target=a.id AND resumed.generation=a.generation
-                 AND resumed.verb='resume' AND resumed.state='applied'
-                 AND resumed.rowid>commands.rowid
-               WHERE d.command_id=commands.id AND d.sealed=1)))";
+               WHERE d.command_id=commands.id AND d.sealed=1
+                 AND (d.restart_id NOT GLOB 'process-loss:*' OR EXISTS (
+                     SELECT 1 FROM commands resumed
+                     WHERE resumed.target=a.id AND resumed.generation=a.generation
+                       AND resumed.verb='resume' AND resumed.state='applied'
+                       AND resumed.rowid>commands.rowid)))))";
 
 // The local event and Applied receipt commit together. A targetless user
 // event still in Dispatched has no committed effect and can finish at startup.
@@ -417,6 +1085,49 @@ macro_rules! db {
     ($expression:expr, $statement:literal) => {
         $expression.map_err(sql_error!(@ $statement))?
     };
+}
+
+/// Candidate `c` is an admitted launch or user SEND, including an explicit
+/// Resume's linked input and a handoff brief: the brief is the successor's
+/// first Owner task text when its launch carries none. Use the same predicate
+/// for admission and backfill. The trim set is Unicode White_Space, matching
+/// Rust's command validation.
+pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
+    c.principal = 'owner'
+    AND c.state <> 'rejected'
+    AND json_extract(c.cause, '$.rule') IS NULL
+    AND c.verb IN ('launch', 'send')
+    AND json_type(c.args, '$.text') = 'text'
+    AND trim(json_extract(c.args, '$.text'),
+             char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
+                  8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''
+    AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
+         OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
+         AND (c.parent_command IS NULL OR c.link_kind = 'selector'
+              OR c.link_kind = 'handoff' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'handoff')
+              OR c.link_kind = 'send' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'resume'
+                    AND json_type(p.args, '$.continue_from_stop') IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
+                                    WHERE r.command_id = p.id))))
+";
+
+/// Pin the first Owner input once its command and links have been admitted.
+pub(crate) fn pin_first_owner_message_tx(tx: &Transaction<'_>, command: &str) -> Result<()> {
+    db!(tx.execute(
+        &format!(
+            "UPDATE agents SET first_owner_command = ?1
+             WHERE id = (SELECT target FROM commands WHERE id = ?1)
+               AND first_owner_command IS NULL AND (parent IS NULL OR chat = 1)
+               AND EXISTS (SELECT 1 FROM commands c WHERE c.id = ?1
+                           AND {FIRST_OWNER_MESSAGE_PREDICATE})"
+        ),
+        [command],
+    ));
+    Ok(())
 }
 
 mod admission;
@@ -492,6 +1203,7 @@ mod resolution;
 mod retention;
 mod schema;
 mod source_batches;
+mod source_state;
 pub use source_batches::{
     CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
 };
@@ -533,7 +1245,7 @@ pub use task_integration::{
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
     TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskExportReadiness,
-    TaskLaunchBinding, read_task_control_store,
+    TaskLaunchBinding, TaskLaunchCheckBinding, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};
@@ -1807,6 +2519,7 @@ impl Store {
             &tx,
             request,
             continuation_brief,
+            self.startup_recovery.map(|startup| startup.through),
             now,
             self.hierarchy_limits,
             self.capacity_policy.as_deref(),
@@ -1863,7 +2576,7 @@ fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
 }
 
 fn has_pending_resume_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: i64,
     generation: i64,
     except_id: &str,
@@ -1882,7 +2595,7 @@ fn has_pending_resume_tx(
 }
 
 /// Whether a `dispatched` and whether an `unknown` stop target this generation.
-fn open_stops_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<(bool, bool)> {
+fn open_stops_tx(tx: &Connection, agent: i64, generation: i64) -> Result<(bool, bool)> {
     tx.query_row(
         "SELECT
              EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
@@ -1905,7 +2618,7 @@ fn has_in_flight_stop_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> R
 /// stopped generation's owned exit and reader drain are proven. After that
 /// proof the old session can no longer act; the stop itself stays unknown and
 /// is never reissued.
-fn stop_fences_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
+fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
     let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
     Ok(dispatched
         || (unknown && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?))
@@ -3033,16 +3746,22 @@ impl Store {
         retention::coverage_pruned_through(&self.connection)
     }
 
-    /// Whether one stored command is a retained-unresolved unknown under the
-    /// drain predicate: `unknown` with no live process, turn or reader behind
-    /// its generation. Single-row check, so per-id classification needs no id
-    /// lists and never approaches the SQLite variable limit.
-    pub fn is_retained_unknown(&self, id: &str) -> Result<bool> {
+    /// Classify the daemon's current unknown IDs using the same durable
+    /// predicate as the drain page and count.
+    pub fn retained_unknown_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND {RETAINED_UNKNOWN_PREDICATE})"
+            "SELECT commands.id FROM json_each(?1) AS requested
+             CROSS JOIN commands ON commands.id = requested.value
+             WHERE {RETAINED_UNKNOWN_PREDICATE}"
         );
-        self.connection
-            .query_row(&sql, [id], |row| row.get(0))
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
+        statement
+            .query_map([encode_json(&ids)?], |row| row.get(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<_>>()
             .map_err(sql_error!())
     }
 
@@ -3066,8 +3785,8 @@ impl Store {
         self.list_commands_matching(RETAINED_UNKNOWN_PREDICATE, limit)
     }
 
-    /// Observation mode for one bounded drain page. The caller holds the
-    /// Store writer from the retained-command predicate through this read.
+    /// Observation mode for one bounded drain page. Read it with the page in
+    /// one committed snapshot or under the writer lock.
     pub fn drain_agent_observation_modes(
         &self,
         page: &[Command],
@@ -3991,7 +4710,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
-        restart_queue::close_restored_update_stop_waits_tx(&tx, None, now)?;
+        restart_queue::close_resolved_update_stop_waits_tx(&tx, None, now)?;
         coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
@@ -4037,35 +4756,16 @@ impl Store {
         ));
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE state = 'open'
-             AND EXISTS(SELECT 1 FROM agents a WHERE a.id = source_state.agent AND a.observe_only = 1)", [now],
-        ));
-        let adopted_process_owners = encode_json(
-            &adopted
-                .keys()
-                .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
-                .collect::<Vec<_>>(),
-        )?;
-        db!(tx.execute(
-            "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
-             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
-            params![now, adopted_process_owners],
-        ));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1
-             WHERE source IN ('os', 'git', 'workspace_process') AND state = 'open'
-               AND (source <> 'os' OR agent NOT IN (SELECT value FROM json_each(?2)))",
-            params![now, agent_ids],
-        ));
+        db!(source_state::stale_observe_only_at_restart(&tx, now));
+        let adopted_process_owners = adopted
+            .keys()
+            .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
+            .collect::<Vec<_>>();
+        processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
+        db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
-        db!(tx.execute(
-            "UPDATE mail_notices SET open_notice_command = NULL
-             WHERE open_notice_command IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = mail_notices.open_notice_command)",
-            [],
-        ));
+        db!(coordination::clear_orphaned_notice_reservations(&tx));
         db!(tx.execute(
             "UPDATE messages SET presentation_command = NULL
              WHERE presentation_command IS NOT NULL AND presented_at IS NULL
@@ -4579,10 +5279,12 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, 'os')",
                     params![agent_num, generation, scope.family(), scope.source()],
                 ));
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-                    params![agent_num, generation, scope.source(), now],
+                db!(source_state::open_source(
+                    &tx,
+                    agent_num,
+                    generation,
+                    scope.source(),
+                    now
                 ));
                 events.push(insert_daemon_event(
                     &tx,
@@ -4687,10 +5389,14 @@ impl Store {
         };
         let mut events = Vec::new();
         if state != source.state || health != source.health {
-            db!(tx.execute(
-                "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-                 WHERE agent = ?4 AND generation = ?5 AND source = ?6",
-                params![state, health, now, agent_num, generation, scope.source()],
+            db!(source_state::set_process_source_status(
+                &tx,
+                state,
+                health,
+                now,
+                agent_num,
+                generation,
+                scope.source()
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -4849,10 +5555,8 @@ impl Store {
                         params![agent_num, generation, family],
                     ));
                 }
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, 'git', 'open', 'ok', ?3)",
-                    params![agent_num, generation, now],
+                db!(source_state::open_source(
+                    &tx, agent_num, generation, GIT_SOURCE, now
                 ));
                 events.push(insert_daemon_event(
                     &tx, now, "source.opened", "source", Some(agent_num), Some(generation),
@@ -5002,10 +5706,8 @@ fn close_drained_workspace_process_source(
     if state == source.state && health == source.health {
         return Ok(());
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-         WHERE agent = ?4 AND generation = ?5 AND source = 'workspace_process' AND state = 'open'",
-        params![state, health, now, agent, generation],
+    db!(source_state::close_workspace_process_source(
+        tx, state, health, now, agent, generation
     ));
     events.push(insert_daemon_event(
         tx,
@@ -7617,10 +8319,12 @@ fn install_initial_source_plan(
     // manifest plan is installed by `install_plugin_sources` after PluginHost
     // manifest validation and before `agent.start`, so launch/resume dispatch
     // must not choose families per harness here.
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-        params![agent, generation, INITIAL_SOURCE, now],
+    db!(source_state::open_source(
+        tx,
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }
@@ -7639,10 +8343,12 @@ fn install_stream_source_plan(
             params![agent, generation, family, INITIAL_SOURCE],
         ));
     }
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-        params![agent, generation, INITIAL_SOURCE, now],
+    db!(source_state::open_source(
+        tx,
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }

@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 mod automatic;
 mod recovery;
-pub(super) use automatic::provider_response_restored_event_tx;
-pub(super) use automatic::require_untransferred_handoff_lineage;
 pub use automatic::{
     AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
     PROVIDER_CYBER_POLICY_REFUSED,
+};
+pub(super) use automatic::{
+    handoff_resume_refusal, provider_response_restored_event_tx,
+    require_untransferred_handoff_lineage,
 };
 pub(super) use recovery::{
     has_releasable_switch_fence, owner_release_switch_fence_tx, release_rejected_switch_fence_tx,
@@ -1759,17 +1761,8 @@ impl Store {
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
             )?;
-            tx.execute(
-                "UPDATE commands SET args=json_set(args, '$.switch_source_stop_command', ?1)
-                 WHERE id=?2",
-                params![source_stop_command, id],
-            )
-            .map_err(sql_error!())?;
-            tx.execute(
-                "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=3 WHERE id=?2",
-                params![id, source_stop_command],
-            )
-            .map_err(sql_error!())?;
+            record_switch_source_stop(&tx, &source_stop_command, id).map_err(sql_error!())?;
+            link_switch_source_stop(&tx, id, &source_stop_command).map_err(sql_error!())?;
             events.extend(admitted.events);
             update_command_state(
                 &tx,
@@ -2251,15 +2244,12 @@ impl Store {
                         evidence_seq: evidence.event_seq,
                         expires_at: evidence.expires_at,
                     });
-                    tx.execute(
-                        "UPDATE commands SET outcome=?1 WHERE id=?2",
-                        params![
-                            encode_json(&serde_json::to_value(plan).map_err(|_| Error::new(
-                                ErrorCode::Internal,
-                                "cannot encode switch warning"
-                            ))?)?,
-                            id
-                        ],
+                    set_command_outcome(
+                        &tx,
+                        &encode_json(&serde_json::to_value(plan).map_err(|_| {
+                            Error::new(ErrorCode::Internal, "cannot encode switch warning")
+                        })?)?,
+                        id,
                     )
                     .map_err(sql_error!())?;
                 }
@@ -2302,16 +2292,9 @@ impl Store {
             )?;
             retained_args[TARGET_CHECKOUT_ROOT] = json!(actual_checkout_root);
             retained_args[TARGET_CHECKOUT_KEY] = json!(actual_checkout_key);
-            tx.execute(
-                "UPDATE commands SET args=?1 WHERE id=?2",
-                params![encode_json(&retained_args)?, id],
-            )
-            .map_err(sql_error!())?;
-            tx.execute(
-                "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=0 WHERE id=?2",
-                params![id, plan.launch_command],
-            )
-            .map_err(sql_error!())?;
+            set_switch_checkout_args(&tx, &encode_json(&retained_args)?, id)
+                .map_err(sql_error!())?;
+            link_switch_launch(&tx, id, &plan.launch_command).map_err(sql_error!())?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(admission)
         })();
@@ -2506,7 +2489,7 @@ impl Store {
                         &destination,
                         now,
                     )?;
-                    tx.execute("UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2", params![id,plan.handoff_command]).map_err(sql_error!())?;
+                    link_switch_handoff(&tx, id, &plan.handoff_command).map_err(sql_error!())?;
                     // The continuation rides the existing overlay: B's
                     // link records the source it continues. Plain text,
                     // never a foreign key, so deleting the source
@@ -2522,12 +2505,13 @@ impl Store {
                         db!(tx.execute(
                             "INSERT OR REPLACE INTO agent_successors(agent, generation, successor)
                              VALUES (?1, ?2, ?3)",
-                            params![
-                                parse_agent_id(&request.from)?,
-                                request.from_generation,
-                                created
-                            ],
+                            params![source_num, request.from_generation, created],
                         ));
+                        super::restart_queue::close_resolved_update_stop_waits_tx(
+                            &tx,
+                            Some(source_num),
+                            now,
+                        )?;
                     }
                     coordination::sync_owner_wait_tx(
                         &tx,
@@ -2671,10 +2655,8 @@ impl Store {
                                 self.hierarchy_limits,
                                 self.capacity_policy.as_deref(),
                             )?;
-                            tx.execute(
-                                "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=2 WHERE id=?2",
-                                params![id, admitted.command.id],
-                            ).map_err(sql_error!())?;
+                            link_switch_disposal(&tx, id, &admitted.command.id)
+                                .map_err(sql_error!())?;
                             events.extend(admitted.events);
                             disposal = Some(admitted.command);
                         }
@@ -3104,14 +3086,7 @@ pub(super) fn refresh_disposal_parent_tx(
     state: CommandState,
     now: i64,
 ) -> Result<()> {
-    tx.execute(
-        "UPDATE commands SET outcome=json_set(outcome,'$.disposal_state',?2,'$.disposal_reason',
-             (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
-         WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
-           AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
-        params![command_id, command_state_name(state), now],
-    )
-    .map_err(sql_error!())?;
+    refresh_disposal_parent_command(tx, command_id, state, now).map_err(sql_error!())?;
     if state == CommandState::Applied {
         let switch_id: Option<String> = tx
             .query_row(

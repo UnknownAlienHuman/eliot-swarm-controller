@@ -773,32 +773,13 @@ fn persist_turn_associated(
         )?;
     }
     if explicit_input_principal(&command.command.principal) {
-        db!(tx.execute(
-            "UPDATE agents SET native_wake_interrupted_generation = NULL
-             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
-            params![agent_num, generation],
-        ));
+        db!(clear_native_wake_interruption(tx, agent_num, generation));
     }
     // A SEND dispatched before Stop may acquire its exact turn after Stop
     // dispatch. Capture the association before any drained session terminal
     // clears the Agent's active-turn pointer.
-    db!(tx.execute(
-        "UPDATE commands SET expected_turn_id = ?1
-         WHERE target = ?2 AND generation = ?3 AND verb = 'stop' AND principal = 'owner'
-           AND state IN ('dispatched','unknown') AND expected_turn_id IS NULL
-           AND EXISTS (
-             SELECT 1 FROM events AS stop_dispatch
-             WHERE stop_dispatch.agent=?2 AND stop_dispatch.generation=?3
-               AND stop_dispatch.kind='command.dispatched'
-               AND json_extract(stop_dispatch.data,'$.command_id')=commands.id
-               AND stop_dispatch.seq > (
-                 SELECT MAX(send_dispatch.seq) FROM events AS send_dispatch
-                 WHERE send_dispatch.agent=?2 AND send_dispatch.generation=?3
-                   AND send_dispatch.kind='command.dispatched'
-                   AND json_extract(send_dispatch.data,'$.command_id')=?4
-               )
-           )",
-        params![turn_id, agent_num, generation, command_id],
+    db!(bind_owner_stop_to_send_turn(
+        tx, turn_id, agent_num, generation, command_id
     ));
     // The applied send outcome repeats what the native turn request
     // carried, so the first turn under an overlay shows its effective
@@ -821,10 +802,14 @@ fn persist_turn_associated(
         if let Some(resolved) = resolved_effort.as_deref()
             && config.effort.as_deref() != Some(resolved)
         {
-            db!(tx.execute(
-                "UPDATE agent_config SET effective = json_set(effective, '$.effort', ?3)
-                 WHERE agent = ?1 AND generation = ?2 AND revision = ?4",
-                params![agent_num, generation, resolved, config.revision],
+            db!(config_overlay::record_resolved_agent_effort_tx(
+                tx,
+                config_overlay::ResolvedAgentEffort {
+                    agent: agent_num,
+                    generation,
+                    revision: config.revision,
+                    effort: resolved,
+                },
             ));
             config.effort = Some(resolved.to_owned());
         }
@@ -840,10 +825,12 @@ fn persist_turn_associated(
             .map(Value::String)
             .unwrap_or(Value::Null);
     }
-    db!(tx.execute(
-        "UPDATE commands SET state = 'applied', turn_id = ?1, outcome = ?2,
-                             updated_at = ?3 WHERE id = ?4",
-        params![turn_id, encode_json(&outcome)?, now, command_id],
+    db!(apply_send_turn(
+        tx,
+        turn_id,
+        &encode_json(&outcome)?,
+        now,
+        command_id
     ));
     update_owner_rules_input_status(
         tx,
@@ -854,10 +841,8 @@ fn persist_turn_associated(
     handoff::refresh_parent_tx(tx, command_id, now)?;
     // Native acceptance starts the wake cooldown and acknowledges only
     // the inline deliveries bound to this input.
-    db!(tx.execute(
-        "UPDATE mail_notices SET last_notice_at = ?1
-         WHERE recipient = ?2 AND open_notice_command = ?3",
-        params![now, agent_num, command_id],
+    db!(coordination::mark_notice_accepted_at_input(
+        tx, now, agent_num, command_id
     ));
     ack_inline_mail_tx(tx, agent_num, generation, command_id, now)?;
     let mut command_events = vec![PendingCommandEvent {
@@ -916,9 +901,11 @@ fn persist_turn_unqueued(
         "turn_id": turn_id,
         "reason": "native unqueued the send before launch; resend to retry",
     });
-    db!(tx.execute(
-        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
-        params![encode_json(&outcome)?, now, command_id],
+    db!(reject_unqueued_send(
+        tx,
+        &encode_json(&outcome)?,
+        now,
+        command_id
     ));
     context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
     Ok(vec![PendingCommandEvent {

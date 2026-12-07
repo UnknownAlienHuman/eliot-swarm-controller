@@ -532,26 +532,22 @@ impl Store {
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "native child depth overflowed"))?;
         // Existing native work is recorded without controller launch/fanout or
         // capacity admission. Shared process custody stays with the producer.
-        db!(tx.execute(
-            "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
-                 native_scope, native_ref, state, origin, observe_only, token,
-                 parent, root, depth, control, created_at, updated_at, chat, project_scope)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
-                 ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
-            params![
-                parent.project,
-                parent.harness,
-                parent.profile,
-                encode_json(&parent.profile_snapshot)?,
-                request.native_scope,
-                request.native_ref,
-                parent_num,
-                root_num,
+        db!(insert_observed_child(
+            &tx,
+            InsertObservedChildArgs {
+                project: &parent.project,
+                harness: &parent.harness,
+                profile: &parent.profile,
+                profile_snapshot: &encode_json(&parent.profile_snapshot)?,
+                native_scope: &request.native_scope,
+                native_ref: &request.native_ref,
+                parent: parent_num,
+                root: root_num,
                 depth,
-                now,
-                parent.chat,
-                parent.project_scope,
-            ],
+                created_at: now,
+                chat: parent.chat,
+                project_scope: parent.project_scope.as_deref(),
+            },
         ));
         let child_num = tx.last_insert_rowid();
         install_stream_source_plan(&tx, child_num, 1, families, now)?;
@@ -890,11 +886,7 @@ pub(crate) fn end_native_children_with_parent_tx(
                 json!({"turn_id": turn_id, "reason": ENDED_WITH_PARENT}),
             )?);
         }
-        let changed = db!(tx.execute(
-            "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
-             WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
-            params![now, child, generation],
-        ));
+        let changed = db!(stop_observed_child(tx, now, child, generation));
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1063,20 +1055,18 @@ fn record_child_unavailable_gap_tx(
         Some(generation),
         data,
     )?;
-    let changed = db!(tx.execute(
-        "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3,
-             gap_to = NULL, gap_seq = ?4, updated_at = ?5
-         WHERE agent = ?6 AND generation = ?7 AND source = ?8",
-        params![
-            gap_id,
-            digest,
-            from,
-            event.seq,
-            now,
-            child,
+    let changed = db!(source_state::record_child_gap(
+        tx,
+        source_state::OpenEndedGap {
+            id: &gap_id,
+            digest: digest.as_slice(),
+            from: from.as_deref(),
+            seq: event.seq,
+            updated_at: now,
+            agent: child,
             generation,
-            INITIAL_SOURCE
-        ],
+            source: INITIAL_SOURCE,
+        }
     ));
     if changed != 1 {
         return Err(Error::new(

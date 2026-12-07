@@ -540,7 +540,21 @@ pub struct Method {
     pub input: fn() -> Value,
     pub output: fn() -> Value,
     pub example: fn() -> Value,
+    request_schema: std::sync::OnceLock<Value>,
+    response_schema: std::sync::OnceLock<Value>,
     carries_id: std::sync::OnceLock<bool>,
+}
+
+impl Method {
+    /// The schema describes this binary's DTO. Caller-specific filtering
+    /// must work on a copy.
+    pub fn request_schema(&self) -> &Value {
+        self.request_schema.get_or_init(self.input)
+    }
+
+    pub fn response_schema(&self) -> &Value {
+        self.response_schema.get_or_init(self.output)
+    }
 }
 
 /// A shared RPC request with pure request and request-relative reply checks.
@@ -605,7 +619,7 @@ macro_rules! swarm_methods {
                 false, [Owner, Agent], false, 30, direct binding_get(request, principal),
                 checked, "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_create(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_create(request, principal),
                 checked, "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskAdopt: "task.adopt", $crate::api::TaskAdoptRequest => $crate::api::TaskAdoptResponse,
                 true, [Owner], false, 60, direct task_adopt(request, principal),
@@ -641,10 +655,10 @@ macro_rules! swarm_methods {
                 true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),
                 checked, "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
-                false, [Owner, RemoteManager], true, 30, direct task_list(request, principal),
+                false, [Owner, RemoteManager, Agent], true, 30, direct task_list(request, principal),
                 checked, "Page current durable Tasks and their Git export progress.", {"limit":10};
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
-                false, [Owner, RemoteManager], true, 30, direct task_get(request, principal),
+                false, [Owner, RemoteManager, Agent], true, 30, direct task_get(request, principal),
                 checked, "Read a current Store Task section with revision and digest-bound paging. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
                 true, [Owner, Agent, RemoteManager], true, 30, direct task_manager_start(request, principal),
@@ -1119,6 +1133,8 @@ macro_rules! define_methods {
                 input: request_schema::<$request>,
                 output: response_schema::<$response>,
                 example: || json!($example),
+                request_schema: std::sync::OnceLock::new(),
+                response_schema: std::sync::OnceLock::new(),
                 carries_id: std::sync::OnceLock::new(),
             },)*
         ];
@@ -1145,7 +1161,8 @@ pub fn is_mutation_id_method(name: &str) -> bool {
     method(name).is_some_and(|method| {
         method.mutates
             && *method.carries_id.get_or_init(|| {
-                (method.input)()
+                method
+                    .request_schema()
                     .get("properties")
                     .and_then(|properties| properties.get("id"))
                     .is_some()

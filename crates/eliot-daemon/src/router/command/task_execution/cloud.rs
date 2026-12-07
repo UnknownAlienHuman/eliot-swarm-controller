@@ -295,10 +295,13 @@ impl Router {
             let project = store.get_project_registration("owner", &intent.project_id)?;
             (runtime, project)
         };
-        let Some(runtime) = runtime else {
-            if intent.intent_kind == eliot_store::TaskIntentKind::Stop {
-                let mut store = self.inner.store.lock().await;
-                let now = now_ms();
+        let unstarted = runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.terminal_id.is_some() && runtime.task_id.is_none());
+        if intent.intent_kind == eliot_store::TaskIntentKind::Stop && unstarted {
+            let mut store = self.inner.store.lock().await;
+            let now = now_ms();
+            if store.begin_task_stop(&intent.scope, now)? {
                 let stopped = store.record_task_stop_proof(
                     &intent.scope,
                     &TaskStopProof::ConfirmedAbsent {
@@ -310,9 +313,17 @@ impl Router {
                 self.publish_locked(&stopped.events);
             }
             return Ok(());
+        }
+        let Some(runtime) = runtime else {
+            return Ok(());
         };
         if runtime.terminal_id.is_some() {
-            return Ok(());
+            return self
+                .inner
+                .store
+                .lock()
+                .await
+                .reconcile_remote_terminal_controls(&runtime.scope, now_ms());
         }
         let mut refused = false;
         if let Some(project) = project
@@ -517,7 +528,11 @@ fn parse_observation(mut reply: Value) -> Option<Observation> {
         reply = reply.get_mut("task")?.take();
     }
     let observation = serde_json::from_value::<Observation>(reply).ok()?;
-    (observation.state != "unknown").then_some(observation)
+    // A mapped identity can carry an unknown provider state. An unbound
+    // readback failure only advances the polling position.
+    (observation.state != "unknown"
+        || observation.task_id.is_some() && observation.session_id.is_some())
+    .then_some(observation)
 }
 
 fn provider_unknown() -> Error {

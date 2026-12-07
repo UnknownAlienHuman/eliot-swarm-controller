@@ -397,7 +397,10 @@ impl Store {
                 && session_id.is_none();
             if !no_identity {
                 ensure_remote_observation_identity(&before, task_id, session_id, state_class)?;
-                if before.terminal_id.is_some() && state_class != before.state_class {
+                if before.terminal_id.is_some()
+                    && state_class != RemoteProviderStateClass::Unknown
+                    && state_class != before.state_class
+                {
                     return Err(Error::new(ErrorCode::ScopeMismatch, "Remote Runtime terminal state cannot regress or change"));
                 }
             }
@@ -624,6 +627,7 @@ impl Store {
                 params![scope.op_id,terminal_id,state_class.as_str(),branch,oid,terminal_retry_at,encode_json(scope)?,now],
             ));
             settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
+            settle_remote_control_intents_tx(tx, scope, true, now)?;
             if runtime.terminal_id.is_some() {
                 return Ok(Change { value: (), events: Vec::new() });
             }
@@ -648,6 +652,24 @@ impl Store {
                     "terminal_id":terminal_id,"state_class":state_class.as_str(),
                     "result_branch":branch,"result_oid":oid,"orphan":runtime.orphan}))?);
             Ok(Change { value: (), events })
+        })
+    }
+
+    /// Retire control work left open by a daemon that already settled the
+    /// exact provider receipt. A refused create still needs the ordinary
+    /// unstarted Stop proof before its reservation can be released.
+    pub fn reconcile_remote_terminal_controls(
+        &mut self,
+        scope: &CommandScope,
+        now: i64,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            if let Some(runtime) = load_remote_runtime_on(tx, scope)?
+                && runtime.terminal_id.is_some()
+            {
+                settle_remote_control_intents_tx(tx, scope, runtime.session_id.is_some(), now)?;
+            }
+            Ok(())
         })
     }
 

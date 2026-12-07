@@ -157,10 +157,12 @@ impl Store {
             }
         }
         if source.is_none() {
-            db!(tx.execute(
-                "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                 VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
-                params![agent_num, generation, INITIAL_SOURCE, now],
+            db!(source_state::open_source(
+                &tx,
+                agent_num,
+                generation,
+                INITIAL_SOURCE,
+                now
             ));
         }
         for (family, mechanism) in plan {

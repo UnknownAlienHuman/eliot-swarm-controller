@@ -753,10 +753,10 @@ impl Store {
                         now,
                     )?);
                 }
-                db!(tx.execute(
-                    "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
-                    params![archived, now, num],
-                ));
+                db!(set_archived(&tx, archived, now, *num));
+                if archived {
+                    coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
+                }
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
@@ -1041,7 +1041,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         // Delete prunes the tree's history in this transaction.
         withdraw_swarm_notes_tx(tx, *agent, "agent_deleted", now, None)?;
     }
-    delete_db!(tx.execute("DELETE FROM processes WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE processes.owner GLOB 'agent:a'||d.id||'#*' OR processes.owner GLOB 'workspace:a'||d.id||'#*')",[]));
+    delete_db!(processes::delete_tree_processes(tx));
     delete_db!(tx.execute("DELETE FROM child_process_counts WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE child_process_counts.owner GLOB 'agent:a'||d.id||'#*' OR child_process_counts.owner GLOB 'workspace:a'||d.id||'#*')",[]));
     // Preserve existing mutation receipts. Create retry tombstones only
     // for commands whose identities would otherwise disappear.
@@ -1082,8 +1082,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
              OR successor IN (SELECT id FROM deleted_agents)",
         []
     ));
+    delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     for (table, column) in [
-        ("agent_config", "agent"),
         ("agent_edits", "agent"),
         ("workspaces", "agent"),
         ("agent_wakes", "agent"),
@@ -1091,13 +1091,27 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("turns", "agent"),
         ("pending_requests", "agent"),
         ("source_owners", "agent"),
-        ("source_state", "agent"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(crate::source_state::delete_agent_tree_rows(tx));
+    for (table, column) in [
         ("session_usage", "agent"),
         ("goals", "agent"),
         ("goal_markers", "agent"),
         ("claims", "agent"),
         ("owned_exits", "agent"),
-        ("mail_notices", "recipient"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(coordination::delete_agent_tree_notices(tx));
+    for (table, column) in [
         ("attention_wakes", "recipient"),
         ("completion_digests", "parent"),
         ("artifacts", "agent"),
@@ -1126,24 +1140,13 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     ));
     // Keep every surviving child and its original ordinal. Readback must
     // report a gap for the parent whose admitted expansion is now incomplete.
-    delete_db!(tx.execute(
-        "UPDATE commands SET children_pruned=1 WHERE id IN (
-             SELECT c.parent_command FROM deleted_commands d JOIN commands c ON c.id=d.id
-             WHERE c.parent_command NOT IN (SELECT id FROM deleted_commands))",
-        [],
-    ));
+    delete_db!(mark_deleted_children_pruned(tx));
     delete_db!(retention::delete_commands_tx(
         tx,
         ids.iter().map(String::as_str)
     ));
-    delete_db!(tx.execute(
-        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
-    delete_db!(tx.execute(
-        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(clear_deleted_agent_links(tx));
+    delete_db!(delete_selected_agents(tx));
     delete_db!(tx.execute_batch("DELETE FROM deleted_commands; DELETE FROM deleted_agents;"));
     Ok(())
 }

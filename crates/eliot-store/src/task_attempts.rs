@@ -118,6 +118,22 @@ fn retain_remote_control_intents_tx(
     Ok(())
 }
 
+fn settle_remote_control_intents_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    stop_proven: bool,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents
+         SET state=CASE kind WHEN 'stop' THEN 'confirmed_absent' ELSE 'superseded' END,updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND state IN ('planned','sending','unknown')
+           AND (kind='revision_changed' OR (?5 AND kind='stop'))",
+        params![scope.task, scope.r#gen, scope.attempt_id, now, stop_proven],
+    ));
+    Ok(())
+}
+
 fn settle_noncurrent_remote_attempt_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
@@ -1799,7 +1815,7 @@ pub(super) mod runtime {
           )
           AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id
-                AND (i.kind NOT IN ('stop','revision_changed') OR rr.orphan=1 OR rr.terminal_id IS NOT NULL))
+                AND (i.kind NOT IN ('stop','revision_changed') OR (rr.orphan=1 AND rr.terminal_id IS NULL)))
           AND (
             i.state='planned' AND (i.kind='stop' OR
               (i.kind='start' AND a.status='starting' AND t.current_attempt_id=i.attempt_id AND (
@@ -1809,10 +1825,10 @@ pub(super) mod runtime {
                 OR (a.role='reviewer' AND t.status='review')
               )))
             OR (i.kind='stop' AND i.state IN ('sending','unknown'))
-            OR (i.kind='revision_changed' AND i.state='planned' AND EXISTS (
+            OR (i.kind='revision_changed' AND i.state IN ('planned','sending','unknown') AND EXISTS (
               SELECT 1 FROM task_remote_runtimes rr
               WHERE rr.swarm_task_id=i.task_id AND rr.gen=i.gen AND rr.attempt_id=i.attempt_id
-                AND rr.orphan=0 AND rr.terminal_id IS NULL
+                AND (rr.terminal_id IS NOT NULL OR (rr.orphan=0 AND i.state='planned'))
             ))
             OR (
               i.kind='start' AND i.state IN ('sending','unknown') AND i.rev<t.rev
@@ -5175,7 +5191,7 @@ fn require_bound_executor_start_on(conn: &Connection, intent: &TaskRuntimeIntent
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
-    use super::runtime::{load_task_runtime_intent_on, scope_matches_attempt};
+    use super::runtime::{decode_runtime_json, load_task_runtime_intent_on, scope_matches_attempt};
     use super::*;
 
     impl Store {
@@ -5500,6 +5516,31 @@ mod workspaces {
                     ],
                 ))
             })
+        }
+
+        /// Resolve a card revision that this Workspace's Attempt could have written.
+        pub fn task_cleanup_card_definition(
+            &self,
+            scope: &CommandScope,
+            revision: i64,
+        ) -> Result<Option<TaskDefinition>> {
+            self.ensure_committed_reads()?;
+            // A correction writes the card before dispatch, so even a
+            // superseded correction can have left its card in the Workspace.
+            let definition: Option<String> = db!(self
+                .connection
+                .query_row(
+                    "SELECT e.definition FROM export_pending e
+                 WHERE e.task_id=?1 AND e.rev=?4 AND EXISTS (
+                   SELECT 1 FROM task_runtime_intents i WHERE i.task_id=e.task_id
+                     AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=e.rev
+                     AND i.kind IN ('start','revision_changed')
+                 )",
+                    params![scope.task, scope.r#gen, scope.attempt_id, revision],
+                    |row| row.get(0),
+                )
+                .optional());
+            definition.as_deref().map(decode_runtime_json).transpose()
         }
 
         /// Accept a closed mutator and authoritative Git readback of an absent

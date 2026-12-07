@@ -8,6 +8,63 @@ use eliot_core::{
 
 pub(super) const TASK_CONFIGURE_METHOD: &str = "task.configure";
 
+pub(super) fn delete_agent_tree_configs_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM agent_config WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) struct InheritedAgentConfig<'a> {
+    pub(super) agent: i64,
+    pub(super) generation: i64,
+    pub(super) requested_json: &'a str,
+    pub(super) effective_json: &'a str,
+    pub(super) command_id: &'a str,
+    pub(super) created_at: i64,
+}
+
+pub(super) fn inherit_agent_config_tx(
+    tx: &Transaction<'_>,
+    config: InheritedAgentConfig<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO agent_config(agent, generation, revision, requested, effective, application, provenance, command_id, created_at)
+             VALUES (?1, ?2, 1, ?3, ?4, 'next_turn', 'inherited_from', ?5, ?6)",
+        params![
+            config.agent,
+            config.generation,
+            config.requested_json,
+            config.effective_json,
+            config.command_id,
+            config.created_at,
+        ],
+    )
+}
+
+pub(super) struct ResolvedAgentEffort<'a> {
+    pub(super) agent: i64,
+    pub(super) generation: i64,
+    pub(super) revision: i64,
+    pub(super) effort: &'a str,
+}
+
+pub(super) fn record_resolved_agent_effort_tx(
+    tx: &Transaction<'_>,
+    resolved: ResolvedAgentEffort<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE agent_config SET effective = json_set(effective, '$.effort', ?3)
+                 WHERE agent = ?1 AND generation = ?2 AND revision = ?4",
+        params![
+            resolved.agent,
+            resolved.generation,
+            resolved.effort,
+            resolved.revision,
+        ],
+    )
+}
+
 pub(super) fn require_settled_native_configure(
     conn: &Connection,
     agent: &Agent,
@@ -354,7 +411,11 @@ impl Store {
     /// Retained configuration view for one turn's exact stamped generation
     /// and revision. `None` when the turn ran under the frozen snapshot.
     /// Reads only retained rows, so later revisions never rewrite it.
-    fn turn_config_view(&self, agent: &Agent, turn: &Turn) -> Result<Option<AgentConfigView>> {
+    pub(super) fn turn_config_view(
+        &self,
+        agent: &Agent,
+        turn: &Turn,
+    ) -> Result<Option<AgentConfigView>> {
         if turn.config_revision == 0 {
             return Ok(None);
         }
@@ -363,6 +424,10 @@ impl Store {
 
     pub fn fill_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
         turn.config = self.turn_config_view(agent, turn)?;
+        self.fill_legacy_turn_readback(agent, turn)
+    }
+
+    pub(super) fn fill_legacy_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
         let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
         if capabilities.backfill_failed_turn_readback && turn.outcome == Some(TurnOutcome::Failure)
         {
@@ -719,10 +784,7 @@ pub(super) fn apply_agent_config_tx(
             now,
         ],
     ));
-    db!(tx.execute(
-        "UPDATE commands SET config_revision = ?1 WHERE id = ?2",
-        params![revision, command_id],
-    ));
+    db!(set_command_config_revision(tx, revision, command_id));
     get_agent_config_tx(tx, agent_num, generation, revision)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new agent_config row was not visible"))
 }

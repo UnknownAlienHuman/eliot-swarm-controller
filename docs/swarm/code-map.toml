@@ -2248,6 +2248,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/agent_reads.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Keep the registered Agent and turn read handlers and their fleet projections together."
+why = "These methods assemble scoped Store and monitoring reads at the daemon RPC boundary."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/agent_retirement.rs"
 fate = "delete"
 stage = 12
@@ -2561,6 +2570,15 @@ edits = [
   { stage = 6, what = "Hand the already-admitted ordinary Agent start/resume and stop effects to the shared Runtime supervisor with their original generation and operation id.", refs = ["crates/eliot-daemon/src/router/command.rs:719", "crates/eliot-daemon/src/router/command.rs:760", "crates/eliot-daemon/src/router/command.rs:1684"] },
   { stage = 12, what = "Retire arbitrary Run DTOs and execution after the last consumer moves to ordinary Task or Envelope admission and supported workflow actions.", refs = ["crates/eliot-daemon/src/router/command.rs:15", "crates/eliot-daemon/src/router/command.rs:344", "crates/eliot-daemon/src/router/command.rs:491"], symbols = ["eliot_core::FrozenScriptRun", "FrozenScriptRun::validate"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/command_admission.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Keep Router command submission, preparation and retained admission readback together."
+why = "The admission path prepares and commits commands before handing them to the dispatcher."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/command_verbs.rs"
@@ -4655,6 +4673,15 @@ fate = "rewrite"
 stage = 7
 target = "config.md"
 why = "история настроек переписывается под один записываемый источник (workflow.toml, routes.toml) с ревизией"
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/source_state.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Own source_state writes through typed Store operations in existing transactions."
+why = "One module owns source state persistence across recovery and observation callers."
 src = "checked"
 
 [[entry]]

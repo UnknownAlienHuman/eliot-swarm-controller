@@ -5,6 +5,70 @@ use eliot_core::api::process_state_name;
 /// The role of an enumerated descendant inside Agent custody.
 const CHILD_ROLE: &str = "child";
 
+pub(super) struct OwnerProcessExit<'a> {
+    pub owner: &'a str,
+    pub now: i64,
+}
+
+pub(super) fn close_restart_custody_processes(
+    tx: &Transaction<'_>,
+    exit: OwnerProcessExit<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
+                 WHERE owner = ?2 AND state IN ('running', 'unknown')",
+        params![exit.now, exit.owner],
+    )
+}
+
+pub(super) fn close_failed_custody_processes(
+    tx: &Transaction<'_>,
+    exit: OwnerProcessExit<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE processes SET state='exited',exit_code=NULL,updated_at=?1
+         WHERE owner=?2 AND state IN ('running','unknown')",
+        params![exit.now, exit.owner],
+    )
+}
+
+pub(super) fn close_resolved_launch_processes(
+    tx: &Transaction<'_>,
+    exit: OwnerProcessExit<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
+                 WHERE owner = ?2 AND state IN ('running','unknown')",
+        params![exit.now, exit.owner],
+    )
+}
+
+pub(super) fn mark_unadopted_processes_unknown(
+    tx: &Transaction<'_>,
+    now: i64,
+    adopted_owners: &[String],
+) -> Result<()> {
+    let adopted_process_owners = encode_json(&adopted_owners)?;
+    db!(tx.execute(
+        "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
+             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
+        params![now, adopted_process_owners],
+    ));
+    Ok(())
+}
+
+pub(super) fn delete_tree_processes(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM processes WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE processes.owner GLOB 'agent:a'||d.id||'#*' OR processes.owner GLOB 'workspace:a'||d.id||'#*')",[])
+}
+
+pub(super) fn delete_expired_process_rows(tx: &Transaction<'_>, rowids: &[i64]) -> Result<usize> {
+    tx.execute(
+        "DELETE FROM processes WHERE rowid IN (SELECT value FROM json_each(?1))",
+        [encode_json(&rowids)?],
+    )
+    .map_err(sql_error!())
+}
+
 impl Store {
     pub fn child_process_counts(&self, owner: &str) -> Result<eliot_core::api::ChildProcessCounts> {
         self.connection
@@ -131,16 +195,13 @@ impl Store {
             }
         }
         if changed {
-            db!(tx.execute(
-            "UPDATE source_state SET last_store_seq = COALESCE(?1, last_store_seq), updated_at = ?2
-             WHERE agent = ?3 AND generation = ?4 AND source = ?5",
-            params![
+            db!(source_state::advance_process_source_seq(
+                &tx,
                 events.last().map(|event| event.seq),
                 now,
                 agent_num,
                 generation,
                 scope.source()
-            ],
             ));
         }
         if matches!(scope, ProcessSourceKind::Workspace) {

@@ -1823,6 +1823,8 @@ fn live_session_snapshot(
         "unknown"
     } else if event_status.active_turn_id.is_some() {
         "busy"
+    } else if event_status.background_continuation {
+        "waiting"
     } else if event_status.ready {
         "idle"
     } else {
@@ -1838,9 +1840,15 @@ fn live_session_snapshot(
             last_turn = in_progress_turn_snapshot(params, turn_command, "running");
         }
         Some(TurnEvidence::Terminal) => {
-            // The exact `result` record ended the turn; the CLI then waits
-            // for input, or its process has since ended.
-            state = if process_exited { "terminal" } else { "idle" };
+            // The exact result ends this turn. A pending background init
+            // still keeps the live session from accepting configure.
+            state = if process_exited {
+                "terminal"
+            } else if event_status.background_continuation {
+                "waiting"
+            } else {
+                "idle"
+            };
         }
         Some(TurnEvidence::Exited) => {
             state = "lost";
@@ -1915,9 +1923,8 @@ fn exact_turn_evidence(
         return (last.command_id.as_deref() == command_id
             && last.terminal
             && last.status.is_some()
-            && status.active_turn_id.is_none()
-            && !status.background_continuation)
-            .then_some(TurnEvidence::Terminal);
+            && status.active_turn_id.is_none())
+        .then_some(TurnEvidence::Terminal);
     }
     if status.active_turn_id.as_deref() != Some(turn_id)
         || status.active_command_id.as_deref() != command_id

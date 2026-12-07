@@ -36,11 +36,99 @@ use eliot_core::{
     fence_untrusted_text, parse_agent_id,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+
+// Same-generation handoffs can be recorded without sharing the checkout.
+macro_rules! untransferred_resume_lineage_sql {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM handoff_task_lineages h
+            WHERE h.agent=a.id AND h.generation=a.generation AND h.successor_agent IS NOT NULL)"
+    };
+}
+pub(super) use untransferred_resume_lineage_sql;
+
+// Shared by the Inbox projection and the restart fence. The caller binds
+// command c to Agent a and its current generation.
+macro_rules! owner_resume_failure_sql {
+    () => {
+        concat!(
+            "c.verb='resume' AND c.principal='owner' AND c.state<>'cancelled'
+           AND c.state IN ('failed','rejected')
+           AND a.state IN ('stopped','failed','lost') AND a.archived=0 AND a.observe_only=0
+           AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
+           AND NOT EXISTS (SELECT 1 FROM agent_successors s
+               WHERE s.agent=a.id AND s.generation=a.generation)
+           AND ",
+            $crate::coordination::untransferred_resume_lineage_sql!(),
+            " AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
+               AND stop.generation=a.generation AND stop.verb='stop' AND stop.principal='owner'
+               AND stop.state='applied' AND stop.created_at > c.updated_at
+               AND json_extract(stop.outcome,'$.process_custody_exit_proven') = 1
+               AND json_extract(stop.outcome,'$.native_source_drain_proven') = 1)
+           AND c.id=(SELECT newest.id FROM commands newest INDEXED BY owner_inbox_resume_tip
+             WHERE newest.target=a.id AND newest.generation=a.generation
+               AND newest.verb='resume' AND newest.principal='owner' AND newest.state<>'cancelled'
+             ORDER BY newest.created_at DESC,newest.rowid DESC LIMIT 1)"
+        )
+    };
+}
+pub(super) use owner_resume_failure_sql;
 use serde_json::{Value, json};
 
 const MAIL_SEND_METHOD: &str = "mail.send";
 const MAIL_ACK_METHOD: &str = "mail.ack";
 const VAR_SET_METHOD: &str = "var.set";
+
+pub(super) fn delete_agent_tree_notices(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM mail_notices WHERE recipient IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) fn clear_orphaned_notice_reservations(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE mail_notices SET open_notice_command = NULL
+             WHERE open_notice_command IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = mail_notices.open_notice_command)",
+        [],
+    )
+}
+
+pub(super) fn mark_notice_accepted_at_input(
+    connection: &rusqlite::Connection,
+    accepted_at: i64,
+    recipient: i64,
+    notice_command: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE mail_notices SET last_notice_at = ?1
+         WHERE recipient = ?2 AND open_notice_command = ?3",
+        params![accepted_at, recipient, notice_command],
+    )
+}
+
+pub(super) struct MailNoticeCommandCleanup<'connection> {
+    statement: rusqlite::Statement<'connection>,
+}
+
+impl<'connection> MailNoticeCommandCleanup<'connection> {
+    pub(super) fn prepare(connection: &'connection rusqlite::Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            statement: connection.prepare(
+                "UPDATE mail_notices SET open_notice_command=NULL WHERE open_notice_command=?1",
+            )?,
+        })
+    }
+
+    pub(super) fn clear(&mut self, command_id: &str) -> rusqlite::Result<usize> {
+        self.statement.execute([command_id])
+    }
+}
+
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 
@@ -184,8 +272,8 @@ pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) ->
     Ok(())
 }
 
-/// A settled handoff or a later standalone Owner Stop ends the Resume decision
-/// for this generation. The same evidence settles notices left open on upgrade.
+/// Archive, a settled handoff, or a later standalone Owner Stop ends the Resume
+/// decision for this generation. The same evidence settles notices on upgrade.
 pub(super) fn close_retired_workspace_resume_waits_tx(
     tx: &Transaction<'_>,
     agent: Option<i64>,
@@ -201,7 +289,8 @@ pub(super) fn close_retired_workspace_resume_waits_tx(
              WHERE a.id=CAST(substr(m.thread,length('workspace-resume:a')+1) AS INTEGER)
                AND m.thread='workspace-resume:a' || a.id
                AND (
-                 EXISTS (SELECT 1 FROM handoff_task_lineages h
+                 a.archived=1
+                 OR EXISTS (SELECT 1 FROM handoff_task_lineages h
                          WHERE h.agent=a.id AND h.generation=a.generation
                            AND h.successor_agent IS NOT NULL)
                  OR EXISTS (SELECT 1 FROM agent_successors s
