@@ -6520,6 +6520,153 @@ fn insert_write_receipt_tx(
     Ok(())
 }
 
+struct AgentDeleteWriteResult<'a> {
+    id: &'a str,
+    digest: &'a [u8],
+    pending_json: &'a str,
+    result_json: &'a str,
+}
+
+fn settle_agent_delete_write(
+    tx: &Transaction<'_>,
+    receipt: AgentDeleteWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1
+                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
+                   AND payload_digest=?3 AND result=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.digest,
+            receipt.pending_json
+        ],
+    )
+}
+
+fn retain_deleted_command_write_tombstones(
+    tx: &Transaction<'_>,
+    created_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
+         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1
+         FROM deleted_commands d JOIN commands c ON c.id=d.id
+         WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
+        [created_at],
+    )
+}
+
+fn interrupt_running_bulk_cleanup_writes(
+    tx: &Transaction<'_>,
+    finished_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes
+             SET result=json_set(result, '$.state', 'interrupted',
+                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
+             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
+        [finished_at],
+    )
+}
+
+struct CleanupWriteResult<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    result_json: &'a str,
+}
+
+fn record_cleanup_write_result(
+    tx: &Transaction<'_>,
+    receipt: CleanupWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.principal,
+            receipt.method
+        ],
+    )
+}
+
+struct InferenceWriteReceipt<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    digest: &'a [u8],
+    result_json: &'a str,
+    created_at: i64,
+    sequence: Option<i64>,
+}
+
+fn insert_inference_write_receipt(
+    tx: &Connection,
+    receipt: InferenceWriteReceipt<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at,inference_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            receipt.id,
+            receipt.principal,
+            receipt.method,
+            receipt.digest,
+            receipt.result_json,
+            receipt.created_at,
+            receipt.sequence,
+        ],
+    )
+}
+
+struct ExpiredInferenceWrite<'a> {
+    id: &'a str,
+    principal: &'a str,
+    through_sequence: i64,
+}
+
+fn delete_expired_inference_write(
+    tx: &Transaction<'_>,
+    write: ExpiredInferenceWrite<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
+        params![write.id, write.principal, write.through_sequence],
+    )
+}
+
+fn record_launch_intent_write_result(
+    tx: &Transaction<'_>,
+    id: &str,
+    result_json: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?2 WHERE id=?1",
+        params![id, result_json],
+    )
+}
+
+struct WriteRetentionBatch {
+    cutoff: i64,
+    limit: i64,
+}
+
+fn delete_expired_writes(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<usize> {
+    tx.execute(
+        &format!(
+            "DELETE FROM writes WHERE id IN ({})",
+            retention::prune_write_select("cleanup_plans", true)
+        ),
+        rusqlite::named_params! {
+            ":write_cutoff": batch.cutoff,
+            ":write_limit": batch.limit,
+            ":running_goal": goals::goal_round_running_outcome_json()?,
+        },
+    )
+    .map_err(sql_error!())
+}
+
 /// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
 fn remote_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
     conn.query_row(
