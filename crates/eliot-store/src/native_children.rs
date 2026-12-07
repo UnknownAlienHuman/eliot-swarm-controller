@@ -9,6 +9,11 @@ use eliot_core::{NativeChildActivity, NativeChildActivityState};
 use std::collections::BTreeMap;
 
 pub const NATIVE_CHILD_ATTENTION_PAGE_SIZE: usize = 32;
+
+pub(super) fn delete_agent_tree_registrations_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM native_child_registrations WHERE producer IN (SELECT id FROM deleted_agents) OR parent IN (SELECT id FROM deleted_agents) OR child IN (SELECT id FROM deleted_agents)",[])
+}
+
 macro_rules! native_open_turn_select {
     ($agent:literal, $generation:literal) => {
         concat!(
