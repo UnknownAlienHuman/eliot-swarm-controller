@@ -1009,10 +1009,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(switch::delete_agent_tree_successors_tx(tx));
     delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     delete_db!(agent_edits::delete_agent_tree_edits_tx(tx));
-    delete_db!(tx.execute(
-        "DELETE FROM workspaces WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(workspace::delete_agent_tree_workspaces_tx(tx));
     delete_db!(wakes::delete_agent_tree_wakes_tx(tx));
     delete_db!(background_wakes::delete_agent_tree_background_wakes_tx(tx));
     delete_db!(delete_agent_tree_turns(tx));
