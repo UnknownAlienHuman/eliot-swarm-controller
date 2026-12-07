@@ -131,16 +131,13 @@ impl Store {
             }
         }
         if changed {
-            db!(source_state::execute(
+            db!(source_state::advance_process_source_seq(
                 &tx,
-                source_state::SourceStateWrite::AdvanceProcessSourceSeq,
-                params![
-                    events.last().map(|event| event.seq),
-                    now,
-                    agent_num,
-                    generation,
-                    scope.source()
-                ],
+                events.last().map(|event| event.seq),
+                now,
+                agent_num,
+                generation,
+                scope.source()
             ));
         }
         if matches!(scope, ProcessSourceKind::Workspace) {

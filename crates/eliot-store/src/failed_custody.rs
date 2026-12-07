@@ -335,12 +335,7 @@ pub(super) fn record_failed_exit(
         ],
     )
     .map_err(sql_error!())?;
-    source_state::execute(
-        tx,
-        source_state::SourceStateWrite::CloseOsAfterCustodyResolution,
-        params![now, agent, generation],
-    )
-    .map_err(sql_error!())?;
+    source_state::close_os(tx, now, agent, generation).map_err(sql_error!())?;
     let mut events = vec![insert_daemon_event(
         tx,
         now,

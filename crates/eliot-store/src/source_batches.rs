@@ -1802,20 +1802,19 @@ impl Store {
             Some(gap.generation),
             gap_data,
         )?;
-        let changed = source_state::execute(
+        let changed = source_state::record_source_gap(
             &tx,
-            source_state::SourceStateWrite::RecordSourceGap,
-            params![
-                gap.gap_id,
-                gap_digest,
-                gap.from,
-                gap.to,
-                event.seq,
-                now,
-                agent_num,
-                gap.generation,
-                gap.source,
-            ],
+            source_state::SourceGapWrite {
+                id: &gap.gap_id,
+                digest: Some(gap_digest.as_slice()),
+                from: gap.from.as_deref(),
+                to: gap.to.as_deref(),
+                seq: event.seq,
+                updated_at: now,
+                agent: agent_num,
+                generation: gap.generation,
+                source: &gap.source,
+            },
         )
         .map_err(sql_error!())?;
         if changed != 1 {
@@ -2727,24 +2726,23 @@ impl Store {
             "open"
         };
         db!(
-            source_state::execute(
+            source_state::commit_batch_receipt(
                 tx,
-                source_state::SourceStateWrite::CommitBatchReceipt,
-                params![
-                    batch.cursor,
-                    last_seq,
-                    batch.batch_id,
-                    batch_digest,
+                source_state::BatchReceiptWrite {
+                    cursor: batch.cursor.as_deref(),
+                    last_store_seq: last_seq,
+                    batch_id: &batch.batch_id,
+                    batch_digest: batch_digest.as_slice(),
                     first_seq,
                     last_seq,
-                    source_state,
-                    now,
-                    agent_num,
-                    batch.generation,
-                    batch.source,
-                    dropped_unclassified,
-                    encode_json(&replay_payload)?,
-                ],
+                    state: source_state,
+                    updated_at: now,
+                    agent: agent_num,
+                    generation: batch.generation,
+                    source: &batch.source,
+                    dropped: dropped_unclassified,
+                    replay: &encode_json(&replay_payload)?,
+                }
             ),
             "UPDATE source_state batch receipt"
         );

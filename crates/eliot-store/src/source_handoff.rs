@@ -257,30 +257,31 @@ impl Store {
                         Error::new(ErrorCode::Internal, "handoff gap data is missing")
                     })?,
                 )?;
-                db!(source_state::execute(
+                db!(source_state::record_source_gap(
                     &tx,
-                    source_state::SourceStateWrite::RecordHandoffGap,
-                    params![
-                        gap.gap_id,
-                        gap_digest,
-                        gap.from,
-                        gap.to,
-                        event.seq,
-                        now,
-                        agent_num,
-                        handoff.generation,
-                        handoff.source
-                    ],
+                    source_state::SourceGapWrite {
+                        id: &gap.gap_id,
+                        digest: gap_digest.as_deref(),
+                        from: gap.from.as_deref(),
+                        to: gap.to.as_deref(),
+                        seq: event.seq,
+                        updated_at: now,
+                        agent: agent_num,
+                        generation: handoff.generation,
+                        source: &handoff.source,
+                    }
                 ));
                 gap_seq = Some(event.seq);
                 events.push(event);
             }
         }
         if successor.is_none() {
-            db!(source_state::execute(
+            db!(source_state::open_source(
                 &tx,
-                source_state::SourceStateWrite::OpenHandoffSuccessor,
-                params![agent_num, handoff.generation, handoff.successor, now],
+                agent_num,
+                handoff.generation,
+                &handoff.successor,
+                now
             ));
             events.push(insert_daemon_event(&tx, now, "source.opened", "source", Some(agent_num),
                 Some(handoff.generation), json!({"source":handoff.successor,"mechanism":handoff.mechanism,"families":handoff.families}))?);
@@ -333,17 +334,14 @@ impl Store {
             gap_id: handoff.gap.map(|gap| gap.gap_id),
             seq: event.seq,
         };
-        let changed = source_state::execute(
+        let changed = source_state::record_handoff_receipt(
             &tx,
-            source_state::SourceStateWrite::RecordHandoffReceipt,
-            params![
-                digest,
-                encode_json(&ack)?,
-                now,
-                agent_num,
-                ack.generation,
-                ack.source
-            ],
+            digest.as_slice(),
+            &encode_json(&ack)?,
+            now,
+            agent_num,
+            ack.generation,
+            &ack.source,
         )
         .map_err(sql_error!())?;
         if changed != 1 {
@@ -537,10 +535,8 @@ impl Store {
         }
         let mut events = Vec::new();
         for source in sources {
-            db!(source_state::execute(
-                &tx,
-                source_state::SourceStateWrite::CloseHandoffPredecessor,
-                params![now, agent_num, generation, source],
+            db!(source_state::close_handoff_predecessor(
+                &tx, now, agent_num, generation, &source
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -598,10 +594,8 @@ pub(super) fn native_unavailable_tx(
             continue;
         }
         let next_state = if close { "closed" } else { state.as_str() };
-        let changed = source_state::execute(
-            tx,
-            source_state::SourceStateWrite::MarkHandoffSourceStale,
-            params![next_state, now, agent_num, generation, source],
+        let changed = source_state::mark_handoff_source_stale(
+            tx, next_state, now, agent_num, generation, &source,
         )
         .map_err(sql_error!())?;
         if changed != 1 {
@@ -731,19 +725,18 @@ fn native_exit_gaps_tx(
             Some(generation),
             data,
         )?;
-        let changed = source_state::execute(
+        let changed = source_state::record_handoff_unavailable_gap(
             tx,
-            source_state::SourceStateWrite::RecordHandoffUnavailableGap,
-            params![
-                gap_id,
-                digest,
-                state.cursor,
-                event.seq,
-                now,
-                agent_num,
+            source_state::OpenEndedGap {
+                id: &gap_id,
+                digest: digest.as_slice(),
+                from: state.cursor.as_deref(),
+                seq: event.seq,
+                updated_at: now,
+                agent: agent_num,
                 generation,
-                source
-            ],
+                source: &source,
+            },
         )
         .map_err(sql_error!())?;
         if changed != 1 {

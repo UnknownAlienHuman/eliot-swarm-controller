@@ -1161,12 +1161,7 @@ impl Store {
                     params![now, owner],
                 )
                 .map_err(sql_error!())?;
-            source_state::execute(
-                &tx,
-                source_state::SourceStateWrite::CloseOsAfterCapacityRelease,
-                params![now, agent_num, generation],
-            )
-            .map_err(sql_error!())?;
+            source_state::close_os(&tx, now, agent_num, generation).map_err(sql_error!())?;
             let mut events = Vec::new();
             if release_proven_generation_tx(&tx, agent_num, generation)? {
                 coordination::sync_owner_wait_tx(

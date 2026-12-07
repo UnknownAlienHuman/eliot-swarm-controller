@@ -253,10 +253,11 @@ pub(super) fn dispatch(
         now,
         events,
     )?;
-    db!(source_state::execute(
+    db!(source_state::stale_observed_sources(
         tx,
-        source_state::SourceStateWrite::StaleObservedSources,
-        params![now, id, agent.generation]
+        now,
+        id,
+        agent.generation
     ));
     let generation = agent
         .generation

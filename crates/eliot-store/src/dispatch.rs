@@ -402,10 +402,11 @@ fn dispatch_resume_tx(
             json!({"command_id": old_id, "reason": "generation_resumed"}),
         )?);
     }
-    db!(source_state::execute(
+    db!(source_state::close_non_native_for_resume(
         tx,
-        source_state::SourceStateWrite::CloseNonNativeForResume,
-        params![now, agent_num, agent.generation],
+        now,
+        agent_num,
+        agent.generation
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());

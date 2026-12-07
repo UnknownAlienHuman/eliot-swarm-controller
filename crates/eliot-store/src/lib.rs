@@ -4038,11 +4038,7 @@ impl Store {
         ));
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
-        db!(source_state::execute(
-            &tx,
-            source_state::SourceStateWrite::StaleObserveOnlyAtRestart,
-            [now],
-        ));
+        db!(source_state::stale_observe_only_at_restart(&tx, now));
         let adopted_process_owners = encode_json(
             &adopted
                 .keys()
@@ -4054,11 +4050,7 @@ impl Store {
              WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
             params![now, adopted_process_owners],
         ));
-        db!(source_state::execute(
-            &tx,
-            source_state::SourceStateWrite::StaleNativeAtRestart,
-            params![now, agent_ids],
-        ));
+        db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
         db!(tx.execute(
@@ -4579,10 +4571,12 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, 'os')",
                     params![agent_num, generation, scope.family(), scope.source()],
                 ));
-                db!(source_state::execute(
+                db!(source_state::open_source(
                     &tx,
-                    source_state::SourceStateWrite::OpenProcessSource,
-                    params![agent_num, generation, scope.source(), now],
+                    agent_num,
+                    generation,
+                    scope.source(),
+                    now
                 ));
                 events.push(insert_daemon_event(
                     &tx,
@@ -4687,10 +4681,14 @@ impl Store {
         };
         let mut events = Vec::new();
         if state != source.state || health != source.health {
-            db!(source_state::execute(
+            db!(source_state::set_process_source_status(
                 &tx,
-                source_state::SourceStateWrite::SetProcessSourceStatus,
-                params![state, health, now, agent_num, generation, scope.source()],
+                state,
+                health,
+                now,
+                agent_num,
+                generation,
+                scope.source()
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -4849,10 +4847,8 @@ impl Store {
                         params![agent_num, generation, family],
                     ));
                 }
-                db!(source_state::execute(
-                    &tx,
-                    source_state::SourceStateWrite::OpenGitSource,
-                    params![agent_num, generation, now],
+                db!(source_state::open_source(
+                    &tx, agent_num, generation, GIT_SOURCE, now
                 ));
                 events.push(insert_daemon_event(
                     &tx, now, "source.opened", "source", Some(agent_num), Some(generation),
@@ -5002,10 +4998,8 @@ fn close_drained_workspace_process_source(
     if state == source.state && health == source.health {
         return Ok(());
     }
-    db!(source_state::execute(
-        tx,
-        source_state::SourceStateWrite::CloseWorkspaceProcessSource,
-        params![state, health, now, agent, generation],
+    db!(source_state::close_workspace_process_source(
+        tx, state, health, now, agent, generation
     ));
     events.push(insert_daemon_event(
         tx,
@@ -7617,10 +7611,12 @@ fn install_initial_source_plan(
     // manifest plan is installed by `install_plugin_sources` after PluginHost
     // manifest validation and before `agent.start`, so launch/resume dispatch
     // must not choose families per harness here.
-    db!(source_state::execute(
+    db!(source_state::open_source(
         tx,
-        source_state::SourceStateWrite::OpenInitialSource,
-        params![agent, generation, INITIAL_SOURCE, now],
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }
@@ -7639,10 +7635,12 @@ fn install_stream_source_plan(
             params![agent, generation, family, INITIAL_SOURCE],
         ));
     }
-    db!(source_state::execute(
+    db!(source_state::open_source(
         tx,
-        source_state::SourceStateWrite::OpenStreamSource,
-        params![agent, generation, INITIAL_SOURCE, now],
+        agent,
+        generation,
+        INITIAL_SOURCE,
+        now
     ));
     Ok(())
 }

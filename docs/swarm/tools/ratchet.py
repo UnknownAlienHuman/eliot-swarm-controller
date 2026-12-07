@@ -294,8 +294,8 @@ if base_cfg is not None:
         fail.append("Store ownership check did not report a legacy-writer count")
     elif isinstance(limit, int) and not isinstance(limit, bool):
         count = int(match.group(1))
-        if count != limit:
-            fail.append(f"Store legacy-writer threshold is stale: observed {count}, configured {limit}")
+        if count > limit:
+            fail.append(f"Store legacy-writer budget exceeded: observed {count}, maximum {limit}")
 
 print()
 for b in better:

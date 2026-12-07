@@ -84,18 +84,17 @@ pub(super) fn close_ended_git_source_tx(
         )?;
         // The final gap is retained in the event log. Only seed the source
         // projection when there is no earlier gap acknowledgement to keep.
-        db!(source_state::execute(
+        db!(source_state::record_git_restart_gap(
             tx,
-            source_state::SourceStateWrite::RecordGitRestartGap,
-            params![
-                gap_id,
-                digest.as_slice(),
-                from,
-                to,
-                event.seq,
+            source_state::GitRestartGap {
+                id: &gap_id,
+                digest: digest.as_slice(),
+                from: &from,
+                to: &to,
+                seq: event.seq,
                 agent,
-                generation
-            ],
+                generation,
+            }
         ));
         events.push(event);
     }
@@ -118,10 +117,8 @@ pub(super) fn write_git_source_status_tx(
     if state == source.state && health == source.health {
         return Ok(None);
     }
-    db!(source_state::execute(
-        tx,
-        source_state::SourceStateWrite::SetGitSourceStatus,
-        params![state, health, now, agent, generation],
+    db!(source_state::set_git_source_status(
+        tx, state, health, now, agent, generation
     ));
     insert_daemon_event(
         tx,
@@ -428,16 +425,13 @@ impl Store {
         }
         // Irrelevant global events advance `through` but need no durable cursor write.
         if !scanned.events.is_empty() || !events.is_empty() || work_changed {
-            db!(source_state::execute(
+            db!(source_state::advance_git_cursor(
                 &tx,
-                source_state::SourceStateWrite::AdvanceGitCursor,
-                params![
-                    through.to_string(),
-                    events.last().map(|event| event.seq),
-                    now,
-                    agent_num,
-                    generation
-                ],
+                &through.to_string(),
+                events.last().map(|event| event.seq),
+                now,
+                agent_num,
+                generation
             ));
         }
         commit_transaction(tx, &self.write_faulted)?;
@@ -1571,18 +1565,17 @@ fn git_history_gap(
         "git",
         data,
     )?;
-    db!(source_state::execute(
+    db!(source_state::record_git_observation_gap(
         tx,
-        source_state::SourceStateWrite::RecordGitObservationGap,
-        params![
-            gap_id,
-            digest,
+        source_state::GitObservationGap {
+            id: &gap_id,
+            digest: digest.as_slice(),
             from,
-            snapshot.head,
-            event.seq,
+            to: snapshot.head.as_deref(),
+            seq: event.seq,
             agent,
-            generation
-        ],
+            generation,
+        }
     ));
     Ok(Some(event))
 }

@@ -313,12 +313,8 @@ pub(super) fn update_open_source_health(
     health: &str,
     now: i64,
 ) -> Result<Event> {
-    let changed = source_state::execute(
-        tx,
-        source_state::SourceStateWrite::UpdateObservedHealth,
-        params![health, now, agent, generation, source],
-    )
-    .map_err(sql_error!())?;
+    let changed = source_state::update_observed_health(tx, health, now, agent, generation, source)
+        .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

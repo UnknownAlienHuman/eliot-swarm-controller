@@ -157,10 +157,12 @@ impl Store {
             }
         }
         if source.is_none() {
-            db!(source_state::execute(
+            db!(source_state::open_source(
                 &tx,
-                source_state::SourceStateWrite::OpenNativeInitialSource,
-                params![agent_num, generation, INITIAL_SOURCE, now],
+                agent_num,
+                generation,
+                INITIAL_SOURCE,
+                now
             ));
         }
         for (family, mechanism) in plan {
