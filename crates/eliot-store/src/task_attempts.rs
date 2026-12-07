@@ -4623,15 +4623,18 @@ pub(super) mod runtime {
                         events: Vec::new(),
                     });
                 };
-                let waiting_for_release: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+                let deferred_deadline: Option<i64> = db!(tx
+                    .query_row(
+                        "SELECT json_extract(i.reason,'$.wait.expire_at_ms')
+                     FROM task_runtime_intents i
                      WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.op_id=?4
-                       AND i.kind='start' AND i.state='planned' AND json_valid(i.reason)
-                       AND json_extract(i.reason,'$.wait.release_capability')=1)",
-                    params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
-                    |row| row.get(0),
-                ));
-                if waiting_for_release {
+                       AND i.kind='start' AND i.state='planned' AND json_valid(i.reason)",
+                        params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
+                        |row| row.get(0),
+                    )
+                    .optional())
+                .flatten();
+                if deferred_deadline.is_some_and(|deadline| now < deadline) {
                     return Ok(Change {
                         value: false,
                         events: Vec::new(),
