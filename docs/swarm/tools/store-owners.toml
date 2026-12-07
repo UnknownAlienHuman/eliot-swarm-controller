@@ -761,7 +761,7 @@ callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.
 [[table]]
 name = "switch_checkout_owners"
 owner = "src/switch.rs"
-legacy_writers = ["src/switch/recovery.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]
