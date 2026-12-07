@@ -691,7 +691,7 @@ async fn initialize_runtime(
         agent_mcp_url,
     )?;
 
-    crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
+    crate::config::settings::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
     let previous_crash = {
         let mut writer = store.lock().await;

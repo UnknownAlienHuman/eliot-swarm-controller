@@ -40,6 +40,7 @@ mod owner_rules_doctor;
 mod patch_digest;
 mod project_assignment;
 mod project_broadcast;
+mod project_discovery;
 mod provider_resilience;
 mod quota;
 mod resolution;
@@ -2398,7 +2399,7 @@ impl Router {
         let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let response = crate::bootstrap::discover_project(
+        let response = project_discovery::discover_project(
             &self.inner.data_root,
             &self.inner.store,
             std::path::Path::new(&request.workspace),
