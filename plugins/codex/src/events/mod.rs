@@ -2437,25 +2437,24 @@ impl EventProcessor {
             "error" => {
                 self.note_native_error(params).await?;
             }
-            "warning" => {
+            "warning" | "mcpServer/startupStatus/updated" => {
                 let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                if let Some(batch) =
+                let bound = self.status.thread_id.as_deref();
+                let observed = if method == "warning" {
+                    self.warnings.observe(bound, params, &policy)?
+                } else {
                     self.warnings
-                        .observe(self.status.thread_id.as_deref(), params, &policy)?
-                {
-                    self.commit_warning_batch(batch).await?;
-                }
-                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
-                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
-            }
-            "mcpServer/startupStatus/updated" => {
-                let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                if let Some(batch) = self.warnings.observe_startup_status(
-                    self.status.thread_id.as_deref(),
-                    params,
-                    &policy,
-                )? {
-                    self.commit_warning_batch(batch).await?;
+                        .observe_startup_status(bound, params, &policy)?
+                };
+                if let Some(batch) = observed {
+                    self.stream_source()
+                        .commit_singleton_batch(
+                            NATIVE_WARNING_EVENT,
+                            batch.id,
+                            batch.data,
+                            &batch.nonce,
+                        )
+                        .await?;
                 }
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
@@ -3099,13 +3098,6 @@ impl EventProcessor {
         self.stream_source()
             .commit_event(kind, native_id, data)
             .await
-    }
-
-    async fn commit_warning_batch(&mut self, batch: warnings::WarningBatch) -> Result<()> {
-        self.stream_source()
-            .commit_singleton_batch(NATIVE_WARNING_EVENT, batch.id, batch.data, &batch.nonce)
-            .await
-            .map(|_| ())
     }
 
     async fn record_gap(&mut self, reason: &str) -> Result<()> {
