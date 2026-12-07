@@ -37,7 +37,7 @@ pub struct AgentDiscoverRequest {
     )]
     #[schemars(description = "Nonblank string; preserved without trimming or normalization.")]
     pub cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
     #[serde(
         default = "super::default_limit",

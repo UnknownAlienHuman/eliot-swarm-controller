@@ -304,10 +304,6 @@ fn empty_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 /// Daemon-derived launch argument carrying the resolved launch Goal.
 pub const PROJECT_CHECK_GOAL_ARG: &str = "_project_check_goal";
 /// Daemon-derived launch argument marking the use of a project policy default.
@@ -491,9 +487,9 @@ pub enum WorkspaceRemovalOutcome {
         worktree_path: String,
         branch: String,
         branch_retained: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         directory_absent_before_remove: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         branch_absent_before_remove: bool,
     },
     /// Proven no destructive effect: the registered checkout remains intact.
@@ -1054,7 +1050,7 @@ pub struct Command {
     pub outcome: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe: bool,
     /// Configuration revision the command was admitted or dispatched under:
     /// 0 runs under the frozen profile snapshot, otherwise the exact
@@ -1705,7 +1701,7 @@ pub struct SubmitCommand {
     pub expected_turn_id: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe: bool,
     /// Internal-only context metadata. Serde skip keeps it out of the command
     /// wire schema; Store admission persists it only for a bound review rule.

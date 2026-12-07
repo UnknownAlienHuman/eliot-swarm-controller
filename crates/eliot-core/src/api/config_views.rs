@@ -91,7 +91,7 @@ pub struct ProjectPolicyCheck {
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "project_policy_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_turn_end: Option<bool>,
@@ -145,10 +145,6 @@ struct ProjectPolicySettingsInput {
     check: Vec<String>,
     check_at_turn_end: bool,
     max_rounds: Option<i64>,
-}
-
-fn project_policy_false(value: &bool) -> bool {
-    !value
 }
 
 /// Normalize the canonical policy and the legacy #879 project fields into

@@ -157,13 +157,13 @@ impl RouteExecutableIdentity {
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessRestrictions {
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_os_isolation: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_network_isolation: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_detached_custody: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_shell_credential_protection: bool,
 }
 
