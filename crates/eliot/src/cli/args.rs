@@ -299,6 +299,9 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
+        /// Read stopped worktree cache holds and measured bytes. Owner only.
+        #[arg(long)]
+        stopped_worktree_holds: bool,
         /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
         #[arg(long, value_name = "AGENT")]
         retire_native_store: Option<String>,

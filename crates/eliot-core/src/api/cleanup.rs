@@ -194,6 +194,9 @@ pub struct CleanupPlanRequest {
     /// Unix epoch milliseconds, exclusive creation cutoff.
     #[serde(default)]
     pub older_than: Option<i64>,
+    /// Owner-only custody and cache measurements for stopped managed worktrees.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_worktree_holds: bool,
     /// Owner nomination of a retired OpenCode store by its archived Agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_native_store: Option<String>,
@@ -225,6 +228,17 @@ impl CleanupPlanRequest {
                     "native store retirement requires an unfiltered all-scope plan",
                 ));
             }
+        }
+        if self.stopped_worktree_holds
+            && (self.scope == CleanupScope::SelfTree
+                || self.older_than.is_some()
+                || self.retire_native_store.is_some()
+                || self.worktree_cache_boot.is_some())
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "stopped worktree holds require all or project scope without other cleanup filters",
+            ));
         }
         if self.older_than.is_some_and(|v| v < 0)
             || self
@@ -299,7 +313,7 @@ pub struct PlanContinuation {
     pub safe_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_ids: Option<Vec<String>>,
-    /// Agent-list position used for internal backfill and legacy tokens.
+    /// Agent-list position for backfill or stopped worktree diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_after: Option<String>,
     /// Last completed owned-root sequence. Zero without a root cursor marks
@@ -517,6 +531,19 @@ pub struct CleanupWorktreeCache {
     pub bytes: Option<u64>,
 }
 
+/// Advisory cache measurement for a held checkout. The plan cannot apply it.
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+pub struct CleanupHeldWorktree {
+    pub agent: String,
+    pub generation: i64,
+    pub worktree: String,
+    pub reason: String,
+    /// Measured bytes of verified, rebuildable caches in the checkout.
+    pub measured_cache_bytes: Option<u64>,
+    /// False if the number is a partial measurement or no measurement was possible.
+    pub cache_measurement_complete: bool,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupPlan {
     pub plan_id: String,
@@ -524,6 +551,8 @@ pub struct CleanupPlan {
     pub items: Vec<CleanupCandidate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worktree_caches: Vec<CleanupWorktreeCache>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_worktrees: Vec<CleanupHeldWorktree>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inventory_issues: Vec<CleanupInventoryIssue>,
     pub truncated: bool,
@@ -638,6 +667,7 @@ impl CleanupApplyAllRequest {
             scope: self.scope,
             project: self.project.clone(),
             older_than: self.older_than,
+            stopped_worktree_holds: false,
             retire_native_store: None,
             worktree_cache_boot: None,
             continuation: None,

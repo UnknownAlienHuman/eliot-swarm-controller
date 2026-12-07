@@ -182,6 +182,13 @@ event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
 worktree, reads the measured bytes, and checks that source and refs survive.
 
+On Windows, Owner `swarm cleanup plan --stopped-worktree-holds` pages retained
+stopped Agent worktrees separately from applyable plans. Each held worktree
+reports the current Agent generation, the first refused custody or checkout
+identity check, and any measured bytes from Git-screened tagged caches. A
+partial measurement is marked incomplete. Follow `--after` even if a page
+contains no holds. The diagnostic creates no removal receipt or cleanup plan.
+
 **Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement retired with its writer: startup checks for outstanding resets before opening dispatch, and settling one needs a compatible previous daemon. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка

@@ -127,6 +127,169 @@ pub(super) struct ParkedCachePass {
 }
 
 impl Router {
+    /// Owner diagnostics use the same custody checks and cache discovery, without
+    /// creating a cleanup plan that can be applied.
+    pub(super) async fn stopped_worktree_holds_page(
+        &self,
+        request: &CleanupPlanRequest,
+    ) -> Result<CleanupPlan> {
+        let binding = cleanup_plan_request_binding("owner", request, false, false)?;
+        let after = request
+            .continuation
+            .as_deref()
+            .map(PlanContinuation::decode)
+            .transpose()?;
+        let cursor = match &after {
+            None => None,
+            Some(page) if page.request_binding.as_ref() == Some(&binding) => {
+                page.backfill_after.as_deref().map(Some).ok_or_else(|| {
+                    Error::invalid_field("continuation", "stopped worktree cursor")
+                })?
+            }
+            Some(_) => {
+                return Err(Error::invalid_field(
+                    "continuation",
+                    "stopped worktree cursor",
+                ));
+            }
+        };
+        let (rows, more) = {
+            let store = self.inner.store.lock().await;
+            let (rows, more) =
+                store.stopped_workspaces_page(cursor, request.project.as_deref(), 6)?;
+            let rows = rows
+                .into_iter()
+                .map(|workspace| {
+                    let agent = store.get_agent(&workspace.agent)?.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "stopped workspace owner is missing",
+                        )
+                    })?;
+                    let hold = store.agent_cache_workspace_hold(&workspace)?;
+                    Ok((workspace, agent.generation, hold))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (rows, more)
+        };
+        let continuation = if more {
+            Some(
+                PlanContinuation {
+                    backfill_after: rows.last().map(|(workspace, _, _)| workspace.agent.clone()),
+                    request_binding: Some(binding),
+                    ..Default::default()
+                }
+                .encode()?,
+            )
+        } else {
+            None
+        };
+        let mut held_worktrees = Vec::new();
+        let policy = self.secret_policy_snapshot();
+        for (workspace, generation, hold) in rows {
+            let agent = workspace.agent.clone();
+            let worktree = policy.redact_bounded(&workspace.worktree_path, 4096);
+            let scan = self
+                .start_cache_scan(Workspace::Agent(Box::new(workspace)))
+                .await?;
+            let reason = match (hold, scan.is_some()) {
+                (Some(reason), _) => reason,
+                (None, false) => "checkout_identity_unverified".to_owned(),
+                (None, true) => continue,
+            };
+            let (measured_cache_bytes, cache_measurement_complete) = match scan {
+                Some(scan) => {
+                    self.measure_held_caches(scan, Instant::now() + Duration::from_secs(3))
+                        .await
+                }
+                None => (None, false),
+            };
+            held_worktrees.push(CleanupHeldWorktree {
+                agent,
+                generation,
+                worktree,
+                reason,
+                measured_cache_bytes,
+                cache_measurement_complete,
+            });
+        }
+        Ok(CleanupPlan {
+            plan_id: ulid::Ulid::generate().to_string(),
+            created_at: now_ms(),
+            items: Vec::new(),
+            worktree_caches: Vec::new(),
+            held_worktrees,
+            inventory_issues: Vec::new(),
+            truncated: more,
+            continuation,
+        })
+    }
+
+    async fn measure_held_caches(
+        &self,
+        mut scan: CacheScan,
+        deadline: Instant,
+    ) -> (Option<u64>, bool) {
+        let mut measured = None::<u64>;
+        let mut complete = true;
+        while Instant::now() < deadline {
+            let Ok(Ok(Some((next, caches, finished)))) =
+                timeout_at(deadline, advance_cache_scan(scan, deadline)).await
+            else {
+                break;
+            };
+            scan = next;
+            if !caches.is_empty() {
+                if let Some((caches, git)) = self
+                    .screen_cache_targets(&scan.binding, caches, deadline)
+                    .await
+                {
+                    let binding = Arc::clone(&scan.binding);
+                    let batch = tokio::task::spawn_blocking(move || {
+                        caches
+                            .iter()
+                            .map(|cache| {
+                                measure_tagged_cache(
+                                    &binding.root,
+                                    &binding.identity,
+                                    cache,
+                                    deadline,
+                                )
+                                .ok()
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    if let Ok(Ok(sizes)) = timeout_at(deadline, batch).await
+                        && git.confirm().is_ok()
+                    {
+                        for size in sizes {
+                            if let Some(size) = size {
+                                measured = Some(measured.unwrap_or_default().saturating_add(size));
+                            } else {
+                                complete = false;
+                            }
+                        }
+                    } else {
+                        complete = false;
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+            if finished {
+                return (
+                    if complete {
+                        Some(measured.unwrap_or_default())
+                    } else {
+                        measured
+                    },
+                    complete,
+                );
+            }
+        }
+        (measured, false)
+    }
+
     pub(super) async fn attach_worktree_cache_preview(
         &self,
         request: &CleanupPlanRequest,
