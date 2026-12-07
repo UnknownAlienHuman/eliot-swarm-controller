@@ -376,12 +376,14 @@ pub(super) fn restart_resume_blocked_on(
 /// Check in the admission transaction, after the parent batch has settled.
 /// Filtering the page itself would skip children across cursor boundaries
 /// before their parents can leave the terminal generation. A child deferred
-/// solely by eligible ancestors whose latest restart intent was definitively
-/// rejected by a Provider Hold has retryable coverage. Any other ancestor
-/// fence still makes the scan incomplete.
+/// solely by ancestors still eligible in this startup pass whose latest
+/// restart intent was definitively rejected by a Provider Hold has retryable
+/// coverage. A newer refusal or any other ancestor fence leaves the scan
+/// incomplete.
 fn restart_ancestor_fence_code_tx(
     connection: &Connection,
     agent: i64,
+    startup_through: Option<i64>,
 ) -> Result<Option<ErrorCode>> {
     let query = format!(
         "WITH RECURSIVE ancestors(id, parent) AS (
@@ -393,6 +395,7 @@ fn restart_ancestor_fence_code_tx(
              SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              {RESTART_RESUME_EVENT}
              WHERE {eligibility}
+               AND (?4 IS NULL OR (restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED}))
          ), blocked(id, generation) AS (
              SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              {RESTART_RESUME_EVENT}
@@ -438,7 +441,9 @@ fn restart_ancestor_fence_code_tx(
             params![
                 agent,
                 Option::<i64>::None,
-                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?
+                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?,
+                startup_through,
+                startup_through
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -456,7 +461,7 @@ pub(super) fn restart_ancestor_fences_resume_tx(
     connection: &Connection,
     agent: i64,
 ) -> Result<bool> {
-    Ok(restart_ancestor_fence_code_tx(connection, agent)?.is_some())
+    Ok(restart_ancestor_fence_code_tx(connection, agent, None)?.is_some())
 }
 
 pub(super) fn require_restart_resume_candidate_tx(
@@ -464,12 +469,14 @@ pub(super) fn require_restart_resume_candidate_tx(
     agent: &str,
     generation: i64,
     resume_text: Option<&str>,
+    startup_through: Option<i64>,
 ) -> Result<()> {
     let agent_num = parse_agent_id(agent)?;
     let eligibility = restart_resume_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
-         WHERE a.id = ?1 AND a.generation = ?2 AND {eligibility})"
+         WHERE a.id = ?1 AND a.generation = ?2 AND {eligibility}
+           AND (?4 IS NULL OR (restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED})))"
     );
     let candidate: bool = connection
         .query_row(
@@ -477,7 +484,9 @@ pub(super) fn require_restart_resume_candidate_tx(
             params![
                 agent_num,
                 generation,
-                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?
+                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?,
+                startup_through,
+                startup_through
             ],
             |row| row.get(0),
         )
@@ -498,7 +507,7 @@ pub(super) fn require_restart_resume_candidate_tx(
             ),
         ));
     }
-    if let Some(code) = restart_ancestor_fence_code_tx(connection, agent_num)? {
+    if let Some(code) = restart_ancestor_fence_code_tx(connection, agent_num, startup_through)? {
         return Err(Error::new(
             code,
             format!("restart Resume for {agent} is waiting for a restart-affected ancestor"),

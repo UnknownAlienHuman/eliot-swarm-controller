@@ -2515,6 +2515,7 @@ impl Store {
             &tx,
             request,
             continuation_brief,
+            self.startup_recovery.map(|startup| startup.through),
             now,
             self.hierarchy_limits,
             self.capacity_policy.as_deref(),
