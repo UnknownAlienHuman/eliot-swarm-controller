@@ -121,6 +121,14 @@ rechecks the checkout's content and pinned history under the repository write
 reservation, then uses Git's normal non-force removal. On restart, a removal
 that reached no native removal dispatch releases its reservation for retry.
 
+On Windows, Task whole-worktree cleanup uses the same tagged-cache and
+index/HEAD proof inside its journaled removal step. It verifies the generated
+task card and tracked or archived-WIP content, clears only admitted caches,
+then prepares normal Git removal; other untracked or ignored files still
+block. A private stand on 2026-12-07 observed removal with only a tagged
+`target/` and a `dirty_workspace` wait preserving a tracked edit made after
+Stop.
+
 Commits reachable only from worktree-private Git refs such as
 `refs/worktree/*` remain outside retention.
 
