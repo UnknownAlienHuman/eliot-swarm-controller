@@ -158,6 +158,7 @@ pub fn declaration() -> HarnessCapabilities {
         native_child_history_refusal: Some(
             "native history is unsupported for Muse child observations",
         ),
+        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::HistoryFile),
         executable_stems: &["muse"],
         version_prefixes: &["muse-code", "muse"],
         session_input_includes_cache_reads: true,

@@ -548,6 +548,48 @@ fn authorize_agent_read_scope(store: &Store, caller_id: &str, id: &str) -> Resul
     }
 }
 
+/// Retained command reads follow only the caller's directed handoff ancestry.
+/// Targeted commands belong to the predecessor's generation; targetless
+/// commands must carry that predecessor's exact Agent principal.
+fn handoff_command_read_scope(
+    store: &Store,
+    caller_id: &str,
+    caller_generation: i64,
+    command: &Command,
+) -> Result<bool> {
+    if let Some(target) = command.target.as_deref() {
+        return Ok(store
+            .handoff_predecessor_generation(caller_id, caller_generation, target)?
+            .is_some_and(|handed| {
+                command
+                    .generation
+                    .is_some_and(|generation| generation == handed)
+            }));
+    }
+    let principal = if command.principal.starts_with("agent:") {
+        Some(command.principal.as_str())
+    } else if command.method == "swarm.switch" && command.principal == "owner" {
+        command.args.get("requested_by").and_then(Value::as_str)
+    } else {
+        None
+    };
+    let Some((predecessor, generation)) = principal
+        .and_then(|principal| principal.strip_prefix("agent:"))
+        .and_then(|binding| binding.rsplit_once(':'))
+        .and_then(|(id, generation)| {
+            generation
+                .parse::<i64>()
+                .ok()
+                .map(|generation| (id, generation))
+        })
+    else {
+        return Ok(false);
+    };
+    Ok(store
+        .handoff_predecessor_generation(caller_id, caller_generation, predecessor)?
+        .is_some_and(|handed| generation == handed))
+}
+
 /// Command-read authorization with frozen Agent control: the self-only rule
 /// first, then scope for an Agent reading past itself; self reads keep their
 /// generation errors.
@@ -565,7 +607,17 @@ pub(super) fn authorize_command_read(
             if command.target.as_deref() == Some(id.as_str()) {
                 return Err(error);
             }
-            authorize_agent_command_read_scope(store, id, *generation, command)
+            match authorize_agent_command_read_scope(store, id, *generation, command) {
+                Ok(()) => Ok(()),
+                Err(error) if error.code == ErrorCode::NotAllowed => {
+                    if handoff_command_read_scope(store, id, *generation, command)? {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                Err(error) => Err(error),
+            }
         }
     }
 }
@@ -593,8 +645,8 @@ pub(super) fn authorize_agent_read(
     }
 }
 
-/// `agent.get` and `agent.result` also permit a direct native-child read.
-/// Return the bound generation so a result page cannot include earlier turns.
+/// `agent.get` and `agent.result` also permit a handoff predecessor or a
+/// direct native child. Both retained result reads bind to the exact generation.
 pub(super) fn authorize_agent_status_read(
     store: &Store,
     principal: &Principal,
@@ -604,6 +656,16 @@ pub(super) fn authorize_agent_status_read(
     match authorize_agent_read(store, principal, id, generation) {
         Ok(()) => Ok(None),
         Err(error) if error.code == ErrorCode::NotAllowed => {
+            if let Principal::Agent {
+                id: successor,
+                generation: successor_generation,
+            } = principal
+                && let Some(handed_generation) =
+                    store.handoff_predecessor_generation(successor, *successor_generation, id)?
+                && generation.is_none_or(|requested| requested == handed_generation)
+            {
+                return Ok(Some(handed_generation));
+            }
             if let Principal::Agent {
                 id: parent,
                 generation: parent_generation,

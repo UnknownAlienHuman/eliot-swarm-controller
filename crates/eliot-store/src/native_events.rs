@@ -4,6 +4,30 @@ use eliot_core::ErrorCode;
 use eliot_core::{is_request_reply_verb, is_start_verb};
 use std::collections::HashMap;
 
+pub(super) struct PendingRequestGeneration {
+    pub(super) agent: i64,
+    pub(super) generation: i64,
+}
+
+pub(super) fn stale_generation_requests_tx(
+    tx: &Transaction<'_>,
+    scope: PendingRequestGeneration,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE pending_requests SET state = 'stale'
+         WHERE agent = ?1 AND generation = ?2 AND state = 'pending'",
+        params![scope.agent, scope.generation],
+    )
+}
+
+pub(super) fn delete_agent_tree_pending_requests_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM pending_requests WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
 const AGENT_NOTICE_BATCH_SQL: &str = "WITH request AS (
         SELECT CAST(json_extract(value, '$[0]') AS INTEGER) AS agent,
                CAST(json_extract(value, '$[1]') AS INTEGER) AS generation,
@@ -256,7 +280,7 @@ impl PendingCommandEvent {
         if self.data["outcome"]["delivery"] == "moved" {
             "context.moved".to_owned()
         } else {
-            format!("command.{}", command_state_name(self.state))
+            format!("command.{}", self.state.as_str())
         }
     }
 

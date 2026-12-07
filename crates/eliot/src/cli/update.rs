@@ -26,11 +26,11 @@ use eliot_core::{
 use eliot_daemon::operator::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, LEGACY_WORKTREE_ACL_READER_BYTES,
     RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, binary_sha256, check_rollback_readers,
-    complete_legacy_update_backup, continue_after_restart, copy_rollback_store_for_update_check,
-    copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path, verify_update_backup, verify_update_unpublished,
+    STORE_REPLACEMENT_PROTOCOL, binary_sha256, check_rollback_readers, continue_after_restart,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
+    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -276,7 +276,7 @@ async fn run_update(
     let _previous_pin = pin_update_release(&previous_binary, &previous_hash)?;
     let previous = release_info(&previous_binary).await?;
     let candidate = release_info(&launch_binary).await?;
-    let replay = replacement_replay(&previous, &previous_hash);
+    let replacement_replay = previous.store_replacement_protocol == STORE_REPLACEMENT_PROTOCOL;
     let schema_advancing = candidate.store_schema > previous.store_schema;
     if candidate.store_schema < previous.store_schema {
         return Err(Failure::new(
@@ -305,7 +305,7 @@ async fn run_update(
     check_same_daemon(&data_dir, &old)?;
     let startup_path = replacement_data_dir(&data_dir, &old).map_err(Failure::for_read)?;
     if schema_advancing {
-        require_replacement_replay(replay)?;
+        require_replacement_replay(replacement_replay)?;
         preflight_store(&startup_path, &previous_binary, None).await?;
     }
     preflight_store(&startup_path, &launch_binary, None).await?;
@@ -374,7 +374,7 @@ async fn run_update(
         daemon: &old,
         store_schema: previous_schema,
         schema_advancing,
-        replay,
+        replacement_replay,
         readers: RollbackReaders {
             control: control_reader,
             worktree_acl_bytes: previous
@@ -484,13 +484,8 @@ async fn run_update(
     }
     if !supervised {
         let verification = async {
-            let offline = lock_offline(&startup_path).map_err(Failure::for_read)?;
-            if previous.replay == Some(StoreReplacementReplay::Legacy) {
-                complete_legacy_update_backup(&startup_path, backup.id, &old, &offline)
-                    .map_err(Failure::for_read)?;
-            } else {
-                verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
-            }
+            let _offline = lock_offline(&startup_path).map_err(Failure::for_read)?;
+            verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
             if schema_advancing {
                 preflight_store(&startup_path, previous.binary, Some(backup.id)).await?;
             }
@@ -758,7 +753,7 @@ struct PreviousRelease<'a> {
     daemon: &'a DaemonInfo,
     store_schema: i64,
     schema_advancing: bool,
-    replay: Option<StoreReplacementReplay>,
+    replacement_replay: bool,
     readers: RollbackReaders,
     #[cfg(target_os = "linux")]
     supervised: bool,
@@ -1855,7 +1850,7 @@ async fn rollback(
         if matches!(store, RollbackStore::Unpublished) {
             verify_update_unpublished(path, previous.daemon, &offline)
                 .map_err(Failure::for_read)?;
-            let replay = require_replacement_replay(previous.replay)?;
+            require_replacement_replay(previous.replacement_replay)?;
             let backup_check = match verify_update_backup(path, backup.id) {
                 Ok(()) => preflight_store(path, previous.binary, Some(backup.id)).await,
                 Err(error) => Err(Failure::for_read(error)),
@@ -1900,7 +1895,7 @@ async fn rollback(
             if restore_needed {
                 restore_update_backup(
                     path, backup.id, previous.daemon, previous.sha256,
-                    replay, &offline,
+                    &offline,
                 )
                     .map_err(|error| {
                         Failure::for_read(error.with_where("update.rollback.store_replacement"))
@@ -2199,30 +2194,14 @@ struct ReleaseInfo {
     container_runtime_protocol: u8,
 }
 
-fn replacement_replay(release: &ReleaseInfo, sha256: &str) -> Option<StoreReplacementReplay> {
-    if release.store_replacement_protocol == STORE_REPLACEMENT_PROTOCOL {
-        return Some(StoreReplacementReplay::WithConfig);
-    }
-    // The deployed Windows schema-191 image predates the capability field.
-    // Its replay accepts only the legacy intent shape. Match its exact bytes.
-    const WINDOWS_191_REPLAY_SHA256: &str =
-        "db2f4554c4f9cf2c505af17d49609b6d338471c16b4dbda78667c2785e7a49e7";
-    (cfg!(windows)
-        && release.store_replacement_protocol == 0
-        && release.store_schema == 191
-        && sha256 == WINDOWS_191_REPLAY_SHA256)
-        .then_some(StoreReplacementReplay::Legacy)
-}
-
-fn require_replacement_replay(
-    replay: Option<StoreReplacementReplay>,
-) -> Result<StoreReplacementReplay, Failure> {
-    replay.ok_or_else(|| {
-        rollback_preflight_failure(
+fn require_replacement_replay(replacement_replay: bool) -> Result<(), Failure> {
+    if !replacement_replay {
+        return Err(rollback_preflight_failure(
             ErrorCode::Unsupported,
             "The previous release cannot confirm it can resume an interrupted Store replacement. Use a release that supports rollback recovery.",
-        )
-    })
+        ));
+    }
+    Ok(())
 }
 
 fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Failure {

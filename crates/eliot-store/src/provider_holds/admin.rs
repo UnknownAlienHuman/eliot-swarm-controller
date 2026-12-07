@@ -184,13 +184,7 @@ pub(super) fn clear_hold_tx(
         ));
     }
 
-    let changed = transaction
-        .execute(
-            "DELETE FROM provider_holds
-             WHERE scope = ?1 AND state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL",
-            [scope],
-        )
-        .map_err(sql_error!())?;
+    let changed = super::delete_clearable_hold_tx(transaction, scope).map_err(sql_error!())?;
     Ok(changed == 1)
 }
 

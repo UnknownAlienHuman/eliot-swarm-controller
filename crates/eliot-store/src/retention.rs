@@ -16,6 +16,12 @@ use eliot_core::ErrorCode;
 
 mod preview;
 
+pub(super) fn advance_rule_history_for_deleted_agents_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[])
+}
+
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
 const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
@@ -24,8 +30,8 @@ const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW
 /// Event retention amortizes commit overhead over one bounded sequence range.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 512;
 // Task readers use these immutable decision facts even after the general
-// Event replay floor advances past them. `remote.mutation` binds a remote
-// manager's receipt to its identity for readback.
+// Event replay floor advances past them. Manager mutation Events bind
+// delegated receipts to their originating identities for readback.
 const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.stop','task.stop_confirmed','task.stop_unknown',
     'task.integration_stop_after_merge','task.integration_stop_applied',
@@ -35,7 +41,7 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',
     'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
-    'remote.mutation'
+    'remote.mutation','task.manager_mutation'
 )";
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
@@ -493,8 +499,9 @@ impl Store {
             &filter,
             params![pruned_through, last_deleted],
         ));
-        let deleted = db!(tx.execute(
-            &format!("DELETE FROM events WHERE {filter}"),
+        let deleted = db!(delete_events_where_tx(
+            &tx,
+            &filter,
             params![pruned_through, last_deleted],
         ));
         // The allocator row in sqlite_sequence is deliberately untouched: event
@@ -645,13 +652,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let deleted = db!(tx.execute(
-            &format!(
-                "DELETE FROM completion_digests WHERE id IN ({})",
-                prune_digest_select()
-            ),
-            params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
-        ));
+        let deleted = db!(digests::prune_delivered_digests_tx(&tx, delivery_cutoff));
         commit_transaction(tx, &self.write_faulted)?;
         Ok(deleted as i64)
     }
@@ -788,7 +789,6 @@ fn read_passive_checkpoint(connection: &Connection) -> Result<(i64, i64, bool)> 
     ))
 }
 
-const DIGEST_DELIVERED: &str = "delivered_at IS NOT NULL";
 const PROCESS_AGE: &str = "updated_at < ?1";
 const EXITED_CHILD: &str = "state = 'exited' AND role = 'child'";
 const PROCESS_WITHOUT_RESERVATION: &str = "NOT EXISTS (
@@ -804,13 +804,6 @@ const MAIL_UNREAD: &str = "read_at IS NULL";
 const ACK_AGE: &str = "read_at <= ?1";
 const ACK_UNPINNED: &str = "inline_ack_pending = 0";
 const UNREAD_AGE: &str = "admitted_at <= ?1";
-
-fn prune_digest_select() -> String {
-    format!(
-        "SELECT id FROM completion_digests
-        WHERE {DIGEST_DELIVERED} AND delivered_at <= ?1 ORDER BY delivered_at,id LIMIT ?2"
-    )
-}
 
 fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
     format!(
@@ -950,7 +943,7 @@ fn prune_released_interrupt_acks_tx(
     db!(crate::event_coverage::record_event_pruning_tx(
         tx, &filter, bindings,
     ));
-    let deleted = db!(tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings));
+    let deleted = db!(delete_events_where_tx(tx, &filter, bindings));
     Ok(deleted as i64)
 }
 

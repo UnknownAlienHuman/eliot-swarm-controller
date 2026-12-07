@@ -1,5 +1,5 @@
 use super::{GitProbe, WorkspaceGit, path_text, unavailable, worktree_registered};
-use crate::platform::script_file::Directory;
+use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::IntegrationCustody;
@@ -233,12 +233,12 @@ pub(crate) async fn reconcile(
     }
     if directory_present(&scratch.root)? {
         let parent = Directory::open(Path::new(&record.data_root))?;
-        crate::router::remove_dir_all(&parent, &scratch.root).map_err(|_| {
+        remove_dir_all(&parent, &scratch.root).map_err(|_| {
             unavailable("integration checkout or private index removal is incomplete")
         })?;
     }
     if let Some(parent) = registry_pin {
-        crate::router::remove_dir_all(&parent, &scratch.registration)
+        remove_dir_all(&parent, &scratch.registration)
             .map_err(|_| unavailable("integration worktree registration removal is incomplete"))?;
     }
     if worktree_registered(&git, Path::new(&checkout), &scratch.worktree).await? {

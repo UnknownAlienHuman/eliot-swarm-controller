@@ -503,7 +503,7 @@ impl Router {
 pub(crate) async fn run_completion_digest(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
-    reporter: crate::daemon::workers::WorkerReporter,
+    reporter: super::WorkerReporter,
     mut restart_ready: watch::Receiver<bool>,
 ) -> Result<()> {
     // A restart can replace the result of a tracked child turn with its
