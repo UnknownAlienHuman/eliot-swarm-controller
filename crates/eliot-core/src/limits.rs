@@ -24,8 +24,6 @@ pub const MAX_UNCLASSIFIED_NATIVE_FACTS_PER_SESSION: i64 = 64;
 /// Continuous absence of native and process-family progress on a bound turn.
 pub const NATIVE_PROGRESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 pub const NATIVE_PROGRESS_STALLED_REASON: &str = "native_progress_stalled";
-/// Read back exact turns already reported unknown by earlier versions.
-pub const LEGACY_NATIVE_TERMINAL_DEADLINE_REASON: &str = "native_terminal_deadline";
 /// An unbound turn left the active projection with no terminal. Its exact
 /// native terminal can still settle the retained unknown turn.
 pub const NATIVE_TERMINAL_UNCONFIRMED_REASON: &str = "native_terminal_unconfirmed";

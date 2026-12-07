@@ -214,8 +214,8 @@ impl Store {
 }
 
 /// Whether this native event is the adapter's own `turn.completed` for the
-/// exact turn whose latest settlement is an inconclusive monitor recovery or
-/// the adapter's bound observation deadline in this live generation. The
+/// exact turn whose latest settlement is an inconclusive recovery, stalled
+/// progress or an unconfirmed native terminal in this live generation. The
 /// terminal must name the same send. Loss, stop and Owner resolution retain
 /// their ordinary refusal.
 pub(super) fn resolves_recovered_turn_tx(
@@ -240,11 +240,10 @@ pub(super) fn resolves_recovered_turn_tx(
     let recovered: Option<bool> = tx
         .query_row(
             "SELECT json_extract(data, '$.command_id') IS ?4 AND (
-                    (NOT ?6 AND source = 'daemon' AND json_type(data, '$.source_event_seq') IS 'integer')
-                    OR (source = 'stream' AND json_extract(data, '$.reason') IS ?5)
-                    OR (source = 'daemon' AND json_extract(data, '$.reason') IS ?9)
-                    OR (?7 AND ?4 IS NULL AND source = 'stream'
-                        AND json_extract(data, '$.reason') IS ?8))
+                    (NOT ?5 AND source = 'daemon' AND json_type(data, '$.source_event_seq') IS 'integer')
+                    OR (source = 'daemon' AND json_extract(data, '$.reason') IS ?8)
+                    OR (?6 AND ?4 IS NULL AND source = 'stream'
+                        AND json_extract(data, '$.reason') IS ?7))
              FROM events INDEXED BY events_agent
              WHERE agent = ?1 AND generation = ?2 AND kind = 'turn.unknown'
                AND json_extract(data, '$.turn_id') = ?3
@@ -254,7 +253,6 @@ pub(super) fn resolves_recovered_turn_tx(
                 generation,
                 turn_id,
                 command_id,
-                core::limits::LEGACY_NATIVE_TERMINAL_DEADLINE_REASON,
                 agent.active_turn.as_deref() == Some(turn_id),
                 agent.state == AgentState::Idle && agent.active_turn.is_none(),
                 core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON,
