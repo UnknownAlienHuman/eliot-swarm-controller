@@ -291,7 +291,7 @@ impl Router {
                 candidate.args["registered_project"] = json!(registration.id);
             }
         }
-        let Some(goal) =
+        let Some((goal, project_policy)) =
             super::goals::launch::resolve_task_launch_goal(self, &candidate.args, principal)
                 .await?
         else {
@@ -556,6 +556,28 @@ impl Router {
                 ErrorCode::StaleSubject,
                 "Goal launch policy changed before admission",
             ));
+        }
+        // Settings publication holds this Store lock. Compare the exact policy
+        // that supplied the Goal defaults after Git verification and before
+        // the Task admission, including a policy added or removed meanwhile.
+        if candidate.args.get("no_policy").is_none() {
+            let current_policy =
+                crate::config::load_project_registration_config(&self.inner.data_root)?
+                    .into_iter()
+                    .find(|registered| registered.id == project)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::StaleSubject,
+                            "Goal launch policy changed before admission",
+                        )
+                    })?
+                    .policy;
+            if current_policy != project_policy {
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Goal launch policy changed before admission",
+                ));
+            }
         }
         let change = store.create_task_from_launch(
             launch,
@@ -1098,7 +1120,7 @@ impl Router {
     ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        let (intent, definition, input, registration) = {
+        let (intent, definition, input, registration, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
                 Error::new(
@@ -1114,6 +1136,7 @@ impl Router {
                 ));
             }
             let (input, _) = store.task_submission_workspace(scope)?;
+            let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &intent.project_id)?
                 .ok_or_else(|| {
@@ -1122,7 +1145,7 @@ impl Router {
                         "Cloud result Project registration is unavailable",
                     )
                 })?;
-            (intent, definition, input, registration)
+            (intent, definition, input, registration, frozen_check_inputs)
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
             || input.project != registration.id
@@ -1204,6 +1227,7 @@ impl Router {
                 &pinned.paths,
                 &definition.scope,
                 project.policy.as_ref(),
+                frozen_check_inputs.as_deref(),
             )
             .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         }
@@ -1241,7 +1265,7 @@ impl Router {
         submission: &TaskDoneSubmission,
     ) -> Result<TaskDoneObservation> {
         let scope = &submission.scope;
-        let (definition, input, registration, rework) = {
+        let (definition, input, registration, rework, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
             let (_, definition) = store.task_definition(&scope.task)?;
             if definition.kind == TaskKind::Report {
@@ -1259,6 +1283,7 @@ impl Router {
                 );
             }
             let (input, rework) = store.task_submission_workspace(scope)?;
+            let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &definition.project_id)?
                 .ok_or_else(|| {
@@ -1267,7 +1292,7 @@ impl Router {
                         "The Task project registration is unavailable",
                     )
                 })?;
-            (definition, input, registration, rework)
+            (definition, input, registration, rework, frozen_check_inputs)
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await?;
@@ -1306,6 +1331,7 @@ impl Router {
             &workspace.paths,
             &definition.scope,
             project.policy.as_ref(),
+            frozen_check_inputs.as_deref(),
         )
         .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         if submission.request.no_change

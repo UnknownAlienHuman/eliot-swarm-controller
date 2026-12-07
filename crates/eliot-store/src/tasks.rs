@@ -1730,6 +1730,12 @@ impl Store {
         task_launch_binding_on(&self.connection, task)
     }
 
+    pub fn task_launch_check_inputs(&self, task: &str) -> Result<Option<Vec<String>>> {
+        self.ensure_committed_reads()?;
+        Ok(task_launch_check_binding_on(&self.connection, task)?
+            .map(|binding| binding.check_inputs))
+    }
+
     fn admit_launch_task(
         &mut self,
         method: &str,

@@ -1,7 +1,7 @@
 use super::{Principal, Router};
 use eliot_core::{
     Error, ErrorCode, Result,
-    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCostLimit, GoalDefinition},
+    api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCostLimit, GoalDefinition, ProjectPolicyConfig},
 };
 use serde_json::{Map, Value, json};
 
@@ -9,7 +9,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
     router: &Router,
     args: &Value,
     principal: &Principal,
-) -> Result<Option<GoalDefinition>> {
+) -> Result<Option<(GoalDefinition, Option<ProjectPolicyConfig>)>> {
     let owner = matches!(principal, Principal::Owner);
     validate_launch_inputs(args, owner)?;
     let explicit = args
@@ -17,6 +17,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
         .or_else(|| args.pointer("/assignment/goal"))
         .and_then(Value::as_object);
     let mut defaults = Map::new();
+    let mut project_policy = None;
     let mut retry_approval_identity: Option<(Vec<String>, Option<String>)> = None;
     let project_id = args
         .get("registered_project")
@@ -53,8 +54,9 @@ pub(in crate::router) async fn resolve_task_launch_goal(
                         "project registration is no longer approved",
                     )
                 })?;
-            if let Some(policy) = config.policy
-                && let Some(check) = policy.check
+            project_policy = config.policy;
+            if let Some(policy) = project_policy.as_ref()
+                && let Some(check) = policy.check.as_ref()
             {
                 crate::automation::verify_project_registration(
                     &router.inner.data_root,
@@ -70,7 +72,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
                     defaults.insert("check_timeout_retry_safe".to_owned(), json!(true));
                     retry_approval_identity = Some((approved_argv, None));
                 }
-                if let Some(max_cost) = policy.budget.max_cost {
+                if let Some(max_cost) = policy.budget.max_cost.as_ref() {
                     defaults.insert("max_cost".to_owned(), json!(max_cost));
                 }
                 if !policy.scope.is_empty() {
@@ -111,7 +113,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
     let goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
     goal.validate()?;
-    Ok(Some(goal))
+    Ok(Some((goal, project_policy)))
 }
 
 fn merge_tighter_goal_fields(

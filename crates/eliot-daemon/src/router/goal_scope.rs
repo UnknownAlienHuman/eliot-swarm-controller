@@ -15,6 +15,7 @@ pub(super) fn task_result_finding(
     paths: &[String],
     scope: &[String],
     policy: Option<&eliot_core::api::ProjectPolicyConfig>,
+    frozen_check_inputs: Option<&[String]>,
 ) -> Option<String> {
     let project_scope = policy.map_or(&[][..], |policy| policy.scope.as_slice());
     let scopes = [scope, project_scope].map(normalized);
@@ -57,7 +58,10 @@ pub(super) fn task_result_finding(
             TASK_SCOPE_FINDING_BYTES,
         ));
     }
-    let inputs = normalized(policy.map_or(&[][..], |policy| policy.check_inputs.as_slice()));
+    let inputs = normalized(
+        frozen_check_inputs
+            .unwrap_or_else(|| policy.map_or(&[][..], |policy| policy.check_inputs.as_slice())),
+    );
     let changed = paths
         .iter()
         .map(String::as_str)
