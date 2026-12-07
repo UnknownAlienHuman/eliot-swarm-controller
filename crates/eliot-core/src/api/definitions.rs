@@ -1804,18 +1804,6 @@ impl super::discovery::Checked for TriggersGetRequest {
     }
 }
 
-impl super::discovery::Checked for TriggersEditRequest {
-    type Reply = TriggersEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::TriggersEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
 impl TriggerFolderIntakeRequest {
     pub fn validate(&self) -> Result<()> {
         super::agent_lifecycle::validate_ulid(&self.id)?;
@@ -1852,18 +1840,5 @@ impl TriggerFolderIntakeRequest {
             ));
         }
         Ok(())
-    }
-}
-
-impl super::discovery::Checked for TriggerFolderIntakeRequest {
-    type Reply = super::TaskMutationResponse;
-    const METHOD: &'static str = super::discovery::METHODS
-        [super::discovery::MethodHandler::TriggerFolderIntake as usize]
-        .name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
     }
 }
