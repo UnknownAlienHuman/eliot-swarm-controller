@@ -433,7 +433,7 @@ impl DesktopApp {
                 }
             })
             .collect();
-        // Queued launches and automation waits for this project.
+        // Queued interactive launches for this project.
         let queued: Vec<String> = self
             .nav
             .organization
@@ -450,19 +450,6 @@ impl DesktopApp {
                         }
                         None => "Queued launch".to_owned(),
                     })
-                    .chain(
-                        queue
-                            .assignments
-                            .iter()
-                            .filter(|wait| wait.project == state.id)
-                            .map(|wait| {
-                                format!(
-                                    "{} waits · {}",
-                                    wait.rule,
-                                    nav::wait_reason_words(&wait.reason)
-                                )
-                            }),
-                    )
                     .collect()
             })
             .unwrap_or_default();

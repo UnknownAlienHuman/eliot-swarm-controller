@@ -528,17 +528,14 @@ readback](automation.md#historical-agent-goals) and the
 | `project.list/get` | owner-only read of registered project authority |
 | `launch.enqueue` | Owner or Agent submits an explicit durable launch intent |
 | `launch.intent.get` | Read the exact intent and its current state |
-| `launch.queue` | Read one page of scoped interactive intents and assignment waits |
+| `launch.queue` | Read one page of scoped interactive launch intents and their wait reasons |
 | `project.budget.set` | Current manager adjusts free budget or priority within the Owner's grant |
 | `project.overview` | Owner or Agent read of project teams with workspace Git status, token usage, queue, capacity and whole-fleet totals; a manager sees its own team in full and aggregates for other projects |
-| `rule.list/get/catch_up` | Owner-only paged rule state and definition list, one loaded rule state, and finite committed-history catch-up |
-| `rule.read/save/delete` | Owner-only rule source read, revision-guarded create or replace, and revision-guarded delete through the [rule file editor](automation.md#rule-file-editing) |
 | `profile.list` | owner-only sanitized configured-profile summaries with launch-time resolvability |
 | `harness.list/models/quota` | owner-only installed harness inventory with versions, per-harness read-only native catalogues and provider-supported quota readback; no model turn or inference |
 | `auth.login` | Owner-local compatibility method. Adapters without an interactive Swarm action return `unsupported`. |
 | `models.catalog` | Owner-only bounded, paginated search across installed harness catalogues. The [canonical response](../../crates/eliot-core/src/api/harness.rs) includes freshness and per-harness failures. Availability requires affirmative fresh native quota and complete hold readback. An unknown `after` cursor or a cursor whose listing is unavailable returns `invalid` and tells the caller to restart from the first page. A continuation never triggers discovery for a missing page. A first page can use private last-good metadata when its settings, installation, route and durable login identity still match. Restored metadata is stale and carries no cached quota. Refresh remains asynchronous. The [catalogue owner](../../crates/eliot-daemon/src/router/catalog.rs) handles background discovery and page availability. |
 | `models.catalog.watch` | Owner-only wait for a changed aggregate revision. A 20-second wait with no change returns a null revision. This read uses the settled in-memory revision and creates no discovery demand. |
-| `script.list/read/save` | Owner-only scripts under approved Run roots: cursor/encoded-byte-bounded list (one root scan per page; continue through empty pages until `next_cursor` is absent), verified-handle bounded read, and serialized revision-guarded replacement. Complete secret-bearing entries are withheld; raw and decoded TOML/JSON keys/values are checked. Saves never execute; external-writer conflict limits and editor environment are specified in [automation](automation.md#script-editing). DTOs/budgets: [`script_edit.rs`](../../crates/eliot-core/src/api/script_edit.rs). |
 | `settings.read/save` | owner-only unified section read/save, including revisioned `owner_rules.text` and budget warnings, revision CAS, dry run, restart indication and bounded author history; see configuration |
 | `project.transfer` | Owner-only transfer intent, optional native replacement launch, atomic commit to a local manager or remote grant, or cancellation with typed readback. See [Project transfer](coordination.md#project-transfer). |
 | `project.assignment.usage` | Owner read of retained turn usage for a project assignment epoch or its unattributed turns. |
@@ -549,7 +546,6 @@ readback](automation.md#historical-agent-goals) and the
 | `chat.group` | Owner-only revisioned grouping from one exact retained turn using ordered literal rules. See [Chat organization](#chat-organization). |
 | `project.discover` | owner-only opened Git checkout registration through the settings writer; non-Git paths return no project |
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
-| `timer.get/run` | owner-only timer read and idempotent manual firing |
 | `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
 | `goal.retirement_status` | Owner read of the Store evidence that permits retirement of the legacy Agent Goal driver. |
 | `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
@@ -803,8 +799,7 @@ Malformed fields return Core `Error` code `invalid`, with a bounded `details.fie
 path and a compact `details.expected` JSON Schema fragment. The safe `message` names
 the field once (for example, `invalid parameter: params.id`) and does not repeat the
 schema. DTO-owned validation retains its existing error code (including `unsupported`).
-Nested action DTO failures retain `params.args.<field>` for command submission and
-`rule[<index>].do[<index>].<field>` when loading authored rule files. Rejected values,
+Nested action DTO failures retain `params.args.<field>` for command submission. Rejected values,
 unknown user-supplied keys/variants and whole payloads are never echoed. Unknown keys
 are reported as `<unknown-field>` with `additionalProperties: false` and bounded
 `allowed_fields` and `required` lists for the owning DTO. `fields_truncated` marks
@@ -826,9 +821,7 @@ event and context response.
 | Nested observation/Git views | [monitor_views.rs](../../crates/eliot-core/src/api/monitor_views.rs) |
 | Command, turn and result queries | [reads.rs](../../crates/eliot-core/src/api/reads.rs) |
 | Command and turn owner resolution | [resolutions.rs](../../crates/eliot-core/src/api/resolutions.rs) |
-| Rule reads and history catch-up | [reads.rs](../../crates/eliot-core/src/api/reads.rs), [rules.rs](../../crates/eliot-core/src/api/rules.rs) |
 | Command submission and shutdown | [mutations.rs](../../crates/eliot-core/src/api/mutations.rs) and [Core `SubmitCommand`](../../crates/eliot-core/src/lib.rs) |
-| Timer schedules and requests | [timers.rs](../../crates/eliot-core/src/api/timers.rs) |
 | Goal definitions, views and rounds | [goals.rs](../../crates/eliot-core/src/api/goals.rs) |
 | Discovery/history queries and pages | [native_requests.rs](../../crates/eliot-core/src/api/native_requests.rs), [native_pages.rs](../../crates/eliot-core/src/api/native_pages.rs) |
 | Mail, variable, claim and `who` requests, deliveries and pages | [coordination.rs](../../crates/eliot-core/src/api/coordination.rs) |
@@ -1107,12 +1100,13 @@ invalidated observations
 ([`MAX_UNVERIFIED_PROJECT_READS`](../../crates/eliot-daemon/src/workspace_git/readback.rs)).
 The OS sets no fixed delivery deadline for the notification itself.
 Before publication, monitoring
-checks the registered checkout HEAD and index stamps on both sides of the
+checks the registered checkout bindings and HEAD files on both sides of the
 Git read. Git configuration and checkout inventory changes depend on watcher
 coverage. Worktree membership and pointer changes invalidate the read and
-refresh the watch set. Ordinary directory modifications are content changes
-where they affect the inventory. Backend errors, rescan notices, replacement
-of a required watch root and failures to arm checkout bindings trigger one
+refresh the watch set. Index writes and loose or packed ref tip updates leave
+the checkout inventory current while its bindings and branch names stay the
+same. Backend errors, rescan notices, replacement of a required watch root,
+and failures to arm checkout bindings trigger one
 rebuild. Repeated loss reports unavailable. Legacy callers
 get a bounded live Git read on a cache miss. Callers
 that send `include_git_state: true` receive `git_refreshing: true` without
@@ -1162,35 +1156,9 @@ time. Like `agent.list`, the response carries the required `total` ignoring the
 cursor, explicit `truncated`, and `next` at the last row of a nonempty page; `limit`
 defaults to 100 and must be 1–1,000. Settings › Worktrees pages it to the end.
 
-`rule.get` uses `RuleGetRequest`/`RuleShowView` and is Owner-only. It reads the selected
-rule's cursor and retirement boundary, latest action outcome and latest refusal when
-available. `suppressed_count` tracks live key suppressions and `rate_limited_firings`
-tracks rate suppressions. An optional `project` selects a registered project principal. Omission selects
-the global Owner scope. A global miss with a matching project rule includes a
-`--project` hint. The read does not reload configuration or advance either cursor.
-`rule.catch_up` accepts `RuleCatchUpRequest` and returns the retained Core `Command` parent
-for a finite committed-event range. Its ULID binds the principal and original semantic
-request; the retained command records the revision and captured range selected on first
-admission. Same-ID replay returns that result before current gates without repeating an
-effect. See the exact range and retention semantics in
-[automation](automation.md#retention-and-bounded-backlog).
-
-For a rule `send`, the retained Core `Command.turn_id` identifies the exact associated
-turn; read its result with `agent.result` or `turn.get`. Trigger-specific target binding,
-project fences and `applied` semantics are defined in
-[Connected event rules](automation.md#connected-event-rules).
-
-`timer.get` uses `TimerGetRequest`/`TimerStateView` and reads the selected timer without
-advancing its schedule. The `last_outcome` field reports the current assignment wait,
-when present, or the last scheduled check. `timer.run` accepts
-`TimerRunRequest { id, rule, project?, include? }`,
-where `id` is the external ULID mutation ID and `rule` is the timer ID. An optional
-`project` selects the registered project principal; omission selects global Owner scope.
-An optional `include` selects one exact filename on a global Owner folder assignment.
-It returns the existing Core `Command` parent bound to that timer and exact mutation ID.
-An exact mutation-ID retry returns that parent without admitting or dispatching another
-action child. Manual runs do not consume the scheduled slot. See the timer semantics in
-[automation](automation.md#first-connected-timer-slice).
+For retained Rule and timer commands, use `command.get` with the original command ID.
+A retained `Command.turn_id` identifies the result to read with `agent.result` or `turn.get`.
+See [historical automation and migration](automation.md).
 
 `agent.get` includes the current generation's source rows and the managed workspace
 target generation's rows when it differs. If persisted state requires a live owner and
@@ -1325,11 +1293,7 @@ return `unavailable` before cleanup.
 The final delete transaction cancels undispatched Swarm note injections with
 `delivery: "withdrawn"` and `reason: "agent_deleted"` before pruning the tree's
 command history.
-After cleanup, Delete gives rules a bounded interval to consume the new events
-before rechecking the cursor guard. A refusal names the blocking rule. Retry with
-a fresh mutation ID after it catches up. If the rule is obsolete, the Owner can remove it with
-`swarm rule delete` using its current revision or remove the assignment that
-generates it in Settings.
+If a retained legacy rule cursor pins the history, Delete returns `busy` and names the rule.
 Before removing the records, Delete uses the [cleanup ledger](coordination.md#registered-artifacts-and-cleanup-k69)
 to archive eligible Codex chats, delete eligible OpenCode chats and remove the tree's
 eligible Swarm-created worktrees. It uses the same worktree ownership and cleanliness
@@ -2971,30 +2935,6 @@ It reads no environment value, and a profile whose summary would carry a value
 known to the daemon's secret policy is omitted from the list; parse diagnostics
 are redacted with that policy before they enter the reply. The `[profiles.*]` source is
 read and saved only through `settings.read`/`settings.save` ([configuration](configuration.md#unified-settings)).
-`rule.list` (`RuleListRequest`/`RuleListResponse`) pages one rule namespace
-(global, or `project`) by rule id with `after`/`limit`; each entry carries the
-stored `RuleStateView`, its effective `TimerStateView` when the rule is a timer,
-the canonical stored definition (`on`, `do`, `limit`, `catch_up`), and
-`source_present`. A removed rule can retain a stored definition and reports
-`source_present = false` regardless of its previous enabled value. Membership
-tracks source presence while a prior revision retires. `source_file` names the editable
-TOML file when the current definition has a file source. Entries whose
-stored state, timer state or definition carry a value known to the daemon's
-secret policy (keys included) are withheld, and `next` names the last returned
-id. Like `agent.list`, every nonempty page sets `next` to its last id and the
-caller continues until an empty page; a page shortened by the byte budget never
-hides later rules. It changes nothing.
-
-`swarm timer list` uses the same namespace read and returns timer entries only. Its
-`--limit` counts timers and its `next` cursor is the last returned timer id.
-
-`rule.read`, `rule.save` and `rule.delete` select the global namespace by default or a
-registered namespace by `project`. `path` is a top-level TOML filename in that
-namespace. `rule.read` returns the source and its byte revision. `rule.save` takes
-`content` and an `expected_revision`; a null or omitted revision asserts absence and
-creates the file. `rule.delete` requires the current `expected_revision`. A failed
-precondition returns `conflict`. See [rule file editing](automation.md#rule-file-editing)
-for source validation, reload and enablement.
 
 `profile` and `id` are required nonempty strings. Present strings are checked for
 nonemptiness after trimming but are preserved as supplied. For `agent.discover`, optional
@@ -3935,14 +3875,6 @@ swarm claim set GLOB [AGENT] [--note TEXT] [--ttl-secs N] | claim list [AGENT] [
 swarm project list | show ID | overview [--project P] [--after C]
 swarm project assignment get PROJECT | usage PROJECT [--epoch E] [--after A] | release PROJECT --epoch E
 swarm project budget PROJECT --revision REV [...] | transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
-swarm rule list [--project PROJECT] [--after ID] [--limit N]
-swarm rule show ID [--project PROJECT]
-swarm rule read NAME.toml [--project PROJECT]
-swarm rule save NAME.toml --file FILE [--expected-revision SHA256] [--project PROJECT]
-swarm rule delete NAME.toml --expected-revision SHA256 [--project PROJECT]
-swarm rule catch-up ID --after SEQ [--through SEQ] [--project PROJECT]
-swarm timer show ID [--project PROJECT] | run ID [--project PROJECT] [--include NAME]
-swarm timer list [--project PROJECT] [--after ID] [--limit N]
 swarm goal set A --text TEXT [--check CMD [ARGS...]] [--mode eliot|native] [--check-cwd PATH] [--check-timeout-ms MS] [--check-timeout-retry-safe] [--max-turns N] [--max-rounds N] [--max-without-progress N] [--cadence-ms MS] [--scope GLOB]... [--check-input GLOB]... [--max-cost AMOUNT --cost-unit UNIT] [--escalate-model M] [--escalate-effort E] [--escalate-reason TEXT]
 swarm goal show|pause|clear|resume A [--mode eliot|native] [--reason R]
 swarm goal round [A] (--idle-seq SEQ | --slot N) [--mode eliot|native]
@@ -3970,7 +3902,6 @@ swarm digest --to AGENT [--all|--any] [--command ID]... [--turn AGENT/GENERATION
 swarm reparent [AGENT] --parent M --generation N --parent-generation N [--children-of M]
 swarm handoff FROM --to AGENT --generation N --to-generation N --task-command CMD [COMMANDS]... [--no-wait] [--timeout-seconds N]
 swarm switch FROM --generation N [--task-command CMD] [COMMANDS]... [--profile P | --role R | --harness H] [--project PROJECT] [--no-wait]
-swarm rule install-review --project PROJECT --author PROFILE --workspace PATH [--expected-revision SHA256] [--reviewer R]
 ```
 
 The CLI does not expose `fork`, `background`, `plugin-test` or `hook` yet.

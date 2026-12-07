@@ -24,13 +24,8 @@ pub const MAX_GOAL_CHECK_ARGS: usize = 32;
 pub const MIN_GOAL_CHECK_TIMEOUT_MS: i64 = 1_000;
 pub const MAX_GOAL_CHECK_TIMEOUT_MS: i64 = 600_000;
 pub const DEFAULT_GOAL_CHECK_TIMEOUT_MS: i64 = 60_000;
-/// Number of recent successful runs retained for one project/check identity.
-pub const GOAL_CHECK_HISTORY_LIMIT: usize = 20;
-/// A deadline is history-derived only after this many successful runs.
-pub const GOAL_CHECK_HISTORY_MIN_SAMPLES: usize = 3;
 /// Upper bound for the internal status view of known Goal checks.
 pub const MAX_GOAL_CHECK_DEADLINE_STATUS: usize = 256;
-const GOAL_CHECK_DEADLINE_MULTIPLIER: i128 = 5;
 /// Upper bound for every Goal turn/round/progress limit.
 pub const MAX_GOAL_LIMIT: i64 = 1_000_000;
 /// Cadence bounds in milliseconds. Below a minute a cadence would spin
@@ -43,10 +38,6 @@ pub const MAX_GOAL_COST_MICROS: i64 = 1_000_000_000_000_000;
 const MAX_GOAL_COST_UNIT_BYTES: usize = 64;
 /// Most `scope` or `check_inputs` globs of one Goal.
 pub const MAX_GOAL_SCOPE_GLOBS: usize = 32;
-/// Most paths already changed when a scoped Goal is set; a larger starting
-/// change set is refused rather than recorded incompletely.
-pub const MAX_GOAL_SCOPE_BASE_PATHS: usize = 512;
-
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalCheckDeadlineSource {
@@ -69,48 +60,6 @@ pub struct GoalCheckDeadlineStatus {
     pub history_size: u64,
     pub source: GoalCheckDeadlineSource,
     pub timeout_retry_safe: bool,
-}
-
-/// Use an explicit deadline when present; otherwise derive five times the
-/// median of the newest 20 successful runs, with a 60-second short-history
-/// fallback and a 60-to-600-second derived range. `history_ms` is newest first.
-pub fn derive_goal_check_deadline_ms(
-    explicit_timeout_ms: Option<i64>,
-    history_ms: &[i64],
-) -> (i64, GoalCheckDeadlineSource) {
-    if let Some(timeout_ms) = explicit_timeout_ms {
-        return (timeout_ms, GoalCheckDeadlineSource::Explicit);
-    }
-
-    let sample = &history_ms[..history_ms.len().min(GOAL_CHECK_HISTORY_LIMIT)];
-    if sample.len() < GOAL_CHECK_HISTORY_MIN_SAMPLES {
-        return (
-            DEFAULT_GOAL_CHECK_TIMEOUT_MS,
-            GoalCheckDeadlineSource::Fallback,
-        );
-    }
-
-    let mut sorted = sample.to_vec();
-    sorted.sort_unstable();
-    let middle = sorted.len() / 2;
-    let median_ms = if sorted.len().is_multiple_of(2) {
-        (i128::from(sorted[middle - 1]) + i128::from(sorted[middle])) / 2
-    } else {
-        i128::from(sorted[middle])
-    };
-    let deadline_ms = (median_ms * GOAL_CHECK_DEADLINE_MULTIPLIER).clamp(
-        i128::from(DEFAULT_GOAL_CHECK_TIMEOUT_MS),
-        i128::from(MAX_GOAL_CHECK_TIMEOUT_MS),
-    ) as i64;
-    (deadline_ms, GoalCheckDeadlineSource::History)
-}
-
-/// Stable identity for a check's argv and optional working-directory override.
-/// The normal Agent worktree is implicit, so linked worktrees share history.
-pub fn goal_check_digest(check: &[String], cwd: Option<&str>) -> Result<String> {
-    let encoded = serde_json::to_vec(&(check, cwd))
-        .map_err(|_| Error::new(ErrorCode::Internal, "goal check argv could not be encoded"))?;
-    Ok(crate::api::inference::sha256_hex(&encoded))
 }
 
 fn is_false(value: &bool) -> bool {

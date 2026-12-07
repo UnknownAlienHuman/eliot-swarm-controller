@@ -823,8 +823,11 @@ edit attribution remain available from Store.
 
 `history_complete` / `history_gap` describe commit coverage separately. Recovery uses
 the persisted workspace HEAD baseline, with at most 64 commits per probe and bounded
-time/output. No baseline or non-ancestor history records a gap; bounded/truncated history
-must not be presented as complete. Current Git sets rebuild in memory after restart.
+time/output. A partial fast-forward keeps that baseline. Later probes continue the same
+range only after its page has committed for every observed generation. Restart or a new
+HEAD retries from the durable baseline, and exact commit receipts deduplicate the replay.
+No baseline or non-ancestor history records a gap; bounded/truncated history must not
+be presented as complete. Current Git sets rebuild in memory after restart.
 Per-Agent edit attribution is durable because Git cannot reconstruct authorship in a
 shared checkout:
 

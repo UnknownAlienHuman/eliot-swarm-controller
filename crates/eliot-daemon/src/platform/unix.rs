@@ -170,20 +170,6 @@ pub(crate) fn prepare_leaf_command(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn restore_writer_custody(
-    key: &str,
-) -> std::io::Result<std::os::unix::net::UnixDatagram> {
-    use std::os::{
-        linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixDatagram},
-    };
-    // This abstract socket never receives traffic. Its name stays occupied
-    // until the last copy of the inherited writer descriptor closes.
-    let name = format!("eliot-checkpoint-restore-{key}");
-    UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)
-}
-
-#[cfg(target_os = "linux")]
 fn verify_unprivileged_leaf() -> std::io::Result<()> {
     let (mut real, mut effective, mut saved) = (0, 0, 0);
     // SAFETY: all three outputs point to writable uid_t-sized local values.

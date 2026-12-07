@@ -134,7 +134,6 @@ pub struct GitDiffFile {
 
 /// Default for the optional rule-authored fetch timeout.
 pub const DEFAULT_GIT_FETCH_TIMEOUT_MS: i64 = 10 * 60 * 1_000;
-
 /// Literal rule input. The Router freezes registration and transport state before
 /// admitting a command.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -29,6 +29,7 @@ const CONTEXT_ITEMS_ARG: &str = "context_items";
 const MAX_CONTEXT_QUERY_ROWS: usize = 32;
 const MAX_CONTEXT_QUERY_BYTES: usize = MAX_FRAME_BYTES;
 const PROJECT_CHECK_PRINCIPAL: &str = "project_check";
+const OUTSIDE_WORKTREE_NOTE_KIND: &str = "outside_worktree";
 
 pub(super) const UNDISPATCHED_SWARM_NOTE_SQL: &str = undispatched_swarm_note_sql!();
 
@@ -121,13 +122,6 @@ pub(super) struct ContextConsumer<'a> {
     pub(super) point: InjectPoint,
 }
 
-#[derive(Default)]
-pub struct TurnInsertionEvidence {
-    pub native_paths: Vec<String>,
-    pub git_edit: bool,
-    pub passing_check: bool,
-}
-
 impl Store {
     /// Expire a bounded slice of unclaimed next-input items without a SEND.
     pub fn expire_next_input_contexts(&mut self, now: i64) -> Result<Vec<Event>> {
@@ -211,142 +205,6 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         record.map(event_from_record).transpose()
-    }
-
-    /// Retained edits and passing checks for one turn's latest observed edit.
-    /// An absent result means the start of the turn cannot be established.
-    pub fn turn_insertion_evidence(
-        &self,
-        turn: &Turn,
-        through: i64,
-        workspace: &str,
-        check: &[String],
-        goal_revision: i64,
-    ) -> Result<Option<TurnInsertionEvidence>> {
-        let agent = parse_agent_id(&turn.agent)?;
-        let Some(started) = turn.started_at else {
-            return Ok(None);
-        };
-        let covered: bool = self
-            .connection
-            .query_row(
-                "SELECT CASE WHEN pruned_through = 0 THEN 1 ELSE EXISTS (
-                SELECT 1 FROM events INDEXED BY events_agent
-                WHERE agent = ?1 AND generation = ?2 AND seq > pruned_through AND seq < ?3
-                  AND kind = 'turn.started' AND json_extract(data, '$.turn_id') = ?4
-             ) END FROM rule_history_coverage WHERE singleton = 1",
-                params![agent, turn.generation, through, turn.turn_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !covered {
-            return Ok(None);
-        }
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT edit.seq, path.value FROM events AS edit INDEXED BY events_agent
-             JOIN json_each(CASE
-                WHEN edit.kind IN ('hook.after_tool', 'tool.file.edited') THEN json_array(CASE
-                  WHEN json_extract(edit.data, '$.edit_path.kind') = 'relative' THEN json_extract(edit.data, '$.edit_path.path')
-                  WHEN json_type(edit.data, '$.edit_path') = 'text' THEN json_extract(edit.data, '$.edit_path')
-                  ELSE NULL END)
-                WHEN json_type(edit.data, '$.changed_paths') = 'array' THEN json_extract(edit.data, '$.changed_paths')
-                ELSE '[]' END) AS path
-             WHERE edit.agent = ?1 AND edit.generation = ?2 AND edit.seq < ?3
-               AND edit.source = 'stream' AND edit.native_id IS NOT NULL
-               AND json_extract(edit.data, '$.redacted') IS NOT 1
-               AND json_extract(edit.data, '$.turn_id') = ?4
-               AND (edit.kind IN ('hook.after_tool', 'tool.file.edited') OR (edit.kind = 'tool.completed'
-                    AND json_extract(edit.data, '$.tool') = 'fileChange'
-                    AND json_extract(edit.data, '$.status') = 'completed'))
-               AND path.type = 'text'
-             ORDER BY edit.seq DESC LIMIT 128",
-            )
-            .map_err(sql_error!())?;
-        let edits = statement
-            .query_map(
-                params![agent, turn.generation, through, turn.turn_id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .map_err(sql_error!())?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(sql_error!())?;
-        let git_edit: Option<i64> = self
-            .connection
-            .query_row(
-                "SELECT seq FROM events INDEXED BY events_agent
-             WHERE agent = ?1 AND generation = ?2 AND seq < ?3 AND ts >= ?4
-               AND source = 'git' AND json_extract(data, '$.workspace') = ?5
-               AND (kind = 'file.changed' OR (kind = 'git.changed' AND (
-                    json_array_length(data, '$.dirty') > 0
-                    OR json_array_length(data, '$.committed_paths') > 0)))
-             ORDER BY seq DESC LIMIT 1",
-                params![agent, turn.generation, through, started, workspace],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let last_edit = edits.first().map(|(seq, _)| *seq).max(git_edit);
-        let mut evidence = TurnInsertionEvidence {
-            native_paths: edits.into_iter().map(|(_, path)| path).collect(),
-            git_edit: git_edit.is_some(),
-            passing_check: false,
-        };
-        let Some(last_edit) = last_edit else {
-            return Ok(Some(evidence));
-        };
-        let check = check.join(" ");
-        // An unflagged command well below the byte cap cannot be a truncated
-        // prefix. A UTF-8 boundary can back up by up to three bytes.
-        let short_check = check.len() < eliot_core::limits::MAX_TOOL_COMMAND_BYTES - 3;
-        evidence.passing_check = self.connection.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM events AS e INDEXED BY events_agent
-                JOIN events AS changed ON changed.seq = json_extract(e.data, '$.edit_seq')
-                WHERE e.agent = ?1 AND e.generation = ?2 AND e.seq < ?3 AND e.seq > ?8 AND e.ts >= ?4
-                  AND e.kind = 'project.check.finished' AND e.source = 'daemon' AND e.family = 'project'
-                  AND changed.agent = e.agent AND changed.generation = e.generation
-                  AND changed.seq >= ?8 AND changed.seq < e.seq AND changed.ts >= ?4
-                  AND json_type(e.data, '$.exit_code') = 'integer'
-                  AND json_extract(e.data, '$.exit_code') = 0
-             ) OR EXISTS (
-                SELECT 1 FROM events AS start INDEXED BY events_agent
-                JOIN events AS done INDEXED BY events_agent
-                  ON done.agent = start.agent AND done.generation = start.generation
-                  AND done.source = start.source AND done.native_id IS NOT NULL
-                  AND done.kind = 'tool.completed' AND done.seq > start.seq AND done.seq < ?3
-                  AND json_extract(done.data, '$.turn_id') = ?5
-                  AND json_extract(done.data, '$.item_id') = json_extract(start.data, '$.item_id')
-                  AND LOWER(COALESCE(json_extract(done.data, '$.status'), '')) NOT IN
-                      ('error', 'failed', 'failure', 'declined', 'denied', 'cancelled', 'canceled',
-                       'interrupted', 'aborted', 'rejected', 'timed_out')
-                  AND ((json_type(done.data, '$.exit_code') = 'integer'
-                        AND json_extract(done.data, '$.exit_code') = 0)
-                       OR (COALESCE(json_type(done.data, '$.exit_code'), 'null') = 'null'
-                           AND json_extract(done.data, '$.status') = 'completed'))
-                WHERE start.agent = ?1 AND start.generation = ?2 AND start.seq < ?3
-                  AND start.seq > ?8 AND start.ts >= ?4
-                  AND start.source = 'stream' AND start.native_id IS NOT NULL AND start.kind = 'tool.started'
-                  AND json_extract(start.data, '$.turn_id') = ?5
-                  AND (json_extract(start.data, '$.command_truncated') = 0
-                       OR (json_type(start.data, '$.command_truncated') IS NULL AND ?7))
-                  AND json_extract(start.data, '$.command') = ?6
-             ) OR EXISTS (
-                SELECT 1 FROM events AS e INDEXED BY events_agent
-                WHERE e.agent = ?1 AND e.generation = ?2 AND e.seq > ?8 AND e.ts >= ?4
-                  AND e.kind = 'goal.round' AND e.source = 'daemon'
-                  AND json_extract(e.data, '$.mode') = 'eliot'
-                  AND json_extract(e.data, '$.revision') + 1 = ?9
-                  AND json_extract(e.data, '$.outcome') = 'completed'
-                  AND json_type(e.data, '$.exit_code') = 'integer'
-                  AND json_extract(e.data, '$.exit_code') = 0
-             )",
-            params![agent, turn.generation, through, started, turn.turn_id, check, short_check,
-                last_edit, goal_revision],
-            |row| row.get(0),
-        ).map_err(sql_error!())?;
-        Ok(Some(evidence))
     }
 
     pub fn render_injection(&self, command: &Command, text: &str) -> Result<String> {
@@ -473,15 +331,19 @@ impl Store {
         result
     }
 
-    pub fn queue_edit_note(
+    pub fn queue_worktree_edit_note(
         &mut self,
         event: &Event,
-        kind: &str,
         paths: &[ContextEditPath],
         now: i64,
     ) -> Result<Change<Option<String>>> {
         self.ensure_writer_healthy()?;
-        let result = self.queue_fact_note_inner(event, kind, FactNote::Edits(paths), now);
+        let result = self.queue_fact_note_inner(
+            event,
+            OUTSIDE_WORKTREE_NOTE_KIND,
+            FactNote::Edits(paths),
+            now,
+        );
         self.fault_on_persistence_error(&result);
         result
     }
@@ -550,11 +412,11 @@ impl Store {
                 let Some(turn) = turn_id else {
                     return Ok(empty);
                 };
-                let paths = new_note_paths(&tx, agent_num, generation, turn, kind, paths)?;
+                let paths = new_note_paths(&tx, agent_num, generation, turn, paths)?;
                 if paths.is_empty() {
                     return Ok(empty);
                 }
-                (edit_note_text(kind, &paths), None, paths)
+                (edit_note_text(&paths), None, paths)
             }
         };
         let duplicate: bool = if !paths.is_empty() {
@@ -612,7 +474,7 @@ impl Store {
         )?;
         if let Some(turn) = turn_id {
             for path in &paths {
-                for path_key in stored_edit_path_keys(kind, turn, path) {
+                for path_key in stored_edit_path_keys(turn, path) {
                     db!(tx.execute(
                         "INSERT INTO context_noted_paths(agent,generation,kind,path_key,turn_id,note_id) VALUES(?1,?2,?3,?4,?5,?6)",
                         params![agent_num, generation, kind, path_key, turn, request.id],

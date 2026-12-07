@@ -8,7 +8,10 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
-use eliot_store::{RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store};
+use eliot_store::{
+    RuntimeSourceWatermark, Store, TaskControlReader, oversized_worktree_acl_journal,
+    read_task_control_store,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -28,10 +31,12 @@ const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
-/// Control-journal reader version this release speaks: 0 reads only the
-/// frozen reader-0 frame shape, 1 also reads adoption frames. A new frame
-/// kind bumps this and adds the previous version's frozen shape below.
-pub const CONTROL_READER_VERSION: u8 = 2;
+/// Control compatibility version. Version 1 adds adoption frames, version 2
+/// adds bound launch frames, and version 3 supports transferred Workspaces.
+pub const CONTROL_READER_VERSION: u8 = 3;
+pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
+pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
+const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
 /// Store schema version from which every release reads adoption frames,
 /// for previous releases that predate the reader-version advertisement
 /// (their release info reports 0). Schema 198 arrived with `task.adopt`
@@ -1619,10 +1624,10 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1 | 2 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=3 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (record.method == "task.adopt"
-                    || (reader == 2
+                    || (reader >= 2
                         && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)
                     || READER_ZERO_METHODS.contains(&record.method.as_str()))
         }),
@@ -1668,26 +1673,141 @@ fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<Fil
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct RollbackReaders {
+    pub control: u8,
+    pub worktree_acl_bytes: u32,
+}
+
+impl RollbackReaders {
+    /// Bind the pinned rollback reader's limit to this exact candidate launch.
+    pub fn stage_worktree_acl_writer(
+        self,
+        root: &Path,
+        attempt: &str,
+        previous: &DaemonInfo,
+        candidate_sha256: &str,
+    ) -> Result<()> {
+        let bytes = self
+            .worktree_acl_bytes
+            .min(eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES as u32);
+        if bytes <= LEGACY_WORKTREE_ACL_READER_BYTES {
+            return Ok(());
+        }
+        WorktreeAclWriter {
+            attempt: Some(attempt.to_owned()),
+            publication: previous.instance_id(),
+            candidate_sha256: candidate_sha256.to_owned(),
+            bytes,
+        }
+        .write(root)
+    }
+
+    pub fn check_worktree_acl(self, store: &Path) -> Result<()> {
+        if let Some((agent, bytes)) =
+            oversized_worktree_acl_journal(store, self.worktree_acl_bytes)?
+        {
+            return Err(Error::new(
+                ErrorCode::RollbackHeld,
+                format!(
+                    "the previous release can read worktree ACL journals up to {} bytes, but Agent {agent} has a retained {bytes}-byte journal; use the current release to settle the removal before rolling back",
+                    self.worktree_acl_bytes,
+                ),
+            )
+            .with_where(ACL_ROLLBACK_UNREADABLE));
+        }
+        Ok(())
+    }
+}
+
+/// Pending evidence names an update attempt and the previous publication.
+/// Published evidence names the candidate's own publication for ordinary restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorktreeAclWriter {
+    attempt: Option<String>,
+    publication: String,
+    candidate_sha256: String,
+    bytes: u32,
+}
+
+impl WorktreeAclWriter {
+    fn read(root: &Path) -> Option<Self> {
+        let raw =
+            crate::platform::data_dir::read_private_bytes(&root.join(WORKTREE_ACL_WRITER), 1024)
+                .ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn write(&self, root: &Path) -> Result<()> {
+        let raw = serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "encode worktree ACL writer evidence"))?;
+        replace_file_atomically(root, WORKTREE_ACL_WRITER, &raw, true)
+    }
+
+    fn matches(&self, attempt: Option<&str>, daemon: &DaemonInfo) -> bool {
+        self.attempt.as_deref() == attempt
+            && self.publication == daemon.instance_id()
+            && crate::build_identity::current()
+                .executable_sha256
+                .as_deref()
+                == Some(self.candidate_sha256.as_str())
+            && self.bytes > LEGACY_WORKTREE_ACL_READER_BYTES
+            && self.bytes <= eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES as u32
+    }
+}
+
+pub(crate) fn publish_worktree_acl_writer(
+    root: &Path,
+    attempt: Option<&str>,
+    previous: Option<&DaemonInfo>,
+    current: &DaemonInfo,
+) -> Result<()> {
+    if let Some(previous) = previous
+        && let Some(mut writer) = WorktreeAclWriter::read(root)
+        && writer.matches(attempt, previous)
+    {
+        writer.attempt = None;
+        writer.publication = current.instance_id();
+        writer.write(root)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn worktree_acl_write_limit(root: &Path) -> usize {
+    if let Ok(Some(daemon)) = eliot_client::daemon_info(root)
+        && daemon.pid == std::process::id()
+        && let Some(writer) = WorktreeAclWriter::read(root)
+        && writer.matches(None, &daemon)
+    {
+        return writer.bytes as usize;
+    }
+    LEGACY_WORKTREE_ACL_READER_BYTES as usize
+}
+
 /// A prefix verified before taking the restart lease, bound to its open file.
 /// The settled checks re-read it to detect in-place changes since the pre-scan.
-pub struct ControlReaderCheck {
-    reader: u8,
+pub struct RollbackReaderCheck {
+    readers: RollbackReaders,
     cursor: ControlCursor,
     file: Option<File>,
 }
 
-impl ControlReaderCheck {
-    pub fn scan(root: &Path, store: &Path, reader: u8) -> Result<Self> {
+impl RollbackReaderCheck {
+    pub fn scan(root: &Path, store: &Path, readers: RollbackReaders) -> Result<Self> {
+        readers.check_worktree_acl(store)?;
         let (head, mut file) = open_rollback_control_journal(root)?;
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
-        let watermark = read_task_control_store(store, |store| store.watermark())?;
+        let watermark = read_task_control_store(store, |store| {
+            verify_rollback_workspace_reader(&store, readers.control)?;
+            store.watermark()
+        })?;
         let mut cursor = ControlCursor::default();
         if let Some(file) = &mut file {
             let mut journal = BufReader::new(file);
             let mut raw = Vec::new();
             while cursor.seq < head.seq.min(watermark.0) {
-                cursor.read(&mut journal, &mut raw, head.end, Some(reader))?;
+                cursor.read(&mut journal, &mut raw, head.end, Some(readers.control))?;
             }
         }
         cursor.check_watermark(&watermark)?;
@@ -1695,13 +1815,14 @@ impl ControlReaderCheck {
             cursor.check_head(&head)?;
         }
         Ok(Self {
-            reader,
+            readers,
             cursor,
             file,
         })
     }
 
     pub fn recheck(&self, root: &Path, store: &Path) -> Result<()> {
+        self.readers.check_worktree_acl(store)?;
         let (head, mut file) = open_rollback_control_journal(root)?;
         if let Some(original) = &self.file {
             let identity = file
@@ -1716,16 +1837,37 @@ impl ControlReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
-            validate_control_journal(file.as_mut(), &head, &self.cursor, store, Some(self.reader))
-                .map(|_| ())
+            verify_rollback_workspace_reader(&store, self.readers.control)?;
+            validate_control_journal(
+                file.as_mut(),
+                &head,
+                &self.cursor,
+                store,
+                Some(self.readers.control),
+            )
+            .map(|_| ())
         })
     }
 }
 
+fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader == 2
+        && let Some(task) = store.transferred_workspace_task()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Task {task} still owns a transferred Workspace; rollback requires control journal compatibility version 3"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a settled journal against the Store the previous release will open.
-pub fn check_control_reader(root: &Path, store: &Path, reader: u8) -> Result<()> {
-    ControlReaderCheck {
-        reader,
+pub fn check_rollback_readers(root: &Path, store: &Path, readers: RollbackReaders) -> Result<()> {
+    RollbackReaderCheck {
+        readers,
         cursor: ControlCursor::default(),
         file: None,
     }
