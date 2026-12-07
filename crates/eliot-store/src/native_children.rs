@@ -736,12 +736,13 @@ impl Store {
 
     pub(crate) fn recover_lost_native_children_tx(
         tx: &Transaction<'_>,
+        adopted_producers: &[(i64, i64)],
         now: i64,
         events: &mut Vec<Event>,
     ) -> Result<()> {
-        // Startup holds the daemon's exclusive data-directory lock. The old
-        // private producer connections cannot publish into this daemon, even
-        // if the native process family's exit has yet to be proven.
+        // Only an exact Runtime adoption retains its child observation grant.
+        // The old producer connections cannot publish into this daemon, but
+        // the adopted Runtime can reattach and replay its retained child frames.
         let keys = {
             let mut statement = tx.prepare("SELECT DISTINCT producer, producer_generation FROM native_child_registrations ORDER BY producer, producer_generation").map_err(sql_error!())?;
             let rows = statement
@@ -751,6 +752,12 @@ impl Store {
                 .map_err(sql_error!())?
         };
         for (producer_num, producer_generation) in keys {
+            if adopted_producers
+                .binary_search(&(producer_num, producer_generation))
+                .is_ok()
+            {
+                continue;
+            }
             let producer = format_agent_id(producer_num);
             let registrations = {
                 let mut statement = tx.prepare("SELECT child, ack FROM native_child_registrations WHERE producer = ?1 AND producer_generation = ?2 ORDER BY child").map_err(sql_error!())?;
