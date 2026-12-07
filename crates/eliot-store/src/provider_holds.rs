@@ -1,9 +1,9 @@
 //! Durable provider restriction holds and exact SEND probe claims.
 
 use super::{
-    Change, Error, ProviderProbeCandidate, Result, Store, canonical, command_binding,
-    commit_transaction, decode_json, encode_json, insert_write_tx, load_agent_by_num,
-    require_nonempty, validate_id_age, write_binding,
+    Change, Error, ProviderProbeCandidate, Result, Store, canonical, clear_turn_effective_model,
+    command_binding, commit_transaction, decode_json, encode_json, insert_write_tx,
+    load_agent_by_num, require_nonempty, validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 mod admin;
@@ -3305,12 +3305,8 @@ pub(super) fn model_mismatch_tx(
         .map_err(|_| Error::new(ErrorCode::Invalid, "invalid model mismatch hold evidence"))?;
     mismatch.validate()?;
     let turn_id = turn.unwrap_or_default();
-    tx.execute(
-        "UPDATE turns SET effective_model = NULL
-         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-        params![parse_agent_id(&agent.id)?, agent.generation, turn_id],
-    )
-    .map_err(sql_error!())?;
+    clear_turn_effective_model(tx, parse_agent_id(&agent.id)?, agent.generation, turn_id)
+        .map_err(sql_error!())?;
     let restriction = ProviderRestriction {
         kind: ProviderRestrictionKind::ModelMismatch,
         retry_after: None,

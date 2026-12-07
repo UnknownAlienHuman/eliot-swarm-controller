@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::daemon::workers::WorkerReporter;
-#[cfg(any(windows, target_os = "linux"))]
-use crate::fs_invalidation::WatchChange;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::fs_invalidation::{WatchChange, watch_unavailable};
 use crate::platform::is_reparse_point;
 #[cfg(windows)]
 use crate::platform::script_file::DirectoryLock;
@@ -1333,6 +1333,116 @@ fn linked_checkouts(common: &Path) -> Vec<Repository> {
 fn gitfile_target(root: &Path) -> Option<PathBuf> {
     let line = metadata_line(&root.join(".git")).ok()?;
     pointer_path(root, line.strip_prefix("gitdir: ")?)
+}
+
+/// Watch the checkout and verified local Git metadata. A parent watch is
+/// nonrecursive and only invalidates when the watched root itself changes.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn watch_checkout(
+    workspace: &str,
+    common: Option<&str>,
+) -> Result<WorkspaceInvalidation> {
+    use notify::RecursiveMode;
+
+    let root = canonical_root(workspace)?;
+    let dot_git = root.join(".git");
+    reject_links(&dot_git)?;
+    let root_parent = root.parent().ok_or_else(watch_unavailable)?;
+    let mut paths = vec![
+        (root.clone(), RecursiveMode::Recursive),
+        (root_parent.to_owned(), RecursiveMode::NonRecursive),
+    ];
+    let mut scope = WatchScope {
+        root: root.clone(),
+        dot_git,
+        linked: None,
+    };
+    if !scope.dot_git.is_dir() {
+        let common = canonical_root(common.ok_or_else(watch_unavailable)?)?;
+        let admin = linked_watch_admin(&root, &common).ok_or_else(watch_unavailable)?;
+        let admin = canonical_root(admin.to_str().ok_or_else(watch_unavailable)?)?;
+        let registry = common.join("worktrees");
+        paths.extend([
+            (registry, RecursiveMode::NonRecursive),
+            (admin.clone(), RecursiveMode::NonRecursive),
+            (common.clone(), RecursiveMode::NonRecursive),
+        ]);
+        if let Some(common_parent) = common.parent()
+            && !paths.iter().any(|(path, _)| path == common_parent)
+        {
+            paths.push((common_parent.to_owned(), RecursiveMode::NonRecursive));
+        }
+        for name in ["refs", "info", "reftable"] {
+            let path = common.join(name);
+            if path.is_dir() {
+                paths.push((path, RecursiveMode::Recursive));
+            }
+        }
+        scope.linked = Some((admin, common));
+    }
+    WorkspaceInvalidation::watch_paths(paths, None, move |path, _kind| {
+        if scope.binding_changed(path) {
+            WatchChange::Lost
+        } else if scope.includes(path) {
+            WatchChange::Content
+        } else {
+            WatchChange::Ignore
+        }
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn watch_checkout(
+    _workspace: &str,
+    _common: Option<&str>,
+) -> Result<WorkspaceInvalidation> {
+    Err(Error::new(
+        ErrorCode::Unavailable,
+        "native filesystem invalidation is unavailable on this platform; continue Git polling",
+    ))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+struct WatchScope {
+    root: PathBuf,
+    dot_git: PathBuf,
+    linked: Option<(PathBuf, PathBuf)>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl WatchScope {
+    fn includes(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+            || self.linked.as_ref().is_some_and(|(admin, common)| {
+                path.starts_with(admin)
+                    || [
+                        "HEAD",
+                        "config",
+                        "config.worktree",
+                        "packed-refs",
+                        "refs",
+                        "info",
+                        "reftable",
+                    ]
+                    .iter()
+                    .any(|name| path.starts_with(common.join(name)))
+            })
+    }
+
+    fn binding_changed(&self, path: &Path) -> bool {
+        path == self.root
+            || path == self.dot_git
+            || self.linked.as_ref().is_some_and(|(admin, common)| {
+                path == admin
+                    || path == common
+                    || path == common.join("worktrees")
+                    || path == admin.join("commondir")
+                    || path == admin.join("gitdir")
+                    || ["refs", "info", "reftable"]
+                        .iter()
+                        .any(|name| path == common.join(name))
+            })
+    }
 }
 
 /// Locate a managed linked checkout's admin directory without starting Git.

@@ -58,8 +58,7 @@ transaction. Manual replay reads the original receipt before selecting a brief
 and preserves the scheduled cursor. Legacy source records remain admitted.
 Explicit owner inclusion can select an unadmitted brief below the legacy floor.
 Intake checks the existing stable-file or `.ready` evidence and limits active
-Tasks per assignment. Cutover waits for retained legacy timer outcomes and
-queued legacy folder launches. Fresh Agent launch requests with the old
+Tasks per assignment. Fresh Agent launch requests with the old
 `assignment` argument are refused after exact receipt lookup.
 
 The accepted Task template names the required workflow checks. Preserve the

@@ -101,7 +101,7 @@ pub(super) fn dispatch_tx(
             }
         };
         projects::validate_project_command_dispatch_tx(tx, command)?;
-        if repo_git_write_blocked_tx(tx, id, &common_dir)? {
+        if repo_git_write_conflicts_tx(tx, id, &common_dir)? {
             super::queue_repository_write_tx(tx, command, now, events)?;
             let command = load_command(tx, id)?
                 .ok_or_else(|| Error::new(ErrorCode::Internal, "queued Git command disappeared"))?;

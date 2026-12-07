@@ -12,10 +12,10 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Semaphore, TryLockError, watch};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -146,6 +146,17 @@ pub(crate) struct StoreLock {
     user_events: user_events::UserEventQueue,
     var_writes: Mutex<variable_writes::VarWriteQueue>,
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
+    pub(crate) task_control_journal: TaskControlJournal,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskControlJournal {
+    pub(crate) admission: AsyncMutex<()>,
+    /// Separate from the Store writer. Held through the file witnesses and
+    /// the matching Store acknowledgement of their exact prefix.
+    pub(crate) append: Arc<AsyncMutex<()>>,
+    pub(crate) failed: AtomicBool,
+    pub(crate) progress: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -197,6 +208,7 @@ impl StoreLock {
                 .filter(|value| value == "1")
                 .map(|_| Mutex::default()),
             user_events: user_events::UserEventQueue::default(),
+            task_control_journal: TaskControlJournal::default(),
             var_writes: Mutex::default(),
             var_worker: AsyncMutex::default(),
         }
@@ -243,6 +255,17 @@ impl StoreLock {
             })?;
             let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
             Ok(self.guard(self.writer.lock().await, site))
+        }
+    }
+
+    /// Only the current journal appender uses this path. It has one place at
+    /// the writer, independent of the queue for new ordinary admissions.
+    #[track_caller]
+    pub(crate) fn lock_task_control_ack(&self) -> impl Future<Output = StoreGuard<'_>> {
+        let site = Location::caller();
+        async move {
+            let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
+            self.guard(self.writer.lock().await, site)
         }
     }
 

@@ -26,6 +26,8 @@ RS_RE = re.compile(r"(?<![\w./-])(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.rs(?:\b(?
 DONOR_START_RE = re.compile(r"^(?:\*\*Донор:\*\*|Донор:)\s*")
 DONOR_TOKEN_RE = re.compile(r"Донор:")
 IDENT_RE = re.compile(r"(?<![\w:])(?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*(?![\w:])")
+# The public CLI verb is distinct from the old Rust symbol named `save`.
+SETTINGS_SAVE_CLI_RE = re.compile(r"(\bswarm (?:--data-dir \$\w+ )?settings )save(?=[\s`]|$)")
 QUALIFIED_RE = re.compile(r"(?<![\w:])(?:crate|self|super|[A-Za-z_]\w*)(?:::[A-Za-z_]\w+)+(?![\w:])")
 CODE_REF_RE = re.compile(r"^(.+\.rs):([1-9][0-9]*)(?:-([1-9][0-9]*))?$")
 STAGE_FIELDS = {
@@ -145,7 +147,7 @@ def check_text(path, lines, allow_donor, symbols, errors, line_numbers=None):
         for match in RS_RE.finditer(normalized_line):
             errors.append(f"{path}:{line_no}: current Rust source location in target contract: {match.group(0)}")
         tokens = set()
-        for match in IDENT_RE.finditer(normalized_line):
+        for match in IDENT_RE.finditer(SETTINGS_SAVE_CLI_RE.sub(r"\1", normalized_line)):
             token = match.group(0).removeprefix("r#")
             parts = [part.removeprefix("r#") for part in token.split("::")]
             tokens.update("::".join(parts[start:]) for start in range(len(parts)))

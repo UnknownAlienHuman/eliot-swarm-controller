@@ -198,6 +198,17 @@ impl Store {
         turn_admission_on(&self.connection, task_id, op_id)
     }
 
+    /// Recheck dispatch authority after waiting for an admitted control's journal frame.
+    pub fn check_task_turn_dispatch(&self, admission: &TaskTurnAdmission) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let scope = &admission.receipt.scope;
+        require_current_task_scope_on(&self.connection, scope)?;
+        task_source_runtime_on(&self.connection, scope)?
+            .filter(|runtime| runtime.op_id == admission.runtime.op_id)
+            .map(|_| ())
+            .ok_or_else(no_live_turn)
+    }
+
     pub fn task_turn_control_receipt(
         &self,
         admission: &TaskTurnAdmission,

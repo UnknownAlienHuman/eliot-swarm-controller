@@ -2,6 +2,7 @@ pub(crate) mod assignment;
 mod projects;
 pub(crate) mod schedule;
 
+pub(crate) use projects::check_project_overlays;
 pub(crate) use schedule::parse_positive_duration_ms;
 
 use crate::{bus::Bus, logging, router::Router};
@@ -11,8 +12,6 @@ use eliot_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -41,126 +40,6 @@ pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
         ));
     }
     Ok(value)
-}
-
-pub(crate) async fn check_legacy_automation_cutover(
-    data_root: &Path,
-    store: &eliot_store::Store,
-) -> Result<()> {
-    store.require_legacy_folder_intents_drained()?;
-    store.require_legacy_run_wakes_drained()?;
-    let unresolved = store.pending_legacy_automation()?;
-    if !unresolved.is_empty() {
-        let examples = unresolved
-            .iter()
-            .take(3)
-            .map(|row| format!("{} ({}, {:?})", row.command_id, row.verb, row.state))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!(
-                "legacy automation cutover is blocked by {} unresolved original outcomes: {examples}. Resume a compatible prior daemon to reconcile those ids, then retry startup",
-                unresolved.len()
-            ),
-        ));
-    }
-
-    store.require_legacy_timer_waits_drained()?;
-    crate::config::load_automation_config(data_root)?;
-
-    if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            format!(
-                "legacy automation cutover is blocked while owner Rule file `{file}` remains. The new daemon cannot prove its active configuration state, so migrate or remove it with a compatible prior release"
-            ),
-        ));
-    }
-
-    for project in crate::config::load_project_registration_config(data_root)? {
-        let registration = projects::legacy_rule_registration(data_root, &project.id).await?;
-        if let Some(file) = legacy_rule_file(
-            &Path::new(&registration.checkout)
-                .join(".eliot")
-                .join("rules"),
-            &project.id,
-        )? {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "legacy automation cutover is blocked while project `{}` Rule file `{file}` remains. The new daemon cannot prove its active configuration state, so migrate or remove it with a compatible prior release",
-                    project.id
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn legacy_rule_file(directory: &Path, scope: &str) -> Result<Option<String>> {
-    let metadata = match fs::symlink_metadata(directory) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                format!("cannot inspect legacy {scope} Rule directory"),
-            ));
-        }
-    };
-    if !metadata.is_dir() || crate::platform::is_reparse_point(&metadata) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            format!("legacy {scope} Rule directory is not a private regular directory"),
-        ));
-    }
-    let entries = fs::read_dir(directory).map_err(|_| {
-        Error::new(
-            ErrorCode::Unavailable,
-            format!("cannot enumerate legacy {scope} Rule directory"),
-        )
-    })?;
-    for (index, entry) in entries.enumerate() {
-        if index >= 256 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!("legacy {scope} Rule directory exceeds the bounded startup inventory"),
-            ));
-        }
-        let entry = entry.map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                format!("cannot read an entry in the legacy {scope} Rule directory"),
-            )
-        })?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                format!("cannot inspect an entry in the legacy {scope} Rule directory"),
-            )
-        })?;
-        if crate::platform::is_reparse_point(&metadata) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                format!("legacy {scope} Rule directory contains a reparse point"),
-            ));
-        }
-        if metadata.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "toml")
-        {
-            return Ok(Some(
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("<unreadable-name>")
-                    .to_owned(),
-            ));
-        }
-    }
-    Ok(None)
 }
 
 fn project_registration_input(
