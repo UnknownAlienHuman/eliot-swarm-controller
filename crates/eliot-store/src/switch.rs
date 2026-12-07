@@ -2522,12 +2522,13 @@ impl Store {
                         db!(tx.execute(
                             "INSERT OR REPLACE INTO agent_successors(agent, generation, successor)
                              VALUES (?1, ?2, ?3)",
-                            params![
-                                parse_agent_id(&request.from)?,
-                                request.from_generation,
-                                created
-                            ],
+                            params![source_num, request.from_generation, created],
                         ));
+                        super::restart_queue::close_resolved_update_stop_waits_tx(
+                            &tx,
+                            Some(source_num),
+                            now,
+                        )?;
                     }
                     coordination::sync_owner_wait_tx(
                         &tx,
