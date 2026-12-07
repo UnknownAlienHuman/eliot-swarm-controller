@@ -247,20 +247,40 @@ impl Store {
         retained_stop_decision(&self.connection, callback, &stop_callback_digest(callback)?)
     }
 
-    /// Answer a live retry from the retained decision before gathering new
-    /// evidence. Only a live, current invocation without a receipt needs Git.
-    pub fn read_live_task_stop_callback(
-        &self,
+    /// Complete a callback whose decision needs no worktree evidence. The
+    /// caller holds the writer from this check through the decision, so a
+    /// CheckRun or a prior block cannot appear between them.
+    pub fn decide_task_stop_without_capture(
+        &mut self,
         callback: &TaskStopCallback,
         live_until: Instant,
-    ) -> Result<Option<TaskStopDecision>> {
+    ) -> Result<Option<Change<TaskStopDecision>>> {
         self.ensure_committed_reads()?;
-        live_stop_decision(
-            &self.connection,
-            callback,
-            &stop_callback_digest(callback)?,
-            live_until,
-        )
+        let digest = stop_callback_digest(callback)?;
+        if let Some(value) = live_stop_decision(&self.connection, callback, &digest, live_until)? {
+            return Ok(Some(Change {
+                value,
+                events: Vec::new(),
+            }));
+        }
+        let scope = &callback.scope;
+        let needs_capture: bool = db!(self.connection.query_row(
+            "SELECT COALESCE(json_extract(t.counters,'$.stop_blocks'),0)<>0
+                OR EXISTS(SELECT 1 FROM check_runs
+                          WHERE task_id=t.id AND rev=?2 AND gen=?3
+                            AND detector_fingerprint IS NOT NULL)
+             FROM tasks t WHERE t.id=?1",
+            params![scope.task, scope.rev, scope.r#gen],
+            |row| row.get(0),
+        ));
+        if needs_capture {
+            return Ok(None);
+        }
+        // There is no block to reset and no CheckRun that could produce one.
+        // The first future block saves its own snapshot before progress can
+        // be compared against that block.
+        self.decide_task_stop_callback(callback, live_until, None)
+            .map(Some)
     }
 
     pub fn task_turn_capture_boundary(
