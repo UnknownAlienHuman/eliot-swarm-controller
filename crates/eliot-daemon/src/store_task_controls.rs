@@ -112,6 +112,7 @@ impl StoreLock {
         let change = context.admit(&mut store, |store, principal| {
             store.stop_task(principal, &request, &policy, now_ms())
         })?;
+        self.task_control_journal.stop_committed.send_replace(());
         drop(admission);
         let id =
             matches!(&context.caller, TaskControlCaller::Local(_)).then_some(request.id.as_str());

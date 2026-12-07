@@ -1153,11 +1153,17 @@ impl Router {
         // between checking the Attempt and waiting for its event. Dropping
         // profile.store closes the caller reply and stops its owned reader.
         let mut events = self.inner.bus.subscribe();
+        let mut stops = self
+            .inner
+            .store
+            .task_control_journal
+            .stop_committed
+            .subscribe();
         let request = tokio::select! {
             request = self.task_attempt_runtime(
                 intent, qualification, executable, workspace, resume_session,
             ) => request,
-            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events) => {
+            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events, &mut stops) => {
                 cancelled?;
                 return Ok(());
             },
@@ -1256,21 +1262,25 @@ impl Router {
         &self,
         scope: &CommandScope,
         events: &mut broadcast::Receiver<Event>,
+        stops: &mut watch::Receiver<()>,
     ) -> Result<()> {
         loop {
             if !self.task_start_preparation_active(scope).await? {
                 return Ok(());
             }
-            match events.recv().await {
-                Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new(
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
                         ErrorCode::Unavailable,
                         "Task controller event bus is closed",
-                    ));
-                }
+                    )),
+                },
+                signal = stops.changed() => signal.map_err(|_| Error::new(
+                    ErrorCode::Unavailable,
+                    "Task Stop commit signal is closed",
+                ))?,
             }
         }
     }
