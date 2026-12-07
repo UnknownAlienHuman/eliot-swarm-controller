@@ -575,9 +575,10 @@ impl WorkspaceManager {
             .and_then(|outcome| outcome.get("resume_previous"))
             .and_then(|previous| previous.get("outcome"))
             .and_then(|outcome| {
-                outcome
-                    .get("verified_creation")
-                    .or_else(|| outcome.get("result"))
+                (outcome["stage"] == "creation")
+                    .then(|| outcome.get("result"))
+                    .flatten()
+                    .or_else(|| outcome.get("verified_creation"))
             })
             .and_then(|result| result.get("branch_drift"))
             .and_then(|value| serde_json::from_value(value.clone()).ok());
