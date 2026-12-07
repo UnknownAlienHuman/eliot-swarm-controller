@@ -8,9 +8,9 @@ use facts::{edit_note_text, new_note_paths, stored_edit_path_keys};
 
 use super::*;
 use eliot_core::{
-    ContextEditPath, ContextItem, ContextOutcome, InjectArgs, InjectPoint,
-    api::harness::MAX_HARNESS_MODEL_ID_BYTES, swarm_note, swarm_note_with_trusted_review_labels,
-    turn_started_data,
+    BACKGROUND_WAKE_PRINCIPAL, ContextEditPath, ContextItem, ContextOutcome, InjectArgs,
+    InjectPoint, api::harness::MAX_HARNESS_MODEL_ID_BYTES, swarm_note,
+    swarm_note_with_trusted_review_labels, turn_started_data,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -123,6 +123,79 @@ pub(super) struct ContextConsumer<'a> {
 }
 
 impl Store {
+    /// Admit an automatic-wake `inject` directly into an active turn (`TurnSafePoint`
+    /// or `ActiveTurn`). Refuses `bad_state` if the Agent became idle or changed turns,
+    /// so the caller falls back cleanly to `send`.
+    pub fn background_wake_admit_inject(
+        &mut self,
+        wake: &BackgroundWakeRecord,
+        active_turn: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<Change<Option<String>>> {
+        self.ensure_writer_healthy()?;
+        let agent_num = parse_agent_id(&wake.agent)?;
+        let outcome = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let agent = load_agent_by_num(&tx, agent_num)?
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "wake target Agent is absent"))?;
+            if agent.generation != wake.generation
+                || agent.is_terminal()
+                || agent.observe_only
+                || !matches!(
+                    agent.state,
+                    eliot_core::AgentState::Busy | eliot_core::AgentState::Waiting
+                )
+                || agent.active_turn.as_deref() != Some(active_turn)
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Agent is no longer in the active turn for mid-turn wake inject",
+                ));
+            }
+            let points = context_points(&agent)?;
+            if !points
+                .iter()
+                .any(|point| matches!(point, InjectPoint::TurnSafePoint | InjectPoint::ActiveTurn))
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Agent does not support mid-turn context injection",
+                ));
+            }
+            let mut request = SubmitCommand::new(wake.delivery_command_id.clone(), "inject");
+            request.target = Some(wake.agent.clone());
+            request.expected_generation = Some(wake.generation);
+            request.expected_turn_id = Some(active_turn.to_owned());
+            request.args = json!(eliot_core::InjectArgs {
+                text: text.to_owned(),
+                point: InjectPoint::Soonest,
+                expires_at_ms: None,
+            });
+            let digest = admission::command_payload_digest(&request)?;
+            let accepted = admit_tx(&tx, BACKGROUND_WAKE_PRINCIPAL, &request, &digest, now, None)?;
+            if accepted.data["application_point"] == "next_input" {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "wake inject resolved to next_input instead of active turn",
+                ));
+            }
+            let active_turn_cmd = (accepted.data["application_point"] == "active_turn")
+                .then(|| wake.delivery_command_id.clone());
+            db!(background_wakes::mark_inject_delivery_pending_tx(&tx, wake));
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(Change {
+                value: active_turn_cmd,
+                events: vec![accepted],
+            })
+        })();
+        self.fault_on_persistence_error(&outcome);
+        outcome
+    }
+
     /// Expire a bounded slice of unclaimed next-input items without a SEND.
     pub fn expire_next_input_contexts(&mut self, now: i64) -> Result<Vec<Event>> {
         const DUE: &str = "SELECT id, target, generation
