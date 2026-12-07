@@ -278,7 +278,7 @@ callers = [
 [[table]]
 name = "completion_digests"
 owner = "src/digests.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs"]
+legacy_writers = []
 callers = ["src/router/child_run.rs", "src/router/digests.rs"]
 
 [[table]]

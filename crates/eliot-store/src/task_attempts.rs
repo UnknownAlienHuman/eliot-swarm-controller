@@ -1040,8 +1040,9 @@ fn task_turn_receipts(
              SELECT seq,kind,source,runtime_id,task_rev,data,
                     json_extract(data,'$.turn_id') AS turn_id,
                     json_extract(data,'$.scope.op_id') AS op_id
-             FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+                AND family IN ('turn','message','tool','request') AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
                     OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
                     OR (source='daemon' AND kind='turn.unknown'
