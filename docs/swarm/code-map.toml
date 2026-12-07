@@ -6566,6 +6566,15 @@ src = "checked"
 edits = [{ stage = 6, what = "Move events.put send, exact source ACK validation and rejection versus unknown classification onto the journal-backed Runtime connection.", refs = ["crates/eliot-plugin/src/peer.rs:416", "crates/eliot-plugin/src/peer.rs:464-499"] }]
 
 [[entry]]
+path = "crates/eliot-plugin/src/peer/task_source.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Reuse ordered Task source publication and receipt settlement across daemon attachments."
+why = "Antigravity and OpenCode publish retained Task source frames through one ordered acknowledgement loop."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-plugin/src/peer/journal.rs"
 fate = "keep"
 stage = 6

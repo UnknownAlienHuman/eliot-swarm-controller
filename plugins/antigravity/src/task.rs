@@ -10,11 +10,14 @@ use eliot_core::{
 };
 use eliot_plugin::{
     CommitSink, PeerClient,
-    peer::journal::{self, Journal},
+    peer::{
+        journal::{self, Journal},
+        task_source::{self, PublicationErrors},
+    },
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
+use tokio::{sync::watch, task::JoinHandle};
 
 #[derive(Clone)]
 pub(crate) struct TaskSource {
@@ -54,12 +57,17 @@ impl TaskSource {
             published: published_rx,
             secrets: SecretPolicy::new([credential.clone(), task_credential]),
         };
-        let publisher = tokio::spawn(publish_task_source(
+        let publisher = tokio::spawn(task_source::publish(
             journal,
             credential,
             retained_rx,
             daemon,
             published,
+            crate::host::TIMEOUT,
+            PublicationErrors {
+                attachment_closed: "Antigravity Runtime attachment closed",
+                non_task_frame: "Antigravity Task journal contains a non-Task frame",
+            },
         ));
         Ok((source, publisher))
     }
@@ -99,89 +107,13 @@ impl TaskSource {
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
-        let mut published = self.published.clone();
-        let until = Instant::now() + crate::host::TIMEOUT;
-        loop {
-            if self.journal.pending().await?.is_empty() {
-                return Ok(());
-            }
-            if tokio::time::timeout_at(until, published.changed())
-                .await
-                .is_err()
-                || published.has_changed().is_err()
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Antigravity Task source has unacknowledged facts",
-                ));
-            }
-        }
-    }
-}
-
-async fn publish_task_source(
-    journal: Journal,
-    credential: String,
-    mut retained: watch::Receiver<u64>,
-    mut daemon: watch::Receiver<Option<PeerClient>>,
-    published: watch::Sender<bool>,
-) -> Result<()> {
-    loop {
-        let client = daemon
-            .wait_for(|peer| peer.as_ref().is_some_and(|peer| !peer.is_retired()))
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::TransportClosed,
-                    "Antigravity Runtime attachment closed",
-                )
-            })?
-            .clone()
-            .expect("attachment checked");
-        let sink = CommitSink::new(client.clone(), credential.clone());
-        retained.borrow_and_update();
-        let result = tokio::select! {
-            biased;
-            changed = daemon.changed() => {
-                changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "Antigravity Runtime attachment closed"))?;
-                continue;
-            }
-            result = async {
-                for (frame, digest, batch) in journal.pending().await? {
-                    let journal::Batch::Task(batch) = batch else {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, "Antigravity Task journal contains a non-Task frame"));
-                    };
-                    sink.publish_retained_task(batch, frame, digest, &journal, Instant::now() + crate::host::TIMEOUT).await?;
-                    published.send_modify(|value| *value = !*value);
-                }
-                Ok::<_, Error>(())
-            } => result,
-        };
-        if let Err(error) = result {
-            if client.is_retired()
-                || matches!(
-                    error.code,
-                    ErrorCode::TransportClosed | ErrorCode::TransportWrite
-                )
-            {
-                daemon.changed().await.map_err(|_| {
-                    Error::new(
-                        ErrorCode::TransportClosed,
-                        "Antigravity Runtime attachment closed",
-                    )
-                })?;
-                continue;
-            }
-            return Err(error);
-        }
-        tokio::select! {
-            changed = daemon.changed() => {
-                if changed.is_err() { return Ok(()); }
-            }
-            changed = retained.changed() => {
-                if changed.is_err() { return Ok(()); }
-            }
-        }
+        task_source::require_settled(
+            &self.journal,
+            self.published.clone(),
+            crate::host::TIMEOUT,
+            "Antigravity Task source has unacknowledged facts",
+        )
+        .await
     }
 }
 

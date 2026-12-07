@@ -9,7 +9,10 @@ use eliot_core::{
     TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
     TaskSourceBatch,
 };
-use eliot_plugin::CommitSink;
+use eliot_plugin::{
+    CommitSink,
+    peer::task_source::{self, PublicationErrors},
+};
 use std::io::Read as _;
 use tokio::task::JoinHandle;
 
@@ -79,87 +82,13 @@ impl TaskSource {
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
-        let mut published = self.published.clone();
-        let until = Instant::now() + RPC_TIMEOUT;
-        loop {
-            if self.journal.pending().await?.is_empty() {
-                return Ok(());
-            }
-            if timeout_at(until, published.changed()).await.is_err()
-                || published.has_changed().is_err()
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "OpenCode Task source has unacknowledged facts",
-                ));
-            }
-        }
-    }
-}
-
-async fn publish_task_source(
-    journal: Journal,
-    credential: String,
-    mut retained: watch::Receiver<u64>,
-    mut daemon: watch::Receiver<Option<PeerClient>>,
-    published: watch::Sender<bool>,
-) -> Result<()> {
-    loop {
-        let client = daemon
-            .wait_for(|peer| peer.as_ref().is_some_and(|peer| !peer.is_retired()))
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::TransportClosed,
-                    "OpenCode Runtime attachment closed",
-                )
-            })?
-            .clone()
-            .expect("attachment was checked");
-        let sink = CommitSink::new(client, credential.clone());
-        retained.borrow_and_update();
-        let result = tokio::select! {
-            biased;
-            changed = daemon.changed() => {
-                changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Runtime attachment closed"))?;
-                continue;
-            }
-            result = async {
-                for (frame, digest, batch) in journal.pending().await? {
-                    let journal::Batch::Task(batch) = batch else {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, "OpenCode Task source has a non-Task frame"));
-                    };
-                    sink.publish_retained_task(batch, frame, digest, &journal, Instant::now() + RPC_TIMEOUT).await?;
-                    published.send_modify(|value| *value = !*value);
-                }
-                Ok::<_, Error>(())
-            } => result,
-        };
-        if let Err(error) = result {
-            if sink.peer_retired()
-                || matches!(
-                    error.code,
-                    ErrorCode::TransportClosed | ErrorCode::TransportWrite
-                )
-            {
-                daemon.changed().await.map_err(|_| {
-                    Error::new(
-                        ErrorCode::TransportClosed,
-                        "OpenCode Runtime attachment closed",
-                    )
-                })?;
-                continue;
-            }
-            return Err(error);
-        }
-        tokio::select! {
-            changed = daemon.changed() => {
-                if changed.is_err() { return Ok(()); }
-            }
-            changed = retained.changed() => {
-                if changed.is_err() { return Ok(()); }
-            }
-        }
+        task_source::require_settled(
+            &self.journal,
+            self.published.clone(),
+            RPC_TIMEOUT,
+            "OpenCode Task source has unacknowledged facts",
+        )
+        .await
     }
 }
 
@@ -909,12 +838,17 @@ impl OpenCodePlugin {
             activity,
             interrupt_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
-        let publisher = tokio::spawn(publish_task_source(
+        let publisher = tokio::spawn(task_source::publish(
             journal,
             initialized.credential.clone(),
             retained_rx,
             daemon.clone(),
             published,
+            RPC_TIMEOUT,
+            PublicationErrors {
+                attachment_closed: "OpenCode Runtime attachment closed",
+                non_task_frame: "OpenCode Task source has a non-Task frame",
+            },
         ));
         let events = crate::events::spawn(
             frames,
