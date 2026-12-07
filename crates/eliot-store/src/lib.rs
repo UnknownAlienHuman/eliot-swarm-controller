@@ -3426,16 +3426,22 @@ impl Store {
         retention::coverage_pruned_through(&self.connection)
     }
 
-    /// Whether one stored command is a retained-unresolved unknown under the
-    /// drain predicate: `unknown` with no live process, turn or reader behind
-    /// its generation. Single-row check, so per-id classification needs no id
-    /// lists and never approaches the SQLite variable limit.
-    pub fn is_retained_unknown(&self, id: &str) -> Result<bool> {
+    /// Classify the daemon's current unknown IDs using the same durable
+    /// predicate as the drain page and count.
+    pub fn retained_unknown_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
         let sql = format!(
-            "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND {RETAINED_UNKNOWN_PREDICATE})"
+            "SELECT commands.id FROM json_each(?1) AS requested
+             CROSS JOIN commands ON commands.id = requested.value
+             WHERE {RETAINED_UNKNOWN_PREDICATE}"
         );
-        self.connection
-            .query_row(&sql, [id], |row| row.get(0))
+        let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
+        statement
+            .query_map([encode_json(&ids)?], |row| row.get(0))
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<_>>()
             .map_err(sql_error!())
     }
 
@@ -3459,8 +3465,8 @@ impl Store {
         self.list_commands_matching(RETAINED_UNKNOWN_PREDICATE, limit)
     }
 
-    /// Observation mode for one bounded drain page. The caller holds the
-    /// Store writer from the retained-command predicate through this read.
+    /// Observation mode for one bounded drain page. Read it with the page in
+    /// one committed snapshot or under the writer lock.
     pub fn drain_agent_observation_modes(
         &self,
         page: &[Command],
