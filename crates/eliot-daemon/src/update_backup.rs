@@ -33,9 +33,11 @@ const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
 /// adds bound launch frames, version 3 supports transferred Workspaces, and
-/// version 4 retains the bound launch's check policy on replay, and version 5
-/// distinguishes a verified detached HEAD from a symbolic branch grant.
-pub const CONTROL_READER_VERSION: u8 = 5;
+/// version 4 retains the bound launch's check policy on replay. Version 5
+/// finishes restart-clean Workspace release, version 6 verifies detached
+/// Workspace custody, and version 7 supports both capabilities. The two
+/// single-capability readers are deliberately not interchangeable.
+pub const CONTROL_READER_VERSION: u8 = 6;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1875,7 +1877,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     .is_none_or(serde_json::Value::is_null)
                 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1..=5 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=7 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (reader >= 4
                     || record
@@ -2107,13 +2109,14 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
-    if reader < 5
+    if reader != 6
+        && reader < 7
         && let Some(agent) = store.detached_workspace_agent()?
     {
         return Err(Error::new(
             ErrorCode::RollbackHeld,
             format!(
-                "Agent a{agent} retains a verified detached Workspace; rollback requires control journal compatibility version 5"
+                "Agent a{agent} retains a verified detached Workspace; rollback requires detached Workspace reader 6 or combined reader 7"
             ),
         ));
     }

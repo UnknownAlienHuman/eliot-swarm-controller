@@ -2981,7 +2981,10 @@ impl TaskControlReader<'_> {
                  WHERE w.phase!='removed'
                    AND (json_extract(w.outcome,'$.verified_creation.state')='verified_detached'
                      OR (json_extract(w.outcome,'$.stage')='creation'
-                         AND json_extract(w.outcome,'$.result.state')='verified_detached'))
+                         AND json_extract(w.outcome,'$.result.state')='verified_detached')
+                     OR json_extract(w.outcome,'$.resume_previous.outcome.verified_creation.state')='verified_detached'
+                     OR (json_extract(w.outcome,'$.resume_previous.outcome.stage')='creation'
+                         AND json_extract(w.outcome,'$.resume_previous.outcome.result.state')='verified_detached'))
                  ORDER BY w.agent LIMIT 1",
                 [],
                 |row| row.get(0),
