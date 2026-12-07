@@ -91,13 +91,15 @@ pub(crate) fn record_update_candidate_attempt(
 /// point is gone. A failed successor may have replaced the candidate marker;
 /// the predecessor's accepted marker survives that rollback.
 pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
-    let current_sha = crate::build_identity::current().executable_sha256;
+    let current_sha = crate::build_identity::current()
+        .executable_sha256
+        .as_deref();
     let candidate = read_update_candidate_attempt(root)?;
     if let Some(marker) = candidate.as_ref() {
-        if marker.executable_sha256.as_deref() == current_sha.as_deref() {
-            if candidate_update_accepted(root, marker)? {
-                return Ok(true);
-            }
+        if marker.executable_sha256.as_deref() == current_sha
+            && candidate_update_accepted(root, marker)?
+        {
+            return Ok(true);
         }
         if marker.executable_sha256.is_none() {
             return Ok(false);
@@ -110,7 +112,7 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
         }
     }
     if let Some(accepted) = read_update_marker(root, UPDATE_ACCEPTED_CANDIDATE)?
-        && accepted.executable_sha256.as_deref() == current_sha.as_deref()
+        && accepted.executable_sha256.as_deref() == current_sha
     {
         return candidate_update_accepted(root, &accepted);
     }

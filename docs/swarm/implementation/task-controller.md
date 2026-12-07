@@ -144,9 +144,9 @@ During the first deployment of v3 Workspace writes, nonterminal
 `restart_clean` cleanup waits before planning or sending an effect until the
 candidate's exact update has completed: a ready health assessment names its
 backup, and that attempt's rollback backup has been discarded. Unrelated
-retained backups do not hold an accepted reader-5 image. A retained attempt
-marker binds that decision to the candidate executable across restarts. A
-later candidate saves its accepted predecessor's marker before replacing its
+retained backups do not hold an accepted compatibility-version-5 image. A
+retained attempt marker binds that decision to the candidate executable across
+restarts. A later candidate saves its accepted predecessor's marker before replacing its
 own; both matching ready decisions survive health-record pruning, so rollback
 to the accepted predecessor resumes cleanup once the later attempt's exact
 rollback evidence has gone, including when both images have identical bytes.
