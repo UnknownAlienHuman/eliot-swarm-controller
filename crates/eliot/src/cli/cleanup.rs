@@ -63,6 +63,7 @@ pub(crate) async fn run_cleanup(
             project,
             older_than,
             stopped_worktree_holds,
+            stopped_older_than,
             retire_native_store,
             after,
         } => {
@@ -86,6 +87,7 @@ pub(crate) async fn run_cleanup(
                 project,
                 older_than,
                 stopped_worktree_holds,
+                stopped_older_than,
                 retire_native_store,
                 worktree_cache_boot: None,
                 continuation,
@@ -198,6 +200,7 @@ async fn read_cleanup_plan(
             && request.scope != CleanupScope::SelfTree
             && request.older_than.is_none()
             && !request.stopped_worktree_holds
+            && request.stopped_older_than.is_none()
             && request.retire_native_store.is_none())
     {
         request.worktree_cache_boot = advertised_cache_boot(data).await;

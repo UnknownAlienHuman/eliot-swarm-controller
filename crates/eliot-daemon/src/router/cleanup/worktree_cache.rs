@@ -133,30 +133,15 @@ impl Router {
         &self,
         request: &CleanupPlanRequest,
     ) -> Result<CleanupPlan> {
-        let binding = cleanup_plan_request_binding("owner", request, false, false)?;
-        let after = request
-            .continuation
-            .as_deref()
-            .map(PlanContinuation::decode)
-            .transpose()?;
-        let cursor = match &after {
-            None => None,
-            Some(page) if page.request_binding.as_ref() == Some(&binding) => {
-                page.backfill_after.as_deref().map(Some).ok_or_else(|| {
-                    Error::invalid_field("continuation", "stopped worktree cursor")
-                })?
-            }
-            Some(_) => {
-                return Err(Error::invalid_field(
-                    "continuation",
-                    "stopped worktree cursor",
-                ));
-            }
-        };
+        let (binding, cursor) = stopped_worktree_cursor(request)?;
         let (rows, more) = {
             let store = self.inner.store.lock().await;
-            let (rows, more) =
-                store.stopped_workspaces_page(cursor, request.project.as_deref(), 6)?;
+            let (rows, more) = store.stopped_workspaces_page(
+                cursor.as_deref(),
+                request.project.as_deref(),
+                None,
+                6,
+            )?;
             let rows = rows
                 .into_iter()
                 .map(|workspace| {
@@ -172,18 +157,12 @@ impl Router {
                 .collect::<Result<Vec<_>>>()?;
             (rows, more)
         };
-        let continuation = if more {
-            Some(
-                PlanContinuation {
-                    backfill_after: rows.last().map(|(workspace, _, _)| workspace.agent.clone()),
-                    request_binding: Some(binding),
-                    ..Default::default()
-                }
-                .encode()?,
-            )
-        } else {
-            None
-        };
+        let continuation = stopped_worktree_continuation(
+            binding,
+            rows.last()
+                .map(|(workspace, _, _)| workspace.agent.as_str()),
+            more,
+        )?;
         let mut held_worktrees = Vec::new();
         let policy = self.secret_policy_snapshot();
         for (workspace, generation, hold) in rows {

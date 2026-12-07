@@ -122,6 +122,7 @@ impl Router {
         for agent in agents {
             if let Some(artifact) = self.agent_delete_session(agent).await? {
                 items.push(CleanupCandidate {
+                    stopped_retirement: None,
                     artifact,
                     bytes: None,
                     verdict: "safe".to_owned(),
@@ -142,6 +143,7 @@ impl Router {
                     git.planned_tip = tip;
                 }
                 items.push(CleanupCandidate {
+                    stopped_retirement: None,
                     artifact,
                     bytes: None,
                     verdict: "safe".to_owned(),
@@ -155,6 +157,7 @@ impl Router {
                     .cleanup_preflight(&artifact, CLEANUP_PLAN_MAX_PREFLIGHT)
                     .await?;
                 items.push(CleanupCandidate {
+                    stopped_retirement: None,
                     artifact,
                     bytes: Some(bytes),
                     verdict: "safe".to_owned(),
