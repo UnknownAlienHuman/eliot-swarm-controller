@@ -728,7 +728,7 @@ macro_rules! swarm_methods {
                 checked, "Replace tag groups of Agents or chats with revision readback.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]};
             ChatGroup: "chat.group", $crate::api::ChatGroupRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_group(request, principal),
-                "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
+                checked, "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
             CleanupPlan: "cleanup.plan", $crate::api::CleanupPlanRequest => $crate::api::CleanupPlan,
                 true, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
                 "Retain a bounded cleanup plan: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
