@@ -1328,17 +1328,13 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
     // reclaims a settled plan, its receipt becomes eligible for pruning and
     // exact retries read back as retained (plan present) or history-gap
     // (receipt pruned after reclaim).
-    let deleted = db!(tx.execute(
-        &format!(
-            "DELETE FROM writes WHERE id IN ({})",
-            prune_write_select("cleanup_plans", true)
-        ),
-        rusqlite::named_params! {
-            ":write_cutoff": cutoff,
-            ":write_limit": RETENTION_BATCH_ENTRIES,
-            ":running_goal": super::goals::goal_round_running_outcome_json()?,
+    let deleted = delete_expired_writes(
+        tx,
+        WriteRetentionBatch {
+            cutoff,
+            limit: RETENTION_BATCH_ENTRIES,
         },
-    )) as i64;
+    )? as i64;
     if deleted > 0 {
         advance_external_call_id_fence_tx(tx, cutoff).map_err(sql_error!())?;
     }
@@ -1358,7 +1354,7 @@ fn has_trigger_checkpoints(connection: &Connection) -> Result<bool> {
         .map_err(sql_error!())
 }
 
-fn prune_write_select(plans: &str, has_triggers: bool) -> String {
+pub(super) fn prune_write_select(plans: &str, has_triggers: bool) -> String {
     let trigger_pin = if has_triggers {
         "AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)"
     } else {

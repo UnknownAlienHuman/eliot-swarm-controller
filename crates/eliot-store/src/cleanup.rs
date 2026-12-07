@@ -2044,14 +2044,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        tx.execute(
-            "UPDATE writes
-             SET result=json_set(result, '$.state', 'interrupted',
-                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
-             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
-            [now],
-        )
-        .map_err(sql_error!())?;
+        interrupt_running_bulk_cleanup_writes(&tx, now).map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -3517,12 +3510,16 @@ fn update_cleanup_result(
     method: &str,
     response: &impl serde::Serialize,
 ) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
-            params![encode_json(response)?, id, principal, method],
-        )
-        .map_err(sql_error!())?;
+    let changed = record_cleanup_write_result(
+        tx,
+        CleanupWriteResult {
+            result_json: &encode_json(response)?,
+            id,
+            principal,
+            method,
+        },
+    )
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
