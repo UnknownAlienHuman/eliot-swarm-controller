@@ -2718,7 +2718,6 @@ impl CodexPlugin {
             &mcp_allow,
             controller_executable,
             mcp_cloud_hostname.as_deref(),
-            Instant::now() + crate::discovery::PROFILE_STORE_TIMEOUT,
         )
         .await?;
         serde_json::to_value(binding).map_err(|_| {

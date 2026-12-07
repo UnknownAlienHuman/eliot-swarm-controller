@@ -928,7 +928,7 @@ pub struct NativeChild {
 }
 
 #[derive(Clone)]
-struct ProcessExit {
+pub(crate) struct ProcessExit {
     status: ExitStatus,
     observed_at: Instant,
 }
@@ -1286,7 +1286,7 @@ impl NativeChild {
         self.pid
     }
 
-    fn process_exit_signal(&self) -> watch::Receiver<Option<ProcessExit>> {
+    pub(crate) fn process_exit_signal(&self) -> watch::Receiver<Option<ProcessExit>> {
         self.process_exit.clone()
     }
 
@@ -1617,6 +1617,41 @@ impl NativeWriter {
                 format!("{} write outcome is unknown", self.labels.server),
             )),
         }
+    }
+
+    /// Send a metadata request while the owned native child is alive. The
+    /// caller owns cancellation and process cleanup; pipe failure is definite
+    /// transport evidence instead of a synthetic write deadline.
+    pub async fn send_wait(&self, encoded: String) -> Result<()> {
+        if self.process_unavailable() {
+            return Err(self.process_exited_error());
+        }
+        if self.reader_closed() {
+            return Err(self.reader_closed_error());
+        }
+        let mut writer = self.writer.lock().await;
+        if self.process_unavailable() {
+            *writer = None;
+            return Err(self.process_exited_error());
+        }
+        if self.reader_closed() {
+            return Err(self.reader_closed_error());
+        }
+        let Some(writer) = writer.as_mut() else {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                format!(
+                    "{} stdin is shut down; write was not dispatched",
+                    self.labels.short
+                ),
+            ));
+        };
+        writer.send(encoded).await.map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("{} write outcome is unknown", self.labels.server),
+            )
+        })
     }
 
     fn process_exited_error(&self) -> Error {

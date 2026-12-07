@@ -296,6 +296,29 @@ impl ReaderTransport {
         super::compatible_manifest(value, harness)
     }
 
+    pub(super) async fn initialize_wait(&mut self, harness: &str) -> Result<PluginManifest> {
+        let method = if self.credential.is_empty() {
+            "discover.initialize"
+        } else {
+            "initialize"
+        };
+        let value = self
+            .client
+            .call_wait(
+                method,
+                json!({
+                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
+                    "credential": self.credential,
+                    "instance_dir": self.instance_dir.to_string_lossy(),
+                    "store_root": self.store_root.to_string_lossy(),
+                    "config": {"harness": harness},
+                }),
+            )
+            .await?;
+        super::compatible_manifest(value, harness)
+    }
+
     pub(super) async fn close_until(
         mut self,
         host: &PluginHost,
