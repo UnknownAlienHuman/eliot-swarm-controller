@@ -2,6 +2,7 @@ mod model;
 pub(crate) mod task;
 
 use eliot_core::ErrorCode;
+use eliot_core::api::{NativeNotice, NativeNoticeKind};
 use eliot_core::{
     CommandScope, ContextItem, Error, PendingRequest, ProviderRestriction, Result, SecretPolicy,
     SessionUsage, SourceHealthUpdate,
@@ -45,11 +46,12 @@ use crate::native::{
         NativeSessionContextUsageNotification, NativeSessionReadResult,
         NativeSessionStartedNotification, NativeSessionTokenUsageNotification,
         NativeSessionViewHealthChangedNotification, NativeTurnCompletedNotification,
-        NativeTurnModelAttemptStartedNotification, NativeTurnStartedNotification,
-        NativeTurnTerminal, NativeTurnUnqueuedNotification, NativeUserInputAnswerResult,
-        NativeUserInputCancelResult, NativeUserInputSettledNotification, NativeViewHealth,
-        NativeWorkflowItemNotification, session_usage_from_context_usage,
-        session_usage_from_token_usage, turn_usage, turn_usage_from_native,
+        NativeTurnModelAttemptStartedNotification, NativeTurnModelRetryScheduledNotification,
+        NativeTurnStartedNotification, NativeTurnTerminal, NativeTurnUnqueuedNotification,
+        NativeUserInputAnswerResult, NativeUserInputCancelResult,
+        NativeUserInputSettledNotification, NativeViewHealth, NativeWorkflowItemNotification,
+        session_usage_from_context_usage, session_usage_from_token_usage, turn_usage,
+        turn_usage_from_native,
     },
 };
 
@@ -3189,6 +3191,88 @@ impl EventProcessor {
                     )
                     .await?;
                 }
+            }
+            "turn/modelRetryScheduled" => {
+                let notification: NativeTurnModelRetryScheduledNotification =
+                    match serde_json::from_value(params) {
+                        Ok(notification) => notification,
+                        Err(_) => {
+                            return self
+                                .record_unclassified_native(
+                                    "muse.notification",
+                                    "turn/modelRetryScheduled",
+                                )
+                                .await;
+                        }
+                    };
+                if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
+                    return Ok(());
+                }
+                if self.status.active_turn_id.as_deref() != Some(notification.turn_id.as_str()) {
+                    // A delayed view fact cannot become a notice on a newer
+                    // live turn or revive the terminal turn it belonged to.
+                    if self
+                        .status
+                        .last_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.turn_id == notification.turn_id && turn.terminal)
+                    {
+                        return Ok(());
+                    }
+                    return self
+                        .record_unclassified_native("muse.notification", "turn/modelRetryScheduled")
+                        .await;
+                }
+                if notification.view_cursor.trim().is_empty()
+                    || notification.attempt == 0
+                    || notification.next_attempt <= notification.attempt
+                    || notification.next_attempt > notification.max_attempts
+                    || notification.source_range.get("stream").is_none()
+                    || notification.source_range.get("first").is_none()
+                    || notification.source_range.get("first")
+                        != notification.source_range.get("last")
+                {
+                    return self
+                        .record_unclassified_native("muse.notification", "turn/modelRetryScheduled")
+                        .await;
+                }
+                let native_id = event_id(
+                    &notification.session_id,
+                    &notification.turn_id,
+                    &eliot_core::task_revision_digest(
+                        applied_fact_key(
+                            "turn/modelRetryScheduled",
+                            &notification.view_cursor,
+                            &serde_json::json!({"turnId": notification.turn_id}),
+                        )
+                        .as_bytes(),
+                    ),
+                    "turn.notice",
+                )?;
+                let notice = NativeNotice {
+                    turn_id: notification.turn_id,
+                    kind: NativeNoticeKind::Retrying,
+                    provider_kind: None,
+                    message: Some(format!(
+                        "Muse model retry {}/{} scheduled after {} ms",
+                        notification.next_attempt,
+                        notification.max_attempts,
+                        notification.retry_delay_ms
+                    )),
+                    truncated: false,
+                };
+                notice.validate()?;
+                self.commit_event(
+                    "turn.notice",
+                    native_id,
+                    serde_json::to_value(notice).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Muse retry notice could not be encoded",
+                        )
+                    })?,
+                )
+                .await?;
             }
             "item/started" => {
                 let notification: NativeItemStartedNotification = serde_json::from_value(params)
