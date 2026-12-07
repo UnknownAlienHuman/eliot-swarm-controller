@@ -197,6 +197,9 @@ pub struct CleanupPlanRequest {
     /// Owner-only custody and cache measurements for stopped managed worktrees.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped_worktree_holds: bool,
+    /// Owner-only exclusive cutoff in Unix milliseconds for stopped worktree retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_older_than: Option<i64>,
     /// Owner nomination of a retired OpenCode store by its archived Agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retire_native_store: Option<String>,
@@ -229,7 +232,15 @@ impl CleanupPlanRequest {
                 ));
             }
         }
-        if self.stopped_worktree_holds
+        if self.stopped_older_than.is_some_and(|cutoff| cutoff < 0)
+            || (self.stopped_older_than.is_some() && self.stopped_worktree_holds)
+        {
+            return Err(Error::invalid_field(
+                "stopped_older_than",
+                "exclusive stop-time cutoff",
+            ));
+        }
+        if (self.stopped_worktree_holds || self.stopped_older_than.is_some())
             && (self.scope == CleanupScope::SelfTree
                 || self.older_than.is_some()
                 || self.retire_native_store.is_some()
@@ -237,7 +248,7 @@ impl CleanupPlanRequest {
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "stopped worktree holds require all or project scope without other cleanup filters",
+                "stopped worktree plans require all or project scope without other cleanup filters",
             ));
         }
         if self.older_than.is_some_and(|v| v < 0)
@@ -506,11 +517,21 @@ where
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupCandidate {
     pub artifact: ArtifactView,
+    /// Proof binding for selected Owner retirement. A legacy reader sees no
+    /// ordinary planned tip and cannot dispatch removal from this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_retirement: Option<StoppedWorktreeRetirement>,
     pub bytes: Option<u64>,
     pub verdict: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+pub struct StoppedWorktreeRetirement {
+    pub generation: i64,
+    pub tip: String,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
@@ -668,6 +689,7 @@ impl CleanupApplyAllRequest {
             project: self.project.clone(),
             older_than: self.older_than,
             stopped_worktree_holds: false,
+            stopped_older_than: None,
             retire_native_store: None,
             worktree_cache_boot: None,
             continuation: None,

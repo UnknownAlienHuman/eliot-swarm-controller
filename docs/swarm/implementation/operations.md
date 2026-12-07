@@ -189,6 +189,14 @@ identity check, and any measured bytes from Git-screened tagged caches. A
 partial measurement is marked incomplete. Follow `--after` even if a page
 contains no holds. The diagnostic creates no removal receipt or cleanup plan.
 
+Owner `swarm cleanup plan --stopped-older-than UNIX_MS` selects only managed
+worktrees whose current Agent generation stopped before the cutoff. Apply
+rechecks the exact stopped generation, checkout, clean contents and HEAD. The
+HEAD must be reachable from a fresh remote default or branch advertisement.
+Worktree-private refs, unverified work, and transferred custody keep the
+checkout. Removal uses the existing worktree receipt and leaves branch refs
+and Agent history available.
+
 **Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement retired with its writer: startup checks for outstanding resets before opening dispatch, and settling one needs a compatible previous daemon. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка

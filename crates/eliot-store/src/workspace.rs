@@ -2446,11 +2446,12 @@ impl Store {
         Ok((workspaces, total, more))
     }
 
-    /// List stopped owners of retained managed worktrees for the read-only diagnostics page.
+    /// List stopped owners of retained managed worktrees for cleanup inventory.
     pub fn stopped_workspaces_page(
         &self,
         after: Option<&str>,
         project: Option<&str>,
+        stopped_before: Option<i64>,
         limit: usize,
     ) -> Result<(Vec<WorkspacePreparation>, bool)> {
         self.ensure_committed_reads()?;
@@ -2463,12 +2464,17 @@ impl Store {
              WHERE agent > ?1 AND phase <> 'removed' AND EXISTS (
                  SELECT 1 FROM agents a WHERE a.id = workspaces.agent AND a.state = 'stopped'
                    AND (?2 IS NULL OR a.project = ?2)
-             ) ORDER BY agent LIMIT ?3"
+                   AND (?3 IS NULL OR (a.updated_at < ?3 AND NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.agent=a.id AND e.generation=a.generation
+                           AND e.kind IN ('session.ended','agent.stopped','agent.failed','agent.lost')
+                           AND e.ts >= ?3
+                   )))
+             ) ORDER BY agent LIMIT ?4"
             ))
             .map_err(sql_error!())?;
         let mut rows = stmt
             .query_map(
-                params![after, project, limit as i64 + 1],
+                params![after, project, stopped_before, limit as i64 + 1],
                 workspace_from_row,
             )
             .map_err(sql_error!())?
