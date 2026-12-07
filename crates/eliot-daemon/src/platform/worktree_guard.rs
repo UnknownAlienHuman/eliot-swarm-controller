@@ -13,6 +13,7 @@ use std::path::Path;
 mod windows {
     use super::*;
     use eliot_core::ErrorCode;
+    use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::{BTreeMap, HashSet},
@@ -39,7 +40,6 @@ mod windows {
 
     const MAX_ENTRIES: usize = 20_000;
     const MAX_DEPTH: usize = 64;
-    const MAX_JOURNAL_BYTES: usize = 64 * 1024;
     const FENCE_TIME: Duration = Duration::from_secs(10);
     const DENY_CREATE_MASK: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
     const WORLD_DENY_ACE: [u8; 20] = [
@@ -175,9 +175,12 @@ mod windows {
             if serde_json::to_vec(&value)
                 .map_err(|_| refused("could not serialize the ACL journal"))?
                 .len()
-                > MAX_JOURNAL_BYTES
+                > MAX_WORKTREE_ACL_JOURNAL_BYTES
             {
-                return Err(refused("ACL journal exceeds 64 KiB"));
+                return Err(refused(&format!(
+                    "ACL journal exceeds {} KiB",
+                    MAX_WORKTREE_ACL_JOURNAL_BYTES / 1024
+                )));
             }
             Ok(value)
         }
@@ -249,7 +252,7 @@ mod windows {
             if serde_json::to_vec(value)
                 .map_err(|_| refused("could not serialize the retained ACL journal"))?
                 .len()
-                > MAX_JOURNAL_BYTES
+                > MAX_WORKTREE_ACL_JOURNAL_BYTES
                 || journal.version != 1
                 || journal.entries.len() > MAX_ENTRIES
                 || journal.acls.len() > MAX_ENTRIES

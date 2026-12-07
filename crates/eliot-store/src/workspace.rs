@@ -7,6 +7,10 @@ const WORKSPACE_COLUMNS: &str = "agent, target_generation, start_command_id, pro
     repo_common_dir, requested_branch, base_ref, base_oid, worktree_path, frozen_setup,
     phase, setup_index, outcome, updated_at";
 
+/// A Windows ACL undo snapshot includes one path and identity per directory.
+/// Leave room for the rest of the workspace row within its 900 KiB readback cap.
+pub const MAX_WORKTREE_ACL_JOURNAL_BYTES: usize = 768 * 1024;
+
 pub(super) fn workspace_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<WorkspacePreparation> {
@@ -2694,7 +2698,7 @@ impl Store {
         if let Some(guard) = guard {
             if old.phase != WorkspacePhase::Removing
                 || outcome.contains_key("removal_write_guard")
-                || encode_json(&guard)?.len() > 64 * 1024
+                || encode_json(&guard)?.len() > MAX_WORKTREE_ACL_JOURNAL_BYTES
             {
                 return Err(Error::new(
                     ErrorCode::BadState,

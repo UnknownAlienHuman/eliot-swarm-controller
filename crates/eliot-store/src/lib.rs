@@ -123,7 +123,7 @@ pub use turn_recovery::{
     TurnStallEvidence,
 };
 pub use usage::ResolvedUsageScope;
-pub use workspace::StandWorkspaceRecord;
+pub use workspace::{MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord};
 
 /// A retained command whose legacy automation effect still needs reconciliation.
 /// The command ID is the original admission ID used for readback and settlement.
