@@ -1,10 +1,13 @@
 //! Bounded artifact cleanup through the authenticated Router and Store writer.
 use super::*;
+use crate::git_actions::containment::{
+    BranchClassification, classify_branch, require_early_reclaim_merge,
+    require_stopped_worktree_retirement,
+};
 use crate::git_monitor::GitBinding;
 #[cfg(windows)]
 use crate::platform::script_file::CleanupTree;
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
-use crate::workspace_git::containment::{BranchClassification, classify_branch};
 use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
@@ -2947,8 +2950,8 @@ impl Router {
         tip: &str,
         deadline: Instant,
     ) -> Result<()> {
-        crate::workspace_git::WorkspaceGit::new()?
-            .require_stopped_worktree_retirement(&self.inner.data_root, workspace, tip, deadline)
+        let git = crate::workspace_git::WorkspaceGit::new()?;
+        require_stopped_worktree_retirement(&git, &self.inner.data_root, workspace, tip, deadline)
             .await
     }
 
@@ -2974,8 +2977,14 @@ impl Router {
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        git.require_early_reclaim_merge(&self.inner.data_root, &preparation, expected_tip, deadline)
-            .await
+        require_early_reclaim_merge(
+            &git,
+            &self.inner.data_root,
+            &preparation,
+            expected_tip,
+            deadline,
+        )
+        .await
     }
 
     async fn worktree_cleanup_preflight(

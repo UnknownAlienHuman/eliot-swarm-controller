@@ -61,6 +61,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/git_actions/containment.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Keep fresh remote branch classification and early reclaim ancestry proofs with the isolated Git transport."
+why = "Cleanup needs fresh remote evidence, while Workspace Git owns the identity checks around that evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/git_actions/task_publication.rs"
 fate = "keep"
 stage = 4
@@ -3558,12 +3567,12 @@ path = "crates/eliot-daemon/src/workspace_git/containment.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Keep fresh remote containment and local content proof for cleanup and context-note callers."
-why = "Remote branch deletion and merge-proof classification need their existing exact checks. The Task journal uses ancestry of its frozen pushed OID."
+take = "Keep local content proofs and exact branch readback for cleanup and context-note callers."
+why = "Local evidence uses bounded Git observation. Fresh remote proof comes from the isolated cleanup transport."
 src = "checked"
 edits = [
-  { stage = 8, what = "Keep the ordinary Agent context consumer of the Git containment proof.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:45"], symbols = ["prove_containment"] },
-  { stage = 4, what = "Reuse bounded fresh-upstream transport and exact containment primitives for their cleanup and context-note callers. Task push reconciliation needs authoritative ref ancestry and sender status, rather than the cleanup-specific content verdict.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:20", "crates/eliot-daemon/src/workspace_git/containment.rs:193", "crates/eliot-daemon/src/workspace_git/containment.rs:480", "crates/eliot-daemon/src/router/cleanup.rs:3463", "crates/eliot-daemon/src/router/context_notes.rs:48"], symbols = ["prove_containment", "classify_branch", "branch_rev_parse"] },
+  { stage = 8, what = "Keep the ordinary Agent context consumer of the Git containment proof.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:11"], symbols = ["prove_containment"] },
+  { stage = 4, what = "Reuse exact local containment and branch readback for cleanup and context-note callers.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:11", "crates/eliot-daemon/src/workspace_git/containment.rs:183", "crates/eliot-daemon/src/router/context_notes.rs:48"], symbols = ["prove_containment", "branch_rev_parse"] },
 ]
 
 [[entry]]
