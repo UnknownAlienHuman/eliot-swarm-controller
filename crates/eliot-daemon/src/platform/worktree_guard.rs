@@ -142,7 +142,7 @@ mod windows {
         }
 
         /// Bounded snapshot to store in the existing workspace removal outcome.
-        pub(crate) fn journal(&self) -> Result<serde_json::Value> {
+        pub(crate) fn journal(&self, write_limit: usize) -> Result<serde_json::Value> {
             let mut acl_indexes = BTreeMap::new();
             let mut acls = Vec::new();
             let mut entries = Vec::with_capacity(self.directories.len());
@@ -175,11 +175,11 @@ mod windows {
             if serde_json::to_vec(&value)
                 .map_err(|_| refused("could not serialize the ACL journal"))?
                 .len()
-                > MAX_WORKTREE_ACL_JOURNAL_BYTES
+                > write_limit
             {
                 return Err(refused(&format!(
                     "ACL journal exceeds {} KiB",
-                    MAX_WORKTREE_ACL_JOURNAL_BYTES / 1024
+                    write_limit / 1024
                 )));
             }
             Ok(value)
@@ -819,7 +819,7 @@ impl WorktreeWriteGuard {
         ))
     }
 
-    pub(crate) fn journal(&self) -> Result<serde_json::Value> {
+    pub(crate) fn journal(&self, _write_limit: usize) -> Result<serde_json::Value> {
         Err(Error::new(
             ErrorCode::Unsupported,
             "worktree ACL journaling is unavailable",

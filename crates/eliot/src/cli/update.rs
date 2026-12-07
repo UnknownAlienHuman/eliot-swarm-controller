@@ -509,6 +509,15 @@ async fn run_update(
         }
     }
     let next_release = async {
+        #[cfg(windows)]
+        if let Err(error) = previous.readers.stage_worktree_acl_writer(
+            &startup_path,
+            backup.id,
+            previous.daemon,
+            &sha256,
+        ) {
+            diag!("Worktree ACL writer will use the legacy limit. {error}");
+        }
         #[cfg(target_os = "linux")]
         if supervised {
             let since = eliot_client::startup::daemon_now_ms();

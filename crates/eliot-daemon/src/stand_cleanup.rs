@@ -2804,7 +2804,8 @@ async fn cleanup_stand_external_git_with_policy(
                 continue;
             }
         };
-        let journal = guard.journal()?;
+        let journal =
+            guard.journal(crate::update_backup::LEGACY_WORKTREE_ACL_READER_BYTES as usize)?;
         registration.pending_write_guard = Some(StandWriteGuardJournal {
             worktree_path: rec.preparation.worktree_path.clone(),
             journal,

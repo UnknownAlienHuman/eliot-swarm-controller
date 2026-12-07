@@ -1475,7 +1475,8 @@ impl WorkspaceManager {
                 Ok(guard) => guard,
                 Err(error) => return removal_preflight_error(&error, "write_guard"),
             };
-        let journal = match write_guard.journal() {
+        let write_limit = crate::update_backup::worktree_acl_write_limit(&self.inner.data_root);
+        let journal = match write_guard.journal(write_limit) {
             Ok(journal) => journal,
             Err(error) => return removal_preflight_error(&error, "write_guard_journal"),
         };

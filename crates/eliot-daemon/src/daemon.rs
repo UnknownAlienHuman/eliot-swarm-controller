@@ -732,13 +732,28 @@ async fn spawn_workers(
         let _publication = attempt
             .map(|id| crate::update_backup::lock_update_publication(data_dir.path(), id))
             .transpose()?;
+        let prior_publication = eliot_client::daemon_info(data_dir.path()).ok().flatten();
         // This durable endpoint change is the admission boundary. Boot
         // recovery workers, automation and RPC handling all follow it.
-        data_dir.publish_daemon(
+        let info = data_dir.publish_daemon(
             daemon_lock,
             listener.endpoint(),
             env!("ELIOT_BUILD_VERSION"),
-        )?
+        )?;
+        if let Err(error) = crate::update_backup::publish_worktree_acl_writer(
+            data_dir.path(),
+            attempt,
+            prior_publication.as_ref(),
+            &info,
+        ) {
+            logging::record(
+                &policy,
+                "daemon.worktree_acl_writer_legacy_limit",
+                &[],
+                Some(&error),
+            );
+        }
+        info
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
 

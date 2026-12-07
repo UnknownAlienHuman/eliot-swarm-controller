@@ -37,6 +37,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 pub const CONTROL_READER_VERSION: u8 = 2;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
+const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
 /// Store schema version from which every release reads adoption frames,
 /// for previous releases that predate the reader-version advertisement
 /// (their release info reports 0). Schema 198 arrived with `task.adopt`
@@ -1680,6 +1681,29 @@ pub struct RollbackReaders {
 }
 
 impl RollbackReaders {
+    /// Bind the pinned rollback reader's limit to this exact candidate launch.
+    pub fn stage_worktree_acl_writer(
+        self,
+        root: &Path,
+        attempt: &str,
+        previous: &DaemonInfo,
+        candidate_sha256: &str,
+    ) -> Result<()> {
+        let bytes = self
+            .worktree_acl_bytes
+            .min(eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES as u32);
+        if bytes <= LEGACY_WORKTREE_ACL_READER_BYTES {
+            return Ok(());
+        }
+        WorktreeAclWriter {
+            attempt: Some(attempt.to_owned()),
+            publication: previous.instance_id(),
+            candidate_sha256: candidate_sha256.to_owned(),
+            bytes,
+        }
+        .write(root)
+    }
+
     pub fn check_worktree_acl(self, store: &Path) -> Result<()> {
         if let Some((agent, bytes)) =
             oversized_worktree_acl_journal(store, self.worktree_acl_bytes)?
@@ -1695,6 +1719,70 @@ impl RollbackReaders {
         }
         Ok(())
     }
+}
+
+/// Pending evidence names an update attempt and the previous publication.
+/// Published evidence names the candidate's own publication for ordinary restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorktreeAclWriter {
+    attempt: Option<String>,
+    publication: String,
+    candidate_sha256: String,
+    bytes: u32,
+}
+
+impl WorktreeAclWriter {
+    fn read(root: &Path) -> Option<Self> {
+        let raw =
+            crate::platform::data_dir::read_private_bytes(&root.join(WORKTREE_ACL_WRITER), 1024)
+                .ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn write(&self, root: &Path) -> Result<()> {
+        let raw = serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "encode worktree ACL writer evidence"))?;
+        replace_file_atomically(root, WORKTREE_ACL_WRITER, &raw, true)
+    }
+
+    fn matches(&self, attempt: Option<&str>, daemon: &DaemonInfo) -> bool {
+        self.attempt.as_deref() == attempt
+            && self.publication == daemon.instance_id()
+            && crate::build_identity::current()
+                .executable_sha256
+                .as_deref()
+                == Some(self.candidate_sha256.as_str())
+            && self.bytes > LEGACY_WORKTREE_ACL_READER_BYTES
+            && self.bytes <= eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES as u32
+    }
+}
+
+pub(crate) fn publish_worktree_acl_writer(
+    root: &Path,
+    attempt: Option<&str>,
+    previous: Option<&DaemonInfo>,
+    current: &DaemonInfo,
+) -> Result<()> {
+    if let Some(previous) = previous
+        && let Some(mut writer) = WorktreeAclWriter::read(root)
+        && writer.matches(attempt, previous)
+    {
+        writer.attempt = None;
+        writer.publication = current.instance_id();
+        writer.write(root)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn worktree_acl_write_limit(root: &Path) -> usize {
+    if let Ok(Some(daemon)) = eliot_client::daemon_info(root)
+        && daemon.pid == std::process::id()
+        && let Some(writer) = WorktreeAclWriter::read(root)
+        && writer.matches(None, &daemon)
+    {
+        return writer.bytes as usize;
+    }
+    LEGACY_WORKTREE_ACL_READER_BYTES as usize
 }
 
 /// A prefix verified before taking the restart lease, bound to its open file.
