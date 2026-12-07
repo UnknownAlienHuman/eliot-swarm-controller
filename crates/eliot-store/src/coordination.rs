@@ -21,7 +21,6 @@ use super::{
     validate_external_call_id, validate_limit, validate_mutation_admission, validate_ulid,
     write_binding,
 };
-use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, CommandState, Event,
@@ -1168,69 +1167,6 @@ impl Store {
         let response = MailInboxResponse { deliveries, next };
         request.validate_response(&response)?;
         Ok(response)
-    }
-
-    /// Count or explicitly purge owner-sent legacy advisory-attention mail.
-    /// A purge is accepted only when the preview count still matches inside
-    /// the same immediate transaction as the delete.
-    pub fn purge_legacy_attention_advisories(
-        &mut self,
-        expected_message_count: Option<i64>,
-    ) -> Result<(i64, i64)> {
-        if expected_message_count.is_some_and(|count| count < 0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "expected_message_count must be non-negative",
-            ));
-        }
-        self.ensure_committed_reads()?;
-        let count_matches = |connection: &rusqlite::Connection| {
-            connection
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM messages WHERE {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}"
-                    ),
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(sql_error!())
-        };
-
-        let Some(expected) = expected_message_count else {
-            return count_matches(&self.connection).map(|matching| (matching, 0));
-        };
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let matching = count_matches(&tx)?;
-            if matching != expected {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    format!("legacy advisory preview was {expected} but {matching} now match"),
-                ));
-            }
-            let deleted = tx
-                .execute(
-                    &format!(
-                        "DELETE FROM messages WHERE {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}"
-                    ),
-                    [],
-                )
-                .map_err(sql_error!())?;
-            if i64::try_from(deleted).ok() != Some(matching) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "legacy advisory delete count disagrees with its preview",
-                ));
-            }
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok((matching, matching))
-        })();
-        self.fault_on_persistence_error(&result);
-        result
     }
 
     /// Highest message row id in the caller's resolved mailbox, 0 when empty.
