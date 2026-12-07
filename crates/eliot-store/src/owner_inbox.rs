@@ -3168,9 +3168,7 @@ fn agent_wait_evidence(
             let due_at = created_at?.checked_add(wait_ms)?;
             (due_at > now).then_some(AgentWaitEvidence::Timer)
         }
-        "file_appears" | "process_exit" | "argv_exit0" | "child_completion" => {
-            Some(AgentWaitEvidence::SelfWake)
-        }
+        "file_appears" | "process_exit" | "child_completion" => Some(AgentWaitEvidence::SelfWake),
         _ => None,
     }
 }

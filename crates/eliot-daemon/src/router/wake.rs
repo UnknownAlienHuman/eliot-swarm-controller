@@ -7,13 +7,10 @@ use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Command, CommandState, Error, ProcessState, Result, SecretPolicy, StderrSnapshot,
+    Command, CommandState, Error, ProcessState, Result,
     api::{AgentWakeCondition, AgentWakeRequest, SwarmWaitRequest, WaitTurnRef},
 };
-use eliot_store::{
-    AgentWakeRecord, AgentWakeRunReceipt as StoreRunReceipt, AgentWakeTurnReadiness,
-    agent_wake_delivery_args,
-};
+use eliot_store::{AgentWakeRecord, AgentWakeTurnReadiness, agent_wake_delivery_args};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -27,8 +24,6 @@ use tokio::{
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAKE_PRUNE_INTERVAL_MS: i64 = 60_000;
 const WAKE_PAGE_SIZE: usize = 128;
-const WAKE_RUN_STDERR_TAIL_BYTES: usize = 512;
-const WAKE_FACT_MAX_BYTES: usize = 1_024;
 
 impl Router {
     pub(super) async fn agent_wake(
@@ -100,17 +95,6 @@ impl Router {
                         )?;
                         self.signal_progress();
                     }
-                    return Ok(());
-                }
-                WakeFact::NoMatch => {
-                    let _ = self.inner.store.lock().await.agent_wake_finish(
-                        &wake.id,
-                        wake.generation,
-                        None,
-                        "not_matched",
-                        now,
-                    )?;
-                    self.signal_progress();
                     return Ok(());
                 }
                 WakeFact::Unknown => {
@@ -213,30 +197,10 @@ impl Router {
                     identity.host_boot_id, identity.pid, identity.start_time, record.exit_code
                 )))
             }
-            AgentWakeCondition::ArgvExit0 { run_id } => {
-                let receipt = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .agent_wake_run_receipt(run_id)?;
-                match receipt {
-                    StoreRunReceipt::Pending => Ok(WakeFact::Pending),
-                    StoreRunReceipt::ExitZero => Ok(WakeFact::Satisfied(format!(
-                        "authorized Run {run_id} has a retained exit-zero, quiescent receipt"
-                    ))),
-                    StoreRunReceipt::ExitNonZero { exit_code, stderr } => {
-                        Ok(WakeFact::Satisfied(agent_wake_run_nonzero_fact(
-                            run_id,
-                            exit_code,
-                            stderr,
-                            &self.secret_policy_snapshot(),
-                        )))
-                    }
-                    StoreRunReceipt::NoMatch => Ok(WakeFact::NoMatch),
-                    StoreRunReceipt::Unknown => Ok(WakeFact::Unknown),
-                }
-            }
+            AgentWakeCondition::ArgvExit0 { .. } => Err(Error::new(
+                ErrorCode::Unsupported,
+                "legacy Run wake evaluation is retired",
+            )),
             AgentWakeCondition::ChildCompletion { turn } => {
                 self.child_completion_fact(wake, turn).await
             }
@@ -487,7 +451,6 @@ impl Router {
 enum WakeFact {
     Pending,
     Satisfied(String),
-    NoMatch,
     Unknown,
     Stale,
 }
@@ -667,50 +630,6 @@ fn matches_wake_delivery(command: &Command, wake: &AgentWakeRecord) -> bool {
                 agent_wake_delivery_args(fact)["text"].as_str() == Some(text)
                     || text == format!("Wake condition met: {fact}")
             })
-}
-
-fn agent_wake_run_nonzero_fact(
-    run_id: &str,
-    exit_code: i32,
-    stderr: Option<StderrSnapshot>,
-    secrets: &SecretPolicy,
-) -> String {
-    let mut fact = format!("authorized Run {run_id} exited with nonzero code {exit_code}");
-    match stderr {
-        Some(stderr) => {
-            let redacted = secrets.redact_text(&stderr.text).replace('\0', "\u{fffd}");
-            let tail = utf8_tail(&redacted, WAKE_RUN_STDERR_TAIL_BYTES);
-            if !tail.is_empty() {
-                fact.push_str("\nredacted stderr tail:\n");
-                fact.push_str(tail);
-            } else if stderr.read_error {
-                fact.push_str("\nstderr tail unavailable (read error)");
-            } else if stderr.truncated {
-                fact.push_str("\nstderr tail unavailable (stored capture truncated)");
-            } else {
-                fact.push_str("\nstderr tail was empty");
-            }
-            if stderr.truncated {
-                fact.push_str("\n[stderr capture truncated]");
-            }
-            if stderr.read_error {
-                fact.push_str("\n[stderr read error]");
-            }
-            if !stderr.eof {
-                fact.push_str("\n[stderr stream did not reach EOF]");
-            }
-        }
-        None => fact.push_str("\nstderr tail unavailable in retained outcome"),
-    }
-    secrets.redact_bounded(&fact, WAKE_FACT_MAX_BYTES)
-}
-
-fn utf8_tail(text: &str, max_bytes: usize) -> &str {
-    let mut start = text.len().saturating_sub(max_bytes);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
 }
 
 fn seconds_condition_is_deadline(wake: &AgentWakeRecord) -> bool {
