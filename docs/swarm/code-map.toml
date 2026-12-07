@@ -1469,18 +1469,6 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/automation/projects.rs"
-fate = "rewrite"
-stage = 12
-target = "config.md"
-take = "оставить разрешение регистраций и проверку checkout (load_registrations, resolve_registrations, verify_registration); удалить загрузку и правку правил (load_project_rules:63, rule_edit_registration:84, validate_project_rule_actions:105)"
-why = "файл — загрузка правил старого движка (projects.rs:1–3, LoadedProjectRules); произвольный движок правил не возвращается, на этапе 12 приходят только cron и on_event (config.md, раздел Триггеры)"
-src = "checked"
-edits = [
-  { stage = 12, what = "Remove legacy interpreter bindings from automation project configuration after the final Run consumer. Resolve trigger workflows and immutable templates through accepted config.", refs = ["crates/eliot-daemon/src/automation/projects.rs:12"], symbols = ["eliot_core::api::ScriptInterpreter"] },
-]
-
-[[entry]]
 path = "crates/eliot-daemon/src/automation/reload.rs"
 fate = "donor"
 stage = 4
@@ -1799,6 +1787,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/git_monitor/endpoint.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Keep approved endpoint validation and protocol selection shared by Git transport and project authority verification."
+why = "The Git port applies the same endpoint restrictions for registration checks and before native transport."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/git_monitor/work_commit.rs"
 fate = "keep"
 stage = 6
@@ -1958,6 +1955,15 @@ edits = [
   { stage = 12, what = "Remove the legacy script editor size-limit dependency. Preserve approved-root and no-follow file checks for remaining configuration consumers.", refs = ["crates/eliot-daemon/src/platform/script_file.rs:16"], symbols = ["eliot_core::api::MAX_SCRIPT_EDIT_BYTES"] },
   { stage = 12, what = "Preserve Unix file mode checks for remaining approved file operations during the ACP cutover. The scanner matches mode by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/platform/script_file.rs:515", "crates/eliot-daemon/src/platform/script_file.rs:529", "crates/eliot-daemon/src/platform/script_file.rs:570", "crates/eliot-daemon/src/platform/script_file.rs:1788", "crates/eliot-daemon/src/platform/script_file.rs:1840"], symbols = ["MetadataExt::mode"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/platform/script_file/cleanup.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep pinned-parent recursive directory removal and the Linux mount-point refusal."
+why = "The platform file layer owns the pinned directory path and link checks for cleanup."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/script_file/hard_links.rs"
@@ -2182,6 +2188,18 @@ take = "без правок"
 why = "модульная обвязка хоста плагинов"
 src = "checked"
 edits = [{ stage = 6, what = "Remove the launcher_update module with the launch-time vendor update hook. Route installed-version qualification through doctor.", refs = ["crates/eliot-daemon/src/plugin_host/mod.rs:4"] }]
+
+[[entry]]
+path = "crates/eliot-daemon/src/project_registration.rs"
+fate = "rewrite"
+stage = 12
+target = "config.md"
+take = "оставить разрешение регистраций и проверку checkout (load_registrations, resolve_registrations, verify_registration); удалить загрузку и правку правил (load_project_rules:63, rule_edit_registration:84, validate_project_rule_actions:105)"
+why = "файл — загрузка правил старого движка (projects.rs:1–3, LoadedProjectRules); произвольный движок правил не возвращается, на этапе 12 приходят только cron и on_event (config.md, раздел Триггеры)"
+src = "checked"
+edits = [
+  { stage = 12, what = "Remove legacy interpreter bindings from automation project configuration after the final Run consumer. Resolve trigger workflows and immutable templates through accepted config.", refs = ["crates/eliot-daemon/src/project_registration.rs:12"], symbols = ["eliot_core::api::ScriptInterpreter"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/proxy.rs"
@@ -3581,6 +3599,15 @@ src = "checked"
 edits = [
   { stage = 4, what = "Use the Workspace owner's exact common-dir, path, refs, creation/removal preflight and readback for the integration checkout. Existing Agent and Task worktree callers retain their per-operation Git fences.", refs = ["crates/eliot-daemon/src/workspace_git.rs:165", "crates/eliot-daemon/src/workspace_git.rs:490", "crates/eliot-daemon/src/workspace_git.rs:727", "crates/eliot-daemon/src/workspace_git.rs:1255", "crates/eliot-daemon/src/workspace_git.rs:1547", "crates/eliot-daemon/src/workspaces.rs:567"], symbols = ["WorkspaceGit", "WorkspaceGit::prepare_create", "WorkspaceGit::prepare_remove"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/branch_retirement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep the branch and archive ref proof, detached-worktree guard, exact Git transaction and readback."
+why = "Workspace Git owns the bound local Git commands shared by Router and stand cleanup."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/containment.rs"

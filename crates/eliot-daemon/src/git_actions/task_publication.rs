@@ -4,6 +4,7 @@ pub(crate) mod hardened;
 
 use super::*;
 use crate::git_integration::IntegrationLease;
+use crate::git_monitor::endpoint::validate_approved_endpoint;
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,
@@ -208,7 +209,7 @@ pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
     let parent = path.parent().expect("the check job has an owned parent");
     validate_private_root(parent)?;
     validate_private_root(&path)?;
-    crate::router::remove_dir_all(&Directory::open(parent)?, &path)
+    crate::platform::script_file::cleanup::remove_dir_all(&Directory::open(parent)?, &path)
         .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
 }
 

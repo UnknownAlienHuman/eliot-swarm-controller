@@ -6,11 +6,17 @@ use crate::platform::data_dir::{
     DaemonLock, check_directory_chain, create_stand_root, lock_stand_removal, lock_transition,
     validate_stand_directory, write_stand_record,
 };
+#[cfg(not(windows))]
+use crate::platform::script_file::cleanup::remove_dir_all;
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
-use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
+use crate::workspace_git::{
+    RemovalBranch, WorkspaceGit,
+    branch_retirement::{delete_local_branch, pin_local_branch_tip},
+    containment::branch_rev_parse,
+};
 use eliot_client::data_dir::{path_comparison_key, read_only_stand_exists};
 use eliot_client::{daemon_alive, daemon_info, identity_data_dirs_equal as data_dirs_match};
 use eliot_core::ErrorCode;
@@ -1208,7 +1214,7 @@ impl PinnedStandRoot {
             let parent = Directory::open(parent).map_err(std::io::Error::other)?;
             let Self { root, dir, .. } = self;
             drop(dir);
-            crate::router::remove_dir_all(&parent, &root)
+            remove_dir_all(&parent, &root)
         }
     }
 
@@ -1789,7 +1795,7 @@ fn remove_pinned_offline_stand_root(
         if metadata.is_dir() && (is_reparse_point(&metadata) || metadata.file_type().is_symlink()) {
             fs::remove_dir(path).map_err(io_fail)?;
         } else if metadata.is_dir() {
-            crate::router::remove_dir_all(&pinned.dir, &path).map_err(io_fail)?;
+            remove_dir_all(&pinned.dir, &path).map_err(io_fail)?;
         } else {
             fs::remove_file(path).map_err(io_fail)?;
         }
@@ -2365,7 +2371,7 @@ pub(crate) async fn plan_external_git(
                 "stand branch is checked out in another worktree",
             ));
         }
-        let tip = crate::router::Router::pin_local_branch_tip(
+        let tip = pin_local_branch_tip(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
@@ -2722,7 +2728,7 @@ fn remove_recorded_stand_chat(
         identity,
         |parent, name, stage| journal(parent, name, stage, None),
         |stage, path| {
-            crate::router::remove_dir_all(stage, path)?;
+            remove_dir_all(stage, path)?;
             Ok(true)
         },
     )
@@ -3062,7 +3068,7 @@ async fn cleanup_stand_external_git_with_policy(
             });
             continue;
         }
-        let tip = match crate::router::Router::pin_local_branch_tip(
+        let tip = match pin_local_branch_tip(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
@@ -3091,7 +3097,7 @@ async fn cleanup_stand_external_git_with_policy(
             admin_identity: String::new(),
             planned_tip: Some(tip.clone()),
         };
-        match Box::pin(crate::router::Router::delete_local_branch(&binding, &tip)).await {
+        match Box::pin(delete_local_branch(&binding, &tip)).await {
             Ok(()) => {
                 registration.settled_external_branches.push(branch_key);
                 write_stand_registration(registry, registry_file, registration)?;

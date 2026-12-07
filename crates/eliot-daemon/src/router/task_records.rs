@@ -1291,8 +1291,11 @@ impl Router {
                 "Provider repository differs from the registered Project",
             ));
         }
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         if !self
             .inner
             .workspaces
@@ -1401,8 +1404,11 @@ impl Router {
                 })?;
             (definition, input, registration, rework, frozen_check_inputs)
         };
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         let workspace = self
             .inner
             .workspaces

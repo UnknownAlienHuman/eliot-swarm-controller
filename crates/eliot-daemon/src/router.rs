@@ -65,7 +65,7 @@ mod worker_status;
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
 
-pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
+pub(crate) use cleanup::prune_check_cargo_target;
 pub(crate) use plugin_host::build_process_environment;
 
 use crate::harness_capabilities::HarnessCapabilities;
@@ -2635,7 +2635,8 @@ impl Router {
                 "The selected session has no reported workspace",
             )
         })?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
+            .await?;
         let mut projects = [project];
         self.project_git_readbacks(&mut projects, true, true).await;
         let [project] = projects;

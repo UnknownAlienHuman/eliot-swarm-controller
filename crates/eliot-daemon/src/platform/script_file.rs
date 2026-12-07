@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use eliot_core::{Error, Result};
 
+pub(crate) mod cleanup;
 #[cfg(windows)]
 mod hard_links;
 

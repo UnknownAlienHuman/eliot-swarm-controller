@@ -26,6 +26,7 @@ mod maintenance;
 mod monitor;
 pub mod operator;
 mod platform;
+mod project_registration;
 mod proxy;
 mod redaction;
 mod restart_capacity;

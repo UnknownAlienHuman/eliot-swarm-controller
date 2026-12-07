@@ -1,12 +1,11 @@
 //! Fresh remote ancestry and branch classification for cleanup.
 
-use super::{
-    CleanupTransportOp, prove_remote_cleanup_ancestry, run_cleanup_transport, valid_cleanup_branch,
-};
+use super::{CleanupTransportOp, prove_remote_cleanup_ancestry, run_cleanup_transport};
 use crate::{
     git_monitor::GitProbe,
     workspace_git::{
         WorkspaceGit,
+        branch_retirement::valid_cleanup_branch,
         containment::{branch_rev_parse, merge_check_failed, proof_command, prove_containment},
     },
 };
