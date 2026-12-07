@@ -331,9 +331,45 @@ fn switch_budget_available(connection: &Connection, agent: &Agent, now: i64) -> 
     let updated_at = updated_at.unwrap_or(now);
     Ok(match state.as_deref() {
         Some("rejected") => updated_at + REJECTED_RETRY_MS <= now,
+        Some("failed") if cyber_policy_failed_switch(connection, agent)? => {
+            updated_at + WAITING_RETRY_MS <= now
+        }
         Some("refused" | "failed") => updated_at + REFUSED_RETRY_MS <= now,
         _ => false,
     })
+}
+
+/// A failed automatic cyber-policy successor may have stopped its source before
+/// launch. Only the exact failed switch owns a retry of that stopped generation;
+/// an independent Owner Stop remains a fence.
+fn cyber_policy_failed_switch(connection: &Connection, agent: &Agent) -> Result<bool> {
+    let agent_num = parse_agent_id(&agent.id)?;
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM automatic_handoff_budgets b
+                JOIN commands sw ON sw.id = b.last_switch_command
+                JOIN commands stop ON stop.parent_command = sw.id
+                  AND stop.link_kind = 'switch' AND stop.ordinal = 3
+                WHERE b.last_agent = ?1 AND b.last_generation = ?2
+                  AND b.last_state = 'failed' AND sw.state = 'failed'
+                  AND sw.method = 'swarm.switch'
+                  AND json_extract(sw.args, '$.from') = 'a' || ?1
+                  AND json_extract(sw.args, '$.from_generation') = ?2
+                  AND json_extract(sw.args, '$.continuation.reason') = 'cyber_policy'
+                  AND stop.target = ?1 AND stop.generation = ?2
+                  AND stop.verb = 'stop' AND stop.state = 'applied'
+                  AND NOT EXISTS(
+                    SELECT 1 FROM commands owner_stop
+                    WHERE owner_stop.target = ?1 AND owner_stop.generation = ?2
+                      AND owner_stop.verb = 'stop' AND owner_stop.principal = 'owner'
+                      AND owner_stop.parent_command IS NULL
+                      AND owner_stop.created_at >= sw.created_at
+                      AND owner_stop.state IN ('accepted','queued','dispatched','unknown','applied')))",
+            params![agent_num, agent.generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
 }
 
 fn ensure_lineage_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<i64> {
@@ -921,7 +957,7 @@ impl Store {
                  JOIN turns t ON t.agent = a.id AND t.generation = a.generation
                    AND t.turn_id = json_extract(e.data, '$.turn_id')
                  WHERE e.kind = ?2 AND e.source = 'daemon'
-                   AND a.state IN ('idle','lost','failed') AND a.chat = 0
+                   AND a.state IN ('idle','lost','failed','stopped') AND a.chat = 0
                    AND a.observe_only = 0 AND a.archived = 0 AND a.project <> ''
                    AND NOT EXISTS(SELECT 1 FROM agent_successors s
                                   WHERE s.agent = a.id AND s.generation = a.generation)
@@ -949,6 +985,11 @@ impl Store {
                 continue;
             };
             let reason = HandoffReason::CyberPolicy;
+            if agent.state == AgentState::Stopped
+                && !cyber_policy_failed_switch(&self.connection, &agent)?
+            {
+                continue;
+            }
             let Some(turn_id) = current_refused_turn(&self.connection, &agent, event_seq, reason)?
             else {
                 continue;
@@ -1417,10 +1458,17 @@ impl Store {
                             .held_since
                             .map_or(Ok(false), |since| hold_is_current(&tx, &agent, since))?
                 }
-                HandoffReason::ProviderResponseWithheld | HandoffReason::CyberPolicy => matches!(
+                HandoffReason::ProviderResponseWithheld => matches!(
                     agent.state,
                     AgentState::Idle | AgentState::Lost | AgentState::Failed
                 ),
+                HandoffReason::CyberPolicy => {
+                    matches!(
+                        agent.state,
+                        AgentState::Idle | AgentState::Lost | AgentState::Failed
+                    ) || (agent.state == AgentState::Stopped
+                        && cyber_policy_failed_switch(&tx, &agent)?)
+                }
                 HandoffReason::SessionLost => {
                     matches!(agent.state, AgentState::Lost | AgentState::Failed)
                 }
