@@ -4384,7 +4384,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
-        restart_queue::close_restored_update_stop_waits_tx(&tx, None, now)?;
+        restart_queue::close_resolved_update_stop_waits_tx(&tx, None, now)?;
         coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
