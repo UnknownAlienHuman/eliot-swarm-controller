@@ -36,7 +36,6 @@ const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
-const REBUILT_CANDIDATE_SUBJECT: &str = "Prepare rebuilt Task candidate";
 
 fn local_identity() -> Vec<String> {
     [
@@ -95,27 +94,21 @@ fn changed_paths_title(paths: &[String]) -> String {
     )
 }
 
-fn automatic_title(subject: Option<&str>, paths: &[String], policy: &SecretPolicy) -> String {
-    let safe = |text: &str| single_line_title(text) && !policy.contains_native_secret(text);
-    let mut title = if let Some(subject) = subject.filter(|subject| safe(subject)) {
-        subject.to_owned()
-    } else {
-        let title = changed_paths_title(paths);
-        if paths.is_empty() || safe(&title) {
-            title
-        } else if paths.len() == 1 {
+fn automatic_title(paths: &[String], policy: &SecretPolicy) -> String {
+    let mut title = changed_paths_title(paths);
+    if !paths.is_empty() && (!single_line_title(&title) || policy.contains_native_secret(&title)) {
+        title = if paths.len() == 1 {
             "Update 1 file".to_owned()
         } else {
             format!("Update {} files", paths.len())
-        }
-    };
+        };
+    }
     title.truncate(title_limit(&title));
     title
 }
 
 fn publication_text(
     goal: &str,
-    subject: Option<&str>,
     checks: &[String],
     paths: &[String],
     policy: &SecretPolicy,
@@ -128,7 +121,7 @@ fn publication_text(
         format!("Changed {files} repository files.")
     };
     let (title, mut description) = if goal == MANAGED_LAUNCH_DEFAULT_GOAL {
-        (automatic_title(subject, paths, policy), file_summary)
+        (automatic_title(paths, policy), file_summary)
     } else {
         match public_prose(goal_sentence(goal), &local_identity, policy)
             .filter(|value| value.len() <= PUBLIC_GOAL_MAX_BYTES)
@@ -659,12 +652,7 @@ impl PublicationGit {
         let paths = self
             .changed_paths(&candidate.base, &candidate.commit)
             .await?;
-        let subject = if goal == MANAGED_LAUNCH_DEFAULT_GOAL {
-            self.candidate_subject(&candidate.commit).await
-        } else {
-            None
-        };
-        let text = publication_text(goal, subject.as_deref(), checks, &paths, policy);
+        let text = publication_text(goal, checks, &paths, policy);
         let message = format!(
             "{}\n\n{}\n\n{}\n",
             text.title,
@@ -678,26 +666,6 @@ impl PublicationGit {
             message.as_bytes(),
         )
         .await
-    }
-
-    async fn candidate_subject(&self, commit: &str) -> Option<String> {
-        let output = self
-            .require_success(&[
-                "show",
-                "--no-patch",
-                "--no-notes",
-                "--no-show-signature",
-                "--format=%s",
-                commit,
-                "--",
-            ])
-            .await
-            .ok()?;
-        let subject = std::str::from_utf8(&output)
-            .ok()?
-            .trim_end_matches(['\r', '\n']);
-        (subject != REBUILT_CANDIDATE_SUBJECT && single_line_title(subject))
-            .then(|| subject.trim().to_owned())
     }
 
     pub(crate) async fn frozen_publication_text(
@@ -758,15 +726,8 @@ impl PublicationGit {
         if !is_git_oid(&tree) {
             return Err(unavailable("Git rebuild returned an invalid tree"));
         }
-        // The rebuilt object becomes the next Candidate, so keep the
-        // executor's subject available to a later squash or rebuild.
-        let subject = self
-            .candidate_subject(&candidate.commit)
-            .await
-            .unwrap_or_else(|| REBUILT_CANDIDATE_SUBJECT.to_owned());
-        let message = format!("{subject}\n");
         let commit = self
-            .commit_tree(&step.id, &tree, base, message.as_bytes())
+            .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
             .await?;
         let (original_patch, rebuilt_patch) = tokio::try_join!(
             self.patch_id(&candidate.base, &candidate.commit),
