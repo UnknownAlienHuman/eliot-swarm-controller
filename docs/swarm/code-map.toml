@@ -4275,9 +4275,9 @@ path = "crates/eliot-store/src/observer.rs"
 fate = "rewrite"
 stage = 12
 target = "operations.md"
-why = "наблюдение нативных сессий - вторая волна, только чтение"
-src = "migration"
-edits = [{ stage = 6, what = "Keep the same transactional source-unavailable writer and caller identity checks for replayed Runtime facts.", refs = ["crates/eliot-store/src/observer.rs:681", "crates/eliot-store/src/observer.rs:890", "crates/eliot-store/src/observer.rs:969"] }]
+why = "Fresh Attach is refused after replay. Logical detach and retained observer history and custody remain supported."
+src = "checked"
+edits = [{ stage = 12, what = "Use read-only inventory and Task adoption for external sessions. Retain logical detach and exact historical Attach receipts.", symbols = ["admit_detach", "retained_observe_subject", "retire_observer_sources"] }]
 
 [[entry]]
 path = "crates/eliot-store/src/observer_live.rs"

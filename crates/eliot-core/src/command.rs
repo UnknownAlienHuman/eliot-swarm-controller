@@ -11,7 +11,6 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandVerb {
     Launch,
-    Attach,
     Detach,
     Send,
     Steer,
@@ -41,7 +40,6 @@ impl CommandVerb {
     fn known(verb: &str) -> Option<Self> {
         Some(match verb {
             "launch" => Self::Launch,
-            "attach" => Self::Attach,
             "detach" => Self::Detach,
             "send" => Self::Send,
             "steer" => Self::Steer,
@@ -71,7 +69,6 @@ impl CommandVerb {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Launch => "launch",
-            Self::Attach => "attach",
             Self::Detach => "detach",
             Self::Send => "send",
             Self::Steer => "steer",
@@ -333,7 +330,7 @@ pub fn is_start_verb(verb: &str) -> bool {
     matches!(verb, "launch" | "resume")
 }
 
-/// Verbs that attach or detach an observer of an exact native subject.
+/// Observer verbs for retained attach and logical detach of an exact subject.
 pub fn is_attachment_verb(verb: &str) -> bool {
     matches!(verb, "attach" | "detach")
 }
