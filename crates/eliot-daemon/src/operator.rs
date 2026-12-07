@@ -152,6 +152,16 @@ pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
     DataDir::open_existing(path)?.acquire_offline_daemon_lock()
 }
 
+/// Convert drained journal refs while the Store is offline, for preflight before deployment.
+pub async fn retire_legacy_agent_journals(path: &Path) -> Result<usize> {
+    require_local_store_owner("retire legacy Agent journals")?;
+    let data = DataDir::open_existing(path)?;
+    let _lock = data.acquire_offline_daemon_lock()?;
+    crate::platform::data_dir::validate_store_files(data.path())?;
+    Store::open_read_only(&data.path().join("eliot.db"))?.require_legacy_journal_drained()?;
+    crate::work_truth::retire_legacy_agent_journals(data.path()).await
+}
+
 #[cfg(windows)]
 pub use crate::stand_cleanup::resume_empty_stand_removal;
 

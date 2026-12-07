@@ -594,6 +594,27 @@ pub fn check_update_store_copy(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn require_legacy_journal_backups_drained(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root).map_err(journal_io)? {
+        let entry = entry.map_err(journal_io)?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(update_backup_id) else {
+            continue;
+        };
+        let backup = update_backup_path(root, id)?;
+        validate_private_file(&backup)?;
+        eliot_store::Store::open_read_only(&backup)?
+            .require_legacy_journal_drained()
+            .map_err(|error| {
+                Error::new(
+                    error.code,
+                    format!("retained Store backup {id}: {}", error.message),
+                )
+            })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
     copy_database(root, id, store)?;
     let result = (|| {
