@@ -44,7 +44,11 @@ pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use eliot_core::api::discovery::is_mutation_id_method;
+use crate::cli::{args::TaskFieldEdits, prepare_task_field_edit};
+use eliot_core::api::{
+    TaskEditRequest,
+    discovery::{Checked, is_mutation_id_method},
+};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -58,6 +62,7 @@ use std::sync::Arc;
 const SEARCH_TOOL: &str = "swarm_search";
 const RUN_TOOL: &str = "swarm_run";
 const READ_TOOL: &str = "swarm_read";
+const TASK_EDIT_TOOL: &str = "swarm_task_edit";
 const SEARCH_LIMIT: usize = 10;
 /// Leave room for the JSON-RPC result envelope when accepting a stdio frame.
 const MCP_RESPONSE_ENVELOPE_RESERVE_BYTES: usize = 16 * 1024;
@@ -83,6 +88,15 @@ struct RunArgs {
     args: Map<String, Value>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskFieldEditArgs {
+    id: Option<String>,
+    task_id: String,
+    expected_rev: Option<i64>,
+    fields: TaskFieldEdits,
+}
+
 /// MCP stdio entry point. The `data_dir` already comes from `--data-dir` /
 /// `ELIOT_HOME` resolution in `main.rs`; no daemon is started here.
 pub async fn run_stdio(
@@ -90,25 +104,29 @@ pub async fn run_stdio(
     require_agent: bool,
     require_attempt: bool,
 ) -> Result<(), String> {
-    if require_agent {
+    let local_owner = if require_agent {
         eliot_client::require_agent_identity(&data_dir)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        false
     } else if require_attempt {
         // Codex may start the MCP transport while applying a revision. Its
         // first business call still authenticates against the Store.
         eliot_client::require_attempt_identity(&data_dir)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        false
     } else {
         eliot_client::client_call(&data_dir, "api.identity", json!({}))
             .await
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    }
+            .map_err(|error| format!("{}: {}", error.code, error.message))?["principal"]
+            == "owner"
+    };
     let handler = EliotMcpHandler {
         data_dir,
         remote_http: false,
         remote_credential: None,
         require_agent,
         agent_http: false,
+        local_owner,
         session_lifetime: Arc::new(origin_auth::SessionLifetime::default()),
     };
     let (stdin, stdout) = rmcp::transport::io::stdio();
@@ -134,6 +152,8 @@ struct EliotMcpHandler {
     require_agent: bool,
     /// Agent HTTP uses request-bound identity, never the process environment.
     agent_http: bool,
+    /// Local stdio authenticated as Owner at bootstrap.
+    local_owner: bool,
     /// Marks requests received by the Access-protected origin.
     remote_http: bool,
     /// Supervisor credential for remote MCP RPC admission. It never enters
@@ -181,11 +201,15 @@ impl ServerHandler for EliotMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(vec![
+        let mut tools = vec![
             search_tool_definition(),
             run_tool_definition(self.remote_http),
             read_tool_definition(),
-        ])))
+        ];
+        if self.local_owner {
+            tools.push(task_edit_tool_definition());
+        }
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
     fn call_tool(
@@ -200,6 +224,7 @@ impl ServerHandler for EliotMcpHandler {
         let remote_credential = self.remote_credential.clone();
         let require_agent = self.require_agent;
         let agent_http = self.agent_http;
+        let field_edit = self.local_owner && request.name.as_ref() == TASK_EDIT_TOOL;
         let agent_identity = agent_http
             .then(|| context_agent_http_identity(&context))
             .flatten();
@@ -222,7 +247,7 @@ impl ServerHandler for EliotMcpHandler {
             } else {
                 ToolCaller::Local
             };
-            if !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL | READ_TOOL) {
+            if !field_edit && !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL | READ_TOOL) {
                 return Err(McpError::invalid_params("tool not found", None));
             }
             let args = request
@@ -264,8 +289,49 @@ impl ServerHandler for EliotMcpHandler {
                     .into()),
                 };
             }
-            let parsed: RunArgs = serde_json::from_value(args)
-                .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
+            let parsed: RunArgs = if field_edit {
+                let edit: TaskFieldEditArgs = serde_json::from_value(args)
+                    .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
+                let id = edit
+                    .id
+                    .unwrap_or_else(|| ulid::Ulid::generate().to_string());
+                let edit = match prepare_task_field_edit(
+                    &data_dir,
+                    id,
+                    edit.task_id,
+                    edit.expected_rev,
+                    edit.fields,
+                )
+                .await
+                {
+                    Ok(edit) => edit,
+                    Err(error) => {
+                        return Ok(CallToolResult::structured_error(mcp_error_value(
+                            &error,
+                            &request_id,
+                            None,
+                            bound_stdio_response,
+                        ))
+                        .into());
+                    }
+                };
+                let params = serde_json::to_value(edit).map_err(|_| {
+                    McpError::internal_error("Task edit could not be encoded", None)
+                })?;
+                let Value::Object(args) = params else {
+                    return Err(McpError::internal_error(
+                        "Task edit parameters must be an object",
+                        None,
+                    ));
+                };
+                RunArgs {
+                    command: TaskEditRequest::METHOD.to_owned(),
+                    args,
+                }
+            } else {
+                serde_json::from_value(args)
+                    .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?
+            };
             if parsed.command.trim().is_empty() {
                 return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
             }
@@ -710,6 +776,39 @@ fn read_tool_definition() -> Tool {
             .destructive(false)
             .open_world(false),
     )
+}
+
+fn task_edit_tool_definition() -> Tool {
+    let schema = Arc::new(
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Optional mutation ID." },
+                "task_id": { "type": "string" },
+                "expected_rev": { "type": "integer", "minimum": 1, "description": "Optional revision precondition. Defaults to the revision read." },
+                "fields": {
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string", "description": "Replacement Goal." },
+                        "add_criterion": { "type": "array", "items": { "type": "string" }, "description": "Criteria to append as id: text." },
+                        "scope": { "type": "array", "items": { "type": "string" }, "description": "Replacement project-relative scope globs." },
+                        "constraint": { "type": "array", "items": { "type": "string" }, "description": "Replacement constraints." }
+                    },
+                    "minProperties": 1,
+                    "additionalProperties": false
+                }
+            },
+            "required": ["task_id", "fields"],
+            "additionalProperties": false
+        }))
+        .unwrap_or_default(),
+    );
+    Tool::new(
+        TASK_EDIT_TOOL,
+        "Edit selected Task fields at the revision read. A stale revision is refused. Submit once per intended edit.",
+        schema,
+    )
+    .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(false).open_world(true))
 }
 
 fn verified_remote(
