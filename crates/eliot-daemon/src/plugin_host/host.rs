@@ -6276,21 +6276,28 @@ async fn settle_owned_source_exit(
     reason: &'static str,
 ) -> Result<()> {
     let (reason, reader_closed) = if let Some(task) = event_task {
-        match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
-            Ok(Ok(())) => (reason, true),
-            Ok(Err(_)) => ("owned_exit_source_failed", true),
-            Err(_) => {
-                task.abort();
-                let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
-                ("owned_exit_drain_timeout", joined)
-            }
-        }
+        drain_owned_source_reader(task, reason).await
     } else {
         // The startup caller has not armed a reader; confirmed custody exit
         // proves its pipes cannot later acquire publication authority.
         (reason, exited)
     };
     settle_drained_source_exit(state, key, reader_closed, exited, reason).await
+}
+
+async fn drain_owned_source_reader(
+    task: &mut tokio::task::JoinHandle<()>,
+    reason: &'static str,
+) -> (&'static str, bool) {
+    match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
+        Ok(Ok(())) => (reason, true),
+        Ok(Err(_)) => ("owned_exit_source_failed", true),
+        Err(_) => {
+            task.abort();
+            let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
+            ("owned_exit_drain_timeout", joined)
+        }
+    }
 }
 
 async fn settle_drained_source_exit(
