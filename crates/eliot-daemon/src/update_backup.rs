@@ -1623,7 +1623,12 @@ struct FrozenControlSubmission {
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
+            record.version == 1
+                && record
+                    .payload
+                    .get("check_binding")
+                    .is_none_or(serde_json::Value::is_null)
+                && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
         1..=4 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1

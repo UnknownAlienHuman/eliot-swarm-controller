@@ -110,8 +110,17 @@ pub(in crate::router) async fn resolve_task_launch_goal(
     defaults
         .entry("text")
         .or_insert_with(|| json!("Complete the assigned project work and satisfy the Goal check."));
-    let goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
+    let mut goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
+    if let Some(policy) = project_policy.as_ref() {
+        // An Owner Goal may add inputs, but cannot remove the Project's
+        // protected check inputs from the Task's frozen check binding.
+        for input in &policy.check_inputs {
+            if !goal.check_inputs.contains(input) {
+                goal.check_inputs.push(input.clone());
+            }
+        }
+    }
     goal.validate()?;
     Ok(Some((goal, project_policy)))
 }

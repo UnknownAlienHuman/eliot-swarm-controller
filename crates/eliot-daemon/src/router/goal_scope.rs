@@ -58,10 +58,10 @@ pub(super) fn task_result_finding(
             TASK_SCOPE_FINDING_BYTES,
         ));
     }
-    let inputs = normalized(
-        frozen_check_inputs
-            .unwrap_or_else(|| policy.map_or(&[][..], |policy| policy.check_inputs.as_slice())),
-    );
+    let mut inputs = normalized(frozen_check_inputs.unwrap_or_default());
+    inputs.extend(normalized(
+        policy.map_or(&[][..], |policy| policy.check_inputs.as_slice()),
+    ));
     let changed = paths
         .iter()
         .map(String::as_str)
