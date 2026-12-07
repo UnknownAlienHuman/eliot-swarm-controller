@@ -10,9 +10,10 @@ use eliot_core::api::{
     TaskStatus,
 };
 use eliot_core::{
-    AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
-    ErrorCode, Event, FailureOrigin, NativeWorkEvidence, ProviderRestrictionKind, Result,
-    RuntimeDeadlines, TaskNativeSession, TaskRevisionChangedParams, TaskRouteWait,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
+    CommandScope, Error, ErrorCode, Event, FailureOrigin, NativeWorkEvidence,
+    ProviderRestrictionKind, Result, RuntimeDeadlines, TaskNativeSession,
+    TaskRevisionChangedParams, TaskRouteWait,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
@@ -1148,10 +1149,23 @@ impl Router {
                 )
                 .await;
         };
-        let request = match self
-            .task_attempt_runtime(intent, qualification, executable, workspace, resume_session)
-            .await
-        {
+        // Subscribe before the read so a committed Stop cannot be missed
+        // between checking the Attempt and waiting for its event. Dropping
+        // profile.store closes the caller reply and stops its owned reader.
+        let mut events = self.inner.bus.subscribe();
+        let request = tokio::select! {
+            request = self.task_attempt_runtime(
+                intent, qualification, executable, workspace, resume_session,
+            ) => request,
+            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events) => {
+                cancelled?;
+                return Ok(());
+            },
+        };
+        if !self.task_start_preparation_active(&scope).await? {
+            return Ok(());
+        }
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 return self
@@ -1223,6 +1237,40 @@ impl Router {
                 };
                 self.defer_task_intent(&scope, work, "task.launch_unconfirmed", &failure.error)
                     .await
+            }
+        }
+    }
+
+    async fn task_start_preparation_active(&self, scope: &CommandScope) -> Result<bool> {
+        let store = self.inner.store.lock().await;
+        let Some(intent) = store.task_runtime_intent(scope)? else {
+            return Ok(false);
+        };
+        Ok(intent.scope == *scope
+            && intent.intent_kind == TaskIntentKind::Start
+            && intent.dispatch_state == TaskDispatchState::Planned
+            && intent.attempt.status == AttemptStatus::Starting)
+    }
+
+    async fn wait_for_task_start_preparation_end(
+        &self,
+        scope: &CommandScope,
+        events: &mut broadcast::Receiver<Event>,
+    ) -> Result<()> {
+        loop {
+            if !self.task_start_preparation_active(scope).await? {
+                return Ok(());
+            }
+            match events.recv().await {
+                Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "Task controller event bus is closed",
+                    ));
+                }
             }
         }
     }
