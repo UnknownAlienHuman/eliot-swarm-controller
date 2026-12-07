@@ -632,16 +632,24 @@ pub(crate) fn needs_commit_roots(harness: &str, profile: &Value) -> bool {
 
 /// Git metadata roots needed by a sandboxed Codex Agent in a managed worktree.
 /// Native Git needs the ref and reflog parent to create sibling lock files.
-/// A changed branch may use only the original parent namespace after its
-/// actual ref and reflog parent are proven exclusive. Exact-file grants cannot
-/// admit Git's lock files.
+/// An unchanged branch may use its exclusive parent namespace for Git lock
+/// files. A verified checkout to another branch receives only its exact ref
+/// and reflog files; that narrower grant does not admit Git's sibling locks.
 /// Hooks, repository config and packed-refs stay out.
 pub(crate) async fn commit_roots(
     workspace: &str,
     branch: &str,
     original_branch: &str,
 ) -> Option<Vec<String>> {
-    let (parent, leaf) = confined_ref_parent(branch, original_branch)?;
+    let switched = branch != original_branch;
+    if !safe_branch_path(branch) {
+        return None;
+    }
+    let exclusive_parent = if switched {
+        None
+    } else {
+        Some(branch.rsplit_once('/')?.0)
+    };
     let git = GitProbe::new().ok()?;
     let root = canonical_root(workspace).ok()?;
     let deadline = Instant::now() + GIT_TIME;
@@ -704,18 +712,34 @@ pub(crate) async fn commit_roots(
     let mut paths = vec![admin, objects];
     let mut refs = common.join("refs").join("heads");
     let mut logs = common.join("logs").join("refs").join("heads");
-    refs.push(parent);
-    logs.push(parent);
-    if !ensure_plain_directory_tree(&common, &refs)
-        || !ensure_plain_directory_tree(&common, &logs)
-        || !contains_only_optional_file(&refs, leaf)
-        || !contains_only_optional_file(&logs, leaf)
-        || !branch_ref_parent_is_exclusive(&git, &root, parent, &full_ref, deadline).await
+    for component in branch.split('/') {
+        refs.push(component);
+        logs.push(component);
+    }
+    let ref_parent = refs.parent()?;
+    let log_parent = logs.parent()?;
+    let leaf = branch.rsplit('/').next()?;
+    if !ensure_plain_directory_tree(&common, ref_parent)
+        || !ensure_plain_directory_tree(&common, log_parent)
+        || !branch_ref_is_confined(&git, &root, exclusive_parent, &full_ref, deadline).await
     {
         return None;
     }
-    paths.push(refs);
-    paths.push(logs);
+    if switched {
+        if !exact_plain_file(ref_parent, leaf) || !exact_plain_file(log_parent, leaf) {
+            return None;
+        }
+        paths.push(refs);
+        paths.push(logs);
+    } else {
+        if !contains_only_optional_file(ref_parent, leaf)
+            || !contains_only_optional_file(log_parent, leaf)
+        {
+            return None;
+        }
+        paths.push(ref_parent.to_path_buf());
+        paths.push(log_parent.to_path_buf());
+    }
 
     Some(
         paths
@@ -730,22 +754,19 @@ pub(crate) async fn commit_roots(
     )
 }
 
-fn confined_ref_parent<'a>(branch: &'a str, original_branch: &str) -> Option<(&'a str, &'a str)> {
-    let (parent, leaf) = branch.rsplit_once('/')?;
-    let (original_parent, _) = original_branch.rsplit_once('/')?;
-    if parent.is_empty()
-        || leaf.is_empty()
-        || workspace_path_key(parent) != workspace_path_key(original_parent)
-    {
-        return None;
-    }
-    Some((parent, leaf))
+fn safe_branch_path(branch: &str) -> bool {
+    branch.split('/').all(|component| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && !component.contains(['\\', ':'])
+    })
 }
 
-async fn branch_ref_parent_is_exclusive(
+async fn branch_ref_is_confined(
     git: &GitProbe,
     root: &Path,
-    parent: &str,
+    exclusive_parent: Option<&str>,
     full_ref: &str,
     deadline: Instant,
 ) -> bool {
@@ -761,11 +782,13 @@ async fn branch_ref_parent_is_exclusive(
     let Ok(refs) = String::from_utf8(refs.stdout) else {
         return false;
     };
-    let parent_ref = format!("refs/heads/{parent}");
-    let nested_prefix = format!("{parent_ref}/");
+    let parent_ref = exclusive_parent.map(|parent| format!("refs/heads/{parent}"));
+    let nested_prefix = parent_ref
+        .as_ref()
+        .map(|parent_ref| format!("{parent_ref}/"));
     let full_ref_key = workspace_path_key(full_ref);
-    let parent_ref_key = workspace_path_key(&parent_ref);
-    let nested_prefix_key = workspace_path_key(&nested_prefix);
+    let parent_ref_key = parent_ref.as_deref().map(workspace_path_key);
+    let nested_prefix_key = nested_prefix.as_deref().map(workspace_path_key);
     let mut current_found = false;
     for name in refs.lines() {
         if name == full_ref {
@@ -774,16 +797,63 @@ async fn branch_ref_parent_is_exclusive(
         }
         let name_key = workspace_path_key(name);
         if name_key == full_ref_key
-            || name_key == parent_ref_key
-            || name_key.starts_with(nested_prefix_key.as_ref())
+            || parent_ref_key
+                .as_ref()
+                .is_some_and(|parent| name_key == *parent)
+            || nested_prefix_key
+                .as_ref()
+                .is_some_and(|prefix| name_key.starts_with(prefix.as_ref()))
         {
-            // This also catches packed sibling refs, which are absent from
-            // the loose refs directory but would share the granted parent.
-            // Windows path comparison also catches case-only ref collisions.
+            // A directory grant must exclude even packed siblings. Both grant
+            // forms reject case-only aliases of the selected ref on Windows.
             return false;
         }
     }
     current_found
+}
+
+fn exact_plain_file(directory: &Path, expected: &str) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if workspace_path_key(name) != workspace_path_key(expected) {
+            continue;
+        }
+        if name != expected || found {
+            return false;
+        }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            return false;
+        };
+        if !metadata.is_file()
+            || is_reparse_point(&metadata)
+            || !single_link(&entry.path(), &metadata)
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+#[cfg(windows)]
+fn single_link(path: &Path, _metadata: &fs::Metadata) -> bool {
+    crate::platform::windows::file_has_single_link(path)
+}
+
+#[cfg(unix)]
+fn single_link(_path: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() == 1
 }
 
 fn ensure_plain_directory_tree(root: &Path, path: &Path) -> bool {
