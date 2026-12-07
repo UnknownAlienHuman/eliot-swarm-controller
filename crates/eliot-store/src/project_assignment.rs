@@ -103,7 +103,7 @@ impl<'a> AssignmentWrite<'a> {
 impl Store {
     pub fn project_manager_task_project(&self, principal: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
-        local_task_project_on(&self.connection, principal)
+        Ok(local_task_assignment_on(&self.connection, principal)?.map(|lease| lease.project))
     }
 
     pub fn require_project_manager_task_project(
@@ -483,7 +483,17 @@ fn manager_live(state: AgentState) -> bool {
     )
 }
 
-pub(super) fn local_task_project_on(conn: &Connection, principal: &str) -> Result<Option<String>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LocalTaskAssignment {
+    pub(super) project: String,
+    pub(super) epoch: i64,
+    pub(super) revision: i64,
+}
+
+pub(super) fn local_task_assignment_on(
+    conn: &Connection,
+    principal: &str,
+) -> Result<Option<LocalTaskAssignment>> {
     let (num, id) = match hierarchy::parse_caller(conn, principal) {
         Ok(hierarchy::Caller::Agent { num, id, .. }) => (num, id),
         Ok(hierarchy::Caller::Owner) => return Ok(None),
@@ -508,7 +518,11 @@ pub(super) fn local_task_project_on(conn: &Connection, principal: &str) -> Resul
     {
         return Ok(None);
     }
-    Ok(Some(project))
+    Ok(Some(LocalTaskAssignment {
+        project,
+        epoch: assignment.epoch,
+        revision: assignment.revision,
+    }))
 }
 
 pub(super) fn require_local_task_project_on(
@@ -516,7 +530,8 @@ pub(super) fn require_local_task_project_on(
     principal: &str,
     requested: Option<&str>,
 ) -> Result<String> {
-    local_task_project_on(conn, principal)?
+    local_task_assignment_on(conn, principal)?
+        .map(|lease| lease.project)
         .filter(|project| requested.is_none_or(|requested| requested == project))
         .ok_or_else(local_task_scope_refusal)
 }

@@ -16,6 +16,29 @@ fn owner(client: &str) -> String {
     format!("memory_inference:{client}")
 }
 
+struct InferenceClientRetention<'a> {
+    client_id: &'a str,
+    retain_after_seq: i64,
+    write_retain_after_seq: i64,
+    expired_id_through_ms: i64,
+}
+
+fn update_inference_client_retention_tx(
+    tx: &Transaction<'_>,
+    retention: InferenceClientRetention<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE inference_clients SET retain_after_seq=?2,write_retain_after_seq=?3,expired_id_through_ms=?4
+                 WHERE client_id=?1",
+        params![
+            retention.client_id,
+            retention.retain_after_seq,
+            retention.write_retain_after_seq,
+            retention.expired_id_through_ms,
+        ],
+    )
+}
+
 fn replay(
     tx: &Connection,
     id: &str,
@@ -558,6 +581,22 @@ type CallRow = (
     Option<String>,
     Option<u32>,
 );
+struct ReleasedCallRetention<'a> {
+    call_id: &'a str,
+    client_id: &'a str,
+}
+
+fn delete_released_call_tx(
+    tx: &Transaction<'_>,
+    call: ReleasedCallRetention<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM inference_calls WHERE id=?1 AND client_id=?2
+                         AND state='released' AND cleanup_complete=1",
+        params![call.call_id, call.client_id],
+    )
+}
+
 fn call(connection: &Connection, client: &str, id: &str) -> Result<InferenceCall> {
     inference_id(id)?;
     let row:Option<CallRow>=connection.query_row("SELECT client_id,admission_seq,state,attempts,result_sha256,result_bytes,cleanup_complete,native_session_id,native_turns FROM inference_calls WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(sql_error!())?;

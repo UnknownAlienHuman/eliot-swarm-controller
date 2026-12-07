@@ -327,7 +327,7 @@ fn instruction_label(input: &TaskInstruction) -> String {
     let state = if input.principal == "unverified" {
         "unavailable"
     } else {
-        command_state_name(input.state)
+        input.state.as_str()
     };
     let caution = delivery_caution(state);
     format!(

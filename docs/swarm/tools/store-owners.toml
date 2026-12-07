@@ -32,8 +32,8 @@ callers = [
 
 [[table]]
 name = "agent_edits"
-owner = "src/git.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/workspace.rs"]
+owner = "src/agent_edits.rs"
+legacy_writers = []
 callers = [
     "src/monitor.rs",
     "src/router.rs",
@@ -183,7 +183,7 @@ callers = ["src/router/work_truth.rs"]
 [[table]]
 name = "background_process_wakes"
 owner = "src/background_wakes.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/wakes.rs"]
+legacy_writers = []
 callers = ["src/router.rs", "src/router/background_wake.rs"]
 
 [[table]]
@@ -200,8 +200,8 @@ callers = [
 
 [[table]]
 name = "chat_organization"
-owner = "src/organization.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/switch.rs"]
+owner = "src/chat_organization.rs"
+legacy_writers = []
 callers = ["src/router.rs", "src/router/organization.rs"]
 
 [[table]]
@@ -278,7 +278,7 @@ callers = [
 [[table]]
 name = "completion_digests"
 owner = "src/digests.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs"]
+legacy_writers = []
 callers = ["src/router/child_run.rs", "src/router/digests.rs"]
 
 [[table]]
@@ -314,7 +314,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "events"
 owner = "src/lib.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs", "src/source_batches.rs"]
+legacy_writers = []
 callers = [
     "src/automation.rs",
     "src/monitor.rs",
@@ -503,13 +503,13 @@ callers = [
 [[table]]
 name = "inference_calls"
 owner = "src/inference.rs"
-legacy_writers = ["src/inference/continuity.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router/inference.rs"]
 
 [[table]]
 name = "inference_clients"
 owner = "src/inference.rs"
-legacy_writers = ["src/inference/continuity.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router/auth.rs", "src/router/inference.rs"]
 
 [[table]]
@@ -550,7 +550,7 @@ callers = ["src/router.rs", "src/router/coordination.rs", "src/router/disk_usage
 [[table]]
 name = "native_child_registrations"
 owner = "src/native_children.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host/native_children.rs",
     "src/router/attention/observe.rs",
@@ -580,7 +580,7 @@ callers = ["src/router.rs", "src/router/organization.rs"]
 [[table]]
 name = "owned_exits"
 owner = "src/capacity.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host.rs",
     "src/restart_capacity.rs",
@@ -604,7 +604,7 @@ callers = []
 [[table]]
 name = "pending_requests"
 owner = "src/native_events.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/lib.rs"]
+legacy_writers = []
 callers = ["src/plugin_host/host/source_intake.rs"]
 
 [[table]]
@@ -622,7 +622,7 @@ callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 [[table]]
 name = "project_check_obligations"
 owner = "src/launch_result.rs"
-legacy_writers = ["src/source_batches.rs"]
+legacy_writers = []
 callers = ["src/router/goals/project_worker.rs"]
 
 [[table]]
@@ -653,7 +653,7 @@ callers = ["src/router/project_assignment.rs"]
 [[table]]
 name = "provider_holds"
 owner = "src/provider_holds.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/auth_login.rs", "src/provider_holds/admin.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router.rs", "src/router/provider_resilience.rs"]
 
 [[table]]
@@ -689,7 +689,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "rule_history_coverage"
 owner = "src/retention.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/maintenance.rs"]
 
 [[table]]
@@ -714,7 +714,7 @@ callers = []
 name = "schema_migrations"
 owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.rs"]
 
 [[table]]
 name = "session_usage"
@@ -756,18 +756,18 @@ callers = [
 name = "store_identity"
 owner = "src/capacity.rs"
 legacy_writers = []
-callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.rs"]
 
 [[table]]
 name = "switch_checkout_owners"
 owner = "src/switch.rs"
-legacy_writers = ["src/switch/recovery.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]
 name = "switch_child_id_reservations"
 owner = "src/switch.rs"
-legacy_writers = ["src/switch/recovery.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]

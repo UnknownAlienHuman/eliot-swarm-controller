@@ -5,7 +5,12 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
+
+pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
 
 pub(crate) fn redact_registered_outcome(value: &mut Value, secrets: &Mutex<HashSet<String>>) {
     let secrets = secrets.lock_recover().iter().cloned().collect::<Vec<_>>();

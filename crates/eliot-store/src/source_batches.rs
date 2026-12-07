@@ -2253,11 +2253,8 @@ impl Store {
                         object.insert("count".to_owned(), json!(total));
                         object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
                     }
-                    tx.execute(
-                        "UPDATE events SET data=?1 WHERE seq=?2",
-                        params![encode_json(&stored)?, seq],
-                    )
-                    .map_err(sql_error!())?;
+                    let data = encode_json(&stored)?;
+                    update_native_warning_event_tx(tx, &data, seq).map_err(sql_error!())?;
                 }
                 return Ok(singleton_replay(seq, refused));
             }
@@ -2643,18 +2640,16 @@ impl Store {
                     native_event.data["worktree"]["fingerprint"].as_str(),
                 )
             {
-                db!(tx.execute(
-                    "INSERT OR IGNORE INTO project_check_obligations
-                       (completion_seq,agent,generation,turn_id,fingerprint,state,created_at)
-                     VALUES (?1,?2,?3,?4,?5,'not_started',?6)",
-                    params![
-                        stored.seq,
-                        agent_num,
-                        batch.generation,
+                db!(launch_result::insert_project_check_obligation_tx(
+                    tx,
+                    launch_result::NewProjectCheckObligation {
+                        completion_seq: stored.seq,
+                        agent: agent_num,
+                        generation: batch.generation,
                         turn_id,
                         fingerprint,
-                        now
-                    ],
+                        created_at: now,
+                    },
                 ));
             }
             let (effects, hold_events) = persist_effects(
