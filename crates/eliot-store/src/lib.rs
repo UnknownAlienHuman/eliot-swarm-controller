@@ -4186,6 +4186,7 @@ impl Store {
             }
             if let Some(reason) = refusals.get(&key)
                 && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
+                && !coordination::runtime_adoption_custody_released(&tx, agent_num, generation)?
             {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),
