@@ -289,7 +289,7 @@ where
             IntakeSource::Task(source) => source.source_credentials.as_ref(),
         };
         let result = result.map_err(|error| redact_native_error(error, credentials));
-        let replied = client.respond(request_id, result, reply_deadline).await;
+        let replied = client.respond(request_id, result).await;
         if unsettled || (replied.is_err() && !client.reader_closed()) {
             unsettled_source = true;
             let _ = client.close_input(Instant::now() + RPC_GRACE).await;

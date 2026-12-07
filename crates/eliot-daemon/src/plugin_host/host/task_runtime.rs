@@ -22,9 +22,8 @@ use eliot_store::{
     Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission,
 };
 use serde_json::{Map, Value};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
-use tokio::time::Instant;
 use ulid::Ulid;
 
 const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report required by the Task criteria in task.done text. Swarm saves that text as the report artifact. Include the findings and evidence themselves. A link, file path, or note that the report was sent elsewhere does not deliver the report.";
@@ -93,9 +92,9 @@ struct TaskPluginAttachment {
 }
 
 impl PluginEndpoint {
-    async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.client
-            .call(method, params, deadline)
+            .call(method, params)
             .await
             .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
     }
@@ -109,8 +108,7 @@ impl PluginEndpoint {
     ) -> Result<Value> {
         self.begin_task_effect(scope, op_id, method, &params)
             .await?;
-        self.call(method, params, Instant::now() + Duration::from_secs(90))
-            .await
+        self.call(method, params).await
     }
 
     async fn begin_task_effect(
@@ -229,7 +227,6 @@ impl PluginHost {
                         "Task input readiness scope could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         ready.get("ready").and_then(Value::as_bool).ok_or_else(|| {
@@ -283,17 +280,9 @@ impl PluginHost {
             ErrorCode::Internal,
             "Task turn control could not be encoded",
         )?;
-        tokio::time::timeout(
-            super::RPC_DEADLINE + super::STOP_GRACE,
-            endpoint.call_task_effect(scope, &scope.op_id, "task.turn_control", params),
-        )
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Task turn control reply expired. Read the original operation.",
-            )
-        })??;
+        endpoint
+            .call_task_effect(scope, &scope.op_id, "task.turn_control", params)
+            .await?;
         Ok(())
     }
 
@@ -350,11 +339,7 @@ impl PluginHost {
         let binding = serde_json::json!({"scope": scope, "effort": effort});
         let proof = self
             .retained_task_plugin(scope)?
-            .call(
-                "task.check_effort",
-                binding.clone(),
-                Instant::now() + Duration::from_secs(30),
-            )
+            .call("task.check_effort", binding.clone())
             .await?;
         if proof != binding {
             return Err(Error::new(
@@ -440,7 +425,6 @@ impl PluginHost {
                         "Task revision readback params could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         if value.is_null() {
@@ -474,8 +458,7 @@ impl PluginHost {
             ErrorCode::Internal,
             "Task input params could not be encoded",
         )?;
-        let deadline = Instant::now() + Duration::from_secs(90);
-        let result = tokio::time::timeout_at(deadline, async {
+        let result = async {
             client
                 .begin_task_effect(scope, op_id, METHOD, &params)
                 .await?;
@@ -484,10 +467,9 @@ impl PluginHost {
                 let store = self.state.store.lock().await;
                 current_task_input_context(&store, scope, &runtime, false)?;
             }
-            client.call(METHOD, params, deadline).await
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))?;
+            client.call(METHOD, params).await
+        }
+        .await;
         if result
             .as_ref()
             .is_err_and(eliot_core::api::harness::is_codex_account_fence)
@@ -703,7 +685,6 @@ impl PluginHost {
                     "op_id": op_id,
                     "previous_turn_id": previous_turn_id,
                 }),
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         if value.is_null() {
@@ -743,7 +724,6 @@ impl PluginHost {
                         "Task start-readback scope could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         if value.is_null() {
@@ -1099,7 +1079,6 @@ impl PluginHost {
                     "store_root": self.state.data_root.join("plugins").to_string_lossy(),
                     "config": {}
                 }),
-                Instant::now() + Duration::from_secs(30),
             )
             .await?;
         let manifest = super::compatible_manifest(manifest, harness)?;
@@ -1487,16 +1466,18 @@ impl PluginHost {
 
         // The Store committed this stop before dispatch. Keep source intake
         // open for terminal facts while Codex interrupts and drains its turn.
-        let shutdown = endpoint
-            .call(
+        let shutdown = tokio::time::timeout(
+            super::RPC_DEADLINE * 2 + super::STOP_GRACE,
+            endpoint.call(
                 "shutdown",
                 serde_json::to_value(scope).map_err(|_| {
                     Error::new(ErrorCode::Internal, "Task Stop scope could not be encoded")
                 })?,
-                Instant::now() + super::RPC_DEADLINE * 2 + super::STOP_GRACE,
-            )
-            .await
-            .and_then(super::validate_shutdown);
+            ),
+        )
+        .await
+        .map_err(|_| Error::new(ErrorCode::Timeout, "Task plugin shutdown did not finish"))
+        .and_then(|result| result.and_then(super::validate_shutdown));
         let mut process = process.lock().await;
         process.observe_exit(&owner, &endpoint).await;
         let failure = shutdown.err().or_else(|| {

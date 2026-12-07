@@ -15,7 +15,6 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -25,7 +24,6 @@ use tokio::{
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 const PIPE_QUEUE_CAPACITY: usize = 16;
-const METADATA_DISPATCH_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const MAX_PENDING_CALLS: usize = 32;
 pub(super) const PLUGIN_TRANSPORT_WHERE: &str = "plugin.command.transport";
 
@@ -64,7 +62,6 @@ struct TerminalWrite {
 
 struct Outbound {
     frame: String,
-    deadline: Instant,
     written: oneshot::Sender<Result<()>>,
 }
 
@@ -88,7 +85,6 @@ pub(crate) struct PluginConnection {
 pub(crate) struct PendingCall {
     inner: Arc<ClientInner>,
     key: String,
-    method: String,
     response: oneshot::Receiver<Result<RpcResponse>>,
     registered: bool,
 }
@@ -205,12 +201,7 @@ impl PluginClient {
     /// Enqueue one host request and return only after the writer confirms the
     /// complete frame was sent. Its response stays in the shared reader's
     /// bounded pending map until `PendingCall::finish` or drop.
-    pub(crate) async fn begin_call(
-        &self,
-        method: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> Result<PendingCall> {
+    pub(crate) async fn begin_call(&self, method: &str, params: Value) -> Result<PendingCall> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -262,11 +253,10 @@ impl PluginClient {
         let mut call = PendingCall {
             inner: Arc::clone(&self.inner),
             key,
-            method: method.to_owned(),
             response: response_rx,
             registered: true,
         };
-        if let Err(error) = self.send_frame(frame, deadline).await {
+        if let Err(error) = self.send_frame(frame).await {
             call.remove_pending().await;
             return Err(error);
         }
@@ -276,21 +266,12 @@ impl PluginClient {
 
     /// Send one host request and await its matching plugin response while the
     /// independent reader continues routing plugin requests and other responses.
-    pub(crate) async fn call(
-        &self,
-        method: &str,
-        params: Value,
-        deadline: Instant,
-    ) -> Result<Value> {
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value> {
         // Debug mode times every daemon-to-plugin call at this choke
         // point: method, elapsed milliseconds, ok/error. The method
         // vocabulary is ours; params and results never enter the record.
         let debug_started = crate::logging::is_debug().then(std::time::Instant::now);
-        let result = self
-            .begin_call(method, params, deadline)
-            .await?
-            .finish(deadline)
-            .await;
+        let result = self.begin_call(method, params).await?.finish().await;
         if let Some(started) = debug_started {
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             let fields = [
@@ -319,21 +300,10 @@ impl PluginClient {
         result
     }
 
-    /// A metadata startup call may be slow while its owned native process is
-    /// initializing. Bound dispatch, then wait for a reply or connection loss;
-    /// the owning reader's cancellation closes the process and drops this call.
-    pub(crate) async fn call_wait(&self, method: &str, params: Value) -> Result<Value> {
-        self.begin_call(method, params, Instant::now() + METADATA_DISPATCH_GRACE)
-            .await?
-            .finish_wait()
-            .await
-    }
-
     pub(crate) async fn respond(
         &self,
         id: Value,
         result: std::result::Result<Value, Error>,
-        deadline: Instant,
     ) -> Result<()> {
         let response = match result {
             Ok(result) => RpcResponse::success(id, result),
@@ -366,7 +336,7 @@ impl PluginClient {
                 )
             }
         };
-        self.send_frame(encode_frame(&response)?, deadline).await
+        self.send_frame(encode_frame(&response)?).await
     }
 
     /// Flush queued protocol frames, then close only the plugin's stdin write
@@ -405,39 +375,28 @@ impl PluginClient {
         }
     }
 
-    async fn send_frame(&self, frame: String, deadline: Instant) -> Result<()> {
+    async fn send_frame(&self, frame: String) -> Result<()> {
         let (written_tx, written_rx) = oneshot::channel();
         let outbound = WriterMessage::Frame(Outbound {
             frame,
-            deadline,
             written: written_tx,
         });
 
-        match timeout_at(deadline, self.inner.writer.send(outbound)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+        match self.inner.writer.send(outbound).await {
+            Ok(()) => {}
+            Err(_) => {
                 return Err(Error::new(
                     ErrorCode::Unavailable,
                     "plugin connection closed before the frame was written",
                 ));
             }
-            Err(_) => {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "plugin protocol writer did not accept the frame before its deadline",
-                ));
-            }
         }
 
-        let result = match timeout_at(deadline, written_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                "plugin protocol writer stopped during a frame",
-            )),
+        let result = match written_rx.await {
+            Ok(result) => result,
             Err(_) => Err(Error::new(
                 ErrorCode::Unknown,
-                "plugin protocol frame write exceeded its deadline",
+                "plugin protocol writer stopped during a frame",
             )),
         };
         // Once queued, the writer may have sent any prefix or the whole frame.
@@ -447,38 +406,10 @@ impl PluginClient {
 }
 
 impl PendingCall {
-    /// Wait for the exact correlated response until its absolute deadline.
+    /// Wait for the exact correlated response or connection loss.
     /// Reader loss still resolves it through the existing pending map.
-    pub(crate) async fn finish(mut self, response_deadline: Instant) -> Result<Value> {
-        let response = match timeout_at(response_deadline, &mut self.response).await {
-            Ok(response) => response,
-            Err(_) => {
-                self.remove_pending().await;
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!("plugin method {} timed out after dispatch", self.method),
-                )
-                .with_where(format!("plugin.command.{}", self.method))
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "daemon plugin-call deadline elapsed while a native outcome was pending",
-                ));
-            }
-        };
-        self.resolve_response(response).await
-    }
-
-    /// The pending map is failed by connection EOF, so this does not require a
-    /// wall-clock response deadline for an owned metadata reader.
-    pub(crate) async fn finish_wait(mut self) -> Result<Value> {
+    pub(crate) async fn finish(mut self) -> Result<Value> {
         let response = (&mut self.response).await;
-        self.resolve_response(response).await
-    }
-
-    async fn resolve_response(
-        &mut self,
-        response: std::result::Result<Result<RpcResponse>, oneshot::error::RecvError>,
-    ) -> Result<Value> {
         self.remove_pending().await;
 
         let response = match response {
@@ -573,15 +504,11 @@ async fn writer_loop<W>(
                 return;
             }
         };
-        let result = match timeout_at(outbound.deadline, writer.send(outbound.frame)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                "plugin protocol write failed; the native outcome may be unknown",
-            )),
+        let result = match writer.send(outbound.frame).await {
+            Ok(()) => Ok(()),
             Err(_) => Err(Error::new(
                 ErrorCode::Unknown,
-                "plugin protocol write timed out; the native outcome may be unknown",
+                "plugin protocol write failed; the native outcome may be unknown",
             )),
         };
         let failed = result.is_err();
@@ -648,13 +575,7 @@ async fn reader_loop<R>(
                             }),
                         };
                         if let Some(error) = response_error {
-                            let _ = client
-                                .respond(
-                                    id,
-                                    Err(error.clone()),
-                                    Instant::now() + Duration::from_secs(5),
-                                )
-                                .await;
+                            let _ = client.respond(id, Err(error.clone())).await;
                             if is_event_commit {
                                 // The refused frame never reached intake. Losing its native
                                 // coverage still requires daemon-owned reader settlement.

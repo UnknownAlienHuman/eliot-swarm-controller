@@ -1,6 +1,6 @@
 //! Owned read-only native query transport for discovery and retained evidence.
 use super::{
-    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE, deadline,
+    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE,
     metadata_secret_snapshot, remove_empty_instance_dir, source_secret_snapshot,
 };
 #[cfg(unix)]
@@ -211,7 +211,6 @@ impl PluginHost {
                             ErrorCode::Unsupported,
                             "native query readers cannot publish Agent facts",
                         )),
-                        deadline(),
                     )
                     .await;
             }
@@ -268,54 +267,21 @@ impl ReaderTransport {
         Ok(())
     }
 
-    pub(super) async fn initialize(
-        &mut self,
-        harness: &str,
-        until: Instant,
-    ) -> Result<PluginManifest> {
+    pub(super) async fn initialize(&mut self, harness: &str) -> Result<PluginManifest> {
         let method = if self.credential.is_empty() {
             "discover.initialize"
         } else {
             "initialize"
         };
-        let value = self
-            .client
-            .call(
-                method,
-                json!({
-                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
-                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
-                    "credential": self.credential,
-                    "instance_dir": self.instance_dir.to_string_lossy(),
-                    "store_root": self.store_root.to_string_lossy(),
-                    "config": {"harness": harness},
-                }),
-                until,
-            )
-            .await?;
-        super::compatible_manifest(value, harness)
-    }
-
-    pub(super) async fn initialize_wait(&mut self, harness: &str) -> Result<PluginManifest> {
-        let method = if self.credential.is_empty() {
-            "discover.initialize"
-        } else {
-            "initialize"
-        };
-        let value = self
-            .client
-            .call_wait(
-                method,
-                json!({
-                    "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
-                    "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
-                    "credential": self.credential,
-                    "instance_dir": self.instance_dir.to_string_lossy(),
-                    "store_root": self.store_root.to_string_lossy(),
-                    "config": {"harness": harness},
-                }),
-            )
-            .await?;
+        let params = json!({
+            "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+            "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
+            "credential": self.credential,
+            "instance_dir": self.instance_dir.to_string_lossy(),
+            "store_root": self.store_root.to_string_lossy(),
+            "config": {"harness": harness},
+        });
+        let value = self.client.call(method, params).await?;
         super::compatible_manifest(value, harness)
     }
 
@@ -325,7 +291,7 @@ impl ReaderTransport {
         close_until: Instant,
     ) -> ReaderClose {
         let shutdown = bounded_deadline(close_until, RPC_GRACE);
-        let _ = self.client.call("shutdown", json!({}), shutdown).await;
+        let _ = tokio::time::timeout_at(shutdown, self.client.call("shutdown", json!({}))).await;
         let _ = self.client.close_input(shutdown).await;
         #[cfg(unix)]
         let _ = self.child.terminate();

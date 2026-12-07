@@ -12,7 +12,6 @@ use std::{
     io::{self, Read},
     path::Path,
 };
-use tokio::time::{Instant, timeout_at};
 
 pub(super) const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
@@ -297,13 +296,11 @@ impl CodexRoute {
         metadata_secrets: &[String],
         expected_catalogue: Option<&str>,
         resuming: bool,
-        deadline: Instant,
     ) -> Result<bool> {
         let response = client
-            .call(
+            .call_unbounded(
                 "config/read",
                 json!({"cwd": cwd.to_string_lossy(), "includeLayers": false}),
-                deadline,
             )
             .await
             .map_err(|error| {
@@ -316,7 +313,7 @@ impl CodexRoute {
             .ok_or_else(|| route_error("Codex config/read omitted effective config"))?;
         self.verify_config(config, metadata_secrets)?;
         if let Some(old) = expected_catalogue {
-            let new = model_catalogue_digest(config, deadline).await?;
+            let new = model_catalogue_digest(config).await?;
             if old != new {
                 if resuming {
                     return Ok(true);
@@ -506,7 +503,7 @@ fn quote_path(path: &Path) -> Result<String> {
 
 /// Hash the effective catalogue. The prefix distinguishes the provider
 /// default (0) from a configured file's exact bytes (1).
-pub(crate) async fn model_catalogue_digest(config: &Value, deadline: Instant) -> Result<String> {
+pub(crate) async fn model_catalogue_digest(config: &Value) -> Result<String> {
     let config = config
         .as_object()
         .ok_or_else(|| catalogue_read_error("effective config is missing or malformed"))?;
@@ -526,39 +523,32 @@ pub(crate) async fn model_catalogue_digest(config: &Value, deadline: Instant) ->
         ));
     }
     let path = path.to_path_buf();
-    timeout_at(
-        deadline,
-        tokio::task::spawn_blocking(move || -> Result<String> {
-            let metadata = std::fs::metadata(&path).map_err(catalogue_io_error)?;
-            if metadata.is_dir() {
-                return Err(catalogue_read_error(
-                    "model_catalog_json points to a directory; configure a file",
-                ));
+    let work = tokio::task::spawn_blocking(move || -> Result<String> {
+        let metadata = std::fs::metadata(&path).map_err(catalogue_io_error)?;
+        if metadata.is_dir() {
+            return Err(catalogue_read_error(
+                "model_catalog_json points to a directory; configure a file",
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(catalogue_read_error(
+                "model_catalog_json does not point to a regular file",
+            ));
+        }
+        let mut file = std::fs::File::open(path).map_err(catalogue_io_error)?;
+        let mut digest = Sha256::new();
+        digest.update([1]);
+        let mut bytes = [0_u8; 16 * 1024];
+        loop {
+            let read = file.read(&mut bytes).map_err(catalogue_io_error)?;
+            if read == 0 {
+                return Ok(format_digest(&digest.finalize()));
             }
-            if !metadata.is_file() {
-                return Err(catalogue_read_error(
-                    "model_catalog_json does not point to a regular file",
-                ));
-            }
-            let mut file = std::fs::File::open(path).map_err(catalogue_io_error)?;
-            let mut digest = Sha256::new();
-            digest.update([1]);
-            let mut bytes = [0_u8; 16 * 1024];
-            loop {
-                if Instant::now() >= deadline {
-                    return Err(catalogue_read_error("reading model_catalog_json timed out"));
-                }
-                let read = file.read(&mut bytes).map_err(catalogue_io_error)?;
-                if read == 0 {
-                    return Ok(format_digest(&digest.finalize()));
-                }
-                digest.update(&bytes[..read]);
-            }
-        }),
-    )
-    .await
-    .map_err(|_| catalogue_read_error("reading model_catalog_json timed out"))?
-    .map_err(|_| catalogue_read_error("model_catalog_json reader stopped unexpectedly"))?
+            digest.update(&bytes[..read]);
+        }
+    });
+    work.await
+        .map_err(|_| catalogue_read_error("model_catalog_json reader stopped unexpectedly"))?
 }
 
 fn catalogue_io_error(error: io::Error) -> Error {

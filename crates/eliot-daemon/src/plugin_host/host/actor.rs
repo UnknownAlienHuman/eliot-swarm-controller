@@ -8,16 +8,15 @@
 
 use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::{
-    AgentActorConfig, COMPACT_RPC_DEADLINE, MAX_PENDING_SNAPSHOT_READS, PendingFailure,
-    PendingSnapshotFuture, PendingSteerFuture, PluginClient, PluginCommandCompletion,
-    PluginSnapshotCompletion, RPC_GRACE, RuntimeMessage, STOP_GRACE, agent_command_params,
-    cleanup_actor, cleanup_startup, complete_plugin_command, custody_label, deadline,
-    drain_owned_source_reader, fence_command_routing, fence_runtime_generation, initialize_agent,
-    is_failed_start_result, mark_lost_state, mark_lost_state_with_exit, prepare_queued_stop_call,
-    record_plugin_error, redact_native_error, resolve_commit_roots, resolve_resume_config,
-    resolve_send_config, retire_failed_start, settle_drained_source_exit, settle_owned_source_exit,
-    shutdown_and_wait_child, snapshot_future, start_deadline, validate_applied,
-    validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
+    AgentActorConfig, MAX_PENDING_SNAPSHOT_READS, PendingFailure, PendingSnapshotFuture,
+    PendingSteerFuture, PluginClient, PluginCommandCompletion, PluginSnapshotCompletion, RPC_GRACE,
+    RuntimeMessage, STOP_GRACE, agent_command_params, cleanup_actor, cleanup_startup,
+    complete_plugin_command, custody_label, drain_owned_source_reader, fence_command_routing,
+    fence_runtime_generation, initialize_agent, is_failed_start_result, mark_lost_state,
+    mark_lost_state_with_exit, prepare_queued_stop_call, record_plugin_error, redact_native_error,
+    resolve_commit_roots, resolve_resume_config, resolve_send_config, retire_failed_start,
+    settle_drained_source_exit, settle_owned_source_exit, shutdown_and_wait_child, snapshot_future,
+    validate_applied, validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
 use crate::common::OrJsonError;
 use crate::monitor::Monitoring;
@@ -30,9 +29,12 @@ use eliot_plugin::{StderrCapture, StderrView};
 use eliot_store::AgentLossEvidence;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use std::sync::{Arc, Weak};
 #[cfg(windows)]
 use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
@@ -497,7 +499,7 @@ async fn run_agent_startup(
         ErrorCode::Internal,
         "agent.start params could not be encoded",
     ) {
-        Ok(params) => start_with_archive_recovery(actor, client, params, start_deadline()).await,
+        Ok(params) => start_with_archive_recovery(actor, client, params).await,
         Err(error) => Err(error),
     };
     crate::logging::record_debug(
@@ -723,13 +725,12 @@ async fn start_with_archive_recovery(
     actor: &AgentActorConfig,
     client: &PluginClient,
     params: Value,
-    deadline: Instant,
 ) -> Result<Value> {
     actor
         .journal
         .begin(actor.start_command.id.clone(), None, "agent.start", &params)
         .await?;
-    let start = client.call("agent.start", params, deadline).await?;
+    let start = client.call("agent.start", params).await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
     }
@@ -775,7 +776,7 @@ async fn start_with_archive_recovery(
             &request,
         )
         .await?;
-    let restored = client.call("native.unarchive", request.clone(), deadline).await
+    let restored = client.call("native.unarchive", request.clone()).await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
                 error.with_message(format!("Native restoration was refused for {}. Restore that session in its retained harness store before retrying Resume.", binding.native_ref))
@@ -812,7 +813,7 @@ async fn start_with_archive_recovery(
         )
         .await?;
     client
-        .call("agent.start.continue", request, deadline)
+        .call("agent.start.continue", request)
         .await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
@@ -883,6 +884,8 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
         pending_snapshots,
         pending_failure,
     } = dispatch;
+    let mut deferred = VecDeque::new();
+    let mut command_pending = false;
     // while_let_loop does not apply: the child borrow must end before
     // take() on break paths, which a while-let condition cannot express.
     #[allow(
@@ -945,6 +948,9 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
             }
             completion = pending_steers.next(), if !pending_steers.is_empty() => {
                 if let Some(completion) = completion {
+                    if completion.command.verb != "steer" {
+                        command_pending = false;
+                    }
                     complete_plugin_command(
                         completion,
                         agent,
@@ -955,7 +961,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     );
                 }
             }
-            message = messages.recv() => {
+            message = async {
+                if !command_pending && let Some(message) = deferred.pop_front() {
+                    return Some(message);
+                }
+                messages.recv().await
+            } => {
                 let Some(message) = message else {
                     let _ = child.terminate();
                     let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
@@ -967,6 +978,20 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     }
                     break;
                 };
+                if command_pending && matches!(message, RuntimeMessage::Command { .. } | RuntimeMessage::Snapshot { .. }) {
+                    if deferred.len() < MAX_PENDING_CALLS {
+                        deferred.push_back(message);
+                    } else {
+                        let error = Error::new(ErrorCode::Busy, "Agent plugin command queue is full");
+                        match message {
+                            RuntimeMessage::Command { reply, .. } | RuntimeMessage::Snapshot { reply, .. } => {
+                                let _ = reply.send(Err(error));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    continue;
+                }
                 match message {
                     RuntimeMessage::Command {
                         command,
@@ -1037,17 +1062,13 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                         client.reader_closed(),
                                     );
                                 } else {
-                                    let steer_deadline = deadline();
                                     match client
-                                        .begin_call("agent.command", params, steer_deadline)
+                                        .begin_call("agent.command", params)
                                         .await
                                     {
                                         Ok(pending_call) => {
                                             pending_steers.push(Box::pin(async move {
-                                                // Dispatch is already confirmed. Expiry is unknown,
-                                                // and PendingCall releases the correlation slot; this
-                                                // command must never be sent again.
-                                                let result = pending_call.finish(steer_deadline).await;
+                                                let result = pending_call.finish().await;
                                                 PluginCommandCompletion {
                                                     command,
                                                     reply,
@@ -1071,20 +1092,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 }
                             }
                             Ok(params) => {
-                                let command_deadline = if command.verb == "compact" { Instant::now() + COMPACT_RPC_DEADLINE } else { interrupt_deadline.unwrap_or_else(deadline) };
-                                let result = client.call("agent.command", params, command_deadline).await;
-                                complete_plugin_command(
-                                    PluginCommandCompletion {
-                                        command,
-                                        reply,
-                                        result,
-                                    },
-                                    agent,
-                                    stderr,
-                                    source_credentials,
-                                    pending_failure,
-                                    client.reader_closed(),
-                                );
+                                command_pending = true;
+                                let client = client.clone();
+                                pending_steers.push(Box::pin(async move {
+                                    let result = client.call("agent.command", params).await;
+                                    PluginCommandCompletion { command, reply, result }
+                                }));
                             }
                         }
                     }

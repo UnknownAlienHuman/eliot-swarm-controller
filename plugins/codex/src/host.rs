@@ -2352,13 +2352,11 @@ impl CodexPlugin {
         let (launch, secrets, metadata_secrets) =
             self.reader_launch(&request.profile, &request.target_environment)?;
         let cwd = launch.cwd.to_string_lossy().into_owned();
-        let deadline = Instant::now() + crate::discovery::READ_TIMEOUT;
         let (mut native, drainer, _) =
             crate::discovery::start_initialized_reader_with_experimental_api(
                 launch,
                 &metadata_secrets,
                 &secrets,
-                deadline,
                 true,
             )
             .await?;
@@ -2386,7 +2384,7 @@ impl CodexPlugin {
             let config = HookConfig::candidate();
             config.configure(&mut params);
             let response = client
-                .call("thread/start", params, deadline)
+                .call_unbounded("thread/start", params)
                 .await
                 .map_err(|error| client.diagnostic_error(error))?;
             let thread_id = response
@@ -2520,7 +2518,6 @@ impl CodexPlugin {
             &metadata_secrets,
             &secrets,
             program.is_some(),
-            tokio::time::Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
         if let Some(program) = program {
@@ -2561,13 +2558,7 @@ impl CodexPlugin {
         ensure_reader_harness(snapshot, "codex", "Codex", "quota.read")?;
         let (launch, secrets, metadata_secrets) =
             self.reader_launch(snapshot, &params.environment)?;
-        let details = crate::discovery::read_quota(
-            launch,
-            &metadata_secrets,
-            &secrets,
-            tokio::time::Instant::now() + crate::discovery::READ_TIMEOUT,
-        )
-        .await?;
+        let details = crate::discovery::read_quota(launch, &metadata_secrets, &secrets).await?;
         Ok(json!({"details": details}))
     }
 
@@ -2597,7 +2588,6 @@ impl CodexPlugin {
             params.native_ref,
             &metadata_secrets,
             &secrets,
-            tokio::time::Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
         Ok(json!({"archived": true}))
@@ -2921,7 +2911,6 @@ impl CodexPlugin {
             &frozen_store,
             &metadata_secrets,
             &secrets,
-            Instant::now() + RPC_TIMEOUT,
         )
         .await?;
         let (mut mcp_disables, plugin_disables) = if mcp_policy == McpPolicy::Minimal {
@@ -4322,7 +4311,6 @@ impl CodexPlugin {
                     &plan.frozen_store,
                     &plan.metadata_secrets,
                     &plan.secrets,
-                    Instant::now() + RPC_TIMEOUT,
                 )
                 .await
                 .map_err(|error| {
@@ -4365,7 +4353,6 @@ impl CodexPlugin {
                 &plan.frozen_store,
                 &plan.metadata_secrets,
                 &plan.secrets,
-                Instant::now() + RPC_TIMEOUT,
             )
             .await
             .map_err(|error| {
@@ -5101,7 +5088,6 @@ impl CodexPlugin {
             context.store,
             workspace,
             context.metadata_secrets,
-            Instant::now() + RPC_TIMEOUT,
         )
         .await
         .map_err(|error| {
@@ -5127,7 +5113,6 @@ impl CodexPlugin {
                 context.metadata_secrets,
                 context.catalogue_digest,
                 context.resuming,
-                Instant::now() + RPC_TIMEOUT,
             )
             .await?;
 
@@ -6855,10 +6840,8 @@ fn verify_catalogue_effort(
     ))
 }
 
-/// Bounded launch catalogue: per-page `RPC_TIMEOUT` capped by an overall
-/// launch budget, so two slow pages fit their individual budgets.
-const LAUNCH_CATALOGUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
-
+/// Read the launch catalogue through one live client. The native app-server
+/// determines when each page is ready; the loop keeps a finite page count.
 fn profile_cyber_access_program(value: Option<&Value>) -> Result<Option<CyberAccessProgram>> {
     value
         .map(|value| {
@@ -6904,8 +6887,6 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
     // Only prerequisite reads ran; no thread or input was dispatched.
     let (entries, truncated) = crate::discovery::collect_model_pages(
         client,
-        RPC_TIMEOUT,
-        Instant::now() + LAUNCH_CATALOGUE_BUDGET,
         || {
             Error::new(
                 ErrorCode::Internal,
