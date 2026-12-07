@@ -1017,10 +1017,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(delete_agent_tree_source_owners_tx(tx));
     delete_db!(crate::source_state::delete_agent_tree_rows(tx));
     delete_db!(native_events::delete_agent_tree_session_usage_tx(tx));
-    for (table, column) in [
-        ("goals", "agent"),
-        ("goal_markers", "agent"),
-    ] {
+    for (table, column) in [("goals", "agent"), ("goal_markers", "agent")] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
@@ -1034,14 +1031,10 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(cleanup::delete_agent_tree_artifacts_tx(tx));
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
-    for (table, column) in [
-        ("git_checkpoint_restore_points", "agent"),
-    ] {
-        delete_db!(tx.execute(
-            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
-            []
-        ));
-    }
+    delete_db!(tx.execute(
+        "DELETE FROM git_checkpoint_restore_points WHERE agent IN (SELECT id FROM deleted_agents)",
+        []
+    ));
     delete_db!(work_truth::delete_agent_tree_git_work_tasks_tx(tx));
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(coordination::delete_agent_tree_messages(tx));
