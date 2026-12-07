@@ -1183,13 +1183,15 @@ impl Store {
         let mut payload_bytes = 0_usize;
         let in_flight_stop = has_in_flight_stop_tx(&tx, agent_num, generation)?;
         let mut pending_candidates = if running_turn {
-            pending_context_batch(
+            let (records, _) = pending_context_batch_page(
                 &tx,
                 agent_num,
                 generation,
                 InjectPoint::TurnSafePoint,
                 Some(turn_id),
-            )?
+                None,
+            )?;
+            records
         } else {
             Vec::new()
         };
@@ -1886,17 +1888,6 @@ pub(super) fn unknown_claim_outcome(outcome: Option<&Value>, reason: &str) -> Va
 /// OFFSET or scanning unrelated command history. Row count and total stored
 /// args bytes cap each page while the write transaction is held. The caller
 /// may continue from the returned key without deferring the remaining queue.
-fn pending_context_batch(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    point: InjectPoint,
-    turn_id: Option<&str>,
-) -> Result<Vec<KeyedCommand>> {
-    pending_context_batch_page(tx, agent_num, generation, point, turn_id, None)
-        .map(|(records, _)| records)
-}
-
 fn pending_context_batch_page(
     tx: &Transaction<'_>,
     agent_num: i64,
