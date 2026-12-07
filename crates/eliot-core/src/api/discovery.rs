@@ -684,7 +684,7 @@ macro_rules! swarm_methods {
                 "Read the current state of a queued interactive launch intent.", {"id":$crate::api::discovery::EXAMPLE_ID};
             LaunchQueue: "launch.queue", $crate::api::LaunchQueueListRequest => $crate::api::LaunchQueueView,
                 false, [Owner, Agent], false, 30, direct read_launch_queue(request, principal),
-                "Read scoped interactive launch intents and assignment wait reasons.", {};
+                "Read scoped interactive launch intents and their wait reasons.", {};
             ProjectBudgetSet: "project.budget.set", $crate::api::ManagerBudgetRequest => $crate::api::ManagerBudgetView,
                 true, [Owner, Agent], false, 30, direct set_manager_budget(request, principal),
                 "Change free budget or priority within the current manager's Owner grant.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_revision":1,"max_live":2};

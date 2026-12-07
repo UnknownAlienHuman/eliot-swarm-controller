@@ -873,10 +873,10 @@ fate = "rewrite"
 stage = 4
 target = "task-controller.md"
 take = "Separate Task admission and readiness from interactive Agent launch intents."
-why = "Store launch_queue and desktop client use LaunchQueueRequest for interactive enqueue and AssignmentWaitView for legacy timer waits."
+why = "Store and Desktop read interactive launch intents. AssignmentWaitView remains as an empty compatibility field for older launch queue readers."
 src = "checked"
 edits = [
-  { stage = 4, what = "Move folder wait and receipt consumers onto the Task projection. Preserve interactive queue intents and manager budget DTOs. Store launch_queue supplies these views to the desktop project and navigation wait projections.", refs = ["crates/eliot-core/src/api/launch_queue.rs:8", "crates/eliot-core/src/api/launch_queue.rs:72", "crates/eliot-core/src/api/launch_queue.rs:103"], symbols = ["LaunchQueueRequest", "AssignmentWaitView", "LaunchQueueView"] },
+  { stage = 4, what = "Read folder waits through Task and trigger state. Preserve interactive queue intents and manager budget DTOs.", symbols = ["LaunchQueueRequest", "LaunchQueueView"] },
 ]
 
 [[entry]]
@@ -4382,7 +4382,7 @@ src = "checked"
 target = "cli-mcp.md"
 edits = [
   { stage = 12, what = "Project committed daemon panic Envelopes through the existing supervisor Inbox and exact acknowledgement readback.", refs = ["crates/eliot-store/src/owner_inbox.rs:228", "crates/eliot-store/src/owner_inbox.rs:625", "crates/eliot-store/src/owner_inbox.rs:660"], symbols = ["project_supervisor_waits"] },
-  { stage = 4, what = "Project the live folder Task wait and next action from its committed Event and owner notification. Keep retained timer wait readback for ordinary timer callers during their migration. The retained Owner inbox combines Task and assignment wait projections.", refs = ["crates/eliot-store/src/owner_inbox.rs:133", "crates/eliot-store/src/owner_inbox.rs:134", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_assignment_waits"] },
+  { stage = 4, what = "Project folder waits from committed Task and trigger state. Startup holds for stores with active legacy schedules or current assignment waits before retiring their projection.", symbols = ["project_task_owner_waits", "project_trigger_waits", "require_legacy_timer_waits_drained"] },
   { stage = 3, what = "Project committed Task wait and provider Hold Envelopes with live probe timing. Preserve retained inbox subjects.", refs = ["crates/eliot-store/src/owner_inbox.rs:328", "crates/eliot-store/src/owner_inbox.rs:1565", "crates/eliot-store/src/owner_inbox.rs:2600"], symbols = ["project_held_tasks", "project_holds", "project_task_owner_waits"] },
   { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
   { stage = 5, what = "Keep unknown legacy obligation waits visible after moving the worker.", refs = ["crates/eliot-store/src/owner_inbox.rs:407"] },
