@@ -802,10 +802,14 @@ fn persist_turn_associated(
         if let Some(resolved) = resolved_effort.as_deref()
             && config.effort.as_deref() != Some(resolved)
         {
-            db!(tx.execute(
-                "UPDATE agent_config SET effective = json_set(effective, '$.effort', ?3)
-                 WHERE agent = ?1 AND generation = ?2 AND revision = ?4",
-                params![agent_num, generation, resolved, config.revision],
+            db!(config_overlay::record_resolved_agent_effort_tx(
+                tx,
+                config_overlay::ResolvedAgentEffort {
+                    agent: agent_num,
+                    generation,
+                    revision: config.revision,
+                    effort: resolved,
+                },
             ));
             config.effort = Some(resolved.to_owned());
         }
