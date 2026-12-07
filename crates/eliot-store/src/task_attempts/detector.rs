@@ -129,16 +129,10 @@ impl Store {
         capture: Option<&TaskTurnCapture>,
     ) -> Result<Change<TaskStopDecision>> {
         let digest = stop_callback_digest(callback)?;
-        let continue_without_write = || Change {
-            value: TaskStopDecision::Continue,
-            events: Vec::new(),
-        };
+        let continue_without_write = || Change::without_events(TaskStopDecision::Continue);
         let mut change = self.task_write(|tx| {
             if let Some(value) = live_stop_decision(tx, callback, &digest, live_until)? {
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(value));
             }
             let scope = &callback.scope;
             let evidence = if let Some(capture) = capture
@@ -249,10 +243,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let digest = stop_callback_digest(callback)?;
         if let Some(value) = live_stop_decision(&self.connection, callback, &digest, live_until)? {
-            return Ok(Some(Change {
-                value,
-                events: Vec::new(),
-            }));
+            return Ok(Some(Change::without_events(value)));
         }
         let scope = &callback.scope;
         let needs_capture: bool = db!(self.connection.query_row(
@@ -372,7 +363,7 @@ impl Store {
             }
             let pending_done = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
             if db!(tx.query_row(&pending_done, [&steer.scope.task], |row| row.get::<_, bool>(0))) {
-                return Ok(Change { value: None, events: Vec::new() });
+                return Ok(Change::without_events(None));
             }
             let wait_thread = format!("task-steer:{}", steer.op_id);
             if let Some(detail) = disk_blocker {
@@ -388,7 +379,7 @@ impl Store {
                         owner_action: Some(format!("{detail} Free space or revise the accepted workflow disk reserve.")),
                     }), now)?;
                 }
-                return Ok(Change { value: None, events: Vec::new() });
+                return Ok(Change::without_events(None));
             }
             let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
             let changed = db!(tx.execute(
@@ -397,10 +388,7 @@ impl Store {
                 params![steer.op_id, now, scope_json, config.config_revision]
             ));
             if changed != 1 {
-                return Ok(Change {
-                    value: None,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(None));
             }
             super::super::coordination::sync_owner_wait_tx(tx, &wait_thread, None, now)?;
             let input = corrections::freeze_task_corrections_tx(
@@ -418,10 +406,7 @@ impl Store {
                 },
                 false,
             )?;
-            Ok(Change {
-                value: Some(input),
-                events: Vec::new(),
-            })
+            Ok(Change::without_events(Some(input)))
         })
     }
 

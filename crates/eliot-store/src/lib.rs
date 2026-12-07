@@ -1604,6 +1604,15 @@ pub struct Change<T> {
     pub events: Vec<Event>,
 }
 
+impl<T> Change<T> {
+    pub fn without_events(value: T) -> Self {
+        Self {
+            value,
+            events: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceGitReservation {
     Reserved,

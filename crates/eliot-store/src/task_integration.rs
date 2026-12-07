@@ -2653,10 +2653,10 @@ mod cleanup {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
                 let Some(mut step) = read_active_cleanup(tx, id)? else {
-                    return Ok(Change { value: false, events: Vec::new() });
+                    return Ok(Change::without_events(false));
                 };
                 if step.reconciling || step.effect != effect {
-                    return Ok(Change { value: false, events: Vec::new() });
+                    return Ok(Change::without_events(false));
                 }
                 if step.admission.restart_clean_release.is_some()
                     && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED

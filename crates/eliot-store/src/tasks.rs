@@ -733,10 +733,7 @@ impl<'a> TaskAdmission<'a> {
             replay(tx, id, principal, method, &digest)?
         };
         if let Some(value) = replayed {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         if let Some(verified) = &verified_scope {
             verified.require_fresh_tx(tx)?;
@@ -1891,10 +1888,7 @@ impl Store {
         let admission = self.task_admission(principal, id, method, request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| admission.commit(tx, apply))
     }

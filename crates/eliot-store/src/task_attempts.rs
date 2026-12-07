@@ -196,10 +196,7 @@ impl Store {
                 super::config_overlay::TASK_CONFIGURE_METHOD,
                 &digest,
             )? {
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(value));
             }
             let route = task_configure_route(tx, scope)?;
             super::config_overlay::apply_task_config_tx(
@@ -2343,16 +2340,10 @@ pub(super) mod runtime {
                     });
                 if matches!(outcome, TaskRevisionOutcome::Acknowledged(_)) {
                     if dispatch == "applied" {
-                        return Ok(Change {
-                            value: current,
-                            events: Vec::new(),
-                        });
+                        return Ok(Change::without_events(current));
                     }
                     if !matches!(dispatch.as_str(), "sending" | "unknown") {
-                        return Ok(Change {
-                            value: false,
-                            events: Vec::new(),
-                        });
+                        return Ok(Change::without_events(false));
                     }
                     let changed = tx
                         .execute(
@@ -2738,10 +2729,7 @@ pub(super) mod runtime {
                     events: vec![event],
                 });
             }
-            Ok(Change {
-                value: false,
-                events: Vec::new(),
-            })
+            Ok(Change::without_events(false))
         }
 
         pub fn record_task_runtime_process(
@@ -2753,7 +2741,7 @@ pub(super) mod runtime {
             scope.validate()?;
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_start_receipt_state(tx, scope, &["sending", "unknown"])?;
+                require_task_receipt_state(tx, scope, "start", &["sending", "unknown"])?;
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT process_identity_json FROM task_attempt_custody
@@ -2801,7 +2789,7 @@ pub(super) mod runtime {
             require_native_key(native_scope, "native_scope")?;
             require_native_key(native_ref, "native_ref")?;
             self.task_write(|tx| {
-                require_start_receipt_state(tx, scope, &["sending", "unknown", "applied"])?;
+                require_task_receipt_state(tx, scope, "start", &["sending", "unknown", "applied"])?;
                 let changed_adoption: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM task_adoption_receipts
@@ -3243,10 +3231,7 @@ pub(super) mod runtime {
             };
             if stored_op.as_deref() != Some(logical_id.as_str()) {
                 if superseded {
-                    return Ok(Change {
-                        value: false,
-                        events: Vec::new(),
-                    });
+                    return Ok(Change::without_events(false));
                 }
                 return Err(Error::new(
                     ErrorCode::Conflict,
@@ -3260,10 +3245,7 @@ pub(super) mod runtime {
                         "Task Attempt already has another native turn id",
                     ));
                 }
-                return Ok(Change {
-                    value: !superseded,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(!superseded));
             }
             if !matches!(turn_state.as_deref(), Some("sending" | "unknown")) {
                 return Err(Error::new(
@@ -3411,7 +3393,7 @@ pub(super) mod runtime {
             } else {
                 &["sending", "unknown"]
             };
-            require_start_receipt_state(tx, scope, allowed_states)?;
+            require_task_receipt_state(tx, scope, "start", allowed_states)?;
             let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
@@ -3423,7 +3405,7 @@ pub(super) mod runtime {
                 ));
             }
             if intent.dispatch_state == TaskDispatchState::Superseded {
-                return Ok(Change { value: false, events: Vec::new() });
+                return Ok(Change::without_events(false));
             }
             if auth_required {
                 let (identity, observed_at_ms) = auth_process_exit.ok_or_else(|| {
@@ -3718,7 +3700,7 @@ pub(super) mod runtime {
             wip: Option<&TaskWip>,
             now: i64,
         ) -> Result<Change<bool>> {
-            require_stop_receipt_state(tx, scope, &["sending"])?;
+            require_task_receipt_state(tx, scope, "stop", &["sending"])?;
             let (process, existing): (Option<String>, Option<String>) = tx
                 .query_row(
                     "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
@@ -4110,7 +4092,7 @@ pub(super) mod runtime {
             start.validate()?;
             require_nonempty(readback_op_id, "Task readback operation ID")?;
             self.task_write(|tx| {
-            require_start_receipt_state(tx, start, &["sending", "unknown", "applied"])?;
+            require_task_receipt_state(tx, start, "start", &["sending", "unknown", "applied"])?;
             let process: Option<String> = tx.query_row(
                 "SELECT process_identity_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
@@ -4169,7 +4151,7 @@ pub(super) mod runtime {
             };
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_start_receipt_state(tx, start, &["sending", "unknown", "applied"])?;
+                require_task_receipt_state(tx, start, "start", &["sending", "unknown", "applied"])?;
                 let probe = load_task_runtime_intent_on(tx, readback)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Task recovery readback was not found")
                 })?;
@@ -4218,7 +4200,7 @@ pub(super) mod runtime {
             scope.validate()?;
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                require_stop_receipt_state(tx, scope, &["sending"])?;
+                require_task_receipt_state(tx, scope, "stop", &["sending"])?;
                 let stored: Option<ProcessIdentity> = tx
                     .query_row(
                         "SELECT process_identity_json FROM task_attempt_custody
@@ -4274,10 +4256,7 @@ pub(super) mod runtime {
             readback.validate()?;
             validate_process_identity(identity)?;
             self.task_write(|tx| {
-                let refused = || Change {
-                    value: false,
-                    events: Vec::new(),
-                };
+                let refused = || Change::without_events(false);
                 let Some(intent) = load_task_runtime_intent_on(tx, start)? else {
                     return Ok(refused());
                 };
@@ -4600,10 +4579,7 @@ pub(super) mod runtime {
                 let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
                     scope.validate_for(attempt).is_ok() && now >= attempt.deadline_ms
                 }) else {
-                    return Ok(Change {
-                        value: false,
-                        events: Vec::new(),
-                    });
+                    return Ok(Change::without_events(false));
                 };
                 let event = match (state.status, attempt.role, attempt.status) {
                     (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting)
@@ -4638,10 +4614,7 @@ pub(super) mod runtime {
                         }
                     }
                     _ => {
-                        return Ok(Change {
-                            value: false,
-                            events: Vec::new(),
-                        });
+                        return Ok(Change::without_events(false));
                     }
                 };
                 if matches!(
@@ -5005,22 +4978,23 @@ pub(super) mod runtime {
         .collect()
     }
 
-    fn require_start_receipt_state(
+    fn require_task_receipt_state(
         tx: &Transaction<'_>,
         scope: &CommandScope,
+        kind: &str,
         allowed: &[&str],
     ) -> Result<()> {
         let row: Option<(String, String)> = tx
             .query_row(
-                "SELECT i.state,i.scope_json FROM task_runtime_intents i
-             WHERE i.op_id=?1 AND i.kind='start' AND i.task_id=?2
-               AND i.rev=?3 AND i.gen=?4 AND i.attempt_id=?5",
+                "SELECT state,scope_json FROM task_runtime_intents
+             WHERE op_id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND kind=?6",
                 params![
                     scope.op_id,
                     scope.task,
                     scope.rev,
                     scope.r#gen,
-                    scope.attempt_id
+                    scope.attempt_id,
+                    kind
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -5035,11 +5009,11 @@ pub(super) mod runtime {
             }
             Some(_) => Err(Error::new(
                 ErrorCode::Conflict,
-                "Task start receipt is not in the expected state",
+                format!("Task {kind} receipt is not in the expected state"),
             )),
             None => Err(Error::new(
                 ErrorCode::NotFound,
-                "Task start receipt was not found",
+                format!("Task {kind} receipt was not found"),
             )),
         }
     }
@@ -5064,44 +5038,6 @@ pub(super) mod runtime {
             params![scope.task, scope.r#gen, scope.attempt_id, now],
         ).map_err(sql_error!())?;
         Ok(())
-    }
-
-    fn require_stop_receipt_state(
-        tx: &Transaction<'_>,
-        scope: &CommandScope,
-        allowed: &[&str],
-    ) -> Result<()> {
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT state,scope_json FROM task_runtime_intents
-             WHERE op_id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND kind='stop'",
-                params![
-                    scope.op_id,
-                    scope.task,
-                    scope.rev,
-                    scope.r#gen,
-                    scope.attempt_id
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        match row {
-            Some((state, stored_scope))
-                if allowed.contains(&state.as_str())
-                    && stored_scope == encode_runtime_json(scope)? =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(Error::new(
-                ErrorCode::Conflict,
-                "Task stop receipt is not in the expected state",
-            )),
-            None => Err(Error::new(
-                ErrorCode::NotFound,
-                "Task stop receipt was not found",
-            )),
-        }
     }
 
     fn task_start_authority_on(
@@ -8236,7 +8172,7 @@ impl Store {
     ) -> Result<Change<bool>> {
         self.task_write(|tx| {
             let Some(intent) = runtime::load_task_runtime_intent_on(tx, scope)? else {
-                return Ok(Change { value: false, events: Vec::new() });
+                return Ok(Change::without_events(false));
             };
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if intent.dispatch_state != TaskDispatchState::Sending || intent.intent_kind != TaskIntentKind::Start
@@ -8245,7 +8181,7 @@ impl Store {
                 || intent.process_identity.is_none() || intent.turn_id.is_none()
                 || intent.initial_turn_state != Some(TaskDispatchState::Applied) || state.status != TaskStatus::Running
             {
-                return Ok(Change { value: false, events: Vec::new() });
+                return Ok(Change::without_events(false));
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ResumeApplied { scope: scope.clone() })?;
             let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
@@ -8287,10 +8223,7 @@ impl Store {
             self.task_admission(principal, &request.id, "task.edit", request, secrets, now)?;
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, payload| {
@@ -8769,10 +8702,7 @@ impl Store {
                         "Task fact replay receipt belongs to another scope",
                     ));
                 }
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(value));
             }
             if kind == TaskFactKind::Done {
                 let role: AttemptRole = db!(tx.query_row(
@@ -9089,10 +9019,7 @@ impl Store {
                 &digest,
             )?
         {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| {
             let verified_scope = delegation
@@ -9111,10 +9038,7 @@ impl Store {
                 )?
             };
             if let Some(value) = replayed {
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(value));
             }
             if let Some(verified) = &verified_scope {
                 verified.require_fresh_tx(tx)?;
@@ -9452,7 +9376,7 @@ impl Store {
                 )?
             };
             if let Some(record) = replayed {
-                return Ok(Change { value: record.response, events: Vec::new() });
+                return Ok(Change::without_events(record.response));
             }
             if let Some(verified) = &remote_project {
                 verified.require_fresh_tx(tx)?;
@@ -9552,10 +9476,7 @@ impl Store {
             &digest,
             decode_legacy_task_claim_value,
         )? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| Self::claim_task_tx(tx, input, now, &digest))
     }
@@ -9685,10 +9606,7 @@ impl Store {
             let mut change = if let Some(receipt) =
                 Self::external_adoption_receipt_on(tx, &request.id, &request_digest)?
             {
-                Change {
-                    value: receipt,
-                    events: Vec::new(),
-                }
+                Change::without_events(receipt)
             } else {
                 admission.commit_with(tx, |tx, _payload| {
                 Self::require_external_session_unmanaged(
@@ -10081,10 +9999,7 @@ impl Store {
             digest,
             decode_legacy_task_claim_value,
         )? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         validate_id_age(&input.op_id, now)?;
         let current = load_task_execution_state_on(tx, &input.task_id)?;
