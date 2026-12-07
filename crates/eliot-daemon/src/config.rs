@@ -344,7 +344,7 @@ pub(crate) fn verify_stand_native_route(
             path.is_absolute()
                 && path
                     .canonicalize()
-                    .is_ok_and(|path| crate::operator::data_dirs_match(&path, &home))
+                    .is_ok_and(|path| eliot_client::identity_data_dirs_equal(&path, &home))
         })
     };
     let adopted_proxy = profile["route_binding"].is_object();
