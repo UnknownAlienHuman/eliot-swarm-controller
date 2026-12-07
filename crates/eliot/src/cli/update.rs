@@ -24,8 +24,9 @@ use eliot_core::{
     Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    ADOPT_CONTROL_SCHEMA_VERSION, ControlReaderCheck, RESTART_CONTINUATION_BRIEF_SCHEMA,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, binary_sha256, check_control_reader,
+    ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, LEGACY_WORKTREE_ACL_READER_BYTES,
+    RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
+    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, binary_sha256, check_rollback_readers,
     complete_legacy_update_backup, continue_after_restart, copy_rollback_store_for_update_check,
     copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
     record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
@@ -367,7 +368,12 @@ async fn run_update(
         store_schema: previous_schema,
         schema_advancing,
         replay,
-        control_reader,
+        readers: RollbackReaders {
+            control: control_reader,
+            worktree_acl_bytes: previous
+                .worktree_acl_journal_bytes
+                .unwrap_or(LEGACY_WORKTREE_ACL_READER_BYTES),
+        },
         #[cfg(target_os = "linux")]
         supervised,
     };
@@ -732,7 +738,7 @@ struct PreviousRelease<'a> {
     store_schema: i64,
     schema_advancing: bool,
     replay: Option<StoreReplacementReplay>,
-    control_reader: u8,
+    readers: RollbackReaders,
     #[cfg(target_os = "linux")]
     supervised: bool,
 }
@@ -908,7 +914,7 @@ async fn finish_committed_restart(path: &Path, old: &DaemonInfo) -> Result<(), F
 async fn retire_failed_candidate(
     path: &Path,
     candidate: &DaemonInfo,
-    reader_gate: &ControlReaderCheck,
+    reader_gate: &RollbackReaderCheck,
 ) -> Result<(), Failure> {
     check_same_daemon(path, candidate)?;
     if !daemon_alive(candidate).map_err(Failure::for_read)? {
@@ -941,11 +947,13 @@ async fn retire_failed_candidate(
             Preparation::Exited | Preparation::Restarting => {}
             // A reader-gate refusal already names its cause and location.
             Preparation::Open | Preparation::Unconfirmed
-                if error
-                    .wire
-                    .as_ref()
-                    .and_then(|wire| wire.failure_where.as_deref())
-                    == Some("update.rollback.journal_unreadable") =>
+                if matches!(
+                    error
+                        .wire
+                        .as_ref()
+                        .and_then(|wire| wire.failure_where.as_deref()),
+                    Some("update.rollback.journal_unreadable" | ACL_ROLLBACK_UNREADABLE)
+                ) =>
             {
                 return Err(error);
             }
@@ -1011,7 +1019,7 @@ async fn reconcile_preparation(
 struct DrainPolicy<'a> {
     interrupt_on_deadline: bool,
     /// Commit only if this control reader reads the drained journal.
-    reader_gate: Option<&'a ControlReaderCheck>,
+    reader_gate: Option<&'a RollbackReaderCheck>,
 }
 
 async fn quiesce(
@@ -1726,8 +1734,8 @@ async fn rollback(
                 ));
             }
             // Scan acknowledged history before starting the bounded restart lease.
-            diag!("Checking the control journal before preparing rollback");
-            let check = ControlReaderCheck::scan(path, &live_store, previous.control_reader)
+            diag!("Checking retained journals before preparing rollback");
+            let check = RollbackReaderCheck::scan(path, &live_store, previous.readers)
                 .map_err(rollback_journal_failure)?;
             retire_failed_candidate(path, current, &check).await?;
             Some(check)
@@ -1779,8 +1787,13 @@ async fn rollback(
                 ));
             }
             let rollback_store = if restore_needed { backup.path.as_path() } else { &live_store };
-            check_control_reader(path, rollback_store, previous.control_reader)
-                .map_err(|error| rollback_preflight_failure(error.code, *error.message))?;
+            check_rollback_readers(path, rollback_store, previous.readers).map_err(|error| {
+                if error.failure_where.as_deref() == Some(ACL_ROLLBACK_UNREADABLE) {
+                    rollback_journal_failure(error)
+                } else {
+                    rollback_preflight_failure(error.code, *error.message)
+                }
+            })?;
             if restore_needed {
                 restore_update_backup(
                     path, backup.id, previous.daemon, previous.sha256,
@@ -1791,6 +1804,8 @@ async fn rollback(
                     })?;
                 store_restored = true;
             }
+        } else if matches!(store, RollbackStore::Current) {
+            previous.readers.check_worktree_acl(&live_store).map_err(rollback_journal_failure)?;
         }
         drop(offline);
         #[cfg(target_os = "linux")]
@@ -1823,6 +1838,7 @@ async fn rollback(
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
     let rollback_preflight_failed = restore_location == Some("update.rollback.preflight");
     let journal_unreadable = restore_location == Some("update.rollback.journal_unreadable");
+    let acl_unreadable = restore_location == Some(ACL_ROLLBACK_UNREADABLE);
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
@@ -1871,6 +1887,8 @@ async fn rollback(
             "preserve the retained Store backup and inspect the previous release preflight failure"
         } else if journal_unreadable {
             "the previous release cannot read the candidate's control journal; the candidate keeps the Store (start it again if it has exited)"
+        } else if acl_unreadable {
+            "use the release that wrote the ACL journal to recover the worktree, then retry rollback"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
@@ -2070,6 +2088,8 @@ struct ReleaseInfo {
     #[serde(default)]
     control_reader_version: u8,
     #[serde(default)]
+    worktree_acl_journal_bytes: Option<u32>,
+    #[serde(default)]
     update_readiness_v1: bool,
     #[cfg(target_os = "linux")]
     #[serde(default)]
@@ -2107,10 +2127,12 @@ fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Fa
 }
 
 fn rollback_journal_failure(error: eliot_core::Error) -> Failure {
-    Failure::from_core(
-        error.with_where("update.rollback.journal_unreadable"),
-        false,
-    )
+    let location = if error.failure_where.as_deref() == Some(ACL_ROLLBACK_UNREADABLE) {
+        ACL_ROLLBACK_UNREADABLE
+    } else {
+        "update.rollback.journal_unreadable"
+    };
+    Failure::from_core(error.with_where(location), false)
 }
 
 async fn preflight_store(

@@ -8,7 +8,10 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
-use eliot_store::{RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store};
+use eliot_store::{
+    RuntimeSourceWatermark, Store, TaskControlReader, oversized_worktree_acl_journal,
+    read_task_control_store,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -32,6 +35,8 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// frozen reader-0 frame shape, 1 also reads adoption frames. A new frame
 /// kind bumps this and adds the previous version's frozen shape below.
 pub const CONTROL_READER_VERSION: u8 = 2;
+pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
+pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 /// Store schema version from which every release reads adoption frames,
 /// for previous releases that predate the reader-version advertisement
 /// (their release info reports 0). Schema 198 arrived with `task.adopt`
@@ -1668,16 +1673,41 @@ fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<Fil
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct RollbackReaders {
+    pub control: u8,
+    pub worktree_acl_bytes: u32,
+}
+
+impl RollbackReaders {
+    pub fn check_worktree_acl(self, store: &Path) -> Result<()> {
+        if let Some((agent, bytes)) =
+            oversized_worktree_acl_journal(store, self.worktree_acl_bytes)?
+        {
+            return Err(Error::new(
+                ErrorCode::RollbackHeld,
+                format!(
+                    "the previous release can read worktree ACL journals up to {} bytes, but Agent {agent} has a retained {bytes}-byte journal; use the current release to settle the removal before rolling back",
+                    self.worktree_acl_bytes,
+                ),
+            )
+            .with_where(ACL_ROLLBACK_UNREADABLE));
+        }
+        Ok(())
+    }
+}
+
 /// A prefix verified before taking the restart lease, bound to its open file.
 /// The settled checks re-read it to detect in-place changes since the pre-scan.
-pub struct ControlReaderCheck {
-    reader: u8,
+pub struct RollbackReaderCheck {
+    readers: RollbackReaders,
     cursor: ControlCursor,
     file: Option<File>,
 }
 
-impl ControlReaderCheck {
-    pub fn scan(root: &Path, store: &Path, reader: u8) -> Result<Self> {
+impl RollbackReaderCheck {
+    pub fn scan(root: &Path, store: &Path, readers: RollbackReaders) -> Result<Self> {
+        readers.check_worktree_acl(store)?;
         let (head, mut file) = open_rollback_control_journal(root)?;
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
@@ -1687,7 +1717,7 @@ impl ControlReaderCheck {
             let mut journal = BufReader::new(file);
             let mut raw = Vec::new();
             while cursor.seq < head.seq.min(watermark.0) {
-                cursor.read(&mut journal, &mut raw, head.end, Some(reader))?;
+                cursor.read(&mut journal, &mut raw, head.end, Some(readers.control))?;
             }
         }
         cursor.check_watermark(&watermark)?;
@@ -1695,13 +1725,14 @@ impl ControlReaderCheck {
             cursor.check_head(&head)?;
         }
         Ok(Self {
-            reader,
+            readers,
             cursor,
             file,
         })
     }
 
     pub fn recheck(&self, root: &Path, store: &Path) -> Result<()> {
+        self.readers.check_worktree_acl(store)?;
         let (head, mut file) = open_rollback_control_journal(root)?;
         if let Some(original) = &self.file {
             let identity = file
@@ -1716,16 +1747,22 @@ impl ControlReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
-            validate_control_journal(file.as_mut(), &head, &self.cursor, store, Some(self.reader))
-                .map(|_| ())
+            validate_control_journal(
+                file.as_mut(),
+                &head,
+                &self.cursor,
+                store,
+                Some(self.readers.control),
+            )
+            .map(|_| ())
         })
     }
 }
 
 /// Validate a settled journal against the Store the previous release will open.
-pub fn check_control_reader(root: &Path, store: &Path, reader: u8) -> Result<()> {
-    ControlReaderCheck {
-        reader,
+pub fn check_rollback_readers(root: &Path, store: &Path, readers: RollbackReaders) -> Result<()> {
+    RollbackReaderCheck {
+        readers,
         cursor: ControlCursor::default(),
         file: None,
     }
