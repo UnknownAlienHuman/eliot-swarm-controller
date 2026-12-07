@@ -11,7 +11,7 @@ use eliot_plugin::{
     native_cli::{WORKER_SWARM_MCP_SERVER_NAME, require_agent_mcp_root, worker_swarm_mcp_args},
     native_transport::NativeLaunch,
     session::{
-        TargetEnvironment, optional_profile_text, parse_resume_subject, target_environment,
+        TargetEnvironment, agent_resume_subject, optional_profile_text, target_environment,
         validate_source_plan,
     },
 };
@@ -351,19 +351,7 @@ impl Plan {
         };
         secrets.push(credential.to_owned());
         secrets.extend(hook_token.map(str::to_owned));
-        let agent_resume = params
-            .resume_from
-            .as_ref()
-            .map(|resume| {
-                parse_resume_subject(
-                    resume,
-                    params.source_state.as_ref(),
-                    &params.agent_id,
-                    params.generation,
-                    "Antigravity",
-                )
-            })
-            .transpose()?;
+        let agent_resume = agent_resume_subject(params, "Antigravity")?;
         let resume = task
             .and_then(|task| task.native_session.as_ref())
             .map(|retained| (retained.native_scope.as_str(), retained.native_ref.as_str()))

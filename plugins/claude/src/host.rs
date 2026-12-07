@@ -13,10 +13,11 @@ use eliot_plugin::{
     native_transport::NativeLaunch,
     protocol::stream_sources,
     session::{
-        self, attach_reply_diagnostics, begin_stop, contextual_error, decode,
-        ensure_dedicated_reader, initialize_fields_valid, native_no_write, not_initialized,
-        optional_profile_text, parse_resume_subject, register_native_process, rejected_control,
-        request_reply_ids, unknown_control, unknown_snapshot, validate_binding, validate_identity,
+        self, agent_resume_subject, attach_reply_diagnostics, begin_stop, contextual_error, decode,
+        ensure_dedicated_reader, frozen_start_profile, frozen_start_program,
+        frozen_start_workspace, initialize_fields_valid, native_no_write, not_initialized,
+        optional_profile_text, register_native_process, rejected_control, request_reply_ids,
+        unknown_control, unknown_snapshot, validate_binding, validate_identity,
         validate_source_plan, with_claimed_context, with_context_points, with_safe_point_steer,
     },
     skill,
@@ -637,43 +638,14 @@ impl ClaudePlugin {
                 "Claude start does not accept input; send it as a separate command",
             ));
         }
-        let resume_subject = params
-            .resume_from
-            .as_ref()
-            .map(|resume| {
-                parse_resume_subject(
-                    resume,
-                    params.source_state.as_ref(),
-                    &params.agent_id,
-                    params.generation,
-                    "Claude",
-                )
-            })
-            .transpose()?;
+        let resume_subject = agent_resume_subject(params, "Claude")?;
         validate_source_plan(
             "Claude",
             &["session", "turn", "message", "request", "tool"],
             params.source_plan.as_ref(),
         )?;
-        let frozen_profile = params.profile.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Claude requires a frozen profile object",
-            )
-        })?;
-        let profile = frozen_profile.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Claude requires a frozen profile object",
-            )
-        })?;
-        if profile.get("harness").and_then(Value::as_str) != Some("claude") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Claude plugin received a profile for another harness",
-            ));
-        }
-        let require_shell_credential_protection = frozen_profile
+        let profile = frozen_start_profile(params, "Claude", "claude")?;
+        let require_shell_credential_protection = profile
             .get("process_requirements")
             .map(|value| {
                 serde_json::from_value::<eliot_core::api::ProcessRestrictions>(value.clone())
@@ -716,37 +688,8 @@ impl ClaudePlugin {
         check_mcp_allow_empty(&requested_mcp_allow)?;
         let native_subagents_deny =
             profile.get("native_subagents").and_then(Value::as_str) != Some("allow");
-        let workspace = params
-            .workspace
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Claude requires an existing workspace",
-                )
-            })?;
-        if !workspace.is_dir() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Claude workspace must be an existing directory",
-            ));
-        }
-        // No PATH default: a resolved wrapper would orphan the real CLI on
-        // stop, when only the wrapper PID is owned. The frozen profile must
-        // name the native executable.
-        let program = profile
-            .get("cmd")
-            .and_then(Value::as_str)
-            .filter(|program| !program.trim().is_empty())
-            .map(OsString::from)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Claude profile requires an explicit cmd naming one executable path",
-                )
-            })?;
+        let workspace = frozen_start_workspace(params, "Claude")?;
+        let program = frozen_start_program(profile, "Claude")?;
         let TargetEnvironment {
             variables: environment,
             mut secrets,

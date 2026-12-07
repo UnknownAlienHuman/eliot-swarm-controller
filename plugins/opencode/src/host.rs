@@ -34,12 +34,14 @@ use eliot_plugin::{
     },
     retry::{Readiness, RetryOperation, poll_idempotent, settle_readiness},
     session::{
-        ModelSelection, ResumeSubject, TargetEnvironment, attach_reply_diagnostics, begin_stop,
-        decode, ensure_dedicated_reader, ensure_reader_harness, initialize_fields_valid,
-        native_no_write, not_initialized, optional_profile_text, parse_resume_subject, paths_equal,
-        register_native_process, required_native_cmd, split_provider_model, target_environment,
-        unknown_snapshot, validate_binding, validate_identity, validate_source_plan,
-        with_claimed_context, with_context_points, with_model_catalogue_diagnostic,
+        ModelSelection, ResumeSubject, TargetEnvironment, agent_resume_subject,
+        attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
+        ensure_reader_harness, frozen_start_profile, frozen_start_program, frozen_start_workspace,
+        initialize_fields_valid, native_no_write, not_initialized, optional_profile_text,
+        paths_equal, register_native_process, required_native_cmd, split_provider_model,
+        target_environment, unknown_snapshot, validate_binding, validate_identity,
+        validate_source_plan, with_claimed_context, with_context_points,
+        with_model_catalogue_diagnostic,
     },
     settle::settle_unproven_input,
 };
@@ -1337,21 +1339,7 @@ impl OpenCodePlugin {
             ));
         }
         let mcp_cloud_hostname = eliot_core::parse_snapshot_cloud_hostname(profile);
-        // The retained subject validates through the shared Muse/Claude
-        // helper: same continuity rules and codes, no local copy.
-        let resume = params
-            .resume_from
-            .as_ref()
-            .map(|resume| {
-                parse_resume_subject(
-                    resume,
-                    params.source_state.as_ref(),
-                    &params.agent_id,
-                    params.generation,
-                    "OpenCode",
-                )
-            })
-            .transpose()?;
+        let resume = agent_resume_subject(params, "OpenCode")?;
         let (requested_model, model_ref, requested_effort) = start_model_ref(profile)?;
         // A resume that inherited a `configure` overlay carries its
         // effective model and effort as the native realignment target
@@ -1362,7 +1350,8 @@ impl OpenCodePlugin {
         // without a model fails closed instead of falling back to the native
         // default.
         let local_provider = start_local_provider(profile)?;
-        let (workspace, program) = start_paths(profile, params)?;
+        let workspace = frozen_start_workspace(params, "OpenCode")?;
+        let program = frozen_start_program(profile, "OpenCode")?;
         let TargetEnvironment {
             variables: environment,
             mut secrets,
@@ -1465,25 +1454,10 @@ impl OpenCodePlugin {
             &["session", "turn", "message", "tool", "request"],
             params.source_plan.as_ref(),
         )?;
-        let frozen_profile = params.profile.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode requires a frozen profile object",
-            )
-        })?;
-        let profile = frozen_profile.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode requires a frozen profile object",
-            )
-        })?;
-        if profile.get("harness").and_then(Value::as_str) != Some("opencode") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode plugin received a profile for another harness",
-            ));
-        }
-        Ok((initialized, profile))
+        Ok((
+            initialized,
+            frozen_start_profile(params, "OpenCode", "opencode")?,
+        ))
     }
 
     /// Start phase 2, launch: spawn the owned server, subscribe the event
@@ -4961,50 +4935,6 @@ fn start_model_ref(
     })?;
     model_ref.variant = effort.clone();
     Ok((Some(requested), Some(model_ref), effort))
-}
-
-/// The frozen start paths: an existing workspace directory and the explicit
-/// native executable.
-fn start_paths(
-    profile: &serde_json::Map<String, Value>,
-    params: &AgentStartParams,
-) -> Result<(PathBuf, OsString)> {
-    let workspace = params
-        .workspace
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode requires an existing workspace",
-            )
-        })?;
-    if !workspace.is_dir() {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "OpenCode workspace must be an existing directory",
-        ));
-    }
-    // No PATH default and no script wrapper: the frozen profile must name
-    // the native `opencode` executable (the Muse treatment — stop and
-    // process registration address the exact spawned PID, and a `.cmd`
-    // chain would interpose `cmd.exe` between Eliot and the server).
-    Ok((workspace, open_code_program(profile)?))
-}
-
-fn open_code_program(profile: &serde_json::Map<String, Value>) -> Result<OsString> {
-    profile
-        .get("cmd")
-        .and_then(Value::as_str)
-        .filter(|program| !program.trim().is_empty())
-        .map(OsString::from)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode profile requires an explicit cmd naming one executable path",
-            )
-        })
 }
 
 /// Preserve the exact native session for resume and drain its event source.
