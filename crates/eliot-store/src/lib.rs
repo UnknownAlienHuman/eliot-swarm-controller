@@ -4530,6 +4530,7 @@ impl Store {
                 resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
             }
         }
+        coordination::close_retired_workspace_resume_waits_tx(&tx, None, now)?;
 
         // A generation-0 Created Agent still has its accepted initial launch:
         // dispatch advances it to Starting and marks that launch dispatched

@@ -2227,6 +2227,9 @@ pub(super) fn stop_agent_tx(
         settlement,
         StopSettlement::Live | StopSettlement::ProvenExit
     ) && stop.command.principal == "owner";
+    if owner_stop {
+        super::coordination::close_retired_workspace_resume_waits_tx(tx, Some(agent_num), now)?;
+    }
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if settlement == StopSettlement::ProvenExit {
         let active_turn = agent.active_turn.as_deref();

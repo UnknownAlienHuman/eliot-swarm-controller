@@ -754,6 +754,9 @@ impl Store {
                     )?);
                 }
                 db!(set_archived(&tx, archived, now, *num));
+                if archived {
+                    coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
+                }
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
