@@ -9159,6 +9159,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "auto_worktree",
         launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
+        eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
         "project_transfer_launch",
         "profile_choice",
         "goal_audit_source",

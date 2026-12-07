@@ -608,6 +608,10 @@ pub(super) const PENDING_TASK_DONE: &str = "
 
 pub(super) const TASK_DONE_DISPATCHABLE: &str = "AND t.status='running' AND a.status='running'";
 
+fn local_manager_create(principal: &str, method: &str) -> bool {
+    method == "task.create" && principal.starts_with("agent:")
+}
+
 pub(super) struct TaskAdmission<'a> {
     principal: &'a str,
     id: &'a str,
@@ -690,8 +694,8 @@ impl<'a> TaskAdmission<'a> {
         &self,
         db: &Connection,
     ) -> Result<Option<T>> {
-        // A remote reply needs the same transaction-level Grant check as a write.
-        if self.remote.is_some() {
+        // Delegated receipts require the same transaction-level authority as a write.
+        if self.remote.is_some() || local_manager_create(self.principal, self.method) {
             return Ok(None);
         }
         replay(db, self.id, self.principal, self.method, &self.digest)
@@ -721,6 +725,24 @@ impl<'a> TaskAdmission<'a> {
             .as_ref()
             .map(|fence| fence.verify_tx(tx, method, RemoteScope::Task(&payload)))
             .transpose()?;
+        let local_project = if local_manager_create(principal, method) {
+            let definition = &payload["definition"];
+            let requested = definition["project_id"]
+                .as_str()
+                .ok_or_else(project_assignment::local_task_scope_refusal)?;
+            let project =
+                project_assignment::require_local_task_project_on(tx, principal, Some(requested))?;
+            for dependency in definition["depends"].as_array().into_iter().flatten() {
+                if task_project_on(tx, dependency.as_str().unwrap_or_default())?.as_ref()
+                    != Some(&project)
+                {
+                    return Err(project_assignment::local_task_scope_refusal());
+                }
+            }
+            Some(project)
+        } else {
+            None
+        };
         let replayed = if let Some(fence) = &remote {
             fence.replay::<T>(tx, id, method, &digest)?
         } else {
@@ -734,6 +756,17 @@ impl<'a> TaskAdmission<'a> {
         }
         if let Some(verified) = &verified_remote {
             verified.require_fresh_tx(tx)?;
+        }
+        if let Some(project) = &local_project {
+            project_transfer::require_no_intent(tx, project)?;
+            if payload["definition"]["review"] == Value::Bool(false)
+                && accepted_task_workflow(tx)?.1.review.enabled
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "A Project manager must preserve the workflow review requirement",
+                ));
+            }
         }
         if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
             return Err(Error::new(
@@ -1297,12 +1330,15 @@ impl RemoteFence {
 }
 
 fn remote_task_project_tx(tx: &Transaction<'_>, task: &str) -> Result<String> {
-    let project: Option<String> = db!(tx
+    task_project_on(tx, task)?.ok_or_else(|| remote_scope_denial("Task does not exist"))
+}
+
+fn task_project_on(conn: &Connection, task: &str) -> Result<Option<String>> {
+    Ok(db!(conn
         .query_row("SELECT project_id FROM tasks WHERE id=?1", [task], |row| {
             row.get(0)
         })
-        .optional());
-    project.ok_or_else(|| remote_scope_denial("Task does not exist"))
+        .optional()))
 }
 
 /// Dependencies proposed by Dependency Gate `gate` of `task`. The retained
@@ -1942,6 +1978,14 @@ impl Store {
             .map_err(sql_error!())?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
         Ok((summary, decode(&definition)?))
+    }
+
+    pub fn require_project_manager_task(&self, principal: &str, task_id: &str) -> Result<()> {
+        let project = self.require_project_manager_task_project(principal, None)?;
+        if task_project_on(&self.connection, task_id)?.as_deref() != Some(project.as_str()) {
+            return Err(project_assignment::local_task_scope_refusal());
+        }
+        Ok(())
     }
 
     /// Fetch one oldest pending revision per Task. Advance the cursor even if
