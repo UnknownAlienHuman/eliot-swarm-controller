@@ -596,10 +596,9 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
-    store.require_legacy_checkpoint_restores_drained()?;
-    store.require_legacy_publication_drained()?;
     store.retire_completed_review_assignments()?;
-    crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
+    crate::config::load_automation_config(data_dir.path())?;
+    crate::automation::check_project_overlays(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
@@ -1089,11 +1088,13 @@ async fn spawn_workers(
     // batches cannot add to each other's concurrency limit.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        if let Err(error) = capacity
+        let accepted = capacity
             .router
             .recover_accepted_commands(update_attempt.as_deref())
-            .await
-        {
+            .await;
+        let accepted_complete = accepted.is_ok();
+        let accepted_retry = matches!(&accepted, Ok(Some(_)));
+        if let Err(error) = accepted {
             logging::record(
                 &capacity.policy,
                 "daemon.command_recovery_failed",
@@ -1108,8 +1109,13 @@ async fn spawn_workers(
             .router
             .recover_restart_agents(capacity.on_restart)
             .await;
-        capacity.router.finish_update_boot(boot.is_ok());
-        let retry_resume = boot.is_err();
+        // A settled Provider Hold leaves one Agent waiting for retry after a
+        // complete scan. It must not make the update's rollback coverage look
+        // incomplete or hide decisions for unrelated Agents.
+        capacity
+            .router
+            .finish_update_boot(accepted_complete && boot.is_ok());
+        let retry_resume = accepted_retry || boot.as_ref().map_or(true, Option::is_some);
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,
@@ -1730,6 +1736,12 @@ async fn shutdown_supervision(
         );
     }
     monitoring.finish_git().await;
+    // RPC and worker producers are gone, but a cancelled control request may
+    // have detached its blocking witness (or its successor ACK). The append
+    // guard stays with that work through control.head publication and ACK.
+    // Join it before run_owned returns and releases the daemon lock: a new
+    // daemon must never recover while the old writer can still replace head.
+    let _control_journal = store.task_control_journal.append.lock().await;
     outcome
 }
 

@@ -408,42 +408,6 @@ pub(crate) fn project_item(
 }
 
 impl crate::Store {
-    /// Hold cutover if a restored Store still has a legacy timer or assignment wait.
-    pub fn require_legacy_timer_waits_drained(&self) -> eliot_core::Result<()> {
-        self.ensure_committed_reads()?;
-        let live: Option<(String, String)> = self
-            .connection
-            .query_row(
-                "SELECT t.principal, t.rule FROM timers t
-                 JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-                 LEFT JOIN paused_assignment_timers p ON t.principal='owner' AND p.rule=t.rule
-                 WHERE (r.enabled=1 AND p.rule IS NULL AND (
-                     (r.paused_reason IS NULL AND t.next_due_at IS NOT NULL)
-                     OR (t.principal='owner' AND EXISTS (
-                         SELECT 1 FROM messages m WHERE m.recipient=0
-                         AND m.thread='folder-timer:' || t.rule AND m.owner_wait_closed_at IS NULL
-                     ))
-                 )) OR (t.principal='owner' AND EXISTS (
-                     SELECT 1 FROM assignment_waits w WHERE w.timer=t.rule
-                     AND w.revision=t.schedule_revision AND w.due=t.next_due_at
-                 ))
-                 ORDER BY t.principal,t.rule LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some((principal, rule)) = live {
-            return Err(crate::Error::new(
-                ErrorCode::Busy,
-                format!(
-                    "legacy timer {principal}/{rule} still owns a schedule or wait. Use a compatible previous daemon to settle it and move the schedule to an accepted trigger before retrying startup"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn task_decisions(
         &self,
         task_id: &str,
@@ -718,24 +682,21 @@ fn project_supervisor_waits(
                 let generation = generation.parse::<i64>().map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
                 })?;
-                let agent = crate::parse_agent_id(agent_id)?;
-                if crate::load_agent_by_num(db, agent)?
-                    .is_none_or(|agent| agent.generation != generation || agent.archived)
-                {
+                let Some(agent) = crate::load_agent_by_num(db, crate::parse_agent_id(agent_id)?)?
+                    .filter(|agent| agent.generation == generation && !agent.archived)
+                else {
                     continue;
+                };
+                let mut actions = vec![action("inspect", "agent.get", json!({"id": agent_id}))];
+                if super::switch::handoff_resume_refusal(db, &agent)?.is_none() {
+                    actions.push(action(
+                        "resume",
+                        "command.submit",
+                        json!({"verb": "resume", "target": agent_id,
+                               "expected_generation": generation, "args": {}}),
+                    ));
                 }
-                (
-                    false,
-                    vec![
-                        action("inspect", "agent.get", json!({"id": agent_id})),
-                        action(
-                            "resume",
-                            "command.submit",
-                            json!({"verb": "resume", "target": agent_id,
-                                   "expected_generation": generation, "args": {}}),
-                        ),
-                    ],
-                )
+                (false, actions)
             }
             ["runtime-adoption", "agent", agent_id, generation] => {
                 let agent_num = crate::parse_agent_id(agent_id)?;

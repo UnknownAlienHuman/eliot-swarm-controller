@@ -4,7 +4,7 @@
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use std::path::Path;
+use std::{ffi::OsString, path::Path};
 
 pub mod custody;
 pub mod data_dir;
@@ -28,6 +28,30 @@ pub(crate) use eliot_client::platform::is_reparse_point;
 pub use ipc::{IpcListener, IpcStream};
 pub(crate) use process_observation::CommandClass;
 pub use process_observation::CustodyObserver;
+
+#[cfg(windows)]
+pub(crate) const BASE_ENVIRONMENT_NAMES: &[&str] = &[
+    "USERPROFILE",
+    "HOME",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "SystemDrive",
+    "ProgramData",
+    "ProgramFiles",
+    "PATHEXT",
+    "PATH",
+    "TEMP",
+];
+
+#[cfg(not(windows))]
+pub(crate) const BASE_ENVIRONMENT_NAMES: &[&str] = &["HOME", "PATH", "TEMP"];
+
+pub(crate) fn minimal_plugin_environment() -> Vec<(OsString, OsString)> {
+    BASE_ENVIRONMENT_NAMES
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(*name), value)))
+        .collect()
+}
 
 fn io_error(action: &str, error: std::io::Error) -> Error {
     Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))

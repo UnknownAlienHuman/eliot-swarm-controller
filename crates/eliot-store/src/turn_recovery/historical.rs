@@ -98,21 +98,16 @@ impl Store {
                 TurnResolveStatus::Failed => TurnOutcome::Failure,
                 TurnResolveStatus::Interrupted => TurnOutcome::Interrupted,
             };
-            let updated = tx
-                .execute(
-                    "UPDATE turns SET state='completed',status=?1,outcome=?2,
-                     completed_at=COALESCE(completed_at,?3),resolution_source=NULL
-                 WHERE agent=?4 AND generation=?5 AND turn_id=?6 AND state='unknown'",
-                    params![
-                        status.as_str(),
-                        outcome.as_str(),
-                        now,
-                        num,
-                        captured.generation,
-                        captured.turn_id
-                    ],
-                )
-                .map_err(sql_error!())?;
+            let updated = resolve_historical_unknown_turn(
+                &tx,
+                status.as_str(),
+                outcome.as_str(),
+                now,
+                num,
+                captured.generation,
+                &captured.turn_id,
+            )
+            .map_err(sql_error!())?;
             if updated == 0 {
                 return Ok(Vec::new());
             }

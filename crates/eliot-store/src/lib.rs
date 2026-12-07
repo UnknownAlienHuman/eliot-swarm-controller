@@ -120,16 +120,6 @@ pub use workspace::{
     MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
 };
 
-/// A retained command whose legacy automation effect still needs reconciliation.
-/// The command ID is the original admission ID used for readback and settlement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegacyAutomationBlocker {
-    pub command_id: String,
-    pub verb: String,
-    pub state: CommandState,
-    pub subject_state: Option<String>,
-}
-
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
 pub const SEND_SOURCE_BASE_BYTES_ARG: &str = "_owner_rules_base_bytes";
@@ -1244,8 +1234,8 @@ pub use task_integration::{
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
-    TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskLaunchBinding,
-    TaskLaunchCheckBinding, read_task_control_store,
+    TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskExportReadiness,
+    TaskLaunchBinding, TaskLaunchCheckBinding, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};
@@ -1722,86 +1712,6 @@ pub struct RestartSources<'a> {
     pub live: &'a [(String, i64)],
     /// Generations whose host read back the retained journal under the startup fence.
     pub exited: &'a [(String, i64)],
-}
-
-impl Store {
-    /// Return legacy Rule, timer, and Run commands whose effects are still
-    /// unresolved. Callers must reconcile each result by `command_id` before
-    /// removing the legacy admission authority.
-    pub fn pending_legacy_automation(&self) -> Result<Vec<LegacyAutomationBlocker>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, verb, state FROM commands
-                 WHERE state IN ('accepted','queued','dispatched','unknown')
-                   AND (verb IN ('rule','rule.catch_up','timer.run','run')
-                        OR link_kind IN ('rule_action','run_output')
-                        OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
-                 ORDER BY created_at, id",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map([], |row| {
-                let state: String = row.get(2)?;
-                Ok(LegacyAutomationBlocker {
-                    command_id: row.get(0)?,
-                    verb: row.get(1)?,
-                    state: parse_command_state(&state),
-                    subject_state: None,
-                })
-            })
-            .map_err(sql_error!())?;
-        let mut blockers = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        drop(statement);
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT l.id, l.target, l.generation, a.state FROM commands l
-             JOIN agents a ON a.id=l.target
-             WHERE l.verb='launch' AND l.state='applied'
-               AND json_extract(l.args,'$.assignment.key') IS NOT NULL
-               AND l.target IS NOT NULL AND l.generation IS NOT NULL
-             ORDER BY l.created_at, l.id",
-            )
-            .map_err(sql_error!())?;
-        let launches = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        for launch in launches {
-            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
-            if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
-                blockers.push(LegacyAutomationBlocker {
-                    command_id,
-                    verb: "launch".to_owned(),
-                    state: CommandState::Applied,
-                    subject_state: Some(subject_state),
-                });
-            }
-        }
-        blockers.sort_by(|left, right| left.command_id.cmp(&right.command_id));
-        Ok(blockers)
-    }
-}
-
-fn parse_command_state(state: &str) -> CommandState {
-    match state {
-        "accepted" => CommandState::Accepted,
-        "queued" => CommandState::Queued,
-        "dispatched" => CommandState::Dispatched,
-        "unknown" => CommandState::Unknown,
-        _ => unreachable!("legacy automation query filters unresolved states"),
-    }
 }
 
 impl Store {
@@ -2519,6 +2429,7 @@ impl Store {
             &tx,
             request,
             continuation_brief,
+            self.startup_recovery.map(|startup| startup.through),
             now,
             self.hierarchy_limits,
             self.capacity_policy.as_deref(),
@@ -2575,7 +2486,7 @@ fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
 }
 
 fn has_pending_resume_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: i64,
     generation: i64,
     except_id: &str,
@@ -2594,7 +2505,7 @@ fn has_pending_resume_tx(
 }
 
 /// Whether a `dispatched` and whether an `unknown` stop target this generation.
-fn open_stops_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<(bool, bool)> {
+fn open_stops_tx(tx: &Connection, agent: i64, generation: i64) -> Result<(bool, bool)> {
     tx.query_row(
         "SELECT
              EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
@@ -2617,7 +2528,7 @@ fn has_in_flight_stop_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> R
 /// stopped generation's owned exit and reader drain are proven. After that
 /// proof the old session can no longer act; the stop itself stays unknown and
 /// is never reissued.
-fn stop_fences_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
+fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
     let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
     Ok(dispatched
         || (unknown && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?))
@@ -4756,17 +4667,11 @@ impl Store {
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
         db!(source_state::stale_observe_only_at_restart(&tx, now));
-        let adopted_process_owners = encode_json(
-            &adopted
-                .keys()
-                .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
-                .collect::<Vec<_>>(),
-        )?;
-        db!(tx.execute(
-            "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
-             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
-            params![now, adopted_process_owners],
-        ));
+        let adopted_process_owners = adopted
+            .keys()
+            .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
+            .collect::<Vec<_>>();
+        processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
@@ -6328,23 +6233,6 @@ fn command_binding(connection: &Connection, id: &str) -> Result<Option<(String, 
         .map_err(sql_error!())
 }
 
-fn repo_git_write_blocked_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    common_dir: &str,
-) -> Result<bool> {
-    let restoring: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents WHERE common_dir = ?1)",
-            [common_dir],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    Ok(restoring || repo_git_write_conflicts_tx(tx, command_id, common_dir)?)
-}
-
-/// Different checkout restores may import immutable Git objects concurrently.
-/// Other repository writers still serialize with every restore.
 fn repo_git_write_conflicts_tx(
     tx: &Transaction<'_>,
     command_id: &str,
@@ -6369,7 +6257,7 @@ fn repo_git_write_conflicts_tx(
              ) OR EXISTS(
              SELECT 1
              FROM commands prior
-             WHERE prior.verb IN ('git.fetch','git.publish','git.integrate')
+             WHERE prior.verb IN ('git.fetch','git.integrate')
                AND prior.id <> ?1
                AND prior.state IN ('accepted','queued','dispatched','unknown')
                AND json_extract(prior.args, '$.common_dir') = ?2
@@ -6522,6 +6410,153 @@ fn insert_write_receipt_tx(
         params![id, principal, method, digest, result_json, now],
     ));
     Ok(())
+}
+
+struct AgentDeleteWriteResult<'a> {
+    id: &'a str,
+    digest: &'a [u8],
+    pending_json: &'a str,
+    result_json: &'a str,
+}
+
+fn settle_agent_delete_write(
+    tx: &Transaction<'_>,
+    receipt: AgentDeleteWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1
+                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
+                   AND payload_digest=?3 AND result=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.digest,
+            receipt.pending_json
+        ],
+    )
+}
+
+fn retain_deleted_command_write_tombstones(
+    tx: &Transaction<'_>,
+    created_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
+         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1
+         FROM deleted_commands d JOIN commands c ON c.id=d.id
+         WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
+        [created_at],
+    )
+}
+
+fn interrupt_running_bulk_cleanup_writes(
+    tx: &Transaction<'_>,
+    finished_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes
+             SET result=json_set(result, '$.state', 'interrupted',
+                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
+             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
+        [finished_at],
+    )
+}
+
+struct CleanupWriteResult<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    result_json: &'a str,
+}
+
+fn record_cleanup_write_result(
+    tx: &Transaction<'_>,
+    receipt: CleanupWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.principal,
+            receipt.method
+        ],
+    )
+}
+
+struct InferenceWriteReceipt<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    digest: &'a [u8],
+    result_json: &'a str,
+    created_at: i64,
+    sequence: Option<i64>,
+}
+
+fn insert_inference_write_receipt(
+    tx: &Connection,
+    receipt: InferenceWriteReceipt<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at,inference_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            receipt.id,
+            receipt.principal,
+            receipt.method,
+            receipt.digest,
+            receipt.result_json,
+            receipt.created_at,
+            receipt.sequence,
+        ],
+    )
+}
+
+struct ExpiredInferenceWrite<'a> {
+    id: &'a str,
+    principal: &'a str,
+    through_sequence: i64,
+}
+
+fn delete_expired_inference_write(
+    tx: &Transaction<'_>,
+    write: ExpiredInferenceWrite<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
+        params![write.id, write.principal, write.through_sequence],
+    )
+}
+
+fn record_launch_intent_write_result(
+    tx: &Transaction<'_>,
+    id: &str,
+    result_json: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?2 WHERE id=?1",
+        params![id, result_json],
+    )
+}
+
+struct WriteRetentionBatch {
+    cutoff: i64,
+    limit: i64,
+}
+
+fn delete_expired_writes(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<usize> {
+    tx.execute(
+        &format!(
+            "DELETE FROM writes WHERE id IN ({})",
+            retention::prune_write_select("cleanup_plans", true)
+        ),
+        rusqlite::named_params! {
+            ":write_cutoff": batch.cutoff,
+            ":write_limit": batch.limit,
+            ":running_goal": goals::goal_round_running_outcome_json()?,
+        },
+    )
+    .map_err(sql_error!())
 }
 
 /// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
@@ -8275,6 +8310,307 @@ fn insert_turn(tx: &Transaction<'_>, turn: TurnInsert<'_>) -> Result<()> {
         ],
     ));
     Ok(())
+}
+
+fn delete_agent_tree_turns(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM turns WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+fn mark_active_turn_unknown(
+    c: &Connection,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown', completed_at = ?1
+                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
+        params![completed_at, agent, generation, turn_id],
+    )
+}
+
+fn mark_running_native_child_turn_unknown(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2
+                 AND turn_id = ?3 AND state = 'running'",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn complete_owner_interrupted_turn(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+    completed_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'completed', status = 'interrupted_by_owner',
+           outcome = 'interrupted', completed_at = COALESCE(completed_at, ?4),
+           resolution_source = 'owner'
+         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        params![agent, generation, turn_id, completed_at],
+    )
+}
+
+fn mark_stopped_turn_unknown(
+    c: &Connection,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
+         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",
+        params![completed_at, agent, generation, turn_id],
+    )
+}
+
+fn clear_native_followup_pending(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET native_followup_pending = 0
+             WHERE agent = ?1 AND generation = ?2 AND native_followup_pending = 1",
+        params![agent, generation],
+    )
+}
+
+fn increment_turn_tool_calls(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET tool_calls = tool_calls + 1
+             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
+               AND state IN ('running', 'unknown')",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn merge_completed_turn_usage(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+    usage: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET usage=?4
+          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
+        params![agent, generation, turn_id, usage],
+    )
+}
+
+fn bind_native_turn_command(
+    c: &Connection,
+    command_id: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET start_command_id = ?1
+                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state = 'running'
+                   AND native_trigger IS NOT NULL AND start_command_id IS NULL
+                   AND native_wake_cancel_reason IS NULL",
+        params![command_id, agent, generation, turn_id],
+    )
+}
+
+fn record_native_wake_cancel_reason(
+    c: &Connection,
+    reason: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET native_wake_cancel_reason = ?1
+             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
+        params![reason, agent, generation, turn_id],
+    )
+}
+
+fn record_turn_message(
+    c: &Connection,
+    text: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET final_text = ?1, messages = messages + 1
+             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4
+               AND state IN ('running', 'unknown')",
+        params![text, agent, generation, turn_id],
+    )
+}
+
+fn clear_unknown_turn_placeholder(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET outcome = NULL, preceded_by = NULL
+                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'unknown'",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn clear_turn_effective_model(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET effective_model = NULL
+         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn resolve_owner_unknown_turn(
+    c: &Connection,
+    status: &str,
+    outcome: &str,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = ?2, outcome = ?3, completed_at = ?4, resolution_source = 'owner'
+             WHERE agent = ?5 AND generation = ?6 AND turn_id = ?7 AND state = 'unknown'",
+        params![turn_state_name(TurnState::Completed), status, outcome, completed_at, agent, generation, turn_id],
+    )
+}
+
+fn resolve_historical_unknown_turn(
+    c: &Connection,
+    status: &str,
+    outcome: &str,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state='completed',status=?1,outcome=?2,
+                     completed_at=COALESCE(completed_at,?3),resolution_source=NULL
+                 WHERE agent=?4 AND generation=?5 AND turn_id=?6 AND state='unknown'",
+        params![status, outcome, completed_at, agent, generation, turn_id],
+    )
+}
+
+struct NativeTerminalTurnWrite<'a> {
+    state: TurnState,
+    status: Option<&'a str>,
+    outcome: Option<&'a str>,
+    native_status: Option<&'a str>,
+    final_text: Option<&'a str>,
+    completed_at: i64,
+    usage: Option<&'a str>,
+    preceded_by: Option<&'a str>,
+    native_error_message: Option<&'a str>,
+    effective_model: Option<&'a str>,
+    native_followup_pending: bool,
+    agent: i64,
+    generation: i64,
+    turn_id: &'a str,
+}
+
+fn apply_native_terminal_turn(
+    c: &Connection,
+    write: NativeTerminalTurnWrite<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = COALESCE(?2, status),
+                              outcome = COALESCE(?3, outcome),
+                              native_status = COALESCE(?4, native_status),
+                              final_text = COALESCE(?5, final_text), completed_at = ?6,
+                              usage = COALESCE(?7, usage),
+                              preceded_by = COALESCE(?8, preceded_by),
+                              native_error_message = COALESCE(?9, native_error_message),
+                              effective_model = COALESCE(?10, effective_model),
+                              native_followup_pending = ?11
+             WHERE agent = ?12 AND generation = ?13 AND turn_id = ?14",
+        params![
+            turn_state_name(write.state),
+            write.status,
+            write.outcome,
+            write.native_status,
+            write.final_text,
+            write.completed_at,
+            write.usage,
+            write.preceded_by,
+            write.native_error_message,
+            write.effective_model,
+            write.native_followup_pending,
+            write.agent,
+            write.generation,
+            write.turn_id,
+        ],
+    )
+}
+
+struct ObserverTurnFactWrite<'a> {
+    state: TurnState,
+    status: Option<&'a str>,
+    outcome: Option<&'a str>,
+    native_status: Option<&'a str>,
+    final_text: Option<&'a str>,
+    started_at: Option<i64>,
+    completed_at: Option<i64>,
+    usage: Option<&'a str>,
+    message_increment: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &'a str,
+}
+
+fn update_observer_turn_fact(
+    c: &Connection,
+    write: ObserverTurnFactWrite<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = ?2, outcome = COALESCE(?3, outcome),
+                              native_status = COALESCE(?4, native_status),
+                              final_text = ?5, started_at = ?6, completed_at = ?7,
+                              usage = COALESCE(?8, usage), messages = messages + ?9
+             WHERE agent = ?10 AND generation = ?11 AND turn_id = ?12",
+        params![
+            turn_state_name(write.state),
+            write.status,
+            write.outcome,
+            write.native_status,
+            write.final_text,
+            write.started_at,
+            write.completed_at,
+            write.usage,
+            write.message_increment,
+            write.agent,
+            write.generation,
+            write.turn_id,
+        ],
+    )
 }
 
 fn load_source_state(

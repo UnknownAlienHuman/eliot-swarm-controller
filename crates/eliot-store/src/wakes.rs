@@ -46,30 +46,6 @@ pub enum AgentWakeTurnReadiness {
 }
 
 impl Store {
-    /// Refuse startup while an old daemon still owes Run-backed wake work.
-    pub fn require_legacy_run_wakes_drained(&self) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let pending: i64 = self
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM agent_wakes
-                 WHERE state IN ('waiting','satisfied','delivery_pending')
-                   AND json_extract(condition, '$.kind') = 'argv_exit0'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if pending > 0 {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!(
-                    "legacy automation cutover is blocked by {pending} unfinished Run-backed wakes. Resume a compatible prior daemon to settle them, then retry startup"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     /// Bind a wake to the authenticated Agent's current active turn and retain
     /// the acknowledgement before returning it to the caller.
     pub fn agent_wake_arm(

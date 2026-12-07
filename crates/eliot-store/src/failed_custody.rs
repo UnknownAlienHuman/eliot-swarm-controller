@@ -326,13 +326,12 @@ pub(super) fn record_failed_exit(
     if inserted == 0 {
         return Ok(Vec::new());
     }
-    tx.execute(
-        "UPDATE processes SET state='exited',exit_code=NULL,updated_at=?1
-         WHERE owner=?2 AND state IN ('running','unknown')",
-        params![
+    processes::close_failed_custody_processes(
+        tx,
+        processes::OwnerProcessExit {
+            owner: &format!("agent:{}#{generation}", format_agent_id(agent)),
             now,
-            format!("agent:{}#{generation}", format_agent_id(agent))
-        ],
+        },
     )
     .map_err(sql_error!())?;
     source_state::close_os(tx, now, agent, generation).map_err(sql_error!())?;

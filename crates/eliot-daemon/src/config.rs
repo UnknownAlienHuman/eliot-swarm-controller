@@ -8,7 +8,9 @@
 //!
 //! Snapshots retain admitted environment names and declared native-store execution inputs. Private
 //! route selectors are bound by digest and resolved only in the process environment.
-use crate::harness_capabilities::ProfileCapabilities;
+use crate::harness_capabilities::{
+    ProfileCapabilities, native_subagents_default, profile_snapshot, validate_executable_name,
+};
 use crate::platform::data_dir::MAX_CONFIG_BYTES;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
@@ -45,7 +47,6 @@ const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
 const MAX_MODEL_LEN: usize = 256;
 const MAX_EFFORT_LEN: usize = 128;
-const MAX_CMD_LEN: usize = 1024;
 const MAX_ENV_NAME_LEN: usize = 256;
 const MAX_PASS_ENV_ENTRIES: usize = 64;
 const MAX_CHILD_PROFILES: usize = 64;
@@ -2046,12 +2047,6 @@ fn freeze_child_profiles(
     snapshot["child_profiles"] = Value::Array(frozen);
     Ok(snapshot)
 }
-/// Default native subagent policy for each supported harness.
-pub(crate) fn native_subagents_default(harness: &str) -> Option<&'static str> {
-    crate::harness_capabilities::native_subagents_policy(harness)
-        .map(|policy| policy.default_value())
-}
-
 /// Capabilities of a profile's `harness` field; a missing or unknown harness has none.
 fn profile_capabilities(profile: &Value) -> ProfileCapabilities {
     ProfileCapabilities::of(profile["harness"].as_str().unwrap_or_default())
@@ -3076,31 +3071,6 @@ fn validate_launch_models(
     Ok(())
 }
 
-/// Start the frozen profile with its validated shared selectors. The wire
-/// representation omits unselected model and effort on both launch paths.
-pub(crate) fn profile_snapshot(
-    harness: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> JsonMap<String, Value> {
-    #[derive(Serialize)]
-    struct Selectors<'a> {
-        harness: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effort: Option<&'a str>,
-    }
-    let Value::Object(fields) = json!(Selectors {
-        harness,
-        model,
-        effort
-    }) else {
-        unreachable!("profile selectors serialize as an object");
-    };
-    fields
-}
-
 /// Shared profile fields validated after the harness-specific fields.
 struct ProfileTail {
     pass_env: Vec<String>,
@@ -3627,36 +3597,6 @@ fn reject_script_wrapper(
             "must name one native executable path, not a .cmd/.bat/.ps1 wrapper",
             ErrorCode::ProfileError,
         ));
-    }
-    Ok(cmd)
-}
-
-pub(crate) fn validate_executable_name(cmd: &str) -> Result<&str, &'static str> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() || cmd.len() > MAX_CMD_LEN {
-        return Err("must be 1-1024 characters");
-    }
-    const BACKSLASH: char = '\\';
-    let file = cmd.rsplit(['/', BACKSLASH]).next().unwrap_or(cmd);
-    let lower = file.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    const SHELLS: &[&str] = &[
-        "sh",
-        "bash",
-        "dash",
-        "zsh",
-        "fish",
-        "cmd",
-        "powershell",
-        "pwsh",
-    ];
-    let has_path_separator = cmd.contains('/') || cmd.contains(BACKSLASH);
-    if SHELLS.contains(&stem)
-        || (cmd.chars().any(char::is_whitespace)
-            && (!has_path_separator || file.chars().any(char::is_whitespace)))
-        || cmd.chars().any(char::is_control)
-    {
-        return Err("must name one executable path, not a shell command");
     }
     Ok(cmd)
 }

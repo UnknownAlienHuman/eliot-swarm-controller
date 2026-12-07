@@ -488,11 +488,7 @@ pub(super) fn persist_effects(
     if native_event.kind == "tool.background_ended"
         && native_event.data["native_followup_pending"].as_bool() == Some(false)
     {
-        db!(tx.execute(
-            "UPDATE turns SET native_followup_pending = 0
-             WHERE agent = ?1 AND generation = ?2 AND native_followup_pending = 1",
-            params![agent_num, generation],
-        ));
+        db!(clear_native_followup_pending(tx, agent_num, generation));
     }
     if matches!(
         native_event.kind.as_str(),
@@ -630,12 +626,7 @@ pub(super) fn persist_effects(
             .or(next_agent.active_turn.as_deref())
     {
         db!(
-            tx.execute(
-                "UPDATE turns SET tool_calls = tool_calls + 1
-             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
-               AND state IN ('running', 'unknown')",
-                params![agent_num, generation, turn_id],
-            ),
+            increment_turn_tool_calls(tx, agent_num, generation, turn_id),
             "increment turns.tool_calls"
         );
     }
@@ -673,15 +664,12 @@ fn persist_late_turn_usage(scope: EffectScope<'_, '_>) -> Result<()> {
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "retained turn usage is invalid"))?
         .unwrap_or_default();
     usage.merge_late(report);
-    db!(scope.tx.execute(
-        "UPDATE turns SET usage=?4
-          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
-        params![
-            scope.agent_num,
-            scope.generation,
-            turn_id,
-            encode_json(&usage)?
-        ]
+    db!(merge_completed_turn_usage(
+        scope.tx,
+        scope.agent_num,
+        scope.generation,
+        turn_id,
+        &encode_json(&usage)?
     ));
     Ok(())
 }
@@ -726,14 +714,7 @@ fn persist_turn_associated(
     if native_event.kind == "turn.input_bound" {
         // The harness merged this send into its running self-started turn:
         // the existing turn gains its command instead of a second turn.
-        let changed = tx
-            .execute(
-                "UPDATE turns SET start_command_id = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state = 'running'
-                   AND native_trigger IS NOT NULL AND start_command_id IS NULL
-                   AND native_wake_cancel_reason IS NULL",
-                params![command_id, agent_num, generation, turn_id],
-            )
+        let changed = bind_native_turn_command(tx, command_id, agent_num, generation, turn_id)
             .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
@@ -1008,10 +989,8 @@ fn persist_native_turn_started(
         },
     )?;
     if let Some(reason) = native_event.data["native_wake_cancel"]["reason"].as_str() {
-        db!(tx.execute(
-            "UPDATE turns SET native_wake_cancel_reason = ?1
-             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
-            params![reason, agent_num, generation, turn_id],
+        db!(record_native_wake_cancel_reason(
+            tx, reason, agent_num, generation, turn_id
         ));
     }
     Ok(())
@@ -1382,13 +1361,7 @@ fn persist_message_completed(
     } else {
         require_unbound_native_turn(scope, turn_id)?;
     }
-    let changed = tx
-        .execute(
-            "UPDATE turns SET final_text = ?1, messages = messages + 1
-             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4
-               AND state IN ('running', 'unknown')",
-            params![text, agent_num, generation, turn_id],
-        )
+    let changed = record_turn_message(tx, text, agent_num, generation, turn_id)
         .map_err(sql_error!(@ "set turns.final_text"))?;
     if changed != 1 {
         return Err(Error::new(
@@ -1590,10 +1563,8 @@ fn persist_turn_terminal(
         .is_some_and(|turn| turn.state == TurnState::Unknown)
     {
         if native_event.kind == "turn.completed" && state == TurnState::Completed {
-            db!(tx.execute(
-                "UPDATE turns SET outcome = NULL, preceded_by = NULL
-                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'unknown'",
-                params![agent_num, generation, turn_id],
+            db!(clear_unknown_turn_placeholder(
+                tx, agent_num, generation, turn_id
             ));
         } else if native_event.kind != "session.ended" || state != TurnState::Unknown {
             return Err(Error::new(
@@ -1627,36 +1598,26 @@ fn persist_turn_terminal(
         .flatten();
     let native_followup_pending = native_event.kind == "turn.completed"
         && native_event.data["native_followup_pending"].as_bool() == Some(true);
-    let changed = tx
-        .execute(
-            "UPDATE turns SET state = ?1, status = COALESCE(?2, status),
-                              outcome = COALESCE(?3, outcome),
-                              native_status = COALESCE(?4, native_status),
-                              final_text = COALESCE(?5, final_text), completed_at = ?6,
-                              usage = COALESCE(?7, usage),
-                              preceded_by = COALESCE(?8, preceded_by),
-                              native_error_message = COALESCE(?9, native_error_message),
-                              effective_model = COALESCE(?10, effective_model),
-                              native_followup_pending = ?11
-             WHERE agent = ?12 AND generation = ?13 AND turn_id = ?14",
-            params![
-                turn_state_name(state),
-                status,
-                outcome,
-                native_status,
-                final_text,
-                completed_at,
-                usage,
-                preceded_by,
-                native_error_message,
-                effective_model,
-                native_followup_pending,
-                agent_num,
-                generation,
-                turn_id,
-            ],
-        )
-        .map_err(sql_error!())?;
+    let changed = apply_native_terminal_turn(
+        tx,
+        NativeTerminalTurnWrite {
+            state,
+            status,
+            outcome,
+            native_status,
+            final_text,
+            completed_at,
+            usage: usage.as_deref(),
+            preceded_by,
+            native_error_message,
+            effective_model,
+            native_followup_pending,
+            agent: agent_num,
+            generation,
+            turn_id,
+        },
+    )
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
