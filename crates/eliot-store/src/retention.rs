@@ -1293,29 +1293,13 @@ fn detach_first_messages_tx(
     tx: &Transaction<'_>,
     members: &[SubtreeMember],
 ) -> rusqlite::Result<()> {
-    let mut pinned = members
-        .iter()
-        .filter(|member| member.first_owner_message_ref)
-        .peekable();
-    if pinned.peek().is_none() {
-        return Ok(());
-    }
-    let mut mark = tx.prepare(
-        "UPDATE commands SET children_pruned = 1 WHERE id = ?1
-           AND EXISTS (SELECT 1 FROM commands child WHERE child.parent_command = ?1)",
-    )?;
-    let mut detach = tx.prepare(
-        "UPDATE commands SET parent_command = NULL, link_kind = NULL, ordinal = NULL
-         WHERE id = ?1 AND parent_command IS NOT NULL",
-    )?;
-    // Mark every surviving parent before detaching any of its children.
-    for member in pinned.clone() {
-        mark.execute([&member.id])?;
-    }
-    for member in pinned {
-        detach.execute([&member.id])?;
-    }
-    Ok(())
+    detach_first_message_commands(
+        tx,
+        members
+            .iter()
+            .filter(|member| member.first_owner_message_ref)
+            .map(|member| member.id.as_str()),
+    )
 }
 
 /// The shared leaf-first physical command cleanup for retention and explicit Agent deletion.
@@ -1328,12 +1312,12 @@ pub(super) fn delete_commands_tx<'a>(
     let mut clear_messages = tx.prepare(
         "UPDATE messages SET presentation_command=NULL WHERE presentation_command=?1 AND presented_at IS NULL",
     )?;
-    let mut delete = tx.prepare("DELETE FROM commands WHERE id=?1")?;
+    let mut delete = prepare_command_deleter(tx)?;
     let mut deleted = 0;
     for id in ids {
         clear.execute([id])?;
         clear_messages.execute([id])?;
-        deleted += delete.execute([id])? as i64;
+        deleted += delete.delete(id)? as i64;
     }
     Ok(deleted)
 }

@@ -522,6 +522,321 @@ fn set_root(c: &Connection, root: i64, id: i64) -> rusqlite::Result<usize> {
 }
 
 const MAX_PAGE_ENTRIES: usize = 1_000;
+
+fn mark_deleted_children_pruned(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET children_pruned=1 WHERE id IN (
+             SELECT c.parent_command FROM deleted_commands d JOIN commands c ON c.id=d.id
+             WHERE c.parent_command NOT IN (SELECT id FROM deleted_commands))",
+        [],
+    )
+}
+
+fn set_command_config_revision(c: &Connection, revision: i64, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = ?1 WHERE id = ?2",
+        params![revision, id],
+    )
+}
+
+fn inherit_command_config_revision(c: &Connection, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = 1 WHERE id = ?1",
+        [id],
+    )
+}
+
+fn stamp_send_command_config(
+    c: &Connection,
+    revision: i64,
+    assignment_usage: Option<&str>,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET config_revision = ?1, assignment_usage = ?2 WHERE id = ?3",
+        params![revision, assignment_usage, id],
+    )
+}
+
+fn move_steer_to_next_input(
+    c: &Connection,
+    id: &str,
+    outcome: &str,
+    updated_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args = json_set(args, '$.point', 'next_input'),
+            turn_id = NULL, state = 'accepted', outcome = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, outcome, updated_at],
+    )
+}
+
+fn set_command_turn_id(c: &Connection, turn_id: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET turn_id = ?1 WHERE id = ?2",
+        params![turn_id, id],
+    )
+}
+
+fn capture_stop_expected_turn(c: &Connection, turn_id: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET expected_turn_id = ?1
+             WHERE id = ?2 AND state IN ('accepted', 'queued')",
+        params![turn_id, id],
+    )
+}
+
+fn link_interrupt_fallback_stop(
+    c: &Connection,
+    interrupt_id: &str,
+    stop_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command = ?1, link_kind = 'interrupt_stop', ordinal = 0
+                 WHERE id = ?2",
+        params![interrupt_id, stop_id],
+    )
+}
+
+fn set_command_outcome(c: &Connection, outcome: &str, id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET outcome=?1 WHERE id=?2",
+        params![outcome, id],
+    )
+}
+
+fn link_handoff_child(
+    c: &Connection,
+    parent: &str,
+    ordinal: i64,
+    child: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='handoff',ordinal=?2 WHERE id=?3",
+        params![parent, ordinal, child],
+    )
+}
+
+fn refresh_handoff_parent(
+    c: &Connection,
+    brief_state: &str,
+    successor_gate: &str,
+    updated_at: i64,
+    parent: &str,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,successor_gate,updated_at,parent])
+}
+
+fn link_selector_child(
+    c: &Connection,
+    parent: &str,
+    link_kind: &str,
+    ordinal: i64,
+    child: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands
+                 SET parent_command = ?1, link_kind = ?2, ordinal = ?3
+                 WHERE id = ?4 AND parent_command IS NULL
+                   AND link_kind IS NULL AND ordinal IS NULL",
+        params![parent, link_kind, ordinal, child],
+    )
+}
+
+fn bind_owner_stop_to_send_turn(
+    c: &Connection,
+    turn_id: &str,
+    agent: i64,
+    generation: i64,
+    send_command_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET expected_turn_id = ?1
+         WHERE target = ?2 AND generation = ?3 AND verb = 'stop' AND principal = 'owner'
+           AND state IN ('dispatched','unknown') AND expected_turn_id IS NULL
+           AND EXISTS (
+             SELECT 1 FROM events AS stop_dispatch
+             WHERE stop_dispatch.agent=?2 AND stop_dispatch.generation=?3
+               AND stop_dispatch.kind='command.dispatched'
+               AND json_extract(stop_dispatch.data,'$.command_id')=commands.id
+               AND stop_dispatch.seq > (
+                 SELECT MAX(send_dispatch.seq) FROM events AS send_dispatch
+                 WHERE send_dispatch.agent=?2 AND send_dispatch.generation=?3
+                   AND send_dispatch.kind='command.dispatched'
+                   AND json_extract(send_dispatch.data,'$.command_id')=?4
+               )
+           )",
+        params![turn_id, agent, generation, send_command_id],
+    )
+}
+
+fn apply_send_turn(
+    c: &Connection,
+    turn_id: &str,
+    outcome: &str,
+    updated_at: i64,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET state = 'applied', turn_id = ?1, outcome = ?2,
+                             updated_at = ?3 WHERE id = ?4",
+        params![turn_id, outcome, updated_at, id],
+    )
+}
+
+fn reject_unqueued_send(
+    c: &Connection,
+    outcome: &str,
+    updated_at: i64,
+    id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
+        params![outcome, updated_at, id],
+    )
+}
+
+fn promote_deferred_sends(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    updated_at: i64,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = tx.prepare_cached(
+        "UPDATE commands SET generation=?2, updated_at=?3
+         WHERE target=?1 AND generation<?2 AND verb='send' AND state IN ('accepted','queued')
+           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
+               JOIN agents a ON a.id=?1 AND a.generation=?2
+                 AND a.state IN ('idle','busy','waiting')
+                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
+               WHERE d.command_id=commands.id)
+         RETURNING id",
+    )?;
+    statement
+        .query_map(params![agent, generation, updated_at], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect()
+}
+
+fn detach_first_message_commands<'a>(
+    tx: &Transaction<'_>,
+    ids: impl Iterator<Item = &'a str> + Clone,
+) -> rusqlite::Result<()> {
+    let mut pinned = ids.peekable();
+    if pinned.peek().is_none() {
+        return Ok(());
+    }
+    let mut mark = tx.prepare(
+        "UPDATE commands SET children_pruned = 1 WHERE id = ?1
+           AND EXISTS (SELECT 1 FROM commands child WHERE child.parent_command = ?1)",
+    )?;
+    let mut detach = tx.prepare(
+        "UPDATE commands SET parent_command = NULL, link_kind = NULL, ordinal = NULL
+         WHERE id = ?1 AND parent_command IS NOT NULL",
+    )?;
+    for id in pinned.clone() {
+        mark.execute([id])?;
+    }
+    for id in pinned {
+        detach.execute([id])?;
+    }
+    Ok(())
+}
+
+struct CommandDeleter<'a> {
+    statement: rusqlite::Statement<'a>,
+}
+
+impl CommandDeleter<'_> {
+    fn delete(&mut self, id: &str) -> rusqlite::Result<usize> {
+        self.statement.execute([id])
+    }
+}
+
+fn prepare_command_deleter<'a>(tx: &'a Transaction<'_>) -> rusqlite::Result<CommandDeleter<'a>> {
+    Ok(CommandDeleter {
+        statement: tx.prepare("DELETE FROM commands WHERE id=?1")?,
+    })
+}
+
+fn record_switch_source_stop(
+    c: &Connection,
+    stop_id: &str,
+    switch_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args=json_set(args, '$.switch_source_stop_command', ?1)
+                 WHERE id=?2",
+        params![stop_id, switch_id],
+    )
+}
+
+fn link_switch_source_stop(
+    c: &Connection,
+    switch_id: &str,
+    stop_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=3 WHERE id=?2",
+        params![switch_id, stop_id],
+    )
+}
+
+fn set_switch_checkout_args(
+    c: &Connection,
+    args: &str,
+    switch_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET args=?1 WHERE id=?2",
+        params![args, switch_id],
+    )
+}
+
+fn link_switch_launch(c: &Connection, switch_id: &str, launch_id: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=0 WHERE id=?2",
+        params![switch_id, launch_id],
+    )
+}
+
+fn link_switch_handoff(
+    c: &Connection,
+    switch_id: &str,
+    handoff_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2",
+        params![switch_id, handoff_id],
+    )
+}
+
+fn link_switch_disposal(
+    c: &Connection,
+    switch_id: &str,
+    disposal_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=2 WHERE id=?2",
+        params![switch_id, disposal_id],
+    )
+}
+
+fn refresh_disposal_parent_command(
+    c: &Connection,
+    command_id: &str,
+    state: CommandState,
+    updated_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE commands SET outcome=json_set(outcome,'$.disposal_state',?2,'$.disposal_reason',
+             (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
+         WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
+           AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
+        params![command_id, command_state_name(state), updated_at],
+    )
+}
 /// Legacy subject copies have the daemon's thread and report or recovery
 /// envelope for this recipient. A matching thread alone can be ordinary mail.
 const LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE: &str =
