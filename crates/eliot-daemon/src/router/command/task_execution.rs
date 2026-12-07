@@ -133,18 +133,23 @@ impl Router {
             let excluded = queue.keys.union(&deferred).cloned().collect();
             let control_capacity = controls < DISPATCH_LIMIT;
             let work_capacity = workers.len() - controls < DISPATCH_LIMIT;
-            let deadline = self
-                .inner
-                .store
-                .lock()
-                .await
-                .next_task_controller_deadline(
-                    now_ms(),
-                    &in_flight,
-                    &excluded,
-                    work_capacity,
-                    control_capacity,
-                )?;
+            // The deadline only enqueues a Task. Reconciliation checks the
+            // current journal and Task state before admitting or dispatching it.
+            let readers = self.inner.projection_readers.clone();
+            let (in_flight, deadline) = tokio::task::spawn_blocking(move || {
+                let deadline = readers.read(|store| {
+                    store.next_task_controller_deadline(
+                        now_ms(),
+                        &in_flight,
+                        &excluded,
+                        work_capacity,
+                        control_capacity,
+                    )
+                })?;
+                Ok::<_, Error>((in_flight, deadline))
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task deadline reader failed"))??;
             let wake_at = deadline.as_ref().map_or(recovery_at, |(_, at)| {
                 let delay =
                     Duration::from_millis(at.saturating_sub(now_ms()).max(0).unsigned_abs());
