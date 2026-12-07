@@ -698,10 +698,7 @@ impl Store {
         let deleted = if rowids.is_empty() {
             0
         } else {
-            db!(tx.execute(
-                "DELETE FROM processes WHERE rowid IN (SELECT value FROM json_each(?1))",
-                [encode_json(&rowids)?],
-            ))
+            processes::delete_expired_process_rows(&tx, &rowids)?
         };
         commit_transaction(tx, &self.write_faulted)?;
         let more = examined == RETENTION_BATCH_ENTRIES;
