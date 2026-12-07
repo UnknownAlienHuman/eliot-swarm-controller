@@ -2058,8 +2058,9 @@ policy check. The data includes the SHA-256
 `fingerprint`, the exact `base` commit, changed `files`, and changed `lines`
 (insertions plus deletions).
 Unavailable worktree observations do not supply a fingerprint or change totals.
-When a project check applies, the event also carries the separately bound passing fact
-for that worktree and author turn.
+The event carries the check requirement as `data.project_check` (`required` or `off`),
+not the check result; a passing check arrives as the separate
+`project.worktree.check.passed` fact bound to the same worktree and author turn.
 `Turn.usage = None` means native token usage is unavailable. A present usage
 carries nullable token members with `scope`/`message_id` attribution when the harness
 reports it; null attribution means the native scope is unknown. Message scope is never

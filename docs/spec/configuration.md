@@ -16,6 +16,11 @@ spelling. Use the returned absolute paths unchanged in a save. Each invalid
 entry identifies its index and the path problem. The data directory is selected
 at startup, and the managed worktree root is derived from that data directory.
 
+A folder assignment opts in with `[automation.assignments.<key>] cleanup_on_retire = true`
+(default false): after an applied stop retires its Agent, the existing stop
+worker cleans that Agent's build, temp and managed-worktree artifacts with
+Owner authority and retained receipts. It is not a second executor.
+
 Implement the single global Codex profile first. Project overlays, external plugins,
 services, mail and automation settings appear only with their owning roadmap layer;
 this page is the final configuration contract, not an L1 checklist.
