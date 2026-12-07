@@ -37,19 +37,29 @@ use eliot_core::{
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
+// Same-generation handoffs can be recorded without sharing the checkout.
+macro_rules! untransferred_resume_lineage_sql {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM handoff_task_lineages h
+            WHERE h.agent=a.id AND h.generation=a.generation AND h.successor_agent IS NOT NULL)"
+    };
+}
+pub(super) use untransferred_resume_lineage_sql;
+
 // Shared by the Inbox projection and the restart fence. The caller binds
 // command c to Agent a and its current generation.
 macro_rules! owner_resume_failure_sql {
     () => {
-        "c.verb='resume' AND c.principal='owner' AND c.state<>'cancelled'
+        concat!(
+            "c.verb='resume' AND c.principal='owner' AND c.state<>'cancelled'
            AND c.state IN ('failed','rejected')
            AND a.state IN ('stopped','failed','lost') AND a.archived=0 AND a.observe_only=0
            AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
            AND NOT EXISTS (SELECT 1 FROM agent_successors s
                WHERE s.agent=a.id AND s.generation=a.generation)
-           AND NOT EXISTS (SELECT 1 FROM handoff_task_lineages h
-               WHERE h.agent=a.id AND h.generation=a.generation AND h.successor_agent IS NOT NULL)
-           AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
+           AND ",
+            $crate::coordination::untransferred_resume_lineage_sql!(),
+            " AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
                AND stop.generation=a.generation AND stop.verb='stop' AND stop.principal='owner'
                AND stop.state='applied' AND stop.created_at > c.updated_at
                AND json_extract(stop.outcome,'$.process_custody_exit_proven') = 1
@@ -58,6 +68,7 @@ macro_rules! owner_resume_failure_sql {
              WHERE newest.target=a.id AND newest.generation=a.generation
                AND newest.verb='resume' AND newest.principal='owner' AND newest.state<>'cancelled'
              ORDER BY newest.created_at DESC,newest.rowid DESC LIMIT 1)"
+        )
     };
 }
 pub(super) use owner_resume_failure_sql;

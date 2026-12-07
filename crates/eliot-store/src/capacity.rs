@@ -171,7 +171,9 @@ const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
 const RESTART_CHECKOUT_ELIGIBLE: &str = concat!(
     "NOT EXISTS (
     SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id
-) AND NOT EXISTS (
+) AND ",
+    coordination::untransferred_resume_lineage_sql!(),
+    " AND NOT EXISTS (
     SELECT 1 FROM commands c INDEXED BY owner_inbox_resume_tip
     WHERE c.target = a.id AND c.generation = a.generation AND ",
     coordination::owner_resume_failure_sql!(),
