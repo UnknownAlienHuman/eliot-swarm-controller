@@ -8,7 +8,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const HEALTHY_RUN_RESET: Duration = Duration::from_secs(60);
 const ATTENTION_THRESHOLD: u32 = 5;
 
-pub(crate) enum WorkerOutcome {
+enum WorkerOutcome {
     Stopped,
     Failed(Error),
 }
@@ -20,7 +20,7 @@ pub(crate) async fn supervise<F, Fut>(
     run: F,
 ) where
     F: FnMut(watch::Receiver<bool>) -> Fut + Send + 'static,
-    Fut: Future<Output = WorkerOutcome> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
 {
     supervise_with(name, reporter, shutdown, run, |_| {}).await;
 }
@@ -33,7 +33,7 @@ pub(crate) async fn supervise_with<F, Fut, H>(
     mut on_failure: H,
 ) where
     F: FnMut(watch::Receiver<bool>) -> Fut + Send + 'static,
-    Fut: Future<Output = WorkerOutcome> + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
     H: FnMut(&Error) + Send + 'static,
 {
     let mut restart_count = 0_u32;
@@ -47,7 +47,10 @@ pub(crate) async fn supervise_with<F, Fut, H>(
         reporter.starting(name);
         let started = Instant::now();
         let mut worker = JoinSet::new();
-        worker.spawn(run(shutdown.clone()));
+        let worker_shutdown = shutdown.clone();
+        let task = run(worker_shutdown.clone());
+        // Classify the exit in the worker before shutdown can race the join.
+        worker.spawn(async move { from_result(task.await, &worker_shutdown) });
         let joined = loop {
             tokio::select! {
                 joined = worker.join_next() => break joined,
@@ -113,7 +116,7 @@ pub(crate) async fn supervise_with<F, Fut, H>(
     }
 }
 
-pub(crate) fn from_result(result: Result<()>, shutdown: &watch::Receiver<bool>) -> WorkerOutcome {
+fn from_result(result: Result<()>, shutdown: &watch::Receiver<bool>) -> WorkerOutcome {
     match result {
         Err(error) => WorkerOutcome::Failed(error),
         Ok(()) if is_stopping(shutdown) => WorkerOutcome::Stopped,

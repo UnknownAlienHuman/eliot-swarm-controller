@@ -13,6 +13,12 @@ pub(super) enum SubmissionScope {
     DirectRpc,
 }
 
+#[derive(Clone, Copy)]
+enum GitSubmission {
+    Fetch,
+    Integrate,
+}
+
 impl Router {
     pub(super) async fn rpc_command_submit(
         &self,
@@ -121,11 +127,15 @@ impl Router {
             };
             return Ok(json!(change.value));
         }
-        if request.verb == "git.integrate" {
-            return self.submit_git_integrate(request, principal, context).await;
-        }
-        if request.verb == "git.fetch" {
-            return self.submit_git_fetch(request, principal, context).await;
+        let git_submission = match request.verb.as_str() {
+            "git.fetch" => Some(GitSubmission::Fetch),
+            "git.integrate" => Some(GitSubmission::Integrate),
+            _ => None,
+        };
+        if let Some(kind) = git_submission {
+            return self
+                .submit_git_command(kind, request, principal, context)
+                .await;
         }
         let remote = context.remote;
         // The internal attention verb is admitted only through
@@ -625,42 +635,58 @@ impl Router {
         })
     }
 
-    async fn submit_git_integrate(
+    async fn submit_git_command(
         &self,
+        kind: GitSubmission,
         mut request: CommandSubmitRequest,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
         request.validate()?;
-        if request.verb != "git.integrate" {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Git integration requires git.integrate",
-            ));
-        }
-        let definition = eliot_core::api::discovery::decode_params_at::<
-            eliot_core::api::GitIntegrateDefinitionArgs,
-        >(request.args.clone(), "params.args")?;
-        definition.validate()?;
-        let timeout_ms =
-            crate::automation::git_integrate_timeout_ms(definition.timeout.as_deref())?;
-        authorize_command(principal, &mut request)?;
-        self.authorize_submission_scope(&mut request, principal)
-            .await?;
+        let timeout_ms = match kind {
+            GitSubmission::Fetch => {
+                let definition = eliot_core::api::discovery::decode_params_at::<
+                    GitFetchDefinitionArgs,
+                >(request.args.clone(), "params.args")?;
+                definition.validate()?;
+                crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?
+            }
+            GitSubmission::Integrate => {
+                let definition = eliot_core::api::discovery::decode_params_at::<
+                    eliot_core::api::GitIntegrateDefinitionArgs,
+                >(request.args.clone(), "params.args")?;
+                definition.validate()?;
+                let timeout_ms =
+                    crate::automation::git_integrate_timeout_ms(definition.timeout.as_deref())?;
+                authorize_command(principal, &mut request)?;
+                self.authorize_submission_scope(&mut request, principal)
+                    .await?;
+                timeout_ms
+            }
+        };
         if let Some(response) = self
-            .retained_git_integrate_submit(principal, &request, timeout_ms)
+            .retained_git_submit(kind, principal, &request, timeout_ms)
             .await?
         {
             return Ok(response);
         }
-        let prepared = match self
-            .prepare_git_integrate_submission(request.clone(), principal, None)
-            .await
-        {
+
+        let prepared_request = request.clone();
+        let prepared = match kind {
+            GitSubmission::Fetch => {
+                self.prepare_git_fetch_submission(prepared_request, principal, None)
+                    .await
+            }
+            GitSubmission::Integrate => {
+                self.prepare_git_integrate_submission(prepared_request, principal, None)
+                    .await
+            }
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 if let Some(response) = self
-                    .retained_git_integrate_submit(principal, &request, timeout_ms)
+                    .retained_git_submit(kind, principal, &request, timeout_ms)
                     .await?
                 {
                     return Ok(response);
@@ -678,7 +704,7 @@ impl Router {
             Ok(admission) => admission,
             Err(error) => {
                 let replay = self
-                    .retained_git_integrate_submit(principal, &request, timeout_ms)
+                    .retained_git_submit(kind, principal, &request, timeout_ms)
                     .await;
                 return settle_admission_reply(error, replay);
             }
@@ -695,23 +721,30 @@ impl Router {
         .map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
-                "git.integrate admission result could not be encoded",
+                format!("{} admission result could not be encoded", request.verb),
             )
         })
     }
 
-    async fn retained_git_integrate_submit(
+    async fn retained_git_submit(
         &self,
+        kind: GitSubmission,
         principal: &Principal,
         request: &CommandSubmitRequest,
         timeout_ms: i64,
     ) -> Result<Option<Value>> {
-        let admission = self
-            .inner
-            .store
-            .lock()
-            .await
-            .replay_git_integrate_submission(&principal_name(principal), request, timeout_ms)?;
+        let admission = {
+            let store = self.inner.store.lock().await;
+            let principal = principal_name(principal);
+            match kind {
+                GitSubmission::Fetch => {
+                    store.replay_git_fetch_submission(&principal, request, timeout_ms)
+                }
+                GitSubmission::Integrate => {
+                    store.replay_git_integrate_submission(&principal, request, timeout_ms)
+                }
+            }
+        }?;
         let Some(admission) = admission else {
             return Ok(None);
         };
@@ -726,7 +759,7 @@ impl Router {
         .map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
-                "retained git.integrate result could not be encoded",
+                format!("retained {} result could not be encoded", request.verb),
             )
         })
     }
@@ -883,80 +916,6 @@ impl Router {
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
     }
-    async fn submit_git_fetch(
-        &self,
-        request: CommandSubmitRequest,
-        principal: &Principal,
-        context: SubmissionContext<'_>,
-    ) -> Result<Value> {
-        request.validate()?;
-        let definition = eliot_core::api::discovery::decode_params_at::<GitFetchDefinitionArgs>(
-            request.args.clone(),
-            "params.args",
-        )?;
-        definition.validate()?;
-        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
-
-        if let Some(response) = self
-            .retained_git_fetch_submit(principal, &request, timeout_ms)
-            .await?
-        {
-            return Ok(response);
-        }
-
-        let prepared = match self
-            .prepare_git_fetch_submission(request.clone(), principal, None)
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                if let Some(response) = self
-                    .retained_git_fetch_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
-            }
-        };
-        let principal_name = principal_name(principal);
-        let admission = {
-            let mut store = self.inner.store.lock().await;
-            let result =
-                self.admit_prepared_submission(&mut store, &principal_name, prepared, context);
-            match result {
-                Ok(admission) => {
-                    self.publish_locked(&admission.events);
-                    Ok(admission)
-                }
-                Err(error) => Err(error),
-            }
-        };
-        let admission = match admission {
-            Ok(admission) => admission,
-            Err(error) => {
-                let replay = self
-                    .retained_git_fetch_submit(principal, &request, timeout_ms)
-                    .await;
-                return settle_admission_reply(error, replay);
-            }
-        };
-        self.inner.bus.note_unknown_command(&admission.command);
-        if admission.is_new {
-            self.schedule_command(admission.command.id.clone(), None);
-        }
-        self.signal_progress();
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "git.fetch admission result could not be encoded",
-            )
-        })
-    }
 
     /// Submit one internal attention event command (verb `attention.emit`).
     /// Only the attention producer calls this; the public `submit` path
@@ -1005,36 +964,6 @@ impl Router {
             Error::new(
                 ErrorCode::Internal,
                 "command admission result could not be encoded",
-            )
-        })
-    }
-
-    async fn retained_git_fetch_submit(
-        &self,
-        principal: &Principal,
-        request: &CommandSubmitRequest,
-        timeout_ms: i64,
-    ) -> Result<Option<Value>> {
-        let admission = self.inner.store.lock().await.replay_git_fetch_submission(
-            &principal_name(principal),
-            request,
-            timeout_ms,
-        )?;
-        let Some(admission) = admission else {
-            return Ok(None);
-        };
-        self.inner.bus.note_command_events(&admission.events);
-        self.inner.bus.note_unknown_command(&admission.command);
-        self.signal_progress();
-        serde_json::to_value(submit_result(
-            &admission.command,
-            admission.linked_command.as_ref(),
-        ))
-        .map(Some)
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "retained git.fetch result could not be encoded",
             )
         })
     }
