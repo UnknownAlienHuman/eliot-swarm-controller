@@ -1174,13 +1174,11 @@ native event. Native-bound events of closed sources may go. Retained gap
 events are pinned while live: pruning keeps every event at or after the
 oldest `gap_seq` of an open current-generation source whose `gap_from` still
 equals its cursor, so the Git coverage check can still re-read its gap event
-afterwards; a superseded gap pins nothing. A lagging rule
-releases its pin only through the ordinary atomic backlog skip/pause transition. Advance
+afterwards; a superseded gap pins nothing. Advance
 `rule_history_coverage.pruned_through` and record the maximum removed sequence per
 replay filter key in the same transaction as event retention or Agent deletion.
-Filtered replay reports gaps only within its effective filter coverage, and rule
-catch-up uses the journal floor. Never reset
-the event id allocator or reconstruct old subjects from current Agent state.
+Filtered replay reports gaps only within its effective filter coverage. Never
+reset the event id allocator or reconstruct old subjects from current Agent state.
 
 Current projections and source recovery state outlive ordinary event retention. A new
 batch replaces only its last-batch acknowledgement. Retained event/native-id history is
@@ -1301,10 +1299,9 @@ the same transaction. Archive preserves retained unknown evidence; delete remove
 and events without resolving them: no resolution is recorded and no `turn.resolved`
 event is emitted. The Store still removes dependent records in one transaction and
 retains mutation replies plus deleted command identities through the retry window. It advances
-the conservative retained-history floor before removing event rows, refusing a live rule
-cursor pin or an active or uncertain cleanup attempt. Rules can consume events
-committed by cleanup while Delete waits briefly to settle its reservation. An unapplied cleanup review's
-items for the deleted tree are superseded. Other Agents' Git/stream sources
+the conservative retained-history floor before removing event rows, refusing an
+active or uncertain cleanup attempt. An unapplied cleanup review's items for the
+deleted tree are superseded. Other Agents' Git/stream sources
 cannot pin the selected tree's events. An attached observer with an open source still
 prevents deletion under the drained-custody guard.
 Process records are removed across every generation; consumed cleanup-plan replay
