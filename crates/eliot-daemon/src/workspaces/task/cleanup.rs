@@ -11,7 +11,7 @@ use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
 struct TaskRemovalPreflight {
     card: Option<(Directory, Vec<u8>)>,
     #[cfg(windows)]
-    caches: Option<crate::workspace_git::TerminalCleanupCaches>,
+    caches: Option<crate::workspace_git::TaskCleanupCaches>,
 }
 
 impl WorkspaceManager {
@@ -189,7 +189,7 @@ impl WorkspaceManager {
                     .lock()
                     .await
                     .require_task_cleanup_effect(&step.id)?;
-                Self::remove_terminal_tagged_caches(caches, deadline).await?;
+                Self::remove_task_tagged_caches(caches, deadline).await?;
             }
             let covered = step
                 .workspace

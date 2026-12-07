@@ -262,10 +262,20 @@ pub(crate) struct TerminalCleanupCaches {
     pub(crate) directories: Vec<(PathBuf, String)>,
 }
 
+#[cfg(windows)]
+pub(crate) struct TaskCleanupCaches {
+    pub(crate) git: CacheGitCheck,
+    pub(crate) directories: Vec<(
+        PathBuf,
+        String,
+        crate::platform::script_file::CacheTreeSnapshot,
+    )>,
+}
+
 pub(crate) struct TaskRemovalCandidates {
     pub(crate) files: Vec<PathBuf>,
     #[cfg(windows)]
-    pub(crate) caches: Option<TerminalCleanupCaches>,
+    pub(crate) caches: Option<TaskCleanupCaches>,
 }
 
 pub(crate) struct TerminalCleanupCommand {
@@ -1469,7 +1479,7 @@ impl WorkspaceGit {
                 TaskRemovalCandidates {
                     files: Vec::new(),
                     #[cfg(windows)]
-                    caches,
+                    caches: None,
                 },
             ));
         }
@@ -1549,6 +1559,14 @@ impl WorkspaceGit {
             candidates.insert(path);
         }
 
+        // Capture the exact cache entries before the final tracked and listing
+        // readback. A file moved into a cache after this point is not eligible
+        // for deletion even if its directory and Git metadata stay unchanged.
+        #[cfg(windows)]
+        let caches = match caches {
+            Some(caches) => Some(Self::snapshot_task_cleanup_caches(caches, deadline).await?),
+            None => None,
+        };
         self.require_tracked_or_covered(&subject, covered, deadline)
             .await?;
         let cached_readback = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
@@ -1726,6 +1744,38 @@ impl WorkspaceGit {
             .filter(|(path, _)| directories.contains(path))
             .collect();
         Ok(Some(TerminalCleanupCaches { git, directories }))
+    }
+
+    #[cfg(windows)]
+    async fn snapshot_task_cleanup_caches(
+        caches: TerminalCleanupCaches,
+        deadline: Instant,
+    ) -> Result<TaskCleanupCaches> {
+        use crate::platform::script_file::CleanupTree;
+        tokio::task::spawn_blocking(move || {
+            let mut directories = Vec::with_capacity(caches.directories.len());
+            for (directory, identity) in caches.directories {
+                let (parent, path) = Directory::open(&directory)?.into_parent()?;
+                let tree = CleanupTree::open_task_cache(
+                    std::sync::Arc::new(parent),
+                    &path,
+                    deadline.into_std(),
+                )?;
+                if tree.identity != identity || tree.contains_daemon_lock {
+                    return Err(problem(
+                        ErrorCode::IdentityChanged,
+                        "tagged Task cache changed during preflight",
+                    ));
+                }
+                directories.push((directory, identity, tree.into_cache_snapshot()?));
+            }
+            Ok(TaskCleanupCaches {
+                git: caches.git,
+                directories,
+            })
+        })
+        .await
+        .map_err(|_| problem(ErrorCode::Unavailable, "Task cache scan did not settle"))?
     }
 
     #[cfg(windows)]
