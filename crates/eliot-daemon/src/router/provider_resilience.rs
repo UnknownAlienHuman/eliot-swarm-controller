@@ -4,7 +4,7 @@
 use super::*;
 use crate::harness_capabilities::HarnessCapabilities;
 use eliot_core::ErrorCode;
-use eliot_store::{Admission, ProviderProbeCandidate};
+use eliot_store::ProviderProbeCandidate;
 use tokio::sync::watch;
 
 const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -516,7 +516,7 @@ impl Router {
         snapshot.insert("mcp_allow".to_owned(), json!([]));
         prepared.request.args[eliot_core::PROVIDER_PROBE_LAUNCH_ARG] =
             Value::String(candidate.scope.clone());
-        let admission = self.admit_provider_command(prepared).await?;
+        let admission = self.admit_prepared_owner_submission(prepared).await?;
         let send = admission.linked_command.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -533,26 +533,6 @@ impl Router {
             send_command_id: Some(send.id.clone()),
             agent_id,
         })
-    }
-
-    async fn admit_provider_command(&self, prepared: PreparedSubmission) -> Result<Admission> {
-        let admission = {
-            let mut store = self.inner.store.lock().await;
-            let admission = self.admit_prepared_submission(
-                &mut store,
-                "owner",
-                prepared,
-                SubmissionContext::default(),
-            )?;
-            self.publish_locked(&admission.events);
-            admission
-        };
-        self.inner.bus.note_unknown_command(&admission.command);
-        if admission.is_new && command_needs_worker(&admission.command) {
-            self.schedule_admission(&admission);
-        }
-        self.signal_progress();
-        Ok(admission)
     }
 
     pub(crate) async fn recover_ended_provider_probes(
@@ -666,7 +646,7 @@ impl Router {
             stop.target = Some(agent.id.clone());
             stop.expected_generation = Some(agent.generation);
             let prepared = self.prepare_submission(stop, &Principal::Owner).await?;
-            let admission = self.admit_provider_command(prepared).await?;
+            let admission = self.admit_prepared_owner_submission(prepared).await?;
             let stopped = tokio::time::timeout(
                 PROBE_CLEANUP_WAIT,
                 self.wait_for_provider_command(&admission.command.id, shutdown),

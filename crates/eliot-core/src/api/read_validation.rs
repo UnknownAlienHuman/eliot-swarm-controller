@@ -155,7 +155,7 @@ impl AgentResultRequest {
     }
 }
 
-fn binding_mismatch() -> Error {
+pub(super) fn binding_mismatch() -> Error {
     Error::new(
         ErrorCode::Unknown,
         "read response does not match the requested binding",

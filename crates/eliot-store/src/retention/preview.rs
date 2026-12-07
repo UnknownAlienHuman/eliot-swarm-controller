@@ -4,6 +4,7 @@ use crate::cleanup::{
     CLEANUP_PLAN_AGE, REMOVED_ARTIFACT, artifact_tombstone_select, cleanup_metadata_cutoff,
     settled_cleanup_plan_select, stale_cleanup_plan_select,
 };
+use crate::digests::{DIGEST_DELIVERED, prune_digest_select};
 use eliot_core::api::{RetentionPreviewRequest, RetentionPreviewResponse, RetentionPreviewRow};
 use rusqlite::named_params;
 use std::collections::HashSet;

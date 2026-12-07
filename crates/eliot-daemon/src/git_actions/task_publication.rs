@@ -4,6 +4,15 @@ pub(crate) mod hardened;
 
 use super::*;
 use crate::git_integration::IntegrationLease;
+use crate::git_monitor::endpoint::validate_approved_endpoint;
+#[cfg(windows)]
+use crate::platform::script_file::CleanupTree;
+use crate::platform::script_file::{
+    Directory,
+    cleanup::{CLEANUP_PLAN_MAX_PREFLIGHT, remove_dir_all},
+    directory_identity,
+    measurement::disk_directory_bytes,
+};
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,
@@ -168,8 +177,55 @@ pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(root.join("task-check-target").join(key))
 }
 
+/// Called under exclusive cache custody, with no unsettled CheckRun writer.
+fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<()> {
+    let path = parent.direct_child_path(path).map_err(|_| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "Cargo check target is outside its owned root",
+        )
+    })?;
+    let identity = directory_identity(&path)?;
+    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let bytes = disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
+        Error::new(
+            ErrorCode::Unavailable,
+            format!("Cargo check target size is unavailable: {reason}"),
+        )
+    })?;
+    if bytes <= cap {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
+        if tree.identity != identity || tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Cargo check target custody changed before cleanup",
+            ));
+        }
+        tree.remove(|| false)?;
+    }
+    #[cfg(not(windows))]
+    {
+        if directory_identity(&path)? != identity {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Cargo check target custody changed before cleanup",
+            ));
+        }
+        remove_dir_all(&parent, &path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Over-cap Cargo check target could not be removed",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<()> {
-    use crate::platform::script_file::Directory;
     let parent = path
         .parent()
         .expect("the check Cargo target is a child of its cache root");
@@ -177,11 +233,7 @@ pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<(
         Ok(_) => {
             validate_private_root(parent)?;
             validate_private_root(path)?;
-            crate::router::prune_check_cargo_target(
-                Directory::open(parent)?,
-                path,
-                CHECK_CARGO_TARGET_CAP,
-            )?;
+            prune_check_cargo_target(Directory::open(parent)?, path, CHECK_CARGO_TARGET_CAP)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(unavailable("Cargo check target identity is unavailable")),
@@ -194,7 +246,6 @@ pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<(
 }
 
 pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
-    use crate::platform::script_file::Directory;
     let path = private_view_path(root, job_id)?;
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -208,7 +259,7 @@ pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
     let parent = path.parent().expect("the check job has an owned parent");
     validate_private_root(parent)?;
     validate_private_root(&path)?;
-    crate::router::remove_dir_all(&Directory::open(parent)?, &path)
+    remove_dir_all(&Directory::open(parent)?, &path)
         .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
 }
 

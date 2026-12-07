@@ -2084,7 +2084,7 @@ pub(super) fn settle_preparation_command(
     events.push(insert_daemon_command_event(
         tx,
         now,
-        &format!("command.{}", command_state_name(state)),
+        &format!("command.{}", state.as_str()),
         Some(parse_agent_id(&agent.id)?),
         Some(agent.generation),
         &command.command.id,
@@ -2278,7 +2278,7 @@ fn settle_workspace_cancel_tx(
         events.push(insert_daemon_command_event(
             tx,
             now,
-            &format!("command.{}", command_state_name(stop_state)),
+            &format!("command.{}", stop_state.as_str()),
             Some(agent_num),
             start.command.generation,
             stop_id,
@@ -3745,7 +3745,7 @@ impl Store {
                 events.push(insert_daemon_command_event(
                     &tx,
                     now,
-                    &format!("command.{}", command_state_name(state)),
+                    &format!("command.{}", state.as_str()),
                     Some(agent_num),
                     command.command.generation,
                     command_id,

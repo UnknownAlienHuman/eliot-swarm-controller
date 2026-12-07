@@ -7,6 +7,7 @@ use eliot_core::{Error, Result, SecretPolicy, workspace_path_key};
 use eliot_store::TaskInputs;
 use serde_json::Value;
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -25,12 +26,6 @@ const JOURNAL_LEDGER_HEADER: &str = "eliot agent journal v1";
 const LEGACY_JOURNAL_BYTES: &str = "legacy-bytes ";
 const TRUNCATED_JOURNAL: &str = "[older journal entries removed]\n";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LegacyJournalMatch {
-    Absent,
-    Ambiguous,
-    Exact,
-}
 const MAX_FACT_BYTES: usize = 6 * 1024;
 const MAX_PATCH_BYTES: usize = 8 * 1024;
 const IDENTITY: [&str; 6] = [
@@ -986,95 +981,233 @@ pub(crate) async fn task_record_text(
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn journal_metadata<'a>(journal: &str, message: &'a str) -> Result<(Vec<&'a str>, usize)> {
+const ZERO_LEGACY_BYTES: &str = "legacy-bytes 0";
+
+fn current_journal_keys<'a>(journal: &str, message: &'a str) -> Result<Vec<&'a str>> {
     let mut lines = message.trim_end().lines();
     match lines.next() {
         Some(JOURNAL_LEDGER_HEADER) => {
-            let legacy = lines
+            if lines.clone().next() == Some(ZERO_LEGACY_BYTES) {
+                lines.next();
+            } else if lines
                 .clone()
                 .next()
-                .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES));
-            let n = if let Some(legacy) = legacy {
-                lines.next();
-                legacy
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| journal.get(..*n).is_some())
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "legacy journal boundary is invalid",
-                        )
-                    })?
-            } else {
-                0
-            };
-            Ok((lines.collect(), n))
+                .is_some_and(|line| line.starts_with(LEGACY_JOURNAL_BYTES))
+            {
+                return Err(journal_migration_error(
+                    "task journal still has a legacy byte boundary",
+                ));
+            }
+            Ok(lines.collect())
         }
-        Some("eliot task record") => Ok((Vec::new(), journal.len())),
-        _ => Err(Error::new(
-            ErrorCode::Unavailable,
-            "task record metadata is unexpected",
+        Some("eliot task record") if journal.is_empty() => Ok(Vec::new()),
+        _ => Err(journal_migration_error(
+            "task journal metadata is unexpected",
         )),
     }
 }
 
-/// Match the legacy writer's exact text suffix, including later members of its batch.
-pub(crate) async fn legacy_journal_contains(
-    data_root: &Path,
-    references: &[String],
-    entries: &[String],
-    entry: &str,
-    heading_may_be_report_text: bool,
-) -> Result<LegacyJournalMatch> {
-    let mut batch = String::new();
-    let ends: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            batch.push_str(entry);
-            batch.len()
-        })
-        .take_while(|end| *end <= MAX_JOURNAL_BYTES)
-        .collect();
-    if ends.is_empty() {
-        return Ok(LegacyJournalMatch::Absent);
-    }
+fn journal_migration_error(message: &str) -> Error {
+    Error::new(ErrorCode::SourceIntegrity, message)
+}
+
+struct JournalRef<'a> {
+    name: &'a str,
+    tip: &'a str,
+    legacy_bytes: Option<usize>,
+}
+
+/// Convert drained Task journals without interpreting report text as turn keys.
+pub(crate) async fn retire_legacy_agent_journals(data_root: &Path) -> Result<usize> {
+    let Some(root) = crate::work_truth_repo::find(data_root).await? else {
+        return Ok(0);
+    };
     let git = GitProbe::new()?;
-    let root = crate::work_truth_repo::existing(data_root).await?;
-    let mut ambiguous = false;
-    for reference in references {
+    let _lane = crate::work_truth_repo::write_lane().await;
+    let deadline = Instant::now() + GIT_TIME;
+    let inventory = git.work_truth_task_refs(&root, deadline).await?;
+    let inventory = std::str::from_utf8(&inventory)
+        .map_err(|_| journal_migration_error("task ref inventory is not UTF-8"))?;
+    let mut candidates = Vec::new();
+    for record in inventory
+        .split('\0')
+        .map(str::trim_start)
+        .filter(|row| !row.is_empty())
+    {
+        let fields: Vec<_> = record.splitn(5, '\t').collect();
+        let [name, tip, "commit", "", message] = fields.as_slice() else {
+            return Err(journal_migration_error(
+                "work-truth task ref is not a direct commit",
+            ));
+        };
+        if !name
+            .strip_prefix("refs/eliot/tasks/")
+            .is_some_and(|id| eliot_core::is_lowercase_hex(id, 64))
+            || !eliot_core::api::is_git_oid(tip)
+        {
+            return Err(journal_migration_error(
+                "work-truth task ref identity is invalid",
+            ));
+        }
+        let mut lines = message.lines();
+        let legacy_bytes = match lines.next() {
+            Some("eliot task record") => None,
+            Some(JOURNAL_LEDGER_HEADER) => {
+                // Git indents continuation lines in contents:lines output.
+                let Some(bytes) = lines
+                    .next()
+                    .map(str::trim_start)
+                    .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES))
+                else {
+                    continue;
+                };
+                let bytes: usize = bytes
+                    .parse()
+                    .map_err(|_| journal_migration_error("legacy journal boundary is invalid"))?;
+                if bytes == 0 {
+                    continue;
+                }
+                Some(bytes)
+            }
+            _ => continue,
+        };
+        candidates.push(JournalRef {
+            name,
+            tip,
+            legacy_bytes,
+        });
+    }
+
+    let mut converted = 0;
+    let mut backups_checked = false;
+    for batch in candidates.chunks(8_192) {
         let deadline = Instant::now() + GIT_TIME;
-        let _lane = crate::work_truth_repo::read_lane(deadline).await?;
-        let oid = match read_task_definition_ref(&git, &root, reference, deadline).await? {
-            TaskDefinitionRef::Absent => continue,
-            TaskDefinitionRef::Oid(oid) => oid,
-            TaskDefinitionRef::Unexpected => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "legacy journal ref is invalid",
+        let specs: String = batch
+            .iter()
+            .map(|entry| format!("{}:journal.md\n", entry.tip))
+            .collect();
+        let listing = git
+            .workspace_input_command(
+                &root,
+                &["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+                specs.as_bytes(),
+                deadline,
+            )
+            .await?;
+        if listing.code != 0 {
+            return Err(journal_migration_error("task journal inventory failed"));
+        }
+        let listing = std::str::from_utf8(&listing.stdout)
+            .map_err(|_| journal_migration_error("task journal inventory is not UTF-8"))?;
+        let rows: Vec<_> = listing.lines().collect();
+        if rows.len() != batch.len() {
+            return Err(journal_migration_error(
+                "task journal inventory is incomplete",
+            ));
+        }
+        let mut updates = Vec::new();
+        for (entry, row) in batch.iter().zip(rows) {
+            let size = row
+                .strip_prefix("blob ")
+                .and_then(|size| size.parse::<usize>().ok());
+            if entry.legacy_bytes.is_none() && (size == Some(0) || row.ends_with(" missing")) {
+                continue;
+            }
+            if size.is_none_or(|size| {
+                size == 0 || entry.legacy_bytes.is_some_and(|legacy| legacy > size)
+            }) {
+                return Err(journal_migration_error(
+                    "legacy task journal blob is missing or invalid",
                 ));
             }
-        };
-        let journal = task_inputs::task_blob(&git, &root, &oid, "journal.md", deadline).await?;
-        let message = task_message(&git, &root, &oid, deadline).await?;
-        let (_, legacy_bytes) = journal_metadata(&journal, &message)?;
-        if ends
-            .iter()
-            .any(|&end| journal[..legacy_bytes].ends_with(&batch[..end]))
-        {
-            return Ok(LegacyJournalMatch::Exact);
+            let mut message = format!("{JOURNAL_LEDGER_HEADER}\n{ZERO_LEGACY_BYTES}\n");
+            if entry.legacy_bytes.is_some() {
+                let original = task_message(&git, &root, entry.tip, deadline).await?;
+                for key in original.trim_end().lines().skip(2) {
+                    writeln!(message, "{key}").expect("write to String");
+                }
+            }
+            updates.push((entry, message));
         }
-        match legacy_cutover_match(&journal[..legacy_bytes], entry, heading_may_be_report_text) {
-            LegacyJournalMatch::Exact => return Ok(LegacyJournalMatch::Exact),
-            LegacyJournalMatch::Ambiguous => ambiguous = true,
-            LegacyJournalMatch::Absent => {}
+        if updates.is_empty() {
+            continue;
         }
+        if !backups_checked {
+            crate::update_backup::require_legacy_journal_backups_drained(data_root)?;
+            backups_checked = true;
+        }
+        for batch in updates.chunks(512) {
+            rewrite_journal_refs(&git, &root, batch).await?;
+        }
+        converted += updates.len();
     }
-    Ok(if ambiguous {
-        LegacyJournalMatch::Ambiguous
-    } else {
-        LegacyJournalMatch::Absent
-    })
+    Ok(converted)
+}
+
+/// Make metadata-only successors, then compare-and-swap the direct refs.
+/// The import resets its scratch ref before publication.
+async fn rewrite_journal_refs(
+    git: &GitProbe,
+    root: &Path,
+    updates: &[(&JournalRef<'_>, String)],
+) -> Result<()> {
+    let scratch = format!(
+        "refs/eliot/journal-normalization/{}",
+        ulid::Ulid::generate()
+    );
+    let mut import = String::from("feature done\n");
+    let timestamp = crate::common::now_ms() / 1000;
+    for (index, (entry, message)) in updates.iter().enumerate() {
+        let mark = index + 1;
+        write!(import,
+            "commit {scratch}\nmark :{mark}\ncommitter Eliot Swarm <swarm@eliot.invalid> {timestamp} +0000\n\
+             data {}\n{message}\nfrom {}\n\nget-mark :{mark}\n",
+            message.len(), entry.tip,
+        ).expect("write to String");
+    }
+    write!(import, "reset {scratch}\n\ndone\n").expect("write to String");
+    let deadline = Instant::now() + GIT_TIME;
+    let commits = git
+        .workspace_input_command(
+            root,
+            &["fast-import", "--quiet", "--cat-blob-fd=1"],
+            import.as_bytes(),
+            deadline,
+        )
+        .await?;
+    let oids: Vec<_> = std::str::from_utf8(&commits.stdout)
+        .map_err(|_| journal_migration_error("Git journal commit ids are not UTF-8"))?
+        .lines()
+        .collect();
+    if commits.code != 0
+        || oids.len() != updates.len()
+        || oids.iter().any(|oid| !eliot_core::api::is_git_oid(oid))
+    {
+        return Err(journal_migration_error(
+            "Git could not create journal metadata successors",
+        ));
+    }
+    let mut transaction = String::from("start\n");
+    for ((entry, _), oid) in updates.iter().zip(oids) {
+        writeln!(transaction, "update {} {oid} {}", entry.name, entry.tip)
+            .expect("write to String");
+    }
+    transaction.push_str("prepare\ncommit\n");
+    let result = git
+        .workspace_input_command(
+            root,
+            &["update-ref", "--no-deref", "--stdin"],
+            transaction.as_bytes(),
+            deadline,
+        )
+        .await?;
+    if result.code != 0 {
+        return Err(Error::new(
+            ErrorCode::RepositoryBusy,
+            "task journal refs moved during metadata conversion",
+        ));
+    }
+    Ok(())
 }
 
 /// Publish one ordinary Agent turn and its readback key in the same Git ref update.
@@ -1083,9 +1216,6 @@ pub(crate) async fn append_journal(
     task_ref: &str,
     entry: &str,
     key: &str,
-    legacy_covered: bool,
-    legacy_heading_may_be_report_text: Option<bool>,
-    ambiguous_legacy_reference: bool,
 ) -> Result<()> {
     let git = GitProbe::new()?;
     let root = crate::work_truth_repo::existing(data_root).await?;
@@ -1099,42 +1229,13 @@ pub(crate) async fn append_journal(
     };
     let mut journal = task_inputs::task_blob(&git, &root, &parent, "journal.md", deadline).await?;
     let previous_message = task_message(&git, &root, &parent, deadline).await?;
-    let (mut keys, mut legacy_bytes) = journal_metadata(&journal, &previous_message)?;
+    let mut keys = current_journal_keys(&journal, &previous_message)?;
     if keys.contains(&key) {
         return Ok(());
     }
-    // The old writer appended batches. Compare a complete entry inside its retained
-    // tail so any member of an acknowledged or unacknowledged batch can be adopted.
-    let legacy = &journal[..legacy_bytes];
-    let cutover_match = legacy_heading_may_be_report_text
-        .map(|may_be_report_text| legacy_cutover_match(legacy, entry, may_be_report_text))
-        .unwrap_or(LegacyJournalMatch::Absent);
-    let in_legacy = legacy_record_at_boundary(legacy, entry)
-        || (legacy_covered
-            && legacy_heading_identity(entry).is_some_and(|identity| {
-                legacy
-                    .lines()
-                    .filter_map(legacy_heading_identity)
-                    .any(|old| old == identity)
-            }))
-        || cutover_match == LegacyJournalMatch::Exact;
-    if !in_legacy && (ambiguous_legacy_reference || cutover_match == LegacyJournalMatch::Ambiguous)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Legacy Agent journal entry cannot be distinguished from report text",
-        ));
-    }
-    if !in_legacy {
-        journal.push_str(entry);
-    }
-    if !in_legacy && journal.len() > MAX_JOURNAL_BYTES {
+    journal.push_str(entry);
+    if journal.len() > MAX_JOURNAL_BYTES {
         let start = journal.ceil_char_boundary(journal.len() - MAX_JOURNAL_BYTES);
-        legacy_bytes = if legacy_bytes > start {
-            TRUNCATED_JOURNAL.len() + legacy_bytes - start
-        } else {
-            0
-        };
         journal = format!("{TRUNCATED_JOURNAL}{}", &journal[start..]);
     }
     keys.push(key);
@@ -1149,7 +1250,7 @@ pub(crate) async fn append_journal(
     journal.2 = blob;
     let tree = write_tree(&git, &root, &tree_entries, deadline).await?;
     let message = format!(
-        "{JOURNAL_LEDGER_HEADER}\n{LEGACY_JOURNAL_BYTES}{legacy_bytes}\n{}\n",
+        "{JOURNAL_LEDGER_HEADER}\n{ZERO_LEGACY_BYTES}\n{}\n",
         keys[first_key..].join("\n")
     );
     publish_task(
@@ -1162,41 +1263,6 @@ pub(crate) async fn append_journal(
         deadline,
     )
     .await
-}
-
-fn legacy_record_at_boundary(legacy: &str, record_prefix: &str) -> bool {
-    let legacy = legacy.strip_prefix(TRUNCATED_JOURNAL).unwrap_or(legacy);
-    legacy.match_indices(record_prefix).any(|(offset, _)| {
-        legacy[..offset].ends_with("\n\n") || legacy[..offset].trim_matches('\n').is_empty()
-    })
-}
-
-// Git can contain an unacknowledged legacy write. Redaction can change the
-// report on restart, but the full writer-generated heading remains stable.
-fn legacy_cutover_match(
-    legacy: &str,
-    entry: &str,
-    heading_may_be_report_text: bool,
-) -> LegacyJournalMatch {
-    let heading = entry
-        .split_once('\n')
-        .expect("journal entry has a heading")
-        .0;
-    if !legacy_record_at_boundary(legacy, &entry[..heading.len() + 1]) {
-        return LegacyJournalMatch::Absent;
-    }
-    if heading_may_be_report_text {
-        return LegacyJournalMatch::Ambiguous;
-    }
-    LegacyJournalMatch::Exact
-}
-
-fn legacy_heading_identity(entry: &str) -> Option<&str> {
-    let heading = entry.lines().next()?.strip_prefix("## ")?;
-    let (_, identity) = heading.split_once(' ')?;
-    identity
-        .strip_suffix(')')
-        .and_then(|text| text.rsplit_once(" (").map(|(identity, _)| identity))
 }
 
 /// Redact before bounding, so a cut cannot leave part of a known secret.

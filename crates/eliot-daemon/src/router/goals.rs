@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 fn decode_goal_request<T>(
     params: &Value,
     principal: &Principal,
-    secrets: &crate::router::plugin_host::SecretSet,
+    secrets: &crate::redaction::SecretSet,
     method: &str,
     validate: fn(&T) -> Result<()>,
 ) -> Result<T>

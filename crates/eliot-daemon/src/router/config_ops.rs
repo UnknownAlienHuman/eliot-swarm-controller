@@ -298,7 +298,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         // Resolve the candidate before publication, including dry runs. Keep
         // Git I/O outside the Store lock and bind its result to the source CAS.
-        let projects = crate::config::recovery::resolve_projects_for_save(
+        let projects = super::settings_repair::resolve_projects_for_save(
             &self.inner.data_root,
             &request,
             &policy,
