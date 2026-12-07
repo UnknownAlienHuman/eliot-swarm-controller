@@ -1557,6 +1557,36 @@ fn task_terminal_outcome(
         .optional()))
 }
 
+impl Store {
+    /// A retained Runtime terminal for the exact Attempt, start, revision and turn.
+    /// Used when retiring old shutdown interrupts that predate their source notice.
+    pub fn task_runtime_interrupted_turn(
+        &self,
+        runtime: &CommandScope,
+        turn_id: &str,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        runtime.validate()?;
+        runtime::require_native_key(turn_id, "turn_id")?;
+        Ok(db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events
+             WHERE task_id=?1 AND task_rev=?2 AND task_gen=?3 AND attempt_id=?4
+               AND runtime_id=?5 AND source='runtime' AND kind='turn.completed'
+               AND json_extract(data,'$.turn_id')=?6
+               AND json_extract(data,'$.outcome')='interrupted')",
+            params![
+                runtime.task,
+                runtime.rev,
+                runtime.r#gen,
+                runtime.attempt_id,
+                runtime.op_id,
+                turn_id
+            ],
+            |row| row.get(0),
+        )))
+    }
+}
+
 fn unproven_task_terminal_turn() -> Error {
     Error::new(
         ErrorCode::ProcessCustodyUnproven,
