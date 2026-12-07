@@ -498,10 +498,7 @@ fn dispatch_resume_tx(
              VALUES (?1, ?2, 1, ?3, ?4, 'next_turn', 'inherited_from', ?5, ?6)",
             params![agent_num, next_generation, requested, effective, id, now],
         ));
-        db!(tx.execute(
-            "UPDATE commands SET config_revision = 1 WHERE id = ?1",
-            [id],
-        ));
+        db!(inherit_command_config_revision(tx, id));
     }
     project_assignment::advance_resume(tx, agent, agent_num, next_generation, id)?;
     super::work_truth::inherit_work_task_generation_tx(
@@ -765,9 +762,11 @@ fn dispatch_send_tx(
     // before an overlay never runs under newer configuration.
     let revision = current_config_revision_tx(tx, agent_num, agent.generation)?;
     let assignment_usage = usage::send_assignment_usage(tx, agent)?;
-    db!(tx.execute(
-        "UPDATE commands SET config_revision = ?1, assignment_usage = ?2 WHERE id = ?3",
-        params![revision, assignment_usage, id],
+    db!(stamp_send_command_config(
+        tx,
+        revision,
+        assignment_usage.as_deref(),
+        id
     ));
     let mut send_args = context::send_args(&command.command.args, &claimed_input.context_items)?;
     if let Some(text) = &claimed_input.text_with_mail {
@@ -864,11 +863,7 @@ fn dispatch_stop_tx(
     if command.expected_turn_id.is_none()
         && let Some(turn_id) = turn.as_deref()
     {
-        db!(tx.execute(
-            "UPDATE commands SET expected_turn_id = ?1
-             WHERE id = ?2 AND state IN ('accepted', 'queued')",
-            params![turn_id, id],
-        ));
+        db!(capture_stop_expected_turn(tx, turn_id, id));
     }
     if core::StopCommandArgs::retained(&command.command.args).force != Some(true)
         && has_in_flight_stop_tx(tx, agent_num, agent.generation)?
@@ -1339,11 +1334,7 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            db!(tx.execute(
-                "UPDATE commands SET parent_command = ?1, link_kind = 'interrupt_stop', ordinal = 0
-                 WHERE id = ?2",
-                params![interrupt_id, request.id],
-            ));
+            db!(link_interrupt_fallback_stop(&tx, interrupt_id, &request.id));
             let stop = load_dispatchable_tx(&tx, &request.id)?;
             dispatch_stop_tx(
                 &tx,

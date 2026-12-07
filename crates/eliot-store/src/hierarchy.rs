@@ -648,14 +648,7 @@ pub(super) fn admit_selector_expansion(
                 "selector expansion exceeds its ordinal bound",
             )
         })?;
-        let linked = tx
-            .execute(
-                "UPDATE commands
-                 SET parent_command = ?1, link_kind = ?2, ordinal = ?3
-                 WHERE id = ?4 AND parent_command IS NULL
-                   AND link_kind IS NULL AND ordinal IS NULL",
-                params![request.id, SELECTOR_LINK_KIND, ordinal, child_id],
-            )
+        let linked = link_selector_child(tx, &request.id, SELECTOR_LINK_KIND, ordinal, child_id)
             .map_err(sql_error!())?;
         if linked != 1 {
             return Err(Error::new(

@@ -547,25 +547,7 @@ pub(super) fn settle_applied_resume_tx(
         return Ok(());
     }
 
-    let mut statement = tx
-        .prepare_cached(
-            "UPDATE commands SET generation=?2, updated_at=?3
-         WHERE target=?1 AND generation<?2 AND verb='send' AND state IN ('accepted','queued')
-           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
-               JOIN agents a ON a.id=?1 AND a.generation=?2
-                 AND a.state IN ('idle','busy','waiting')
-                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               WHERE d.command_id=commands.id)
-         RETURNING id",
-        )
-        .map_err(sql_error!())?;
-    let ids = statement
-        .query_map(params![agent, generation, now], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
+    let ids = promote_deferred_sends(tx, agent, generation, now).map_err(sql_error!())?;
     for id in ids {
         // Keep the marker through recovery and work scheduling. Dispatch
         // consumes it atomically with the no-replay boundary.

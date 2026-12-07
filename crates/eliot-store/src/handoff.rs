@@ -1154,11 +1154,7 @@ pub(super) fn handoff_tx(
         outcome["no_effect"] = json!(true);
         outcome["handoff"] = json!(request.id);
         outcome["successor"] = json!(transfer.successor);
-        tx.execute(
-            "UPDATE commands SET outcome=?1 WHERE id=?2",
-            params![encode_json(&outcome)?, original.id],
-        )
-        .map_err(sql_error!())?;
+        set_command_outcome(tx, &encode_json(&outcome)?, &original.id).map_err(sql_error!())?;
     }
     for (ordinal, id) in children.iter().enumerate() {
         let mut child = SubmitCommand::new(id.clone(), "send");
@@ -1187,11 +1183,7 @@ pub(super) fn handoff_tx(
             now,
             &mut events,
         )?;
-        tx.execute(
-            "UPDATE commands SET parent_command=?1,link_kind='handoff',ordinal=?2 WHERE id=?3",
-            params![request.id, ordinal as i64, id],
-        )
-        .map_err(sql_error!())?;
+        link_handoff_child(tx, &request.id, ordinal as i64, id).map_err(sql_error!())?;
     }
     events.extend(super::restart_queue::retire_sealed(
         tx,
@@ -1474,7 +1466,7 @@ pub(super) fn refresh_parent_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Res
         }
         _ => "queued_until_brief_applied",
     };
-    tx.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,gate,now,parent]).map_err(sql_error!())?;
+    refresh_handoff_parent(tx, &brief_state, gate, now, &parent).map_err(sql_error!())?;
     Ok(())
 }
 

@@ -719,10 +719,7 @@ pub(super) fn apply_agent_config_tx(
             now,
         ],
     ));
-    db!(tx.execute(
-        "UPDATE commands SET config_revision = ?1 WHERE id = ?2",
-        params![revision, command_id],
-    ));
+    db!(set_command_config_revision(tx, revision, command_id));
     get_agent_config_tx(tx, agent_num, generation, revision)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new agent_config row was not visible"))
 }
