@@ -131,6 +131,7 @@ pub fn declaration() -> HarnessCapabilities {
         resume_previous_turn: true,
         compact: true,
         stream_failure_closes_input: true,
+        replay_active_retry_notice: true,
         launch_default_policy: LaunchDefaultPolicy::OmitForServerDefault,
         guard_refusal_point: Some(InjectPoint::ActiveTurn),
         guard_refusal_choice_error: Some("Muse guarded request offers multiple refusal options"),
@@ -157,6 +158,7 @@ pub fn declaration() -> HarnessCapabilities {
         native_child_history_refusal: Some(
             "native history is unsupported for Muse child observations",
         ),
+        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::HistoryFile),
         executable_stems: &["muse"],
         version_prefixes: &["muse-code", "muse"],
         session_input_includes_cache_reads: true,

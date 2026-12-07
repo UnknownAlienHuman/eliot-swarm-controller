@@ -496,6 +496,10 @@ pub struct HarnessCapabilities {
     pub compaction_gap_recovery: bool,
     /// An unrecoverable controlled stream failure closes input for the generation.
     pub stream_failure_closes_input: bool,
+    /// The native stream may replay an active-turn retry notice after its
+    /// bounded cursor cache evicts the notice key; Store proves the exact
+    /// retained fact before acknowledging the replay.
+    pub replay_active_retry_notice: bool,
     /// Applies workflow turn, tool and daemon-loss deadlines to ordinary managed Agent turns.
     pub agent_runtime_deadlines: bool,
     /// Enforces one fresh read-only audit turn via native controls.

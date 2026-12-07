@@ -154,7 +154,7 @@ impl Router {
                             Some(state) => result.applied.push(OwnerBulkDecisionApplied {
                                 item,
                                 mutation_id,
-                                outcome: command_state_name(state).to_owned(),
+                                outcome: state.as_str().to_owned(),
                                 pending: !state.is_terminal(),
                             }),
                             None => result.applied.push(OwnerBulkDecisionApplied {
@@ -279,17 +279,4 @@ fn bounded_text(value: &str, max_bytes: usize) -> String {
         end = next;
     }
     value[..end].to_owned()
-}
-
-fn command_state_name(state: CommandState) -> &'static str {
-    match state {
-        CommandState::Accepted => "accepted",
-        CommandState::Queued => "queued",
-        CommandState::Dispatched => "dispatched",
-        CommandState::Applied => "applied",
-        CommandState::Rejected => "rejected",
-        CommandState::Failed => "failed",
-        CommandState::Unknown => "unknown",
-        CommandState::Cancelled => "cancelled",
-    }
 }

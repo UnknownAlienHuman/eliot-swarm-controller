@@ -1,10 +1,20 @@
 //! Bounded artifact cleanup through the authenticated Router and Store writer.
 use super::*;
-use crate::git_monitor::GitBinding;
+use crate::git_actions::containment::{
+    BranchClassification, classify_branch, require_early_reclaim_merge,
+    require_stopped_worktree_retirement,
+};
 #[cfg(windows)]
 use crate::platform::script_file::CleanupTree;
-use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
-use crate::workspace_git::containment::{BranchClassification, classify_branch};
+use crate::platform::script_file::{
+    CleanupPath, Directory,
+    cleanup::CLEANUP_PLAN_MAX_PREFLIGHT,
+    directory_identity,
+    measurement::{advisory_directory_bytes, disk_directory_bytes},
+};
+use crate::workspace_git::branch_retirement::{
+    delete_local_branch, pin_local_branch_tip, valid_cleanup_branch,
+};
 use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
@@ -27,7 +37,6 @@ const CLEANUP_BACKFILL_BATCH: usize = 8;
 const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
-const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
 const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
@@ -93,134 +102,6 @@ async fn open_cleanup_tree(
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(100)).min(retry_until))
             .await;
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Recursive directory removal is centralized in daemon cleanup."
-)]
-pub(crate) fn remove_dir_all(parent: &Directory, path: &Path) -> std::io::Result<()> {
-    let path = parent.direct_child_path(path)?;
-    let metadata = std::fs::symlink_metadata(&path)?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || crate::platform::is_reparse_point(&metadata)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "recursive cleanup requires a plain directory inside its pinned parent",
-        ));
-    }
-    // The standard recursive remover opens children without following links.
-    // Its absolute ancestors are pinned on Windows, and Linux uses the directory fd.
-    #[cfg(target_os = "linux")]
-    refuse_mount_at_or_under(&path)?;
-    std::fs::remove_dir_all(path)
-}
-
-/// The standard remover descends into mounted directories and empties them.
-/// Refuse a target that is or contains a mount point and leave it in place.
-/// A mount made between this read and the removal is outside this check.
-#[cfg(target_os = "linux")]
-fn refuse_mount_at_or_under(pinned: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStringExt;
-
-    let (Some(parent), Some(name)) = (pinned.parent(), pinned.file_name()) else {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    };
-    // The pinned parent's current location, in the namespace mountinfo uses.
-    let target = std::fs::read_link(parent)?.join(name);
-    for line in std::fs::read("/proc/self/mountinfo")?.split(|byte| *byte == b'\n') {
-        let Some(field) = line.split(|byte| *byte == b' ').nth(4) else {
-            continue;
-        };
-        let point = PathBuf::from(std::ffi::OsString::from_vec(unescape_mountinfo(field)));
-        if point.starts_with(&target) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ResourceBusy,
-                format!(
-                    "{} is or contains the mount point {}; recursive removal refused",
-                    target.display(),
-                    point.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Decode the kernel's octal escapes (`\040` for a space) in a mountinfo path.
-#[cfg(target_os = "linux")]
-fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
-    let mut decoded = Vec::with_capacity(field.len());
-    let mut index = 0;
-    while index < field.len() {
-        let octal = field
-            .get(index + 1..index + 4)
-            .filter(|_| field[index] == b'\\')
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
-        match octal {
-            Some(byte) => {
-                decoded.push(byte);
-                index += 4;
-            }
-            None => {
-                decoded.push(field[index]);
-                index += 1;
-            }
-        }
-    }
-    decoded
-}
-
-/// Called under exclusive cache custody, with no unsettled CheckRun writer.
-pub(crate) fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<()> {
-    let path = parent.direct_child_path(path).map_err(|_| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "Cargo check target is outside its owned root",
-        )
-    })?;
-    let identity = directory_identity(&path)?;
-    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-    let bytes =
-        super::disk_usage::disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
-            Error::new(
-                ErrorCode::Unavailable,
-                format!("Cargo check target size is unavailable: {reason}"),
-            )
-        })?;
-    if bytes <= cap {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
-        if tree.identity != identity || tree.contains_daemon_lock {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        tree.remove(|| false)?;
-    }
-    #[cfg(not(windows))]
-    {
-        if directory_identity(&path)? != identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        remove_dir_all(&parent, &path).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Over-cap Cargo check target could not be removed",
-            )
-        })?;
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -752,8 +633,7 @@ impl Router {
                     let path = runtime
                         .block_on(router.cleanup_measurement_path(&artifact))
                         .ok()??;
-                    super::disk_usage::advisory_directory_bytes(path.path(), &artifact.identity)
-                        .ok()
+                    advisory_directory_bytes(path.path(), &artifact.identity).ok()
                 }))
                 .ok()
                 .flatten();
@@ -2827,7 +2707,7 @@ impl Router {
         let identity = artifact.identity.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            super::disk_usage::disk_directory_bytes(&path, &identity, deadline).ok()
+            disk_directory_bytes(&path, &identity, deadline).ok()
         })
         .await
         .ok()
@@ -2947,8 +2827,8 @@ impl Router {
         tip: &str,
         deadline: Instant,
     ) -> Result<()> {
-        crate::workspace_git::WorkspaceGit::new()?
-            .require_stopped_worktree_retirement(&self.inner.data_root, workspace, tip, deadline)
+        let git = crate::workspace_git::WorkspaceGit::new()?;
+        require_stopped_worktree_retirement(&git, &self.inner.data_root, workspace, tip, deadline)
             .await
     }
 
@@ -2974,8 +2854,14 @@ impl Router {
         check_worktree_artifact(artifact, &preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        git.require_early_reclaim_merge(&self.inner.data_root, &preparation, expected_tip, deadline)
-            .await
+        require_early_reclaim_merge(
+            &git,
+            &self.inner.data_root,
+            &preparation,
+            expected_tip,
+            deadline,
+        )
+        .await
     }
 
     async fn worktree_cleanup_preflight(
@@ -3204,8 +3090,7 @@ impl Router {
         if config.auto_cleanup != Some(true) {
             return Ok(());
         }
-        let retention_ms =
-            crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let mut after = self
             .inner
             .automatic_cleanup
@@ -3455,8 +3340,7 @@ impl Router {
                 .automatic_cleanup
                 .lock_recover()
                 .first_sweep_complete;
-        let retention_ms =
-            crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let params = json!({"scope": "all", "continuation": after.clone()});
         let plan = self
             .auto_cleanup_plan(&params, retention_ms, !plan_only)
@@ -3551,7 +3435,7 @@ impl Router {
                 "the first complete daemon-startup cleanup sweep must be plan-only",
             ));
         }
-        let age = crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let age = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         if let Some(reason) = self
             .automatic_cleanup_keep_reason(artifact, age, now_ms(), true)
             .await?
@@ -4005,7 +3889,7 @@ impl Router {
                 ));
             }
             self.check_cleanup_worker_shutdown()?;
-            Self::delete_local_branch(git, &artifact.identity).await?;
+            delete_local_branch(git, &artifact.identity).await?;
             if let Some(classification) = remote_classification {
                 Self::delete_remote_branch(
                     &self.inner.data_root,
@@ -4666,316 +4550,7 @@ impl Router {
                 "the retained worktree still uses this branch",
             ));
         }
-        Self::pin_local_branch_tip(&git.repo, Path::new(&git.common), &git.branch, deadline).await
-    }
-
-    /// Pin a local branch tip for retirement without an upstream containment
-    /// scan. The archive ref collision check is local and never contacts a remote.
-    pub(crate) async fn pin_local_branch_tip(
-        repo: &str,
-        common: &Path,
-        branch: &str,
-        deadline: Instant,
-    ) -> Result<String> {
-        if !crate::git_actions::valid_cleanup_branch(branch) {
-            return Err(Error::new(
-                ErrorCode::InvalidBranch,
-                "branch name is not admissible",
-            ));
-        }
-        let probe = crate::git_monitor::GitProbe::new()?;
-        let branch_ref = format!("refs/heads/{branch}");
-        let archive_ref = format!("refs/eliot/archive/{branch}");
-        // Both ref reads are independent: joining them keeps the same
-        // commands and the same error precedence as the sequential reads.
-        let (branch, archive) = tokio::join!(
-            Self::cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline),
-            Self::cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
-        );
-        let tip =
-            branch?.ok_or_else(|| Error::new(ErrorCode::BranchAbsent, "local branch is absent"))?;
-        if archive?.is_some_and(|archived| archived != tip) {
-            return Err(Error::new(
-                ErrorCode::ArchiveCollision,
-                "local branch archive ref already names a different tip",
-            ));
-        }
-        Ok(tip)
-    }
-
-    /// Atomically create or verify the local archive ref and CAS-delete the
-    /// branch ref. Checkout guards and the plan's pinned local tip are checked
-    /// immediately before each transaction.
-    pub(crate) async fn delete_local_branch(
-        git: &CleanupGitBinding,
-        expected_tip: &str,
-    ) -> Result<()> {
-        if !crate::git_actions::valid_cleanup_branch(&git.branch) {
-            return Err(Error::new(
-                ErrorCode::InvalidBranch,
-                "branch name is not admissible",
-            ));
-        }
-        if !eliot_core::api::is_git_oid(expected_tip) {
-            return Err(Error::new(
-                ErrorCode::InvalidBranch,
-                "branch tip is invalid",
-            ));
-        }
-        let repo = git.repo.as_str();
-        let common = Path::new(&git.common);
-        let probe = crate::git_monitor::GitProbe::new()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let branch_ref = format!("refs/heads/{}", git.branch);
-        let archive_ref = format!("refs/eliot/archive/{}", git.branch);
-        let branch_tip = Self::cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline).await?;
-        let archive_tip =
-            Self::cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline).await?;
-        if archive_tip
-            .as_deref()
-            .is_some_and(|archived| archived != expected_tip)
-        {
-            return Err(Error::new(
-                ErrorCode::ArchiveCollision,
-                "local branch archive ref already names a different tip",
-            ));
-        }
-        match branch_tip.as_deref() {
-            Some(tip) if tip != expected_tip => {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "branch tip moved since planning",
-                ));
-            }
-            None if archive_tip.as_deref() == Some(expected_tip) => return Ok(()),
-            None => {
-                return Err(Error::new(
-                    ErrorCode::BranchAbsent,
-                    "local branch is absent",
-                ));
-            }
-            Some(_) => {}
-        }
-        Self::ensure_branch_detached(&probe, repo, common, &git.branch, deadline).await?;
-        let archive = match archive_tip {
-            Some(_) => format!("verify {archive_ref} {expected_tip}"),
-            None => format!("create {archive_ref} {expected_tip}"),
-        };
-        let transaction = format!(
-            "start\noption no-deref\n{archive}\noption no-deref\ndelete {branch_ref} {expected_tip}\nprepare\ncommit\n"
-        );
-        let refusal =
-            Self::run_branch_ref_transaction(&probe, repo, common, &transaction, deadline).await?;
-        let unknown = || {
-            Error::new(
-                ErrorCode::Unknown,
-                "exact local branch retirement could not be confirmed",
-            )
-        };
-        let branch_after = Self::cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline)
-            .await
-            .map_err(|_| unknown())?;
-        let archive_after = Self::cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
-            .await
-            .map_err(|_| unknown())?;
-        if archive_after.as_deref() == Some(expected_tip) && branch_after.is_none() {
-            return Ok(());
-        }
-        if let Some(refusal) = refusal
-            && branch_after == branch_tip
-            && archive_after == archive_tip
-        {
-            // Git is run with LC_ALL=C. This D/F conflict includes the
-            // blocking ref and the exact archive ref Git tried to create.
-            let conflict = format!("' exists; cannot create '{archive_ref}'");
-            if let Some((before, _)) = refusal.split_once(&conflict)
-                && let Some((_, blocking_ref)) = before.rsplit_once(": '")
-            {
-                return Err(Error::new(
-                    ErrorCode::ArchiveCollision,
-                    format!(
-                        "Git could not create the archive because {blocking_ref} already exists"
-                    ),
-                ));
-            }
-            return Err(Error::new(ErrorCode::BranchDeleteRefused, refusal));
-        }
-        Err(unknown())
-    }
-
-    async fn ensure_branch_detached(
-        probe: &crate::git_monitor::GitProbe,
-        repo: &str,
-        common: &Path,
-        branch: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        let binding = GitBinding {
-            git_dir: common,
-            common_dir: common,
-        };
-        let worktrees = probe
-            .workspace_command_bound(
-                Path::new(repo),
-                &["worktree", "list", "--porcelain", "-z"],
-                binding,
-                deadline,
-            )
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::BranchReadFailed,
-                    "worktree attachments are unreadable",
-                )
-            })?;
-        if worktrees.code != 0 {
-            return Err(Error::new(
-                ErrorCode::BranchReadFailed,
-                "worktree attachments are unreadable",
-            ));
-        }
-        let attached = format!("branch refs/heads/{branch}");
-        if worktrees
-            .stdout
-            .split(|byte| *byte == 0)
-            .any(|field| field == attached.as_bytes())
-        {
-            return Err(Error::new(
-                ErrorCode::BranchCheckedOut,
-                "branch is checked out in a live worktree",
-            ));
-        }
-        Ok(())
-    }
-
-    async fn cleanup_ref_oid(
-        probe: &crate::git_monitor::GitProbe,
-        repo: &str,
-        common: &Path,
-        reference: &str,
-        deadline: Instant,
-    ) -> Result<Option<String>> {
-        let binding = GitBinding {
-            git_dir: common,
-            common_dir: common,
-        };
-        let root = Path::new(repo);
-        let output = probe
-            .workspace_command_bound(
-                root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%00%(objectname)%00%(symref)",
-                    reference,
-                ],
-                binding,
-                deadline,
-            )
-            .await
-            .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "Git ref could not be read"))?;
-        if output.code != 0 {
-            return Err(Error::new(
-                ErrorCode::BranchReadFailed,
-                "Git ref could not be read",
-            ));
-        }
-        for line in output.stdout.split(|byte| *byte == b'\n') {
-            let mut fields = line
-                .strip_suffix(b"\r")
-                .unwrap_or(line)
-                .split(|byte| *byte == 0);
-            if fields.next() != Some(reference.as_bytes()) {
-                continue;
-            }
-            let oid = fields
-                .next()
-                .and_then(|field| std::str::from_utf8(field).ok())
-                .filter(|oid| eliot_core::api::is_git_oid(oid))
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::BranchReadFailed, "Git ref object id is invalid")
-                })?;
-            if fields.next() != Some(b"") {
-                return Err(Error::new(
-                    ErrorCode::BranchReadFailed,
-                    "branch retirement requires direct Git refs",
-                ));
-            }
-            return Ok(Some(oid.to_owned()));
-        }
-        Ok(None)
-    }
-
-    /// Return a known Git refusal only for a quiescent nonzero exit.
-    /// The caller must read the refs to classify the effect.
-    async fn run_branch_ref_transaction(
-        probe: &crate::git_monitor::GitProbe,
-        repo: &str,
-        common: &Path,
-        transaction: &str,
-        deadline: Instant,
-    ) -> Result<Option<String>> {
-        use crate::scripts::process::{ProcessFailure, ProcessOutcome};
-        let binding = GitBinding {
-            git_dir: common,
-            common_dir: common,
-        };
-        let command = probe
-            .prepare_workspace_command(
-                Path::new(repo),
-                &["update-ref", "--stdin"],
-                binding,
-                deadline,
-            )
-            .await?;
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        if timeout.is_zero() {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "branch retirement deadline elapsed",
-            ));
-        }
-        let (_keep_open, cancellation) = tokio::sync::watch::channel(false);
-        match crate::scripts::process::run_owned_process(
-            command,
-            transaction.as_bytes().to_vec(),
-            timeout,
-            std::sync::Arc::new(eliot_core::SecretPolicy::default()),
-            cancellation,
-        )
-        .await
-        {
-            ProcessOutcome::Completed(capture) if capture.status.success() => Ok(None),
-            ProcessOutcome::Completed(capture)
-            | ProcessOutcome::Failed {
-                reason: ProcessFailure::Exit,
-                capture: Some(capture),
-            } => {
-                let stderr = capture.stderr.text.trim();
-                let detail = stderr
-                    .lines()
-                    .find(|line| line.starts_with("fatal:"))
-                    .unwrap_or(stderr);
-                Ok(Some(if detail.is_empty() {
-                    format!("Git update-ref exited with {}", capture.status)
-                } else {
-                    eliot_core::SecretPolicy::default().redact_bounded(detail, 1024)
-                }))
-            }
-            ProcessOutcome::Failed {
-                reason: ProcessFailure::Exit,
-                capture: None,
-            } => Ok(Some("Git update-ref exited unsuccessfully".to_owned())),
-            ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
-                Err(error)
-            }
-            ProcessOutcome::Unknown {
-                quiescent: false, ..
-            } => Err(Error::new(
-                ErrorCode::Unknown,
-                "local branch retirement process custody is uncertain",
-            )),
-            _ => Ok(None),
-        }
+        pin_local_branch_tip(&git.repo, Path::new(&git.common), &git.branch, deadline).await
     }
 
     /// Owner-only remote deletion after the local branch is already gone. The
@@ -4988,7 +4563,7 @@ impl Router {
         url: &str,
     ) -> Result<()> {
         use crate::git_actions::{CleanupTransportOp, run_cleanup_transport};
-        if !crate::git_actions::valid_cleanup_branch(&git.branch) {
+        if !valid_cleanup_branch(&git.branch) {
             return Err(Error::new(
                 ErrorCode::InvalidBranch,
                 "branch name is not admissible",

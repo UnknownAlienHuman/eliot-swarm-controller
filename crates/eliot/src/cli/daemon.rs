@@ -650,14 +650,21 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
             );
         }
     }
+    // The unsettled count is a bounded snapshot page length, not an exact
+    // total: mark it as a lower bound while the RPC reports truncation.
+    let unsettled = if response.unsettled_commands_truncated {
+        format!("{}+", response.unsettled_commands_count)
+    } else {
+        response.unsettled_commands_count.to_string()
+    };
     outln!(
-        "Commands: {} unknown · {} unsettled",
+        "Commands: {} unknown (daemon-tracked) · {} unsettled (incl. queued)",
         response.unknown_commands_count,
-        response.unsettled_commands_count
+        unsettled
     );
     let liveness = &response.liveness;
     outln!(
-        "Liveness: {} moving · {} asked · {} parked · {} stuck · {} long",
+        "Liveness: {} moving (incl. queued/idle/scheduled) · {} flagged for owner · {} parked · {} stuck · {} long",
         liveness.moving,
         liveness.asked,
         liveness.parked,

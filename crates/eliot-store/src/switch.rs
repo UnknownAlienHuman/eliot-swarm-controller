@@ -685,14 +685,19 @@ fn switch_blocker(
         .optional()
         .map_err(sql_error!())?;
     if let Some(successor) = successor {
-        return Ok(Some(Error::new(
-            ErrorCode::BadState,
+        let detail = if load_agent_by_num(tx, successor)?.is_some() {
             format!(
                 "Agent {} already handed this checkout to {}; switch that Agent instead",
                 source.id,
                 format_agent_id(successor)
-            ),
-        )));
+            )
+        } else {
+            format!(
+                "Agent {} already handed this checkout to a successor that was deleted; switch is not allowed",
+                source.id
+            )
+        };
+        return Ok(Some(Error::new(ErrorCode::BadState, detail)));
     }
     if let Some(checkout_key) = checkout_key
         && let Some((owner, generation, active_switch)) = checkout_fence(tx, checkout_key)?
@@ -952,6 +957,60 @@ fn release_switch_checkout_fences(
         .map_err(sql_error!())?;
     }
     Ok(())
+}
+
+struct CheckoutFence<'a> {
+    checkout_key: &'a str,
+    switch_command: &'a str,
+}
+
+struct RejectedSourceCheckout<'a> {
+    fence: CheckoutFence<'a>,
+    agent: i64,
+    generation: i64,
+    updated_at: i64,
+}
+
+fn clear_rejected_source_checkout_fence_tx(
+    tx: &Transaction<'_>,
+    source: RejectedSourceCheckout<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE switch_checkout_owners SET switch_command=NULL, updated_at=?1
+         WHERE checkout_key=?2 AND switch_command=?3 AND agent=?4 AND generation=?5",
+        params![
+            source.updated_at,
+            source.fence.checkout_key,
+            source.fence.switch_command,
+            source.agent,
+            source.generation,
+        ],
+    )
+}
+
+fn delete_unstarted_target_checkout_fence_tx(
+    tx: &Transaction<'_>,
+    fence: CheckoutFence<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_checkout_owners
+             WHERE checkout_key=?1 AND switch_command=?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM commands WHERE parent_command=?2 AND verb='launch'
+                     AND state IN ('accepted','queued','dispatched','unknown','applied')
+               )",
+        params![fence.checkout_key, fence.switch_command],
+    )
+}
+
+fn delete_switch_checkout_fences_tx(
+    tx: &Transaction<'_>,
+    switch_command: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_checkout_owners WHERE switch_command = ?1",
+        [switch_command],
+    )
 }
 
 fn require_switch_source_exit(
@@ -2453,6 +2512,8 @@ impl Store {
                         self.hierarchy_limits,
                         handoff::HandoffInput::Switch(brief),
                     )?;
+                    // Assignment entries carry only the Owner's brief. Full
+                    // continuations also carry Work Task and history lineage.
                     if !brief.enters_assignment {
                         super::work_truth::inherit_work_task_tx(
                             &tx,
@@ -2461,8 +2522,8 @@ impl Store {
                             &change.value.transfers,
                             now,
                         )?;
+                        Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
                     }
-                    Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
                     coordination::close_retired_workspace_resume_waits_tx(
                         &tx,
                         Some(source_num),
@@ -2495,13 +2556,14 @@ impl Store {
                     // never a foreign key, so deleting the source
                     // afterwards cannot fault the Store writer.
                     let created = parse_agent_id(&destination.id)?;
-                    // Persist ownership for the actual canonical checkout,
-                    // including an explicit workspace that names the same path.
+                    // A same-checkout switch transfers checkout ownership.
+                    // A brief-only assignment has no history lineage, so it
+                    // also needs this durable one-successor fence.
                     let same_checkout = source_checkout_key
                         .as_deref()
                         .zip(target_checkout_key.as_deref())
                         .is_some_and(|(source, target)| source == target);
-                    if same_checkout {
+                    if same_checkout || brief.enters_assignment {
                         db!(tx.execute(
                             "INSERT OR REPLACE INTO agent_successors(agent, generation, successor)
                              VALUES (?1, ?2, ?3)",
@@ -2597,7 +2659,7 @@ impl Store {
                 let diagnostic = format!(
                     "successor launch {} {}{}{}",
                     launch.id,
-                    command_state_name(launch.state),
+                    launch.state.as_str(),
                     code.map_or(String::new(), |code| format!(" ({code})")),
                     detail.map_or(String::new(), |message| format!(": {message}")),
                 );
@@ -2714,7 +2776,7 @@ impl Store {
             update_command_state(&tx, id, state, Some(&outcome), None, now)?;
             Store::settle_automatic_handoff_attempt_tx(&tx, id, state, now)?;
             events.push(insert_daemon_command_event(
-                &tx, now, &format!("command.{}",command_state_name(state)), None, None, id,
+                &tx, now, &format!("command.{}",state.as_str()), None, None, id,
                 json!({"launch_command":plan.launch_command,"handoff_command":plan.handoff_command,
                     "error":value.error,"reason":value.error_reason,"disposal_command":value.disposal_command}),
             )?);
