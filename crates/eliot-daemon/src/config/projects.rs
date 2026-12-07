@@ -261,7 +261,7 @@ pub(super) struct ProjectEntry {
 }
 
 /// Read only owner-configured project registrations. Paths and Git identity are
-/// canonicalized by `automation::projects` outside Store transactions.
+/// canonicalized by `project_registration` outside Store transactions.
 pub(crate) fn load_project_registration_config(
     data_root: &Path,
 ) -> core::Result<Vec<ProjectRegistrationConfig>> {

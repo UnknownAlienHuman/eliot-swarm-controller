@@ -27,6 +27,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+pub(crate) mod endpoint;
 mod work_commit;
 
 const OUTPUT_BYTES: usize = 1024 * 1024;
@@ -1692,6 +1693,33 @@ impl GitProbe {
     ) -> Result<Captured> {
         let overrides = self.safe_overrides(root, deadline).await?;
         self.run(root, args, &overrides, input, deadline).await
+    }
+
+    /// Read task ref metadata in the private work-truth repository.
+    pub(crate) async fn work_truth_task_refs(
+        &self,
+        root: &Path,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        let overrides = self.safe_overrides(root, deadline).await?;
+        let command = self.build_command(
+            root,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(symref)%09%(contents:lines=2)%00",
+                "refs/eliot/tasks/",
+            ],
+            &overrides,
+            None,
+        )?;
+        let (code, output) = Self::capture_git(command, &[], deadline, |stdout| {
+            bounded_read(stdout, NUL_LISTING_TOTAL_BYTES)
+        })
+        .await?;
+        if code != 0 {
+            return Err(unavailable("work-truth task ref inventory failed"));
+        }
+        Ok(output)
     }
 
     /// The sanitized configuration for a batch of plumbing commands.

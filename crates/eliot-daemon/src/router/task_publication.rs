@@ -228,9 +228,12 @@ impl Router {
             }
             registration
         };
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await
-            .map_err(|error| error.with_where("publication.target.registration"))?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await
+        .map_err(|error| error.with_where("publication.target.registration"))?;
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
@@ -1209,9 +1212,12 @@ impl Router {
                 })?;
             (registration, definition, frozen_check_inputs)
         };
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await
-            .map_err(|error| error.with_where("publication.target.registration"))?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await
+        .map_err(|error| error.with_where("publication.target.registration"))?;
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == definition.project_id)

@@ -4,7 +4,7 @@
 //! trigger contract's gap and fold rules.
 
 use croner::Cron;
-use eliot_core::{Error, ErrorCode, parse_elapsed_duration};
+use eliot_core::{Error, ErrorCode};
 use jiff::{
     SignedDuration, Timestamp,
     civil::DateTime,
@@ -15,22 +15,6 @@ use std::str::FromStr;
 // Bound gap and overlap searches to the supported time-zone shift range.
 const MAX_TIME_ZONE_SHIFT_SECONDS: i64 = 48 * 60 * 60;
 const ONE_SECOND: SignedDuration = SignedDuration::from_secs(1);
-
-/// Parses a positive elapsed interval, retaining only exact millisecond
-/// periods representable by the persisted signed epoch-millisecond schema.
-pub(crate) fn parse_positive_duration_ms(value: &str) -> Result<i64, Error> {
-    let duration = parse_elapsed_duration(value)
-        .ok_or_else(|| invalid("duration must be a positive duration"))?;
-    let nanos = duration.as_nanos();
-    const NANOS_PER_MILLI: u128 = 1_000_000;
-    if nanos == 0 || nanos % NANOS_PER_MILLI != 0 {
-        return Err(invalid(
-            "duration must be a positive whole number of milliseconds",
-        ));
-    }
-    i64::try_from(nanos / NANOS_PER_MILLI)
-        .map_err(|_| invalid("duration is outside signed epoch-millisecond range"))
-}
 
 pub(crate) struct CronSchedule {
     cron: Cron,

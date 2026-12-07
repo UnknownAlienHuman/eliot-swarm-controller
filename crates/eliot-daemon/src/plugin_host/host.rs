@@ -27,6 +27,7 @@ use crate::harness_capabilities::HarnessCapabilities;
 use crate::monitor::Monitoring;
 use crate::platform::custody::{AgentCustodies, AgentSpawnError, LocalPeer};
 use crate::platform::{BASE_ENVIRONMENT_NAMES, OwnedChild, minimal_plugin_environment};
+use crate::redaction::SecretSet;
 use actor::run_agent_inner;
 use eliot_core::{
     Agent, BatchAck, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit,
@@ -285,7 +286,6 @@ async fn settle_orphaned_source_reader(
     settled
 }
 
-pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
 
 use crate::rpc_latency::StoreHandle;
