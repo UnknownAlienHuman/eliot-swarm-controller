@@ -195,48 +195,137 @@ impl Store {
                 applied_versions.insert(version.map_err(sql_error!())?);
             }
         }
-        self.migrate_through_42(current)?;
-        self.migrate_after_42(current)?;
-        self.migrate_work_truth(current)?;
-        self.migrate_model_mismatch_hold(current)?;
-        self.migrate_repeat_failure_alerts(current)?;
         let migration_missing = |version| {
             current < version || (repair_interrupted && !applied_versions.contains(&version))
         };
-        if migration_missing(NATIVE_FOLLOWUP_SCHEMA_VERSION) {
-            self.migrate_native_followup()?;
+        macro_rules! migrate {
+            ($version:ident => $sql:expr $(,)?) => {
+                migrate!(migration_missing($version), Some($version) => $sql);
+            };
+            ($needed:expr, $receipt:expr => $sql:expr $(,)?) => {
+                if $needed {
+                    self.migrate_sql($sql, $receipt)?;
+                }
+            };
         }
-        if migration_missing(MUSE_TURN_MODEL_VERSION) {
-            self.migrate_muse_turn_models()?;
+        self.migrate_through_42(current)?;
+        self.migrate_after_42(current)?;
+        migrate!(current < WORK_TRUTH_VERSION, Some(WORK_TRUTH_VERSION) =>
+            "CREATE TABLE work_truth_cursor (id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL);
+                 INSERT INTO work_truth_cursor VALUES(1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0));
+                 CREATE TABLE git_checkpoints (
+                     agent INTEGER NOT NULL,
+                     generation INTEGER NOT NULL,
+                     state TEXT NOT NULL CHECK(state IN ('none','snapshot','clean','failed')),
+                     trigger TEXT,
+                     turn_id TEXT,
+                     head TEXT,
+                     checkpoint_ref TEXT,
+                     oid TEXT,
+                     fingerprint TEXT,
+                     paths TEXT NOT NULL DEFAULT '[]',
+                     paths_truncated INTEGER NOT NULL DEFAULT 0,
+                     withheld TEXT NOT NULL DEFAULT '[]',
+                     withheld_truncated INTEGER NOT NULL DEFAULT 0,
+                     captured_bytes INTEGER NOT NULL DEFAULT 0,
+                     session_end_pending INTEGER NOT NULL DEFAULT 0,
+                     error TEXT,
+                     task_ref TEXT,
+                     journaled_through INTEGER NOT NULL DEFAULT 0,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(agent, generation)
+                 );
+                 CREATE INDEX git_checkpoints_session_end ON git_checkpoints(agent, generation)
+                     WHERE session_end_pending = 1;
+                 CREATE INDEX work_truth_events_window ON events(kind, ts, seq)
+                     WHERE kind = 'git.checkpoint' OR kind = 'handoff.settled';
+                 CREATE TABLE agent_successors (
+                     agent INTEGER PRIMARY KEY,
+                     generation INTEGER NOT NULL,
+                     successor INTEGER NOT NULL
+                 );
+                 CREATE INDEX agent_successors_successor ON agent_successors(successor);",
+        );
+        migrate!(current < WORK_TRUTH_INTENT_VERSION, Some(WORK_TRUTH_INTENT_VERSION) =>
+            "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;
+                 CREATE TABLE git_checkpoint_intents (
+                     common_dir TEXT PRIMARY KEY,
+                     agent INTEGER NOT NULL,
+                     generation INTEGER NOT NULL,
+                     workspace TEXT NOT NULL,
+                     input TEXT NOT NULL,
+                     UNIQUE(agent, generation)
+                 );",
+        );
+        for (version, sql) in [
+            (
+                SWITCH_CHECKOUT_VERSION,
+                include_str!("../migrations/switch_checkout_owners.sql"),
+            ),
+            (
+                HANDOFF_BUDGET_VERSION,
+                include_str!("../migrations/automatic_handoff_budget.sql"),
+            ),
+            (
+                WORK_TASK_BINDINGS_VERSION,
+                include_str!("../migrations/git_work_tasks.sql"),
+            ),
+            (
+                CHECKPOINT_RESTORE_POINTS_VERSION,
+                include_str!("../migrations/git_checkpoint_restore_points.sql"),
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, Some(version))?;
+            }
         }
+        self.migrate_model_mismatch_hold(current)?;
+        migrate!(current < REPEAT_FAILURE_ALERTS_VERSION, Some(REPEAT_FAILURE_ALERTS_VERSION) =>
+            include_str!("../migrations/repeat_failure_alerts.sql"),
+        );
+        migrate!(NATIVE_FOLLOWUP_SCHEMA_VERSION =>
+            "ALTER TABLE turns ADD COLUMN native_followup_pending INTEGER NOT NULL DEFAULT 0
+                 CHECK (native_followup_pending IN (0, 1));
+             ALTER TABLE turns ADD COLUMN native_wake_cancel_reason TEXT;
+             ALTER TABLE agents ADD COLUMN native_wake_interrupted_generation INTEGER;",
+        );
+        migrate!(MUSE_TURN_MODEL_VERSION => include_str!("../migrations/muse_turn_models.sql"));
         if migration_missing(AUTH_LOGIN_SCHEMA_VERSION) {
             self.migrate_auth_login(AUTH_LOGIN_SCHEMA_VERSION)?;
         }
-        if migration_missing(MAIL_PENDING_WAKE_VERSION) {
-            self.migrate_mail_pending_wake()?;
-        }
-        if migration_missing(ATTENTION_LOOKUPS_VERSION) {
-            self.migrate_attention_lookups()?;
-        }
-        if migration_missing(MAIL_NOTICE_REVISION_VERSION) {
-            self.migrate_mail_notice_revision()?;
-        }
-        if migration_missing(CHECKPOINT_RESTORE_INTENT_VERSION) {
-            self.migrate_checkpoint_restore_intents()?;
-        }
-        if migration_missing(CHECKPOINT_RESTORE_CUSTODY_VERSION) {
-            self.migrate_sql(
-                "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
+        migrate!(MAIL_PENDING_WAKE_VERSION =>
+            "CREATE INDEX messages_pending_wake ON messages(recipient)
+             WHERE read_at IS NULL AND wake = 1;",
+        );
+        migrate!(ATTENTION_LOOKUPS_VERSION =>
+            "CREATE INDEX attention_successful_turns ON turns(agent, completed_at DESC, turn_id DESC)
+             WHERE state = 'completed' AND outcome = 'success'
+               AND started_at > 0 AND completed_at >= started_at;",
+        );
+        migrate!(MAIL_NOTICE_REVISION_VERSION =>
+            include_str!("../migrations/mail_notice_revision.sql"),
+        );
+        migrate!(CHECKPOINT_RESTORE_INTENT_VERSION =>
+            "CREATE TABLE checkpoint_restore_intents (
+                 id TEXT PRIMARY KEY NOT NULL REFERENCES writes(id),
+                 workspace TEXT NOT NULL UNIQUE,
+                 common_dir TEXT NOT NULL,
+                 writer_boot TEXT,
+                 applying INTEGER NOT NULL DEFAULT 0,
+                 writer_identity TEXT
+             );
+             CREATE INDEX checkpoint_restore_common_dir
+                 ON checkpoint_restore_intents(common_dir);",
+        );
+        migrate!(CHECKPOINT_RESTORE_CUSTODY_VERSION =>
+            "ALTER TABLE checkpoint_restore_intents ADD COLUMN writer_namespace TEXT;
                  ALTER TABLE checkpoint_restore_intents ADD COLUMN custody_error TEXT;",
-                Some(CHECKPOINT_RESTORE_CUSTODY_VERSION),
-            )?;
-        }
+        );
         if migration_missing(FAILED_CUSTODY_VERSION) {
             self.migrate_failed_custody(FAILED_CUSTODY_VERSION)?;
         }
-        if migration_missing(CHAT_ARTIFACT_RESUME_VERSION) {
-            self.migrate_sql(
-                "UPDATE artifacts AS artifact
+        migrate!(migration_missing(CHAT_ARTIFACT_RESUME_VERSION), None =>
+            "UPDATE artifacts AS artifact
                  SET generation = agent.generation,
                      body = json_set(artifact.body, '$.generation', agent.generation)
                  FROM agents AS agent
@@ -250,21 +339,15 @@ impl Store {
                    AND json_extract(artifact.body, '$.purpose') = 'Swarm chat directory'
                    AND json_extract(artifact.body, '$.state') = 'registered';
                  INSERT INTO schema_migrations(version) VALUES (130);",
-                None,
-            )?;
-        }
-        if migration_missing(OWNER_INBOX_LOOKUPS_VERSION) {
-            self.migrate_sql(
-                "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
+        );
+        migrate!(migration_missing(OWNER_INBOX_LOOKUPS_VERSION), None =>
+            "CREATE INDEX owner_inbox_resume_failures ON commands(id, updated_at)
                    WHERE verb = 'resume' AND principal = 'owner'
                      AND state IN ('rejected', 'failed');
                  INSERT INTO schema_migrations(version) VALUES (131);",
-                None,
-            )?;
-        }
-        if migration_missing(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION) {
-            self.migrate_sql(
-                "CREATE INDEX attention_native_turn_activity
+        );
+        migrate!(migration_missing(ATTENTION_NATIVE_TURN_ACTIVITY_VERSION), None =>
+            "CREATE INDEX attention_native_turn_activity
                  ON events(agent, generation, json_extract(data, '$.turn_id'), seq, ts, source)
                  WHERE native_id IS NOT NULL
                    AND source NOT IN ('daemon', 'os', 'git', 'workspace_process')
@@ -272,28 +355,19 @@ impl Store {
                                 'tool.started', 'tool.completed', 'request.opened',
                                 'request.resolved', 'request.closed');
                  INSERT INTO schema_migrations(version) VALUES (132);",
-                None,
-            )?;
-        }
+        );
         if migration_missing(AUTH_LOGIN_UNKNOWN_VERSION) {
             self.migrate_auth_login_unknown(AUTH_LOGIN_UNKNOWN_VERSION)?;
         }
-        if migration_missing(ATTENTION_ENDPOINTS_CUSTODY_VERSION) {
-            self.migrate_sql(
-                include_str!("../migrations/attention_endpoints_and_custody.sql"),
-                Some(ATTENTION_ENDPOINTS_CUSTODY_VERSION),
-            )?;
-        }
-        if migration_missing(PROJECT_OVERVIEW_GIT_VERSION) {
-            self.migrate_sql(
-                "CREATE INDEX project_overview_git ON events(agent, generation, seq DESC)
+        migrate!(ATTENTION_ENDPOINTS_CUSTODY_VERSION =>
+            include_str!("../migrations/attention_endpoints_and_custody.sql"),
+        );
+        migrate!(PROJECT_OVERVIEW_GIT_VERSION =>
+            "CREATE INDEX project_overview_git ON events(agent, generation, seq DESC)
                    WHERE source = 'git' AND kind = 'git.changed';",
-                Some(PROJECT_OVERVIEW_GIT_VERSION),
-            )?;
-        }
-        if migration_missing(BROKEN_NATIVE_SESSION_VERSION) {
-            self.migrate_sql(
-                "CREATE TABLE broken_native_sessions (
+        );
+        migrate!(BROKEN_NATIVE_SESSION_VERSION =>
+            "CREATE TABLE broken_native_sessions (
                     agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
                     generation INTEGER NOT NULL,
                     command_id TEXT NOT NULL,
@@ -301,12 +375,9 @@ impl Store {
                     PRIMARY KEY (agent, generation)
                  );
                  CREATE INDEX broken_native_sessions_recent ON broken_native_sessions(recorded_at DESC);",
-                Some(BROKEN_NATIVE_SESSION_VERSION),
-            )?;
-        }
-        if migration_missing(CHILD_CLEANUP_VERSION) {
-            self.migrate_sql(
-                "CREATE TABLE child_cleanup (
+        );
+        migrate!(migration_missing(CHILD_CLEANUP_VERSION), None =>
+            "CREATE TABLE child_cleanup (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
                      child_generation INTEGER NOT NULL CHECK(child_generation > 0),
                      parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -325,9 +396,7 @@ impl Store {
                  CREATE INDEX child_cleanup_due ON child_cleanup(not_before, child, child_generation)
                      WHERE state = 'pending' OR (state = 'kept' AND notice_delivered = 0);
                  INSERT INTO schema_migrations(version) VALUES (137);",
-                None,
-            )?;
-        }
+        );
         // Migration 139 shipped before 138. Use the receipt rather than the
         // maximum version to decide whether parked SEND custody is available.
         let has_restart_deferred_sends: bool = self
@@ -391,58 +460,40 @@ impl Store {
             .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
-        if migration_missing(NEXT_INPUT_CONTEXT_EXPIRY_VERSION) {
-            self.migrate_sql(
-                "CREATE INDEX commands_next_input_context_expiry
+        migrate!(NEXT_INPUT_CONTEXT_EXPIRY_VERSION =>
+            "CREATE INDEX commands_next_input_context_expiry
                  ON commands(json_extract(args, '$.expires_at_ms'))
                  WHERE verb='inject' AND state IN ('accepted','queued')
                    AND target IS NOT NULL AND generation IS NOT NULL AND turn_id IS NULL
                    AND json_extract(args, '$.point')='next_input'
                    AND json_type(args, '$.expires_at_ms')='integer';",
-                Some(NEXT_INPUT_CONTEXT_EXPIRY_VERSION),
-            )?;
-        }
-        if migration_missing(SOURCE_REPLAY_COMPARISON_VERSION) {
-            self.migrate_sql(
-                "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
-                Some(SOURCE_REPLAY_COMPARISON_VERSION),
-            )?;
-        }
-        if migration_missing(CHILD_DIGEST_ASSIGNMENT_VERSION) {
-            self.migrate_sql(
-                "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
+        );
+        migrate!(SOURCE_REPLAY_COMPARISON_VERSION =>
+            "ALTER TABLE source_state ADD COLUMN last_batch_replay TEXT;",
+        );
+        migrate!(CHILD_DIGEST_ASSIGNMENT_VERSION =>
+            "ALTER TABLE completion_digests ADD COLUMN requested_parent INTEGER;
                  ALTER TABLE completion_digests ADD COLUMN transferred_child INTEGER;
                  ALTER TABLE completion_digests ADD COLUMN transferred_mail_id TEXT;
                  CREATE INDEX completion_digests_wake_mail
                    ON completion_digests(COALESCE(transferred_mail_id, delivered_mail_id))
                    WHERE COALESCE(transferred_mail_id, delivered_mail_id) IS NOT NULL;",
-                Some(CHILD_DIGEST_ASSIGNMENT_VERSION),
-            )?;
-        }
-        if migration_missing(OWNER_PROJECTION_LOOKUP_VERSION) {
-            self.migrate_sql(
-                include_str!("../migrations/owner_projection_lookup.sql"),
-                Some(OWNER_PROJECTION_LOOKUP_VERSION),
-            )?;
-        }
-        if migration_missing(AGENT_RESULT_READS_VERSION) {
-            self.migrate_sql(
-                "CREATE TABLE agent_result_reads (
+        );
+        migrate!(OWNER_PROJECTION_LOOKUP_VERSION =>
+            include_str!("../migrations/owner_projection_lookup.sql"),
+        );
+        migrate!(AGENT_RESULT_READS_VERSION =>
+            "CREATE TABLE agent_result_reads (
                      child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
                      generation INTEGER NOT NULL,
                      parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
                      turn_id TEXT NOT NULL,
                      PRIMARY KEY(child,generation)
                  ) WITHOUT ROWID;",
-                Some(AGENT_RESULT_READS_VERSION),
-            )?;
-        }
-        if migration_missing(FLUENT_READ_REVISIONS_VERSION) {
-            self.migrate_sql(
-                include_str!("../migrations/fluent_read_revisions.sql"),
-                Some(FLUENT_READ_REVISIONS_VERSION),
-            )?;
-        }
+        );
+        migrate!(FLUENT_READ_REVISIONS_VERSION =>
+            include_str!("../migrations/fluent_read_revisions.sql"),
+        );
         if migration_missing(DESKTOP_USAGE_LOOKUP_VERSION) {
             let tx = self
                 .connection
@@ -710,63 +761,6 @@ impl Store {
             (Ok(()), Err(error)) => Err(error),
             (Ok(()), Ok(())) => Ok(()),
         }
-    }
-
-    fn migrate_checkpoint_restore_intents(&mut self) -> Result<()> {
-        self.migrate_sql(
-            "CREATE TABLE checkpoint_restore_intents (
-                 id TEXT PRIMARY KEY NOT NULL REFERENCES writes(id),
-                 workspace TEXT NOT NULL UNIQUE,
-                 common_dir TEXT NOT NULL,
-                 writer_boot TEXT,
-                 applying INTEGER NOT NULL DEFAULT 0,
-                 writer_identity TEXT
-             );
-             CREATE INDEX checkpoint_restore_common_dir
-                 ON checkpoint_restore_intents(common_dir);",
-            Some(CHECKPOINT_RESTORE_INTENT_VERSION),
-        )
-    }
-
-    fn migrate_attention_lookups(&mut self) -> Result<()> {
-        self.migrate_sql(
-            "CREATE INDEX attention_successful_turns ON turns(agent, completed_at DESC, turn_id DESC)
-             WHERE state = 'completed' AND outcome = 'success'
-               AND started_at > 0 AND completed_at >= started_at;",
-            Some(ATTENTION_LOOKUPS_VERSION),
-        )
-    }
-
-    fn migrate_mail_notice_revision(&mut self) -> Result<()> {
-        self.migrate_sql(
-            include_str!("../migrations/mail_notice_revision.sql"),
-            Some(MAIL_NOTICE_REVISION_VERSION),
-        )
-    }
-
-    fn migrate_mail_pending_wake(&mut self) -> Result<()> {
-        self.migrate_sql(
-            "CREATE INDEX messages_pending_wake ON messages(recipient)
-             WHERE read_at IS NULL AND wake = 1;",
-            Some(MAIL_PENDING_WAKE_VERSION),
-        )
-    }
-
-    fn migrate_muse_turn_models(&mut self) -> Result<()> {
-        self.migrate_sql(
-            include_str!("../migrations/muse_turn_models.sql"),
-            Some(MUSE_TURN_MODEL_VERSION),
-        )
-    }
-
-    fn migrate_native_followup(&mut self) -> Result<()> {
-        self.migrate_sql(
-            "ALTER TABLE turns ADD COLUMN native_followup_pending INTEGER NOT NULL DEFAULT 0
-                 CHECK (native_followup_pending IN (0, 1));
-             ALTER TABLE turns ADD COLUMN native_wake_cancel_reason TEXT;
-             ALTER TABLE agents ADD COLUMN native_wake_interrupted_generation INTEGER;",
-            Some(NATIVE_FOLLOWUP_SCHEMA_VERSION),
-        )
     }
 
     // Keep the debug-build migration frames small enough for Windows.
@@ -2917,95 +2911,6 @@ impl Store {
         Ok(())
     }
 
-    fn migrate_work_truth(&mut self, current: i64) -> Result<()> {
-        if current < WORK_TRUTH_VERSION {
-            self.migrate_sql(
-                "CREATE TABLE work_truth_cursor (id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL);
-                 INSERT INTO work_truth_cursor VALUES(1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0));
-                 CREATE TABLE git_checkpoints (
-                     agent INTEGER NOT NULL,
-                     generation INTEGER NOT NULL,
-                     state TEXT NOT NULL CHECK(state IN ('none','snapshot','clean','failed')),
-                     trigger TEXT,
-                     turn_id TEXT,
-                     head TEXT,
-                     checkpoint_ref TEXT,
-                     oid TEXT,
-                     fingerprint TEXT,
-                     paths TEXT NOT NULL DEFAULT '[]',
-                     paths_truncated INTEGER NOT NULL DEFAULT 0,
-                     withheld TEXT NOT NULL DEFAULT '[]',
-                     withheld_truncated INTEGER NOT NULL DEFAULT 0,
-                     captured_bytes INTEGER NOT NULL DEFAULT 0,
-                     session_end_pending INTEGER NOT NULL DEFAULT 0,
-                     error TEXT,
-                     task_ref TEXT,
-                     journaled_through INTEGER NOT NULL DEFAULT 0,
-                     updated_at INTEGER NOT NULL,
-                     PRIMARY KEY(agent, generation)
-                 );
-                 CREATE INDEX git_checkpoints_session_end ON git_checkpoints(agent, generation)
-                     WHERE session_end_pending = 1;
-                 CREATE INDEX work_truth_events_window ON events(kind, ts, seq)
-                     WHERE kind = 'git.checkpoint' OR kind = 'handoff.settled';
-                 CREATE TABLE agent_successors (
-                     agent INTEGER PRIMARY KEY,
-                     generation INTEGER NOT NULL,
-                     successor INTEGER NOT NULL
-                 );
-                 CREATE INDEX agent_successors_successor ON agent_successors(successor);",
-                Some(WORK_TRUTH_VERSION),
-            )?;
-        }
-        if current < WORK_TRUTH_INTENT_VERSION {
-            self.migrate_sql(
-                "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;
-                 CREATE TABLE git_checkpoint_intents (
-                     common_dir TEXT PRIMARY KEY,
-                     agent INTEGER NOT NULL,
-                     generation INTEGER NOT NULL,
-                     workspace TEXT NOT NULL,
-                     input TEXT NOT NULL,
-                     UNIQUE(agent, generation)
-                 );",
-                Some(WORK_TRUTH_INTENT_VERSION),
-            )?;
-        }
-        for (version, sql) in [
-            (
-                SWITCH_CHECKOUT_VERSION,
-                include_str!("../migrations/switch_checkout_owners.sql"),
-            ),
-            (
-                HANDOFF_BUDGET_VERSION,
-                include_str!("../migrations/automatic_handoff_budget.sql"),
-            ),
-            (
-                WORK_TASK_BINDINGS_VERSION,
-                include_str!("../migrations/git_work_tasks.sql"),
-            ),
-            (
-                CHECKPOINT_RESTORE_POINTS_VERSION,
-                include_str!("../migrations/git_checkpoint_restore_points.sql"),
-            ),
-        ] {
-            if current < version {
-                let tx = self
-                    .connection
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(sql_error!())?;
-                tx.execute_batch(sql).map_err(sql_error!())?;
-                tx.execute(
-                    "INSERT INTO schema_migrations(version) VALUES (?1)",
-                    [version],
-                )
-                .map_err(sql_error!())?;
-                tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-            }
-        }
-        Ok(())
-    }
-
     fn migrate_model_mismatch_hold(&mut self, current: i64) -> Result<()> {
         if current < MODEL_MISMATCH_HOLD_VERSION {
             let tx = self
@@ -3053,16 +2958,6 @@ impl Store {
             )
             .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        Ok(())
-    }
-
-    fn migrate_repeat_failure_alerts(&mut self, current: i64) -> Result<()> {
-        if current < REPEAT_FAILURE_ALERTS_VERSION {
-            self.migrate_sql(
-                include_str!("../migrations/repeat_failure_alerts.sql"),
-                Some(REPEAT_FAILURE_ALERTS_VERSION),
-            )?;
         }
         Ok(())
     }
