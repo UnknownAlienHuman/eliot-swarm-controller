@@ -4677,12 +4677,7 @@ impl Store {
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
         db!(coordination::clear_orphaned_notice_reservations(&tx));
-        db!(tx.execute(
-            "UPDATE messages SET presentation_command = NULL
-             WHERE presentation_command IS NOT NULL AND presented_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = messages.presentation_command)",
-            [],
-        ));
+        db!(coordination::clear_orphaned_message_presentations(&tx));
         let mut dispatched_statement = tx
             .prepare(&format!(
                 "SELECT id, target, generation, verb, outcome, state = 'dispatched' FROM commands

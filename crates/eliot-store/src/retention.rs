@@ -48,7 +48,6 @@ const RULE_EVENT_PIN: &str = "SELECT MIN(pin) FROM (
     WHERE enabled = 1 AND retiring_cursor IS NOT NULL AND retire_through IS NOT NULL
 )";
 const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints";
-const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
 /// Process, command and write retention delete at most this many rows
 /// of each kind per Store-lock acquisition. The daemon releases it between calls.
 const RETENTION_BATCH_ENTRIES: i64 = 128;
@@ -712,12 +711,10 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let deleted = db!(tx.execute(
-            &format!(
-                "DELETE FROM messages WHERE delivery_id IN ({})",
-                prune_acknowledged_mail_select(OWNER_WAIT_CLOSED)
-            ),
-            params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
+        let deleted = db!(coordination::delete_acknowledged_messages(
+            &tx,
+            delivery_cutoff,
+            MAX_PAGE_ENTRIES as i64
         ));
         let advisory_limit = MAX_PAGE_ENTRIES.saturating_sub(deleted);
         let mut advisory_cursor = self.retention_attention_advisory_cursor;
@@ -742,10 +739,8 @@ impl Store {
                 .filter_map(|&(_, id, eligible)| eligible.then_some(id))
                 .collect();
             if !candidate_ids.is_empty() {
-                advisory_deleted = db!(tx.execute(
-                    "DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
-                    [encode_json(&candidate_ids)?],
-                ));
+                advisory_deleted =
+                    coordination::delete_legacy_advisory_messages(&tx, &candidate_ids)?;
             }
             advisory_cursor = candidates
                 .last()
@@ -793,20 +788,8 @@ const PROCESS_WITHOUT_RESERVATION: &str = "NOT EXISTS (
 const ADVISORY_TERMINAL_RECIPIENT: &str = "EXISTS (
     SELECT 1 FROM agents a WHERE a.id = messages.recipient AND a.state IN ('stopped','failed','lost')
 )";
-const MAIL_ACKNOWLEDGED: &str = "read_at IS NOT NULL";
 const MAIL_UNREAD: &str = "read_at IS NULL";
-const ACK_AGE: &str = "read_at <= ?1";
-const ACK_UNPINNED: &str = "inline_ack_pending = 0";
 const UNREAD_AGE: &str = "admitted_at <= ?1";
-
-fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
-    format!(
-        "SELECT delivery_id FROM messages
-        WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
-          AND {owner_wait_closed}
-        ORDER BY read_at, delivery_id LIMIT ?2"
-    )
-}
 
 fn orphan_attention_wake_select(messages: &str) -> String {
     format!(
@@ -1292,14 +1275,12 @@ pub(super) fn delete_commands_tx<'a>(
     ids: impl IntoIterator<Item = &'a str>,
 ) -> rusqlite::Result<i64> {
     let mut clear = coordination::MailNoticeCommandCleanup::prepare(tx)?;
-    let mut clear_messages = tx.prepare(
-        "UPDATE messages SET presentation_command=NULL WHERE presentation_command=?1 AND presented_at IS NULL",
-    )?;
+    let mut clear_messages = coordination::MessageCommandPresentationCleanup::prepare(tx)?;
     let mut delete = prepare_command_deleter(tx)?;
     let mut deleted = 0;
     for id in ids {
         clear.clear(id)?;
-        clear_messages.execute([id])?;
+        clear_messages.clear(id)?;
         deleted += delete.delete(id)? as i64;
     }
     Ok(deleted)
