@@ -162,7 +162,9 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    // A later update may already be draining this accepted image. Its older
+    // updater still owns rollback until that attempt's backup is gone too.
+    no_update_backup_pending(root)
 }
 
 fn no_update_backup_pending(root: &Path) -> Result<bool> {
