@@ -1755,7 +1755,9 @@ impl Store {
                 ));
             }
             let source = require_git_source(&tx, agent_num, generation)?;
-            if closed && pending_git_hints(&tx, agent_num, generation, git_source_cursor(&source)?)?
+            if closed
+                && last_pending_git_hint(&tx, agent_num, generation, git_source_cursor(&source)?)?
+                    .is_some()
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -1870,15 +1872,6 @@ fn git_interval_gap_covers(
                 })
             && source.gap_digest.as_deref() == Some(canonical::digest(&data)?.as_slice()),
     )
-}
-
-fn pending_git_hints(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-    cursor: u64,
-) -> Result<bool> {
-    Ok(last_pending_git_hint(connection, agent, generation, cursor)?.is_some())
 }
 
 fn last_pending_git_hint(

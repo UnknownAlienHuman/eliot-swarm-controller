@@ -2429,7 +2429,7 @@ fn seed_configured_profiles(routes: &mut core::api::RoutesDefinition, config: &F
     let mut profiles: Vec<_> = config.profiles.iter().collect();
     profiles.sort_unstable_by_key(|(name, _)| name.as_str());
     for (name, entry) in profiles {
-        seed_configured_profile(routes, config, name, entry.get_ref(), false);
+        seed_configured_profile(routes, config, name, entry.get_ref());
     }
 }
 
@@ -2446,7 +2446,7 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
     // Native discovery still runs through ordinary launch preparation.
     for &harness in core::api::SUPPORTED_HARNESSES {
         let profile = crate::adhoc::adhoc_profile_name(harness);
-        routes.seed_legacy_profile(&profile, harness, None, None, None);
+        routes.seed_profile_route(&profile, harness, None, None, None);
     }
     Ok(routes)
 }
@@ -2456,7 +2456,6 @@ fn seed_configured_profile(
     config: &FileConfig,
     name: &str,
     profile: &ProfileEntry,
-    update_model: bool,
 ) {
     let harness = profile.harness.trim();
     if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
@@ -2475,9 +2474,13 @@ fn seed_configured_profile(
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    let route = routes.seed_legacy_profile(name, harness, model, account, max_live);
-    if update_model {
-        route.set_legacy_model(model);
+    routes.seed_profile_route(name, harness, model, account, max_live);
+    for model in profile
+        .launch_models
+        .iter()
+        .filter(|model| !model.is_empty())
+    {
+        routes.seed_profile_route(name, harness, Some(model), account, max_live);
     }
 }
 

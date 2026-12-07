@@ -33,7 +33,7 @@ impl CommandSubmitRequest {
             target: None,
             selector: None,
             verb: verb.into(),
-            args: Value::Object(Map::new()),
+            args: crate::empty_object(),
             expected_generation: None,
             expected_turn_id: None,
             request_id: None,

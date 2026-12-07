@@ -156,6 +156,9 @@ pub(crate) struct TaskControlJournal {
     /// the matching Store acknowledgement of their exact prefix.
     pub(crate) append: Arc<AsyncMutex<()>>,
     pub(crate) failed: AtomicBool,
+    /// Wake pre-native Task readers after a Stop commits in Store, even while
+    /// its separate file witness is pending. This never authorizes dispatch.
+    pub(crate) stop_committed: watch::Sender<()>,
     pub(crate) progress: watch::Sender<()>,
 }
 

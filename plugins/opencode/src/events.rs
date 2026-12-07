@@ -34,7 +34,7 @@ use eliot_plugin::{
     protocol::{HookEvent, HookResponse},
     session::{
         EVENT_DEADLINE, StreamSource, attach_final_text, attach_native_error, event_id,
-        is_blank_native_text, next_input_outcomes, with_claimed_context,
+        is_blank_native_text, next_input_outcomes, request_settlement_event, with_claimed_context,
     },
     turn_readback::{HistoryMessage, HistoryPage, TurnHistory, read_turn_history},
 };
@@ -1683,13 +1683,6 @@ impl EventProcessor {
         }
     }
 
-    /// Expire every unbound pending hook whose deadline has passed. Called
-    /// on each loop iteration so a hook never waits past its bound even
-    /// when no delivery frame arrives.
-    fn expire_pending_hooks(&mut self) {
-        self.try_advance_pending_hook();
-    }
-
     /// Spawn the one Store claim, vendor resolve, and report back through
     /// this loop. The worker never retries an ambiguous resolve and never
     /// commits; the receipt below is the only durable write.
@@ -2936,7 +2929,8 @@ impl EventProcessor {
         }
         // The completed turn clears its Eliot pendings; drop the retained
         // native offers with it so a later ask reopens instead of reviving.
-        self.drop_turn_requests(&turn_id);
+        self.pending_requests
+            .retain(|_, pending| pending.request.turn_id != turn_id.as_str());
         self.status.last_turn = Some(TurnFacts {
             command_id,
             turn_id: turn_id.clone(),
@@ -3492,56 +3486,21 @@ impl EventProcessor {
             ));
         };
         let turn_id = pending.request.turn_id.clone();
-        if pending.reply_state == NativeReplyState::Written
-            && !pending.reply_is_cancel
-            && let Some(command_id) = pending.reply_command_id.clone()
-        {
-            let native_event = event_id(
-                &session_id,
-                &turn_id,
-                native_id,
-                "request.resolved",
-                "opencode",
-                "OpenCode",
-            )?;
-            self.commit_event(
-                "request.resolved",
-                native_event,
-                json!({
-                    "command_id": command_id,
-                    "request_id": native_id,
-                    "turn_id": turn_id,
-                }),
-            )
-            .await?;
-        } else {
-            let native_event = event_id(
-                &session_id,
-                &turn_id,
-                native_id,
-                "request.closed",
-                "opencode",
-                "OpenCode",
-            )?;
-            self.commit_event(
-                "request.closed",
-                native_event,
-                json!({
-                    "request_id": native_id,
-                    "turn_id": turn_id,
-                }),
-            )
-            .await?;
-        }
+        let command_id = pending.reply_command_id.as_deref().filter(|_| {
+            pending.reply_state == NativeReplyState::Written && !pending.reply_is_cancel
+        });
+        let (kind, data) = request_settlement_event(native_id, &turn_id, command_id);
+        let native_event = event_id(
+            &session_id,
+            &turn_id,
+            native_id,
+            kind,
+            "opencode",
+            "OpenCode",
+        )?;
+        self.commit_event(kind, native_event, data).await?;
         self.remember_resolved(native_id);
         Ok(())
-    }
-
-    /// Drop this turn's retained offers at turn end. `turn.completed`
-    /// clears the Eliot pendings; the native offers drop with them.
-    fn drop_turn_requests(&mut self, turn_id: &str) {
-        self.pending_requests
-            .retain(|_, pending| pending.request.turn_id != turn_id);
     }
 
     fn remember_resolved(&mut self, native_id: &str) {
@@ -4353,7 +4312,8 @@ async fn run(
                 }
             }
         }
-        processor.expire_pending_hooks();
+        // Advance pending hooks even when the loop woke on a deadline alone.
+        processor.try_advance_pending_hook();
         processor.status.native_drained = processor.stop_drain.is_drained();
         let _ = status_tx.send(processor.status.clone());
     }

@@ -71,7 +71,7 @@ pub struct RoutingDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_failover: Option<Vec<String>>,
     /// Preserve automation admission policy on a provider successor.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_automation: bool,
 }
 

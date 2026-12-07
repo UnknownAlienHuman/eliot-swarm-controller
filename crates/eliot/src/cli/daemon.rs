@@ -1,19 +1,14 @@
 //! Daemon lifecycle and serving commands: daemon, status, mcp.
 
-use super::args::{
-    DaemonAction, DaemonArgs, MaintenanceArgs, MaintenanceCommand, McpArgs,
-    PurgeLegacyAttentionAdvisoriesArgs,
-};
-use super::support::{
-    Failure, mutate_and_print, mutation_id, print_value, read_and_print, response_exit_code,
-};
+use super::args::{DaemonAction, DaemonArgs, MaintenanceArgs, MaintenanceCommand, McpArgs};
+use super::support::{Failure, mutate_and_print, mutation_id, print_value, response_exit_code};
 use crate::mcp;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
-    DaemonStatusResponse, MaintenancePurgeLegacyAttentionRequest, MaintenanceRunRequest,
-    ProviderHoldsRequest, ProviderHoldsResponse, ShutdownMode, StatusBlocker,
+    DaemonStatusResponse, MaintenanceRunRequest, ProviderHoldsRequest, ProviderHoldsResponse,
+    ShutdownMode, StatusBlocker,
 };
 use eliot_core::{ProviderHold, ProviderHoldState};
 use serde_json::Value;
@@ -267,21 +262,6 @@ pub(crate) async fn run_maintenance(
         ),
         MaintenanceCommand::Run => {
             mutate_and_print!(&data_dir, json_output, MaintenanceRunRequest::default())
-        }
-        MaintenanceCommand::PurgeLegacyAttentionAdvisories(
-            PurgeLegacyAttentionAdvisoriesArgs {
-                apply,
-                expected_count,
-            },
-        ) => {
-            let request = MaintenancePurgeLegacyAttentionRequest {
-                expected_message_count: if apply { expected_count } else { None },
-            };
-            if apply {
-                mutate_and_print!(&data_dir, json_output, request)
-            } else {
-                read_and_print!(&data_dir, json_output, request)
-            }
         }
     }
 }

@@ -509,7 +509,6 @@ readback](automation.md#historical-agent-goals) and the
 | `daemon.status/shutdown` | owner-only current state/admission and exact drain/force |
 | `autonomy.get` | Owner-only windowed autonomy counts and source coverage |
 | `maintenance.run` | owner-only immediate bounded retention pass reporting pruned counts |
-| `maintenance.purge_legacy_attention_advisories` | owner-only dry-run count and exact-count purge of owner-sent legacy advisory-attention mail |
 | `agent.list/get/result` | scoped, paginated Agent state and exact results; `agent.get` includes metadata-only owner-rules revision/digest/delivery evidence |
 | `agent.processes/stats` | scoped process records and ephemeral OS samples |
 | `agent.git/edits` | current Git snapshot with complete work line counts when available, and paginated native-attributed edits |
@@ -1074,16 +1073,6 @@ settings reload fails the call instead of pruning under stale windows. The
 manual pass adds no new retention semantics; the contract stays in
 [core](core.md#retention).
 
-`maintenance.purge_legacy_attention_advisories` is owner-only. An empty request
-is a read-only dry-run that returns the exact number of deliveries matching the
-[legacy advisory provenance](core.md#retention), including both read and unread rows. To
-apply the purge, the owner supplies that number as `expected_message_count`; the
-Store rechecks the count and deletes the matching rows in one immediate
-transaction. A changed count returns a conflict without deleting anything, so
-the owner must run the dry-run again. The CLI command
-`swarm maintenance purge-legacy-attention-advisories` previews by default;
-`--apply --expected-count <COUNT>` explicitly applies the preview.
-
 `project.list` and `project.get` are owner-only readbacks of the owner-registered
 canonical checkout, repository common directory, explicit profile/action allowlists and
 optional Git fetch approval. They do not create or modify registrations. Their project
@@ -1288,13 +1277,12 @@ treating stopped lifecycle as proof of drained history. An ordinary retained `un
 turn still blocks deletion after stop; the ended-observation evidence retires with its
 tree instead. Delete removes the tree's turns and events without resolving them: no
 resolution is recorded and no `turn.resolved` event is emitted. Live custody, open
-commands other than undispatched Swarm notes, uncertain turns, active or uncertain
-cleanup attempts, or a pinned history floor return `busy`. Oversized operations
+commands other than undispatched Swarm notes, uncertain turns, or active or
+uncertain cleanup attempts return `busy`. Oversized operations
 return `unavailable` before cleanup.
 The final delete transaction cancels undispatched Swarm note injections with
 `delivery: "withdrawn"` and `reason: "agent_deleted"` before pruning the tree's
 command history.
-If a retained legacy rule cursor pins the history, Delete returns `busy` and names the rule.
 Before removing the records, Delete uses the [cleanup ledger](coordination.md#registered-artifacts-and-cleanup-k69)
 to archive eligible Codex chats, delete eligible OpenCode chats and remove the tree's
 eligible Swarm-created worktrees. It uses the same worktree ownership and cleanliness
@@ -3822,7 +3810,7 @@ swarm status
 swarm auth login --harness H [--json]
 swarm autonomy [--since TIME] [--json]
 swarm store compact | retention-preview [--commands-days N] [--events-days N] [--events-seconds N] [--mail-days N] [--processes-seconds N]
-swarm maintenance compact | run | purge-legacy-attention-advisories [--apply --expected-count N]
+swarm maintenance compact | run
 swarm cleanup plan [--scope self_tree|project|all] [--project PROJECT] [--older-than UNIX_MS] [--after TOKEN]
 swarm cleanup apply <PLAN_ID> [--artifact ID]... [--delete-remote]
 swarm cleanup apply-all [--scope all|project] [--project PROJECT] [--older-than TIMESTAMP]

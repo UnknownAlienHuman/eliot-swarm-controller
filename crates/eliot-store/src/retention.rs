@@ -4,7 +4,7 @@
 //!
 //! Owning contract: docs/spec/core.md#retention. Deletion is silent (no events
 //! are emitted) and never replays an effect: event pruning stays below every
-//! live rule cursor and before Agent-local source pins, advancing
+//! pending trigger and before Agent-local source pins, advancing
 //! `rule_history_coverage.pruned_through` in
 //! the same transaction, while command/write pruning keeps open work, the
 //! retry window, and every row a live projection still references. Mail
@@ -15,6 +15,12 @@ use super::*;
 use eliot_core::ErrorCode;
 
 mod preview;
+
+pub(super) fn advance_rule_history_for_deleted_agents_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[])
+}
 
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
@@ -40,12 +46,6 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')
       AND state IN ('dispatched','unknown')
-)";
-const RULE_EVENT_PIN: &str = "SELECT MIN(pin) FROM (
-    SELECT current_cursor AS pin FROM rule_state WHERE enabled = 1
-    UNION ALL
-    SELECT retiring_cursor FROM rule_state
-    WHERE enabled = 1 AND retiring_cursor IS NOT NULL AND retire_through IS NOT NULL
 )";
 const TRIGGER_EVENT_PIN: &str = "SELECT MIN(pending_event_seq) - 1 FROM trigger_checkpoints";
 const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
@@ -608,7 +608,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        detach_first_messages_tx(&tx, &doomed).map_err(sql_error!())?;
+        // Preserve the input rows and retire the expansion before deleting its other members.
+        detach_first_message_commands(
+            &tx,
+            doomed
+                .iter()
+                .filter(|member| member.first_owner_message_ref)
+                .map(|member| member.id.as_str()),
+        )
+        .map_err(sql_error!())?;
         let deleted = delete_commands_tx(
             &tx,
             doomed
@@ -890,16 +898,12 @@ fn expired_interrupt_ack_predicate() -> String {
 }
 
 fn released_interrupt_ack_end(db: &Connection, pruned_through: i64) -> Result<i64> {
-    let rule: Option<i64> = db!(db.query_row(RULE_EVENT_PIN, [], |row| row.get(0)));
     let trigger: Option<i64> = if has_trigger_checkpoints(db)? {
         db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)))
     } else {
         None
     };
-    Ok(rule
-        .into_iter()
-        .chain(trigger)
-        .fold(pruned_through, i64::min))
+    Ok(trigger.unwrap_or(pruned_through).min(pruned_through))
 }
 
 fn prune_released_interrupt_acks_tx(
@@ -934,15 +938,11 @@ fn event_prune_end(
     batch_end: i64,
     cutoff: i64,
 ) -> Result<EventPruneBoundary> {
-    // Enabled current/retiring cursors pin the events they still need; this is
-    // the Store backlog pin model (disabled rules pin nothing). A live Git
-    // cursor protects only unconsumed native file hints from its own Agent
-    // generation. A source with no established cursor has no cursor pin.
-    let (rule, git): (Option<i64>, Option<i64>) = tx
+    // A live Git cursor protects unconsumed native file hints from its own
+    // Agent generation. A source without a cursor holds no pin.
+    let git: Option<i64> = tx
         .query_row(
-            &format!(
-                "SELECT ({RULE_EVENT_PIN}), (
-                 SELECT MIN(e.seq) - 1 FROM events e
+            "SELECT MIN(e.seq) - 1 FROM events e
                  CROSS JOIN source_state s
                     ON s.agent = e.agent AND s.generation = e.generation AND s.source = 'git'
                  CROSS JOIN agents a ON a.id = e.agent AND a.generation = e.generation
@@ -955,20 +955,16 @@ fn event_prune_end(
                    AND json_extract(e.data, '$.status') = 'completed'
                    AND (json_array_length(e.data, '$.changed_paths') > 0
                         OR json_extract(e.data, '$.changed_paths_truncated') = 1
-                        OR json_extract(e.data, '$.redacted') = 1)
-             )"
-            ),
+                        OR json_extract(e.data, '$.redacted') = 1)",
             params![pruned_through, batch_end],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .map_err(sql_error!())?;
     let mut end = batch_end;
     let mut blocker = None;
-    for (pin, reason) in [(rule, "rule"), (git, "source")] {
-        if let Some(pin) = pin.filter(|pin| *pin < end) {
-            end = pin;
-            blocker = Some(reason);
-        }
+    if let Some(pin) = git.filter(|pin| *pin < end) {
+        end = pin;
+        blocker = Some("source");
     }
     if has_trigger_checkpoints(tx)? {
         let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
@@ -1255,20 +1251,6 @@ fn subtree_members_tx(
         ));
     }
     Ok((members, false))
-}
-
-/// Preserve the input rows and retire the expansion before deleting its other members.
-fn detach_first_messages_tx(
-    tx: &Transaction<'_>,
-    members: &[SubtreeMember],
-) -> rusqlite::Result<()> {
-    detach_first_message_commands(
-        tx,
-        members
-            .iter()
-            .filter(|member| member.first_owner_message_ref)
-            .map(|member| member.id.as_str()),
-    )
 }
 
 /// The shared leaf-first physical command cleanup for retention and explicit Agent deletion.

@@ -322,8 +322,12 @@ fn current_agent_tree_tx(
             None
         };
         if let Some(observers) = guard
-            && let Some(blocker) =
-                custody_blocker_tx(tx, *num, observers, workspace_cleanup_generation)?
+            && let Some(blocker) = agent_custody::custody_blocker_tx(
+                tx,
+                *num,
+                observers,
+                workspace_cleanup_generation,
+            )?
         {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -786,7 +790,7 @@ impl Store {
 pub(crate) const CUSTODY_VISIBLE_STATES: &str = "'stopped','failed','lost'";
 
 /// Distinct Agent numbers holding unresolved custody for the default
-/// `agent.list` exclusion (the same blockers as [`custody_blocker_tx`]
+/// `agent.list` exclusion (the same blockers as [`agent_custody::custody_blocker_tx`]
 /// with observers disabled): an unexited owned process, an `unknown`
 /// artifact, or an open non-daemon, non-observer source. Each leg seeks its
 /// own table instead of scanning archived history per row, so the archived
@@ -843,40 +847,6 @@ pub(crate) fn default_list_custody_agents(connection: &Connection) -> Result<Vec
         agents.insert(row.map_err(sql_error!())?);
     }
     Ok(agents.into_iter().collect())
-}
-
-pub(super) struct CustodyBlocker {
-    pub(super) detail: String,
-    pub(super) unknown_artifact: bool,
-}
-
-/// A settled managed workspace keeps its process source open until removal.
-/// Only delete preflight can defer that exact generation's source. Every
-/// live process remains a blocker, and record deletion requires closure.
-pub(super) fn custody_blocker_tx(
-    tx: &Connection,
-    agent: i64,
-    observers: bool,
-    workspace_cleanup_generation: Option<i64>,
-) -> Result<Option<CustodyBlocker>> {
-    tx.query_row(
-        "SELECT state||' '||role||' process '||pid||' ('||owner||')',0 AS unknown_artifact FROM processes
-             WHERE state IN ('running','unknown')
-               AND (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
-         UNION ALL SELECT 'unknown artifact '||id,1 FROM artifacts WHERE agent=?1 AND json_extract(body,'$.state')='unknown'
-         UNION ALL SELECT 'open '||source||' source (generation '||generation||')',0 FROM source_state
-             WHERE agent=?1 AND state='open' AND source!='daemon'
-               AND (?2 OR source NOT IN ('os','git','workspace_process'))
-               AND NOT (source='workspace_process' AND generation IS ?3)
-         ORDER BY unknown_artifact LIMIT 1",
-        params![agent, observers, workspace_cleanup_generation],
-        |row| Ok(CustodyBlocker {
-            detail: row.get(0)?,
-            unknown_artifact: row.get(1)?,
-        }),
-    )
-    .optional()
-    .map_err(sql_error!())
 }
 
 fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<String>> {
@@ -981,26 +951,6 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
             ),
         ));
     }
-    let latest: i64=tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE agent IN (SELECT id FROM deleted_agents)",[],|r|r.get(0)).map_err(delete_sql_error!())?;
-    // Rules traverse the global log. Per-Agent sources consume only their own
-    // generation's history; the stopped-and-drained guard already excludes
-    // every live source in the selected tree.
-    let pin: Option<(String, String)> = delete_db!(
-        tx.query_row(
-            "SELECT principal,rule FROM rule_state WHERE enabled=1
-         AND (current_cursor<?1 OR (retiring_cursor<?1 AND retiring_cursor<retire_through))
-         ORDER BY principal,rule LIMIT 1",
-            [latest],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-    );
-    if let Some((principal, rule)) = pin {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!("retained history is pinned by a live rule cursor ({principal}/{rule}); retry after it catches up or remove the obsolete rule"),
-        ).with_where(AGENT_DELETE_RULE_CURSOR));
-    }
     let ids: Vec<String> = tx
         .prepare(
             "WITH RECURSIVE tree(id,depth) AS (
@@ -1027,8 +977,6 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     Ok(ids)
 }
 
-pub const AGENT_DELETE_RULE_CURSOR: &str = "store.agent_delete.rule_cursor";
-
 fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()> {
     let ids = prepare_delete_tree_tx(tx, members)?;
     for agent in members {
@@ -1045,7 +993,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     // conservative held restriction instead of violating the held/probing
     // CHECK or silently dropping the restriction. Genuinely unknown ongoing
     // probes never reach this statement: they block the delete above.
-    delete_db!(tx.execute("UPDATE provider_holds SET probe_command=NULL, state='held', updated_at=?1 WHERE probe_command IN (SELECT id FROM deleted_commands)",[now]));
+    delete_db!(provider_holds::clear_deleted_probe_claims_tx(tx, now));
     // Active cleanup attempts already block. Deleting the Agent supersedes
     // plan items that never acquired an attempt fence.
     // A deleted holder passes the worktree on to its own successor, so an
@@ -1089,19 +1037,22 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("goals", "agent"),
         ("goal_markers", "agent"),
         ("claims", "agent"),
-        ("owned_exits", "agent"),
     ] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
+    delete_db!(tx.execute(
+        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        []
+    ));
+    delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     for (table, column) in [
-        ("artifacts", "agent"),
-        ("chat_organization", "agent"),
         ("git_checkpoints", "agent"),
         ("git_checkpoint_restore_points", "agent"),
         ("git_work_tasks", "agent"),
@@ -1111,10 +1062,10 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
             []
         ));
     }
-    delete_db!(tx.execute("DELETE FROM native_child_registrations WHERE producer IN (SELECT id FROM deleted_agents) OR parent IN (SELECT id FROM deleted_agents) OR child IN (SELECT id FROM deleted_agents)",[]));
+    delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(tx.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)",[]));
     // Mark a conservative history floor before removing individual retained events.
-    delete_db!(tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[]));
+    delete_db!(retention::advance_rule_history_for_deleted_agents_tx(tx));
     delete_db!(crate::event_coverage::record_event_pruning_tx(
         tx,
         "agent IN (SELECT id FROM deleted_agents)",

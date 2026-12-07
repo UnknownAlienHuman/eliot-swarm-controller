@@ -157,13 +157,13 @@ impl RouteExecutableIdentity {
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessRestrictions {
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_os_isolation: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_network_isolation: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_detached_custody: bool,
-    #[serde(skip_serializing_if = "crate::is_false")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_shell_credential_protection: bool,
 }
 
@@ -730,6 +730,13 @@ impl RouteDefinition {
         self.legacy_profile.as_deref().unwrap_or(&self.id)
     }
 
+    /// A Task needs a concrete model and a named qualifying ProcessProfile.
+    pub fn has_task_model(&self) -> bool {
+        self.legacy_profile.is_none()
+            && self.model != NATIVE_DEFAULT_ROUTE_MODEL
+            && !is_scoped_profile_route_id(&self.id)
+    }
+
     fn validate(
         &self,
         accounts: &BTreeMap<String, AccountDefinition>,
@@ -797,18 +804,31 @@ pub fn default_legacy_profile_account_id(harness: &str, profile: &str) -> String
     format!("profile-{digest}")
 }
 
+pub fn seeded_profile_route_id(harness: &str, profile: &str, account: &str, model: &str) -> String {
+    let digest = super::inference::sha256_hex(
+        format!("{harness}\0{profile}\0{account}\0{model}").as_bytes(),
+    );
+    format!("profile-route-{digest}")
+}
+
+pub fn is_scoped_profile_route_id(id: &str) -> bool {
+    id.strip_prefix("profile-route-")
+        .is_some_and(|digest| crate::is_lowercase_hex(digest, 64))
+}
+
 impl RoutesDefinition {
     /// Seed a profile and its historical capacity principal, using only
-    /// nonsecret fields. An existing configuration entry wins over a retained
-    /// snapshot of the same profile.
-    pub fn seed_legacy_profile(
+    /// nonsecret fields. Retained routes stay available under their original IDs.
+    /// A native-default profile still needs its legacy binding so an older
+    /// daemon can dispatch an omitted model after rollback.
+    pub fn seed_profile_route(
         &mut self,
         profile: &str,
         harness: &str,
         model: Option<&str>,
         legacy_account: Option<&str>,
         max_live: Option<u64>,
-    ) -> &mut RouteDefinition {
+    ) {
         let account = if let Some(name) = legacy_account {
             if let Some(mapping) = self
                 .legacy_account
@@ -834,42 +854,68 @@ impl RoutesDefinition {
                 max_live: max_live.unwrap_or(i64::MAX as u64),
                 reserve: 0,
             });
-        if let Some(index) = self.route.iter().position(|route| {
-            route.legacy_profile.as_deref() == Some(profile)
-                && route.harness == harness
-                && route.account == account
-        }) {
-            return &mut self.route[index];
-        }
-        let digest =
-            super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
         let family = model
             .and_then(super::model_family)
             .unwrap_or_else(|| harness.to_owned());
-        let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
-        let index = self.route.len();
+        let native_default = model.is_none();
+        let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL);
+        let scoped = seeded_profile_route_id(harness, profile, &account, model);
+        if self.route.iter().any(|route| {
+            let same_account = route.harness == harness && route.account == account;
+            if native_default {
+                return same_account && route.legacy_profile.as_deref() == Some(profile);
+            }
+            route.id == scoped
+                || same_account
+                    && route.model == model
+                    && (route.id == profile || route.legacy_profile.as_deref() == Some(profile))
+        }) {
+            return;
+        }
+        let id = if native_default {
+            let digest =
+                super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
+            format!("legacy-route-{digest}")
+        } else if valid_id(profile)
+            && self.route.iter().all(|route| {
+                route.id != profile && route.legacy_profile.as_deref() != Some(profile)
+            })
+        {
+            profile.to_owned()
+        } else {
+            scoped
+        };
         self.route.push(RouteDefinition {
-            id: format!("legacy-route-{digest}"),
+            id,
             harness: harness.to_owned(),
-            model,
+            model: model.to_owned(),
             family,
             account,
-            priority: 1,
+            priority: i64::from(native_default),
             fallback: Vec::new(),
             price: serde_json::Value::String("unknown".into()),
             verified_version: UNVERIFIED_ROUTE_VERSION.into(),
-            legacy_profile: Some(profile.to_owned()),
+            legacy_profile: native_default.then(|| profile.to_owned()),
         });
-        &mut self.route[index]
     }
-}
 
-impl RouteDefinition {
-    pub fn set_legacy_model(&mut self, model: Option<&str>) {
-        self.model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
-        self.family = model
-            .and_then(super::model_family)
-            .unwrap_or_else(|| self.harness.clone());
+    /// A fresh publication can carry or remove legacy bindings from its
+    /// predecessor. It cannot introduce or change one.
+    pub fn require_retained_profile_routes(&self, previous: Option<&Self>) -> Result<()> {
+        let retained = |route: &RouteDefinition| {
+            previous.is_some_and(|previous| previous.route.contains(route))
+        };
+        if self
+            .route
+            .iter()
+            .any(|route| route.legacy_profile.is_some() && !retained(route))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "new or changed routes require an explicit model and account without legacy_profile",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1699,30 +1745,6 @@ impl TriggersEditRequest {
     }
 }
 
-impl super::discovery::Checked for RoutesGetRequest {
-    type Reply = RoutesGetResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::RoutesGet as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
-impl super::discovery::Checked for RoutesEditRequest {
-    type Reply = RoutesEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::RoutesEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
 impl super::discovery::Checked for RoutesQualificationRequest {
     type Reply = RoutesQualificationResponse;
     const METHOD: &'static str = super::discovery::METHODS
@@ -1768,48 +1790,12 @@ impl super::discovery::Checked for RouteQualifyRequest {
     }
 }
 
-impl super::discovery::Checked for WorkflowGetRequest {
-    type Reply = WorkflowGetResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowGet as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
-impl super::discovery::Checked for WorkflowEditRequest {
-    type Reply = WorkflowEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
 impl super::discovery::Checked for TriggersGetRequest {
     type Reply = TriggersGetResponse;
     const METHOD: &'static str =
         super::discovery::METHODS[super::discovery::MethodHandler::TriggersGet as usize].name;
     fn check(&self) -> Result<()> {
         Ok(())
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
-    }
-}
-
-impl super::discovery::Checked for TriggersEditRequest {
-    type Reply = TriggersEditResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::TriggersEdit as usize].name;
-    fn check(&self) -> Result<()> {
-        self.validate()
     }
     fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
         self.validate_response(reply)
@@ -1852,18 +1838,5 @@ impl TriggerFolderIntakeRequest {
             ));
         }
         Ok(())
-    }
-}
-
-impl super::discovery::Checked for TriggerFolderIntakeRequest {
-    type Reply = super::TaskMutationResponse;
-    const METHOD: &'static str = super::discovery::METHODS
-        [super::discovery::MethodHandler::TriggerFolderIntake as usize]
-        .name;
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
     }
 }

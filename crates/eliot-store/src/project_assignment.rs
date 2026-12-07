@@ -13,6 +13,36 @@ const LAUNCH: &str = "project.assignment.launch";
 const RELEASE: &str = "project.assignment.release";
 pub(super) const MANAGER_LAUNCH_ARG: &str = "project_assignment_launch";
 
+pub(super) struct RemoteProjectAssignment<'a> {
+    pub(super) project: &'a str,
+    pub(super) epoch: i64,
+    pub(super) revision: i64,
+    pub(super) remote_manager: String,
+    pub(super) remote_anchor: Option<i64>,
+    pub(super) remote_anchor_generation: Option<i64>,
+}
+
+pub(super) fn write_remote_project_assignment_tx(
+    tx: &Transaction<'_>,
+    assignment: RemoteProjectAssignment<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO project_assignments(project,epoch,revision,remote_manager,remote_anchor,remote_anchor_generation)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(project) DO UPDATE SET manager=NULL,manager_generation=NULL,start_command=NULL,
+            epoch=excluded.epoch,revision=excluded.revision,remote_manager=excluded.remote_manager,
+            remote_anchor=excluded.remote_anchor,remote_anchor_generation=excluded.remote_anchor_generation",
+        params![
+            assignment.project,
+            assignment.epoch,
+            assignment.revision,
+            assignment.remote_manager,
+            assignment.remote_anchor,
+            assignment.remote_anchor_generation
+        ],
+    )
+}
+
 pub(super) struct AssignmentWrite<'a> {
     id: &'a str,
     method: &'static str,

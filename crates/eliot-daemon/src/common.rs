@@ -4,6 +4,8 @@ use eliot_core::{Error, ErrorCode, parse_elapsed_duration};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const PAGE_MAX: usize = 1_000;
+pub(crate) const MANAGED_LAUNCH_DEFAULT_GOAL: &str =
+    "Complete the assigned project work and satisfy the Goal check.";
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()

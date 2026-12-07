@@ -257,13 +257,14 @@ impl Store {
             };
             let mut pruned_calls = 0usize;
             for id in call_ids {
-                pruned_calls += tx
-                    .execute(
-                        "DELETE FROM inference_calls WHERE id=?1 AND client_id=?2
-                         AND state='released' AND cleanup_complete=1",
-                        params![id, client],
-                    )
-                    .map_err(sql_error!())?;
+                pruned_calls += delete_released_call_tx(
+                    tx,
+                    ReleasedCallRetention {
+                        call_id: &id,
+                        client_id: client,
+                    },
+                )
+                .map_err(sql_error!())?;
             }
 
             // Preserve every write still inside the live mutation-ID window,
@@ -363,10 +364,14 @@ impl Store {
             if retention_receipts >= MAX_INFERENCE_RETENTION_RECEIPTS {
                 return Err(Error::new(ErrorCode::Capacity, "inference retention receipt capacity reached; reconcile release and retention"));
             }
-            db!(tx.execute(
-                "UPDATE inference_clients SET retain_after_seq=?2,write_retain_after_seq=?3,expired_id_through_ms=?4
-                 WHERE client_id=?1",
-                params![client, new_call_floor, new_write_floor, expired_through],
+            db!(update_inference_client_retention_tx(
+                tx,
+                InferenceClientRetention {
+                    client_id: client,
+                    retain_after_seq: new_call_floor,
+                    write_retain_after_seq: new_write_floor,
+                    expired_id_through_ms: expired_through,
+                },
             ));
             let result = InferenceRetentionResponse {
                 retain_after_seq: new_call_floor,

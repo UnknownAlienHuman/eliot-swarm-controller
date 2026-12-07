@@ -17,11 +17,9 @@ use super::{
     command_binding, commit_transaction, decode_json, digest_id_bound, encode_json,
     enforce_page_bytes, has_pending_send_input, has_unknown_gate, history_expired,
     insert_daemon_event_for_command, insert_daemon_event_input, insert_write_receipt_tx,
-    load_agent_by_num, load_command_record, owner_submission_event_tx, provider_holds,
-    validate_external_call_id, validate_limit, validate_mutation_admission, validate_ulid,
-    write_binding,
+    load_agent_by_num, load_command_record, owner_submission_event_tx, validate_external_call_id,
+    validate_limit, validate_mutation_admission, validate_ulid, write_binding,
 };
-use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, CommandState, Event,
@@ -1224,69 +1222,6 @@ impl Store {
         Ok(response)
     }
 
-    /// Count or explicitly purge owner-sent legacy advisory-attention mail.
-    /// A purge is accepted only when the preview count still matches inside
-    /// the same immediate transaction as the delete.
-    pub fn purge_legacy_attention_advisories(
-        &mut self,
-        expected_message_count: Option<i64>,
-    ) -> Result<(i64, i64)> {
-        if expected_message_count.is_some_and(|count| count < 0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "expected_message_count must be non-negative",
-            ));
-        }
-        self.ensure_committed_reads()?;
-        let count_matches = |connection: &rusqlite::Connection| {
-            connection
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*) FROM messages WHERE {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}"
-                    ),
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(sql_error!())
-        };
-
-        let Some(expected) = expected_message_count else {
-            return count_matches(&self.connection).map(|matching| (matching, 0));
-        };
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let matching = count_matches(&tx)?;
-            if matching != expected {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    format!("legacy advisory preview was {expected} but {matching} now match"),
-                ));
-            }
-            let deleted = tx
-                .execute(
-                    &format!(
-                        "DELETE FROM messages WHERE {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE}"
-                    ),
-                    [],
-                )
-                .map_err(sql_error!())?;
-            if i64::try_from(deleted).ok() != Some(matching) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "legacy advisory delete count disagrees with its preview",
-                ));
-            }
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok((matching, matching))
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     /// Highest message row id in the caller's resolved mailbox, 0 when empty.
     /// A mailbox long-poll baselines this before subscribing: any new
     /// delivery raises the watermark, so the wake never depends on an unread
@@ -1749,27 +1684,6 @@ impl Store {
             value,
             events: Vec::new(),
         }))
-    }
-
-    /// Atomically claim one notice, or suppress it (cooldown from
-    /// actual presentation, open/unknown notice command, unknown command
-    /// or turn, pending request, provider hold, busy/waiting/input-pending
-    /// mail recipient, or nothing pending) returning `Ok(None)` and
-    /// recording nothing. A claim preserves the prior presentation time
-    /// (0 until first presentation); mail wakes and claim conflicts share
-    /// one cooldown and one open notice command. An unread reply to the
-    /// recipient's own mail, admitted after the last presentation, skips
-    /// only that cooldown; every other gate still applies.
-    pub fn notice_claim(
-        &mut self,
-        recipient: &str,
-        notice_command: &str,
-        now: i64,
-    ) -> Result<Option<NoticeClaim>> {
-        self.ensure_writer_healthy()?;
-        let result = self.notice_claim_inner(recipient, notice_command, now);
-        self.fault_on_persistence_error(&result);
-        result
     }
 
     /// Release a claimed notice whose notice command was never admitted, so a
@@ -3007,11 +2921,12 @@ impl Store {
         Ok(recipients)
     }
 
-    fn notice_claim_inner(
+    pub(super) fn notice_claim_inner(
         &mut self,
         recipient: &str,
         notice_command: &str,
         now: i64,
+        provider_suppresses: impl FnOnce(&Transaction<'_>, &Agent) -> Result<bool>,
     ) -> Result<Option<NoticeClaim>> {
         let num = parse_agent_id(recipient)?;
         if notice_command.trim().is_empty() {
@@ -3036,7 +2951,7 @@ impl Store {
                 return Ok(None);
             }
         };
-        if notice_suppressed_tx(&tx, num, &agent, now)? {
+        if notice_suppressed_tx(&tx, num, &agent, now)? || provider_suppresses(&tx, &agent)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(None);
         }
@@ -3372,12 +3287,8 @@ fn fresh_requested_wake_tx(tx: &Transaction<'_>, num: i64) -> Result<bool> {
     .map_err(sql_error!())
 }
 
-/// Shared suppression gates: cooldown from actual presentation, open
-/// notice command, unknown command/turn, pending request, provider hold,
-/// or busy/waiting/input-pending mail recipient. Suppression records
-/// nothing. Mail defers on busy, pending or unknown input.
-/// An unread reply to the recipient's own mail or a fresh completion it
-/// registered skips only the cooldown.
+/// Check the local mail gates. A qualifying self-requested reply or
+/// completion skips only the presentation cooldown.
 fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64) -> Result<bool> {
     if matches!(agent.state, AgentState::Busy | AgentState::Waiting)
         || has_pending_send_input(tx, num, agent.generation)?
@@ -3417,24 +3328,15 @@ fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64)
     if has_unknown_gate(tx, num)? {
         return Ok(true);
     }
-    let pending_request: bool = tx
-        .query_row(
-            "SELECT EXISTS(
+    tx.query_row(
+        "SELECT EXISTS(
                  SELECT 1 FROM pending_requests
                  WHERE agent = ?1 AND generation = ?2 AND state = 'pending'
              )",
-            params![num, agent.generation],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if pending_request {
-        return Ok(true);
-    }
-    match provider_holds::require_unheld_tx(tx, agent) {
-        Ok(()) => Ok(false),
-        Err(error) if error.code == ErrorCode::ProviderHeld => Ok(true),
-        Err(error) => Err(error),
-    }
+        params![num, agent.generation],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
 }
 
 fn mailbox_name(num: i64) -> String {

@@ -658,11 +658,6 @@ fn latest_turn_has_withheld_marker(connection: &Connection, agent: &Agent) -> Re
     }
 }
 
-/// Whether another automatic attempt is allowed for this generation.
-fn attempt_allowed(connection: &Connection, agent: &Agent, now: i64) -> Result<bool> {
-    switch_budget_available(connection, agent, now)
-}
-
 /// A failed no-write Resume may leave owed work on its exact predecessor
 /// generation. Bind its receipt to the current generation's exact agent.starting
 /// event, then use the immediately preceding generation for task history.
@@ -765,7 +760,7 @@ fn owed_work(
     startup_recovery: Option<capacity::StartupRecovery>,
     now: i64,
 ) -> Result<Option<OwedWork>> {
-    if !attempt_allowed(connection, agent, now)? {
+    if !switch_budget_available(connection, agent, now)? {
         return Ok(None);
     }
     let num = parse_agent_id(&agent.id)?;

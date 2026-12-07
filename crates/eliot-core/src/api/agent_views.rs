@@ -1053,7 +1053,7 @@ pub struct GitCheckpointView {
     /// Changed files that exist only in the worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withheld: Vec<GitCheckpointWithheld>,
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withheld_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1088,7 +1088,7 @@ pub struct AgentWorkTruthView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<GitCheckpointView>,
     /// The final checkpoint waits for proof that the session's process tree exited.
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<AgentHandoffView>,
@@ -1477,9 +1477,9 @@ pub struct HardenedGitHubPublication {
     pub repository_id: u64,
     /// Numeric GitHub user ID, or App ID when an installation is configured.
     pub actor_id: u64,
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_os_isolation: bool,
-    #[serde(default, skip_serializing_if = "crate::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_network_isolation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<GitHubAppCredential>,

@@ -60,6 +60,7 @@ pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement, TriggerSlotSource};
+mod agent_custody;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
@@ -1172,7 +1173,6 @@ pub use native_children::{
 };
 mod agent_edits;
 mod agent_lifecycle;
-pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
 mod auth_login;
 mod native_events;
 mod native_session_failure;
@@ -1183,6 +1183,7 @@ pub use owner_decisions::{
     MissingWork, OwnerDecisionAdmission, OwnerInboxPage, OwnerProjection, StuckStates,
     WorkCommitProof, WorkCommitRequest,
 };
+mod chat_organization;
 mod observer_live;
 mod organization;
 mod processes;
@@ -3871,18 +3872,41 @@ impl Store {
         }
     }
 
-    /// Exact current-generation start, including a failed launch with no turn.
-    /// Generation is unique for launch/resume; never substitute another Agent
-    /// or a timestamp-near command when retention removed the causal command.
+    /// Read the command that started the generation. Later Resume admissions
+    /// can target the same generation without ever starting a Runtime.
     pub fn generation_start_command(
         &self,
         agent: &str,
         generation: i64,
     ) -> Result<Option<Command>> {
-        let id: Option<String> = self.connection.query_row(
-            "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb IN ('launch', 'resume') ORDER BY created_at DESC, id DESC LIMIT 1",
-            params![parse_agent_id(agent)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error!())?;
+        let id: Option<String> = self
+            .connection
+            .prepare_cached(
+                "WITH start(id) AS (
+                     SELECT COALESCE(
+                         (SELECT json_extract(data, '$.command_id') FROM events
+                          WHERE agent = ?1 AND generation = ?2 AND source = 'daemon'
+                            AND kind = 'command.dispatched'
+                            AND json_extract(data, '$.verb') IN ('launch', 'resume')
+                          ORDER BY seq LIMIT 1),
+                         (SELECT json_extract(data, '$.command_id') FROM events
+                          WHERE agent = ?1 AND generation = ?2 AND source = 'daemon'
+                            AND kind = 'agent.starting'
+                          ORDER BY seq LIMIT 1))
+                 )
+                 SELECT c.id FROM commands c, start
+                 WHERE c.target = ?1 AND c.generation = ?2 AND c.verb IN ('launch', 'resume')
+                   AND (c.id = start.id OR (start.id IS NULL AND (
+                       c.verb = 'launch' OR (
+                           c.state IN ('dispatched', 'applied', 'failed', 'unknown')
+                           AND (c.expected_generation IS NULL OR c.expected_generation < c.generation)
+                           AND json_extract(c.outcome, '$.stage') IS NOT 'workspace'))))
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT 1",
+            )
+            .map_err(sql_error!())?
+            .query_row(params![parse_agent_id(agent)?, generation], |row| row.get(0))
+            .optional()
+            .map_err(sql_error!())?;
         id.map(|id| self.get_command(&id))
             .transpose()
             .map(Option::flatten)
@@ -4377,8 +4401,6 @@ impl Store {
     }
 
     /// Replay must report pruned history instead of silently omitting it.
-    /// Live rule cursors always stay above this floor, so the rule worker
-    /// never trips here; client-supplied replay cursors do.
     fn require_retained(&self, after: i64) -> Result<()> {
         let retained = retention::coverage_pruned_through(&self.connection)?;
         if after < retained {

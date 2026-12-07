@@ -22,7 +22,8 @@ use eliot_plugin::{
     session::{
         EVENT_DEADLINE, StreamSource, approval_reply_args, attach_final_text, attach_native_error,
         is_blank_native_text, native_no_write, next_input_outcomes, rejected_control,
-        request_event_id, request_reply_applied, unknown_control, with_claimed_context,
+        request_event_id, request_reply_applied, request_settlement_event, unknown_control,
+        with_claimed_context,
     },
     usage::FirstCallUsage,
 };
@@ -3294,15 +3295,9 @@ impl EventProcessor {
             .await
         {
             Ok(()) => {
-                let native_id = request_event_id(request_id, "request.closed", "claude", "Claude")?;
-                if let Err(error) = self
-                    .commit_event(
-                        "request.closed",
-                        native_id,
-                        json!({"request_id": request_id, "turn_id": turn_id}),
-                    )
-                    .await
-                {
+                let (kind, data) = request_settlement_event(request_id, turn_id, None);
+                let native_id = request_event_id(request_id, kind, "claude", "Claude")?;
+                if let Err(error) = self.commit_event(kind, native_id, data).await {
                     if let Some(entry) = self.pending_requests.get_mut(request_id) {
                         entry.reply_state = NativeReplyState::Unknown;
                     }
@@ -3491,12 +3486,8 @@ impl EventProcessor {
         // The decision is delivered: bind the exact resolution to this reply.
         // A failed commit still latches unknown without a rewrite — the CLI
         // already holds the decision.
-        let data = json!({
-            "command_id": command_id,
-            "request_id": request_id,
-            "turn_id": turn_id,
-        });
-        let native_id = match request_event_id(request_id, "request.resolved", "claude", "Claude") {
+        let (kind, data) = request_settlement_event(request_id, turn_id, Some(command_id));
+        let native_id = match request_event_id(request_id, kind, "claude", "Claude") {
             Ok(native_id) => native_id,
             Err(_) => {
                 self.retain_unknown_reply(request_id, command_id).await;
@@ -3507,7 +3498,7 @@ impl EventProcessor {
                 ));
             }
         };
-        if let Err(error) = self.commit_event("request.resolved", native_id, data).await {
+        if let Err(error) = self.commit_event(kind, native_id, data).await {
             self.retain_unknown_reply(request_id, command_id).await;
             return Ok(unknown_control(&format!(
                 "Claude request resolution was not committed: {}",
@@ -3533,12 +3524,9 @@ impl EventProcessor {
             let Some(entry) = self.pending_requests.get(&request_id) else {
                 continue;
             };
-            let data = json!({
-                "request_id": request_id,
-                "turn_id": entry.turn_id,
-            });
-            let native_id = request_event_id(&request_id, "request.closed", "claude", "Claude")?;
-            self.commit_event("request.closed", native_id, data).await?;
+            let (kind, data) = request_settlement_event(&request_id, &entry.turn_id, None);
+            let native_id = request_event_id(&request_id, kind, "claude", "Claude")?;
+            self.commit_event(kind, native_id, data).await?;
             self.pending_requests.remove(&request_id);
         }
         Ok(())

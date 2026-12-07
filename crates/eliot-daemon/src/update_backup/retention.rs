@@ -11,7 +11,7 @@ use serde_json::Value;
 pub(super) const RETIREMENT_SUFFIX: &str = ".retiring";
 const MAX_PARTS: u64 = 16;
 const MAX_RESTORE_POINTS: usize = 16;
-const MAX_PROOF_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_JOURNAL_PROOF_BYTES: u64 = 512 * 1024 * 1024;
 type PartIdentity = (PathBuf, eliot_plugin::FileIdentity, u64, SystemTime);
 
 #[cfg(windows)]
@@ -138,10 +138,17 @@ struct RetirementReceipt {
     part_hashes: Vec<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct RuntimeRetentionObservation {
+    pub(crate) journal: Option<String>,
+    pub(crate) target: Option<ExecutionScope>,
+}
+
 pub(crate) fn sweep_runtime_retention(
     root: &Path,
     store: &StoreHandle,
     after: &mut Option<String>,
+    observation: &mut RuntimeRetentionObservation,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
     #[cfg(windows)] remove_temp: fn(
@@ -150,6 +157,7 @@ pub(crate) fn sweep_runtime_retention(
         &str,
     ) -> Result<()>,
 ) -> Result<()> {
+    *observation = RuntimeRetentionObservation::default();
     let plugins = root.join("plugins");
     if !plugins
         .try_exists()
@@ -171,13 +179,17 @@ pub(crate) fn sweep_runtime_retention(
         *after = None;
         return Ok(());
     };
+    observation.journal = Some(name.clone());
     *after = Some(name.clone());
+    #[cfg(windows)]
+    let mut temp_scope = None;
     #[cfg(windows)]
     let temp: Result<Option<_>> = (|| {
         let parent = crate::platform::script_file::Directory::open(&plugins)?;
         let Some((record, bytes)) = read_runtime_temp(&parent, &name)? else {
             return Ok(None);
         };
+        temp_scope = Some(record.binding.scope.clone());
         let writer = match retention_writer(store) {
             Ok(writer) => writer,
             Err(error) if error.code == ErrorCode::Busy => return Ok(None),
@@ -201,12 +213,20 @@ pub(crate) fn sweep_runtime_retention(
     };
     #[cfg(windows)]
     {
-        if let Some((parent, record, bytes)) = temp? {
+        if let Some((parent, record, bytes)) = temp.inspect_err(|_| {
+            observation.target = temp_scope.clone();
+        })? {
             let parent = std::sync::Arc::new(parent);
-            remove_temp(parent.clone(), &record.directory, &record.identity)?;
+            remove_temp(parent.clone(), &record.directory, &record.identity).inspect_err(|_| {
+                observation.target = temp_scope.clone();
+            })?;
             // A crash after removal leaves a retryable record, with no live writer.
             // The existing relative removal checks the originally read bytes.
-            parent.remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)?;
+            parent
+                .remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)
+                .inspect_err(|_| {
+                    observation.target = temp_scope.clone();
+                })?;
         }
     }
     result
@@ -350,7 +370,7 @@ fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Opt
     Ok(candidate)
 }
 
-fn restore_points(root: &Path, budget: &mut u64) -> Result<Vec<RuntimeRestorePoint>> {
+fn restore_point_ids(root: &Path) -> Result<Vec<String>> {
     let entries =
         fs::read_dir(root).map_err(|error| io_error("list Store restore points", error))?;
     let mut ids = Vec::new();
@@ -376,18 +396,19 @@ fn restore_points(root: &Path, budget: &mut u64) -> Result<Vec<RuntimeRestorePoi
         ));
     }
     ids.sort_unstable();
-    ids.into_iter()
-        .map(|id| {
-            let point = update_backup_path(root, &id)?;
-            charge_bytes(&point, budget).map_err(|error| {
-                restore_gap(format!(
-                    "Restore point {id} blocks cleanup. {}",
-                    error.message
-                ))
-            })?;
-            RuntimeRestorePoint::open(root, id)
-        })
-        .collect()
+    Ok(ids)
+}
+
+// Run under the Store writer. Shutdown can publish a restore point while the
+// sweep holds operator custody, and publication itself may not change SQLite.
+fn require_same_restore_points(root: &Path, backup_ids: &[String]) -> Result<()> {
+    if restore_point_ids(root)?.as_slice() != backup_ids {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Store restore points changed during Runtime cleanup proof",
+        ));
+    }
+    Ok(())
 }
 
 fn retire_chain<'a>(
@@ -407,11 +428,16 @@ fn retire_chain<'a>(
     }
     let path = plugins.join(name);
     let marker = plugins.join(format!("{name}{RETIREMENT_SUFFIX}"));
-    let mut budget = MAX_PROOF_BYTES;
+    let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let existing = read_receipt(plugins, name)?;
     let resuming = existing.is_some();
+    let backup_ids = {
+        let _store = retention_writer(writer)?;
+        restore_point_ids(root)?
+    };
     let (receipt, revision) = if let Some(receipt) = existing {
-        for point in restore_points(root, &mut budget)? {
+        for id in &backup_ids {
+            let point = RuntimeRestorePoint::open(root, id.clone())?;
             require_receipt_coverage(&receipt, &point.id, &point.manifest)?;
         }
         (receipt, None)
@@ -420,11 +446,42 @@ fn retire_chain<'a>(
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
-        let backups = restore_points(root, &mut budget)?;
-        let revision = retention_writer(writer)?.usage_revision()?;
-        let store = Store::open_read_only(&root.join("eliot.db"))?;
-        let Some(receipt) = prove_retirement(plugins, name, &store, backups, hashes)? else {
+        let store_path = root.join("eliot.db");
+        // Reject uncovered chains before reading full backup images. Keep the
+        // live Store snapshot short so verification cannot hold back its WAL.
+        {
+            let backups = backup_ids
+                .iter()
+                .map(|id| RuntimeRestorePoint::open_unverified(root, id.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            let store = Store::open_read_only(&store_path)?;
+            prove_retirement(plugins, name, &store, &backups, last_part, false)?;
+        }
+        let backups = backup_ids
+            .iter()
+            .cloned()
+            .map(|id| RuntimeRestorePoint::open(root, id))
+            .collect::<Result<Vec<_>>>()?;
+        // Backup verification may take seconds. Sample a new live snapshot
+        // only after it finishes and repeat the custody and receipt checks.
+        let revision = {
+            let store = retention_writer(writer)?;
+            require_same_restore_points(root, &backup_ids)?;
+            store.usage_revision()?
+        };
+        let store = Store::open_read_only(&store_path)?;
+        let Some(binding) = prove_retirement(plugins, name, &store, &backups, last_part, true)?
+        else {
             return retention_writer(writer);
+        };
+        let receipt = RetirementReceipt {
+            version: 1,
+            binding,
+            covered_backups: backups
+                .into_iter()
+                .map(|point| (point.id, point.manifest.backup_hash))
+                .collect(),
+            part_hashes: hashes,
         };
         (receipt, Some(revision))
     };
@@ -434,7 +491,8 @@ fn retire_chain<'a>(
     let proof = Some((&mut budget, lock.as_mut()));
     let identities = verify_parts(plugins, last_part, &receipt, resuming, proof)?;
     let store = retention_writer(writer)?;
-    // Operator custody protects the backups. The writer revision covers all live receipts.
+    require_same_restore_points(root, &backup_ids)?;
+    // The writer revision covers all live receipts.
     if revision.is_some() && revision != Some(store.usage_revision()?) {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -460,16 +518,17 @@ fn prove_retirement(
     plugins: &Path,
     name: &str,
     store: &Store,
-    backups: Vec<RuntimeRestorePoint>,
-    part_hashes: Vec<String>,
-) -> Result<Option<RetirementReceipt>> {
+    backups: &[RuntimeRestorePoint],
+    last_part: u64,
+    repair_pending: bool,
+) -> Result<Option<Binding>> {
     let path = plugins.join(name);
     let mut start = None;
     let mut witness = None;
     let mut repaired_ack = false;
     Journal::reconcile_restore(
         &path,
-        part_hashes.len() as u64 - 1,
+        last_part,
         validate_runtime_journal,
         |binding, record| {
             match record {
@@ -480,7 +539,7 @@ fn prove_retirement(
                         ));
                     }
                     start = require_runtime_exit(store, binding)?;
-                    for backup in &backups {
+                    for backup in backups {
                         require_runtime_exit(&backup.store, binding)
                             .map_err(|error| backup_blocker(backup, error))?;
                     }
@@ -497,7 +556,7 @@ fn prove_retirement(
                         Ok(())
                     };
                     require(store)?;
-                    for backup in &backups {
+                    for backup in backups {
                         require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
                     }
                 }
@@ -514,7 +573,7 @@ fn prove_retirement(
                             range.is_none_or(|range| (ack.first_seq, ack.last_seq) == range)
                         })
                         .ok_or_else(missing)?;
-                    for backup in &backups {
+                    for backup in backups {
                         let watermarks = backup
                             .manifest
                             .runtime_sources
@@ -542,7 +601,7 @@ fn prove_retirement(
                     // A rejection settles delivery only. Covered copies still
                     // need the normal Store proof, and only pending frames
                     // can be repaired with an ACK.
-                    if matches!(receipt, SourceReceipt::Pending) {
+                    if repair_pending && matches!(receipt, SourceReceipt::Pending) {
                         repaired_ack = true;
                         return Ok(Some(live_ack));
                     }
@@ -552,15 +611,7 @@ fn prove_retirement(
         },
     )?;
     // ACK repair changes the sealed bytes and requires another sweep.
-    Ok((!repaired_ack).then(|| RetirementReceipt {
-        version: 1,
-        binding: witness.expect("Runtime start was verified"),
-        covered_backups: backups
-            .into_iter()
-            .map(|point| (point.id, point.manifest.backup_hash))
-            .collect(),
-        part_hashes,
-    }))
+    Ok((!repaired_ack).then(|| witness.expect("Runtime start was verified")))
 }
 
 fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<Option<CommandScope>> {
@@ -640,7 +691,7 @@ pub(super) fn verify_restored_retirement(
     } else {
         require_receipt_coverage(&receipt, id, manifest)?;
     }
-    let mut budget = MAX_PROOF_BYTES;
+    let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let proof = Some((&mut budget, None));
     verify_parts(plugins, last_part, &receipt, true, proof).map(|_| true)
 }

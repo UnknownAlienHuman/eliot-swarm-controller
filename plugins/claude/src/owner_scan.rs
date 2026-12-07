@@ -114,26 +114,6 @@ fn same_project_scope(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Entries that match the shared best-effort guard for direct Owner transports.
-pub fn find_owner_entries<'a>(
-    entries: &'a [OwnerMcpEntry],
-    controller_executable: Option<&str>,
-    cloud_mcp_hostname: Option<&str>,
-) -> Vec<&'a OwnerMcpEntry> {
-    entries
-        .iter()
-        .filter(|entry| {
-            eliot_core::is_owner_swarm_server(
-                entry.command.as_deref(),
-                entry.args.as_deref(),
-                entry.url.as_deref(),
-                controller_executable,
-                cloud_mcp_hostname,
-            )
-        })
-        .collect()
-}
-
 /// Refuse the start when an owner Swarm entry is reachable under `inherit`.
 /// Names the entry and its source kind; paths stay out of the message.
 pub fn refuse_owner_mcp_sources(
@@ -173,8 +153,15 @@ fn refuse_owner_entries(
     cloud_mcp_hostname: Option<&str>,
 ) -> Result<()> {
     let entries = scan_owner_mcp_sources(workspace, root, config_file)?;
-    let hits = find_owner_entries(&entries, controller_executable.to_str(), cloud_mcp_hostname);
-    if let Some(hit) = hits.first() {
+    if let Some(hit) = entries.iter().find(|entry| {
+        eliot_core::is_owner_swarm_server(
+            entry.command.as_deref(),
+            entry.args.as_deref(),
+            entry.url.as_deref(),
+            controller_executable.to_str(),
+            cloud_mcp_hostname,
+        )
+    }) {
         return Err(shared_scan::refusal_error(
             "Claude inherit MCP keeps the owner Swarm MCP server",
             &hit.name,
@@ -393,7 +380,8 @@ fn source_entries(document: &Value, source: &'static str) -> Result<Vec<OwnerMcp
                 "an MCP command, argument, or URL uses native environment expansion",
             ));
         }
-        let (command, args) = project_command(object.get("command"), object.get("args"));
+        let (command, args) =
+            shared_scan::project_string_command_args(object.get("command"), object.get("args"));
         entries.push(OwnerMcpEntry {
             name: name.clone(),
             command,
@@ -403,16 +391,4 @@ fn source_entries(document: &Value, source: &'static str) -> Result<Vec<OwnerMcp
         });
     }
     Ok(entries)
-}
-
-/// Project one stdio command shape. A string command with no `args` key
-/// carries no argument vector (explicitly empty: it cannot select
-/// `swarm mcp`); an `args` array splits into the vector, with a malformed
-/// vector projecting as unknown (fail closed toward refusal). Anything
-/// else is unknown.
-fn project_command(
-    command: Option<&Value>,
-    args: Option<&Value>,
-) -> (Option<String>, Option<Vec<String>>) {
-    shared_scan::project_string_command_args(command, args)
 }
