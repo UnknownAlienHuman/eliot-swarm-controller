@@ -1043,10 +1043,10 @@ fate = "rewrite"
 stage = 7
 target = "integrator.md"
 take = "Keep Git Fetch and diff DTOs and their binding checks."
-why = "Task Candidates own publication. The retired typed Git Publish inputs and outcomes have no current readers. Historical command readback uses the stored command envelope."
+why = "Task publication uses admitted Candidates and recorded steps. Historical git.publish commands read back through generic command arguments and outcomes."
 src = "checked"
 edits = [
-  { stage = 7, what = "Remove the retired typed publication path after Task Candidate cutover. Keep legacy command readback, the startup drain check, and project-check receipts.", symbols = ["require_legacy_publication_drained"] },
+  { stage = 7, what = "Remove the retired typed publication path after Task Candidate cutover. Keep legacy command readback and the startup drain check.", symbols = ["require_legacy_publication_drained"] },
 ]
 
 [[entry]]
@@ -1250,7 +1250,7 @@ why = "проверки состояний команд уже есть и ну�
 src = "checked"
 edits = [
   { stage = 2, what = "Keep Agent command transitions for Store lifecycle and dispatch. Implement the pure Task reducer and ClaimFacts in eliot-core, with the table export sourced from that reducer and wired into Task admission through eliot-store.", refs = ["crates/eliot-core/src/command.rs:296"], symbols = ["command_transition_allowed"] },
-  { stage = 7, what = "Retire new legacy publication admission and retain command verb readback.", refs = ["crates/eliot-core/src/command.rs:62", "crates/eliot-core/src/command.rs:93"], symbols = ["GitPublish"] },
+  { stage = 7, what = "Read the retired git.publish verb as a historical string. Checked publication goes through Task." },
 ]
 
 [[entry]]
@@ -6560,6 +6560,15 @@ take = "Move events.put send, exact source ACK validation and rejection versus u
 why = "Part of the existing adapter source path reused by Runtime journal replay."
 src = "checked"
 edits = [{ stage = 6, what = "Move events.put send, exact source ACK validation and rejection versus unknown classification onto the journal-backed Runtime connection.", refs = ["crates/eliot-plugin/src/peer.rs:416", "crates/eliot-plugin/src/peer.rs:464-499"] }]
+
+[[entry]]
+path = "crates/eliot-plugin/src/peer/task_source.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Reuse ordered Task source publication and receipt settlement across daemon attachments."
+why = "Antigravity and OpenCode publish retained Task source frames through one ordered acknowledgement loop."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-plugin/src/peer/journal.rs"

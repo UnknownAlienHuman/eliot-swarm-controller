@@ -29,9 +29,11 @@ directories are recorded only by the Agent that created them through
 Existing worktree and native-subject facts are also reconciled
 when planning, without scanning arbitrary filesystem roots.
 
-The 4,096 active-artifact limit applies to new Agent registrations and counts
-registered and uncertain rows. Bound ownership roots and settled tombstones
-consume zero registration slots. Daemon-owned custody records for a launch or
+The 4,096 active-artifact limit applies to new Agent registrations. Registered
+and uncertain rows count only for the current generation of an Agent that can
+register. When that generation ends, its slots become available and the
+original rows keep their cleanup and recovery evidence. Bound ownership roots
+and settled tombstones consume zero slots. Daemon-owned custody for a launch or
 its managed workspace and native session commit even when the registration limit
 is reached. Daemon custody inserts have a 512-active-row bound for each
 `(Agent, generation)` pair. Exact repeats preserve the original binding. An ID collision

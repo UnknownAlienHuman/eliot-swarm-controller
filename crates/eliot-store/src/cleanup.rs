@@ -2009,7 +2009,8 @@ impl Store {
         let agent = self
             .get_agent(&format!("a{num}"))?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact Agent is absent"))?;
-        if agent.generation != generation || cleanup_terminal(agent.state) {
+        observer::require_controlled(&agent)?;
+        if agent.generation != generation || agent.state.is_terminal() {
             return Err(Error::new(
                 ErrorCode::StaleGeneration,
                 "artifact needs a current live Agent",
@@ -3298,13 +3299,18 @@ fn ensure_shared_login_store_quiescent(
 }
 
 pub(super) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapacityView> {
+    // Only a current generation that can register can hold a slot. Retained
+    // cleanup rows still carry custody and keep their original state.
     connection
         .query_row(
-            "SELECT COUNT(*) FILTER (WHERE state IN ('registered','unknown')),
-                    COUNT(*) FILTER (WHERE state = 'ownership_root'),
-                    COUNT(*) FILTER (WHERE state = 'removed')
-             FROM (SELECT json_extract(body, '$.state') AS state
-                   FROM artifacts INDEXED BY artifacts_ledger_state)",
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM agents g CROSS JOIN artifacts a
+                         ON g.id=a.agent AND g.generation=a.generation
+                         WHERE {NONTERMINAL_AGENTS_WHERE}
+                           AND a.cleanup_state IN ('registered','unknown')),
+                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'ownership_root'),
+                        (SELECT COUNT(*) FROM artifacts WHERE json_extract(body, '$.state') = 'removed')"
+            ),
             [],
             |row| {
                 Ok(ArtifactCapacityView {

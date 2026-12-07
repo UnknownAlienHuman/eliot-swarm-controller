@@ -1144,14 +1144,17 @@ impl Router {
             invocation_id: request.id.clone(),
             deadline_ms: request.deadline_ms,
         };
-        let readback = self
-            .inner
-            .store
-            .lock()
-            .await
-            .read_live_task_stop_callback(&callback, live_until.into_std())?;
-        let decision = if let Some(retained) = readback {
-            retained
+        let without_capture = {
+            let mut store = self.inner.store.lock().await;
+            let change =
+                store.decide_task_stop_without_capture(&callback, live_until.into_std())?;
+            if let Some(change) = change.as_ref().filter(|change| !change.events.is_empty()) {
+                self.publish_locked(&change.events);
+            }
+            change.map(|change| change.value)
+        };
+        let decision = if let Some(decision) = without_capture {
+            decision
         } else {
             let capture = plugin_host::task_turn_capture(
                 &self.inner.store,

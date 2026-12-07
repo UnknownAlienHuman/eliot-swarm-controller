@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 )]
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
+use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
@@ -263,7 +264,9 @@ pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, 
             reason = "The Windows scheduled action owns this foreground daemon child."
         )]
         let mut command = Command::new(&executable);
-        eliot_plugin::native_cli::hide_console(&mut command);
+        // Task Scheduler can place this supervisor in a Job. The daemon's
+        // pre-Store membership check refuses a child that cannot break away.
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         let child = command
             .arg("--data-dir")
             .arg(&root)

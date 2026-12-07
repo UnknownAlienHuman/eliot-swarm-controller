@@ -2593,6 +2593,25 @@ impl Store {
                     Ok(change)
                 })()
             } else {
+                let detail = launch
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.get("message"))
+                    .and_then(Value::as_str)
+                    .filter(|message| !message.is_empty());
+                let code = launch
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.get("code").or_else(|| outcome.get("reason")))
+                    .and_then(Value::as_str)
+                    .filter(|code| !code.is_empty());
+                let diagnostic = format!(
+                    "successor launch {} {}{}{}",
+                    launch.id,
+                    command_state_name(launch.state),
+                    code.map_or(String::new(), |code| format!(" ({code})")),
+                    detail.map_or(String::new(), |message| format!(": {message}")),
+                );
                 Err(Error::new(
                     if matches!(
                         launch.state,
@@ -2605,7 +2624,7 @@ impl Store {
                     } else {
                         ErrorCode::LaunchNotReady
                     },
-                    "launch has no proven readiness",
+                    diagnostic,
                 ))
             };
             let mut disposal_reason = None;
