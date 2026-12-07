@@ -8,6 +8,12 @@ use eliot_core::api::is_git_oid;
 use eliot_core::{Event, workspace_path_key};
 use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
 
+struct TaskRemovalPreflight {
+    card: Option<(Directory, Vec<u8>)>,
+    #[cfg(windows)]
+    caches: Option<crate::workspace_git::TerminalCleanupCaches>,
+}
+
 impl WorkspaceManager {
     pub(crate) async fn cleanup_task_workspace(
         &self,
@@ -134,7 +140,7 @@ impl WorkspaceManager {
             }
         };
 
-        let task_card = if step.effect == Effect::RemoveWorktree
+        let preflight = if step.effect == Effect::RemoveWorktree
             && !git
                 .checkout_absent(refs.branch.as_deref(), branch_tip)
                 .await
@@ -165,13 +171,17 @@ impl WorkspaceManager {
             return Ok(None);
         }
 
-        if let Some(card) = task_card {
+        if let Some(preflight) = preflight {
             let refs = git.refs(deadline).await?;
             git.require_archive(&refs, &tip, deadline).await?;
-            if let Some((parent, bytes)) = card {
+            if let Some((parent, bytes)) = preflight.card {
                 let mut store = self.inner.store.lock().await;
                 store.require_task_cleanup_effect(&step.id)?;
                 parent.remove_file("task.md", &bytes)?;
+            }
+            #[cfg(windows)]
+            if let Some(caches) = preflight.caches {
+                Self::remove_terminal_tagged_caches(caches, deadline).await?;
             }
             let covered = step
                 .workspace
@@ -655,7 +665,7 @@ impl TaskCleanupGit {
         step: &TaskCleanupStep,
         tip: &str,
         deadline: Instant,
-    ) -> Result<Option<(Directory, Vec<u8>)>> {
+    ) -> Result<TaskRemovalPreflight> {
         // The branch tip is the WIP parent exactly when the frozen archive tip
         // is the WIP commit: the checkout keeps archived dirt by design.
         let covered = step
@@ -667,30 +677,17 @@ impl TaskCleanupGit {
                 commit: wip.commit.as_str(),
                 parent: tip,
             });
-        let preflight = match &covered {
-            None => {
-                self.workspace
-                    .removal_candidates(
-                        &self.preparation,
-                        &[".swarm/task.md".to_owned()],
-                        Some(tip),
-                        deadline,
-                    )
-                    .await
-            }
-            Some(coverage) => {
-                self.workspace
-                    .removal_candidates_covered_by_wip(
-                        &self.preparation,
-                        &[".swarm/task.md".to_owned()],
-                        Some(tip),
-                        coverage,
-                        deadline,
-                    )
-                    .await
-            }
-        };
-        let (_, files) = preflight.map_err(|error| {
+        let preflight = self
+            .workspace
+            .task_removal_candidates(
+                &self.preparation,
+                &[".swarm/task.md".to_owned()],
+                Some(tip),
+                covered.as_ref(),
+                deadline,
+            )
+            .await;
+        let preflight = preflight.map_err(|error| {
             if error.code == ErrorCode::NotAllowed {
                 problem(
                     ErrorCode::Dirty,
@@ -700,8 +697,15 @@ impl TaskCleanupGit {
                 error
             }
         })?;
+        let files = preflight.files;
+        #[cfg(windows)]
+        let caches = preflight.caches;
         let Some(candidate) = files.first() else {
-            return Ok(None);
+            return Ok(TaskRemovalPreflight {
+                card: None,
+                #[cfg(windows)]
+                caches,
+            });
         };
         let parent = Path::new(&self.preparation.worktree_path).join(".swarm");
         let expected = parent.join("task.md");
@@ -733,7 +737,11 @@ impl TaskCleanupGit {
                 "Task card contains uncommitted edits",
             ));
         }
-        Ok(Some((parent, bytes)))
+        Ok(TaskRemovalPreflight {
+            card: Some((parent, bytes)),
+            #[cfg(windows)]
+            caches,
+        })
     }
 
     async fn reconcile(&self, step: &TaskCleanupStep) -> Result<bool> {
