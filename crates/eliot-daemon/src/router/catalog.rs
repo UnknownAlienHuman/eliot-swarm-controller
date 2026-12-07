@@ -129,12 +129,10 @@ impl Router {
                 Ok((id, RouteQualificationView { status, record }))
             })
             .collect::<Result<_>>()?;
-        RpcReply::encode(RoutesQualificationResponse { routes_rev, routes }).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "route qualifications could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            RoutesQualificationResponse { routes_rev, routes },
+            "route qualifications could not be encoded",
+        )
     }
 
     pub(super) async fn routes_qualify(
@@ -145,12 +143,7 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         let qualification = self.requalify_route(&request, None, true).await?;
-        RpcReply::encode(qualification).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "route qualification could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(qualification, "route qualification could not be encoded")
     }
 
     /// Claim can submit a request for the selected route with its Task id.
@@ -766,12 +759,10 @@ impl Router {
         let revision = tokio::time::timeout(Duration::from_secs(20), wait)
             .await
             .unwrap_or(Ok(None))?;
-        RpcReply::encode(ModelsCatalogWatchResponse { revision }).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "catalogue revision could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            ModelsCatalogWatchResponse { revision },
+            "catalogue revision could not be encoded",
+        )
     }
 
     /// Read-only harness installation facts: no model turn, no inference.
@@ -786,8 +777,7 @@ impl Router {
         let response = self
             .harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET)
             .await?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "harness list could not be encoded"))
+        RpcReply::encode_internal(response, "harness list could not be encoded")
     }
 
     async fn harness_inventory(&self, deadline: Instant) -> Result<HarnessListResponse> {
@@ -1056,8 +1046,7 @@ impl Router {
             ModelReadMode::Serve
         };
         let response = self.harness_models_until(request, deadline, mode).await?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "harness models could not be encoded"))
+        RpcReply::encode_internal(response, "harness models could not be encoded")
     }
 
     async fn harness_models_until(
@@ -1599,8 +1588,7 @@ impl Router {
             }
         }
         response.validate()?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "quota encoding failed"))
+        RpcReply::encode_internal(response, "quota encoding failed")
     }
 
     async fn harness_quota_until(
@@ -1824,12 +1812,7 @@ impl Router {
         require_owner(principal)?;
         let request: ModelsCatalogRequest = params.decode()?;
         let response = self.models_catalog_until(&request, deadline).await?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "unified catalogue could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "unified catalogue could not be encoded")
     }
 
     async fn models_catalog_until(
