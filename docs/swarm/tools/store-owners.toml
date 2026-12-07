@@ -550,7 +550,7 @@ callers = ["src/router.rs", "src/router/coordination.rs", "src/router/disk_usage
 [[table]]
 name = "native_child_registrations"
 owner = "src/native_children.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host/native_children.rs",
     "src/router/attention/observe.rs",
