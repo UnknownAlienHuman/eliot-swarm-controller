@@ -324,6 +324,39 @@ pub struct StandExternalCleanupReport {
 }
 
 impl StandExternalCleanupReport {
+    fn worktree(
+        &mut self,
+        rec: &StandWorkspaceRecord,
+        outcome: &str,
+        reason: Option<&str>,
+        detail: Option<String>,
+    ) {
+        self.worktrees.push(StandWorktreeOutcome {
+            worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
+            repo_path: rec.preparation.repo_path.clone(),
+            branch: rec.preparation.requested_branch.clone(),
+            outcome: outcome.to_owned(),
+            reason: reason.map(str::to_owned),
+            detail,
+        });
+    }
+
+    fn branch(
+        &mut self,
+        rec: &StandWorkspaceRecord,
+        outcome: &str,
+        reason: Option<&str>,
+        detail: Option<String>,
+    ) {
+        self.branches.push(StandBranchOutcome {
+            repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
+            branch: rec.preparation.requested_branch.clone(),
+            outcome: outcome.to_owned(),
+            reason: reason.map(str::to_owned),
+            detail,
+        });
+    }
+
     pub fn has_retained_or_unknown(&self) -> bool {
         self.worktrees.iter().any(|item| item.outcome != "removed")
             || self.branches.iter().any(|item| item.outcome != "removed")
@@ -373,6 +406,26 @@ impl StandExternalCleanupReport {
             ErrorCode::StandExternalRetained,
             "stand external Git resource retained",
         )
+    }
+}
+
+fn error_outcome(code: &ErrorCode) -> &'static str {
+    if *code == ErrorCode::Unknown {
+        "unknown"
+    } else {
+        "kept"
+    }
+}
+
+fn guarded_scratch_failure(mutated: bool, code: &str) -> GuardedOutcome {
+    let code = code.to_owned();
+    if mutated {
+        GuardedOutcome::Unknown {
+            code,
+            leave_guard_active: false,
+        }
+    } else {
+        GuardedOutcome::Kept(code)
     }
 }
 
@@ -429,6 +482,13 @@ pub struct StandRegistryScan {
 }
 
 impl StandRegistryScan {
+    fn record_unusable(&mut self, path: impl std::fmt::Display, detail: impl Into<String>) {
+        self.unusable.push(UnusableStandRegistration {
+            registry_path: path.to_string(),
+            detail: detail.into(),
+        });
+    }
+
     fn sort(&mut self) {
         self.unusable
             .sort_by(|left, right| left.registry_path.cmp(&right.registry_path));
@@ -683,19 +743,16 @@ pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
         let item = match item {
             Ok(item) => item,
             Err(error) => {
-                scan.unusable.push(UnusableStandRegistration {
-                    registry_path: registry.display().to_string(),
-                    detail: format!("stand registry entry cannot be read: {error}"),
-                });
+                scan.record_unusable(
+                    registry.display(),
+                    format!("stand registry entry cannot be read: {error}"),
+                );
                 continue;
             }
         };
         let file_name = item.file_name();
         let Some(name) = file_name.to_str() else {
-            scan.unusable.push(UnusableStandRegistration {
-                registry_path: item.path().display().to_string(),
-                detail: "file name is not valid UTF-8".to_owned(),
-            });
+            scan.record_unusable(item.path().display(), "file name is not valid UTF-8");
             continue;
         };
         if !name.ends_with(".json") || name.starts_with('.') {
@@ -717,10 +774,7 @@ pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
             Err(RecordFailure::Missing) => continue,
             Err(RecordFailure::Unusable(detail)) => detail,
         };
-        scan.unusable.push(UnusableStandRegistration {
-            registry_path: path.display().to_string(),
-            detail,
-        });
+        scan.record_unusable(path.display(), detail);
     }
     scan.sort();
     Ok(scan)
@@ -755,10 +809,10 @@ pub fn add_former_registrations(scan: &mut StandRegistryScan) {
         Ok(Some(dir)) => dir,
         Ok(None) => return,
         Err(error) => {
-            scan.unusable.push(UnusableStandRegistration {
-                registry_path: FORMER_REGISTRY_LABEL.to_owned(),
-                detail: format!("former stand registry {}", former_unavailable(&error)),
-            });
+            scan.record_unusable(
+                FORMER_REGISTRY_LABEL,
+                format!("former stand registry {}", former_unavailable(&error)),
+            );
             return;
         }
     };
@@ -766,10 +820,10 @@ pub fn add_former_registrations(scan: &mut StandRegistryScan) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
         Err(error) => {
-            scan.unusable.push(UnusableStandRegistration {
-                registry_path: dir.display().to_string(),
-                detail: format!("former stand registry cannot be listed: {error}"),
-            });
+            scan.record_unusable(
+                dir.display(),
+                format!("former stand registry cannot be listed: {error}"),
+            );
             return;
         }
     };
@@ -777,19 +831,19 @@ pub fn add_former_registrations(scan: &mut StandRegistryScan) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                scan.unusable.push(UnusableStandRegistration {
-                    registry_path: dir.display().to_string(),
-                    detail: format!("former stand registry entry cannot be read: {error}"),
-                });
+                scan.record_unusable(
+                    dir.display(),
+                    format!("former stand registry entry cannot be read: {error}"),
+                );
                 continue;
             }
         };
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
-            scan.unusable.push(UnusableStandRegistration {
-                registry_path: entry.path().display().to_string(),
-                detail: "former registry location: file name is not valid UTF-8".to_owned(),
-            });
+            scan.record_unusable(
+                entry.path().display(),
+                "former registry location: file name is not valid UTF-8",
+            );
             continue;
         };
         if !name.ends_with(".json") || name.starts_with('.') {
@@ -823,10 +877,10 @@ pub fn add_former_registrations(scan: &mut StandRegistryScan) {
             Err(RecordFailure::Missing) => continue,
             Err(RecordFailure::Unusable(detail)) => detail,
         };
-        scan.unusable.push(UnusableStandRegistration {
-            registry_path: path.display().to_string(),
-            detail: format!("former registry location: {detail}"),
-        });
+        scan.record_unusable(
+            path.display(),
+            format!("former registry location: {detail}"),
+        );
     }
     scan.sort();
 }
@@ -985,14 +1039,7 @@ fn move_former_registration(
         }
     }
     if !to_write.is_empty() {
-        if !dir.exists()
-            && let Err(error) = create_stand_root(&dir)
-            && !dir.exists()
-        {
-            return Err(error);
-        }
-        check_directory_chain(&dir)?;
-        validate_stand_directory(&dir)?;
+        ensure_worktree_records_dir(&dir)?;
         for (file, moved) in to_write {
             let bytes = serde_json::to_vec(moved)
                 .map_err(|_| Error::new(ErrorCode::Internal, "encode stand worktree record"))?;
@@ -1004,6 +1051,17 @@ fn move_former_registration(
     }
     remove_stand_registration(former, name)?;
     Ok(registry)
+}
+
+fn ensure_worktree_records_dir(dir: &Path) -> Result<()> {
+    if !dir.exists()
+        && let Err(error) = create_stand_root(dir)
+        && !dir.exists()
+    {
+        return Err(error);
+    }
+    check_directory_chain(dir)?;
+    validate_stand_directory(dir)
 }
 
 /// Every former worktree record, or a refusal naming the first unusable one,
@@ -1541,14 +1599,7 @@ pub(crate) fn record_stand_worktree(
     let registration = located.record;
     verify_stand_marker(&root, &registration)?;
     let dir = worktree_records_dir(&located.registry, &name);
-    if !dir.exists()
-        && let Err(error) = create_stand_root(&dir)
-        && !dir.exists()
-    {
-        return Err(error);
-    }
-    check_directory_chain(&dir)?;
-    validate_stand_directory(&dir)?;
+    ensure_worktree_records_dir(&dir)?;
     let record = StandWorktreeRecord::of(preparation);
     let file = record.file_name();
     let path = dir.join(&file);
@@ -2838,14 +2889,7 @@ async fn cleanup_stand_external_git_with_policy(
             }
             Err(error) => {
                 blocked_branches.insert(branch_key);
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "kept".to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: None,
-                });
+                report.worktree(rec, "kept", Some(error.code.as_str()), None);
                 continue;
             }
             Ok(true) => {}
@@ -2857,14 +2901,7 @@ async fn cleanup_stand_external_git_with_policy(
             })
         {
             blocked_branches.insert(branch_key);
-            report.worktrees.push(StandWorktreeOutcome {
-                worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                repo_path: rec.preparation.repo_path.clone(),
-                branch: rec.preparation.requested_branch.clone(),
-                outcome: "kept".to_owned(),
-                reason: Some(error.code.as_str().to_owned()),
-                detail: Some(*error.message),
-            });
+            report.worktree(rec, "kept", Some(error.code.as_str()), Some(*error.message));
             continue;
         }
 
@@ -2873,14 +2910,7 @@ async fn cleanup_stand_external_git_with_policy(
             Ok(guard) => guard,
             Err(error) => {
                 blocked_branches.insert(branch_key);
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "kept".to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: None,
-                });
+                report.worktree(rec, "kept", Some(error.code.as_str()), None);
                 continue;
             }
         };
@@ -2897,28 +2927,14 @@ async fn cleanup_stand_external_git_with_policy(
             if guard.restore().is_ok() {
                 registration.pending_write_guard = None;
                 write_stand_registration(registry, registry_file, registration)?;
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: if error.code == ErrorCode::Unknown {
-                        "unknown"
-                    } else {
-                        "kept"
-                    }
-                    .to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: None,
-                });
+                report.worktree(
+                    rec,
+                    error_outcome(&error.code),
+                    Some(error.code.as_str()),
+                    None,
+                );
             } else {
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "unknown".to_owned(),
-                    reason: Some("workspace_write_guard_readback".to_owned()),
-                    detail: None,
-                });
+                report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
             }
             continue;
         }
@@ -2936,50 +2952,22 @@ async fn cleanup_stand_external_git_with_policy(
             GuardedOutcome::Removed => {
                 if guard.restore().is_err() {
                     blocked_branches.insert(branch_key);
-                    report.worktrees.push(StandWorktreeOutcome {
-                        worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                        repo_path: rec.preparation.repo_path.clone(),
-                        branch: rec.preparation.requested_branch.clone(),
-                        outcome: "unknown".to_owned(),
-                        reason: Some("workspace_write_guard_readback".to_owned()),
-                        detail: None,
-                    });
+                    report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
                     continue;
                 }
                 registration.pending_write_guard = None;
                 registration.settled_external_worktrees.push(wt_key);
                 write_stand_registration(registry, registry_file, registration)?;
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "removed".to_owned(),
-                    reason: None,
-                    detail: None,
-                });
+                report.worktree(rec, "removed", None, None);
             }
             GuardedOutcome::Kept(code) => {
                 blocked_branches.insert(branch_key);
                 if guard.restore().is_ok() {
                     registration.pending_write_guard = None;
                     write_stand_registration(registry, registry_file, registration)?;
-                    report.worktrees.push(StandWorktreeOutcome {
-                        worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                        repo_path: rec.preparation.repo_path.clone(),
-                        branch: rec.preparation.requested_branch.clone(),
-                        outcome: "kept".to_owned(),
-                        reason: Some(code),
-                        detail: None,
-                    });
+                    report.worktree(rec, "kept", Some(&code), None);
                 } else {
-                    report.worktrees.push(StandWorktreeOutcome {
-                        worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                        repo_path: rec.preparation.repo_path.clone(),
-                        branch: rec.preparation.requested_branch.clone(),
-                        outcome: "unknown".to_owned(),
-                        reason: Some("workspace_write_guard_readback".to_owned()),
-                        detail: None,
-                    });
+                    report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
                 }
             }
             GuardedOutcome::Unknown {
@@ -2993,14 +2981,7 @@ async fn cleanup_stand_external_git_with_policy(
                     write_stand_registration(registry, registry_file, registration)?;
                 }
                 blocked_branches.insert(branch_key);
-                report.worktrees.push(StandWorktreeOutcome {
-                    worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
-                    repo_path: rec.preparation.repo_path.clone(),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "unknown".to_owned(),
-                    reason: Some(code),
-                    detail: None,
-                });
+                report.worktree(rec, "unknown", Some(&code), None);
             }
         }
     }
@@ -3018,25 +2999,13 @@ async fn cleanup_stand_external_git_with_policy(
             continue;
         }
         if blocked_branches.contains(&branch_key) {
-            report.branches.push(StandBranchOutcome {
-                repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                branch: rec.preparation.requested_branch.clone(),
-                outcome: "kept".to_owned(),
-                reason: Some("worktree_attached".to_owned()),
-                detail: None,
-            });
+            report.branch(rec, "kept", Some("worktree_attached"), None);
             continue;
         }
         let common = match canonical_root(&rec.preparation.repo_common_dir) {
             Ok(common) => common,
             Err(error) => {
-                report.branches.push(StandBranchOutcome {
-                    repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "kept".to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: None,
-                });
+                report.branch(rec, "kept", Some(error.code.as_str()), None);
                 continue;
             }
         };
@@ -3047,25 +3016,13 @@ async fn cleanup_stand_external_git_with_policy(
                 continue;
             }
             Err(error) => {
-                report.branches.push(StandBranchOutcome {
-                    repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "kept".to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: None,
-                });
+                report.branch(rec, "kept", Some(error.code.as_str()), None);
                 continue;
             }
             Ok(true) => {}
         }
         if let Err(error) = check_worktree_record(registry, registry_file, &rec.preparation) {
-            report.branches.push(StandBranchOutcome {
-                repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                branch: rec.preparation.requested_branch.clone(),
-                outcome: "kept".to_owned(),
-                reason: Some(error.code.as_str().to_owned()),
-                detail: Some(*error.message),
-            });
+            report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
             continue;
         }
         let tip = match pin_local_branch_tip(
@@ -3078,13 +3035,7 @@ async fn cleanup_stand_external_git_with_policy(
         {
             Ok(tip) => tip,
             Err(error) => {
-                report.branches.push(StandBranchOutcome {
-                    repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "kept".to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: Some(*error.message),
-                });
+                report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
                 continue;
             }
         };
@@ -3101,27 +3052,15 @@ async fn cleanup_stand_external_git_with_policy(
             Ok(()) => {
                 registration.settled_external_branches.push(branch_key);
                 write_stand_registration(registry, registry_file, registration)?;
-                report.branches.push(StandBranchOutcome {
-                    repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: "removed".to_owned(),
-                    reason: None,
-                    detail: None,
-                });
+                report.branch(rec, "removed", None, None);
             }
             Err(error) => {
-                report.branches.push(StandBranchOutcome {
-                    repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
-                    branch: rec.preparation.requested_branch.clone(),
-                    outcome: if error.code == ErrorCode::Unknown {
-                        "unknown"
-                    } else {
-                        "kept"
-                    }
-                    .to_owned(),
-                    reason: Some(error.code.as_str().to_owned()),
-                    detail: Some(*error.message),
-                });
+                report.branch(
+                    rec,
+                    error_outcome(&error.code),
+                    Some(error.code.as_str()),
+                    Some(*error.message),
+                );
             }
         }
     }
@@ -3242,14 +3181,7 @@ async fn remove_guarded_stand_worktree(
         ) {
             Ok(file) => file,
             Err(error) => {
-                return if mutated {
-                    GuardedOutcome::Unknown {
-                        code: error.code.as_str().to_owned(),
-                        leave_guard_active: false,
-                    }
-                } else {
-                    GuardedOutcome::Kept(error.code.as_str().to_owned())
-                };
+                return guarded_scratch_failure(mutated, error.code.as_str());
             }
         };
         if let Some(expected) = task_markdown.as_deref() {
@@ -3302,24 +3234,10 @@ async fn remove_guarded_stand_worktree(
     {
         Ok(Ok(command)) => command,
         Ok(Err(error)) => {
-            return if mutated {
-                GuardedOutcome::Unknown {
-                    code: error.code.as_str().to_owned(),
-                    leave_guard_active: false,
-                }
-            } else {
-                GuardedOutcome::Kept(error.code.as_str().to_owned())
-            };
+            return guarded_scratch_failure(mutated, error.code.as_str());
         }
         Err(_) => {
-            return if mutated {
-                GuardedOutcome::Unknown {
-                    code: "unavailable".to_owned(),
-                    leave_guard_active: false,
-                }
-            } else {
-                GuardedOutcome::Kept("unavailable".to_owned())
-            };
+            return guarded_scratch_failure(mutated, "unavailable");
         }
     };
 
@@ -3337,11 +3255,10 @@ async fn remove_guarded_stand_worktree(
     .await
     {
         Ok(WorkspaceRemovalOutcome::Removed { .. }) => GuardedOutcome::Removed,
-        Ok(WorkspaceRemovalOutcome::Unknown { code, .. }) => GuardedOutcome::Unknown {
-            code,
-            leave_guard_active: false,
-        },
-        Ok(WorkspaceRemovalOutcome::Failed { code, .. }) => GuardedOutcome::Unknown {
+        Ok(
+            WorkspaceRemovalOutcome::Unknown { code, .. }
+            | WorkspaceRemovalOutcome::Failed { code, .. },
+        ) => GuardedOutcome::Unknown {
             code,
             leave_guard_active: false,
         },
