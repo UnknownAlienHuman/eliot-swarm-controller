@@ -23,6 +23,14 @@ const GIT_TIME: Duration = Duration::from_secs(30);
 const MAX_JOURNAL_BYTES: usize = 128 * 1024;
 const JOURNAL_LEDGER_HEADER: &str = "eliot agent journal v1";
 const LEGACY_JOURNAL_BYTES: &str = "legacy-bytes ";
+const TRUNCATED_JOURNAL: &str = "[older journal entries removed]\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyJournalMatch {
+    Absent,
+    Ambiguous,
+    Exact,
+}
 const MAX_FACT_BYTES: usize = 6 * 1024;
 const MAX_PATCH_BYTES: usize = 8 * 1024;
 const IDENTITY: [&str; 6] = [
@@ -1029,7 +1037,9 @@ pub(crate) async fn legacy_journal_contains(
     data_root: &Path,
     references: &[String],
     entries: &[String],
-) -> Result<bool> {
+    entry: &str,
+    heading_may_be_report_text: bool,
+) -> Result<LegacyJournalMatch> {
     let mut batch = String::new();
     let ends: Vec<_> = entries
         .iter()
@@ -1040,10 +1050,11 @@ pub(crate) async fn legacy_journal_contains(
         .take_while(|end| *end <= MAX_JOURNAL_BYTES)
         .collect();
     if ends.is_empty() {
-        return Ok(false);
+        return Ok(LegacyJournalMatch::Absent);
     }
     let git = GitProbe::new()?;
     let root = crate::work_truth_repo::existing(data_root).await?;
+    let mut ambiguous = false;
     for reference in references {
         let deadline = Instant::now() + GIT_TIME;
         let _lane = crate::work_truth_repo::read_lane(deadline).await?;
@@ -1064,10 +1075,19 @@ pub(crate) async fn legacy_journal_contains(
             .iter()
             .any(|&end| journal[..legacy_bytes].ends_with(&batch[..end]))
         {
-            return Ok(true);
+            return Ok(LegacyJournalMatch::Exact);
+        }
+        match legacy_cutover_match(&journal[..legacy_bytes], entry, heading_may_be_report_text) {
+            LegacyJournalMatch::Exact => return Ok(LegacyJournalMatch::Exact),
+            LegacyJournalMatch::Ambiguous => ambiguous = true,
+            LegacyJournalMatch::Absent => {}
         }
     }
-    Ok(false)
+    Ok(if ambiguous {
+        LegacyJournalMatch::Ambiguous
+    } else {
+        LegacyJournalMatch::Absent
+    })
 }
 
 /// Publish one ordinary Agent turn and its readback key in the same Git ref update.
@@ -1077,8 +1097,9 @@ pub(crate) async fn append_journal(
     entry: &str,
     key: &str,
     legacy_covered: bool,
+    legacy_heading_may_be_report_text: Option<bool>,
+    ambiguous_legacy_reference: bool,
 ) -> Result<()> {
-    const TRUNCATED: &str = "[older journal entries removed]\n";
     let git = GitProbe::new()?;
     let root = crate::work_truth_repo::existing(data_root).await?;
     let _write_lane = crate::work_truth_repo::write_lane().await;
@@ -1098,28 +1119,36 @@ pub(crate) async fn append_journal(
     // The old writer appended batches. Compare a complete entry inside its retained
     // tail so any member of an acknowledged or unacknowledged batch can be adopted.
     let legacy = &journal[..legacy_bytes];
-    let in_legacy = legacy.match_indices(entry).any(|(offset, _)| {
-        offset == 0
-            || offset == TRUNCATED.len() && legacy.starts_with(TRUNCATED)
-            || legacy[..offset].ends_with("\n\n")
-    }) || (legacy_covered
-        && legacy_heading_identity(entry).is_some_and(|identity| {
-            legacy
-                .lines()
-                .filter_map(legacy_heading_identity)
-                .any(|old| old == identity)
-        }));
+    let cutover_match = legacy_heading_may_be_report_text
+        .map(|may_be_report_text| legacy_cutover_match(legacy, entry, may_be_report_text))
+        .unwrap_or(LegacyJournalMatch::Absent);
+    let in_legacy = legacy_record_at_boundary(legacy, entry)
+        || (legacy_covered
+            && legacy_heading_identity(entry).is_some_and(|identity| {
+                legacy
+                    .lines()
+                    .filter_map(legacy_heading_identity)
+                    .any(|old| old == identity)
+            }))
+        || cutover_match == LegacyJournalMatch::Exact;
+    if !in_legacy && (ambiguous_legacy_reference || cutover_match == LegacyJournalMatch::Ambiguous)
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Legacy Agent journal entry cannot be distinguished from report text",
+        ));
+    }
     if !in_legacy {
         journal.push_str(entry);
     }
     if !in_legacy && journal.len() > MAX_JOURNAL_BYTES {
         let start = journal.ceil_char_boundary(journal.len() - MAX_JOURNAL_BYTES);
         legacy_bytes = if legacy_bytes > start {
-            TRUNCATED.len() + legacy_bytes - start
+            TRUNCATED_JOURNAL.len() + legacy_bytes - start
         } else {
             0
         };
-        journal = format!("{TRUNCATED}{}", &journal[start..]);
+        journal = format!("{TRUNCATED_JOURNAL}{}", &journal[start..]);
     }
     keys.push(key);
     // Every rendered record is over 32 bytes. Keep enough keys for the bounded journal.
@@ -1146,6 +1175,33 @@ pub(crate) async fn append_journal(
         deadline,
     )
     .await
+}
+
+fn legacy_record_at_boundary(legacy: &str, record_prefix: &str) -> bool {
+    let legacy = legacy.strip_prefix(TRUNCATED_JOURNAL).unwrap_or(legacy);
+    legacy.match_indices(record_prefix).any(|(offset, _)| {
+        legacy[..offset].ends_with("\n\n") || legacy[..offset].trim_matches('\n').is_empty()
+    })
+}
+
+// Git can contain an unacknowledged legacy write. Redaction can change the
+// report on restart, but the full writer-generated heading remains stable.
+fn legacy_cutover_match(
+    legacy: &str,
+    entry: &str,
+    heading_may_be_report_text: bool,
+) -> LegacyJournalMatch {
+    let heading = entry
+        .split_once('\n')
+        .expect("journal entry has a heading")
+        .0;
+    if !legacy_record_at_boundary(legacy, &entry[..heading.len() + 1]) {
+        return LegacyJournalMatch::Absent;
+    }
+    if heading_may_be_report_text {
+        return LegacyJournalMatch::Ambiguous;
+    }
+    LegacyJournalMatch::Exact
 }
 
 fn legacy_heading_identity(entry: &str) -> Option<&str> {

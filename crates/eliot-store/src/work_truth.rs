@@ -97,6 +97,7 @@ pub struct JournalTurn {
 pub struct LegacyJournalReadback {
     pub references: Vec<String>,
     pub turns: Vec<(String, JournalTurn)>,
+    pub heading_may_be_report_text: bool,
 }
 
 /// Copy the already-bound Git task through a lifecycle change in the same
@@ -832,6 +833,7 @@ impl Store {
         event: &Event,
         turn_id: &str,
         destination: Option<&str>,
+        heading: &str,
     ) -> Result<Option<LegacyJournalReadback>> {
         self.ensure_committed_reads()?;
         let in_legacy_window: bool = db!(self.connection.query_row(
@@ -855,8 +857,27 @@ impl Store {
                 .get(0)))
         .collect::<rusqlite::Result<Vec<String>>>()
         .map_err(sql_error!())?;
+        // A legacy ref can be inherited by another Agent. Check the projected
+        // reports of every Agent sharing a candidate ref for a quoted heading.
+        let mut candidate_refs = references.clone();
+        candidate_refs.extend(destination.map(str::to_owned));
+        let heading_may_be_report_text = heading.contains(core::api::REDACTION_MARKER)
+            || db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE agent IN (
+                    SELECT ?1 UNION SELECT agent FROM git_checkpoints
+                    WHERE task_ref IN (SELECT value FROM json_each(?2))
+                    UNION SELECT agent FROM git_work_tasks
+                    WHERE task_ref IN (SELECT value FROM json_each(?2))
+                 ) AND instr(final_text, ?3)>0)",
+                params![agent, encode_json(&candidate_refs)?, heading],
+                |row| row.get::<_, bool>(0),
+            ));
         if references.is_empty() {
-            return Ok(None);
+            return Ok(Some(LegacyJournalReadback {
+                references,
+                turns: Vec::new(),
+                heading_may_be_report_text,
+            }));
         }
         let mut query = db!(self.connection.prepare_cached(
             "SELECT t.turn_id,COALESCE(t.outcome,t.state),t.completed_at,t.final_text
@@ -881,7 +902,11 @@ impl Store {
         )
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error!())?;
-        Ok(Some(LegacyJournalReadback { references, turns }))
+        Ok(Some(LegacyJournalReadback {
+            references,
+            turns,
+            heading_may_be_report_text,
+        }))
     }
 
     /// Settle a Git-proven turn against its original task ref and Store cursor.
