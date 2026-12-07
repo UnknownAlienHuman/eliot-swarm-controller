@@ -1259,7 +1259,7 @@ pub(crate) async fn execute(
         result.failure_code = Some("git_integrate_binding_stale".to_owned());
         return execution(frozen, CommandState::Rejected, result, None);
     }
-    if crate::automation::verify_project_registration(data_root, registration)
+    if crate::project_registration::verify_project_registration(data_root, registration)
         .await
         .is_err()
     {

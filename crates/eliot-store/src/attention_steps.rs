@@ -283,7 +283,7 @@ impl Store {
                         && result.from == agent
                         && result.from_generation == generation
                     {
-                        reaction.outcome = command_state_name(result.state).to_owned();
+                        reaction.outcome = result.state.as_str().to_owned();
                     }
                 } else if let Some(command) = self.get_command(id)?
                     && ((command.target.as_deref() == Some(agent)
@@ -301,7 +301,7 @@ impl Store {
                     {
                         "queued"
                     } else {
-                        command_state_name(command.state)
+                        command.state.as_str()
                     }
                     .to_owned();
                 } else if reaction.step == "owner_notice"

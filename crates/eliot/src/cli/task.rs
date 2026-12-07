@@ -657,6 +657,28 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
         return;
     }
 
+    if let Some(blocker) = &response.claim_blocker {
+        outln!("  Claim blocked: {:?}", blocker.reason);
+        if !blocker.blocking_ids.is_empty() {
+            outln!("    Blocking IDs: {}", blocker.blocking_ids.join(", "));
+        }
+        if let Some(detail) = &blocker.detail {
+            outln!("    {detail}");
+        }
+        if let Some(retry_at_ms) = blocker.retry_at_ms {
+            outln!("    Retry at: {retry_at_ms}");
+        }
+    }
+    if let Some(wait) = &detail.wait {
+        outln!("  Wait: {}", wait.reason);
+        outln!("    Next step: {}", wait.next_step);
+        if let Some(owner_action) = &wait.owner_action {
+            outln!("    Owner action: {owner_action}");
+        }
+        if let Some(next_at_ms) = wait.next_at_ms {
+            outln!("    Next at: {next_at_ms}");
+        }
+    }
     if detail.history.attempts.is_empty() {
         outln!("  No retained Task Attempt history.");
     }

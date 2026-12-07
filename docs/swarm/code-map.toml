@@ -61,6 +61,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/git_actions/containment.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Keep fresh remote branch classification and early reclaim ancestry proofs with the isolated Git transport."
+why = "Cleanup needs fresh remote evidence, while Workspace Git owns the identity checks around that evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/git_actions/task_publication.rs"
 fate = "keep"
 stage = 4
@@ -1460,18 +1469,6 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/automation/projects.rs"
-fate = "rewrite"
-stage = 12
-target = "config.md"
-take = "оставить разрешение регистраций и проверку checkout (load_registrations, resolve_registrations, verify_registration); удалить загрузку и правку правил (load_project_rules:63, rule_edit_registration:84, validate_project_rule_actions:105)"
-why = "файл — загрузка правил старого движка (projects.rs:1–3, LoadedProjectRules); произвольный движок правил не возвращается, на этапе 12 приходят только cron и on_event (config.md, раздел Триггеры)"
-src = "checked"
-edits = [
-  { stage = 12, what = "Remove legacy interpreter bindings from automation project configuration after the final Run consumer. Resolve trigger workflows and immutable templates through accepted config.", refs = ["crates/eliot-daemon/src/automation/projects.rs:12"], symbols = ["eliot_core::api::ScriptInterpreter"] },
-]
-
-[[entry]]
 path = "crates/eliot-daemon/src/automation/reload.rs"
 fate = "donor"
 stage = 4
@@ -1516,10 +1513,9 @@ path = "crates/eliot-daemon/src/bootstrap.rs"
 fate = "keep"
 stage = 0
 target = "daemon.md"
-take = "без правок"
-why = "первичная настройка приватного каталога, не затрагивается"
+take = "Keep the CLI entry point for creating or validating a private data directory."
+why = "The platform owns the directory checks and creation."
 src = "checked"
-edits = [{ stage = 9, what = "Use committed project reads and submit project registration through the Store writer.", refs = ["crates/eliot-daemon/src/bootstrap.rs:35", "crates/eliot-daemon/src/bootstrap.rs:44", "crates/eliot-daemon/src/bootstrap.rs:56", "crates/eliot-daemon/src/bootstrap.rs:67", "crates/eliot-daemon/src/bootstrap.rs:88"], symbols = ["ensure_hot_start", "discover_project"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/build_identity.rs"
@@ -1621,21 +1617,22 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/config/recovery.rs"
-fate = "keep"
-stage = 12
-target = "operations.md"
-take = "сохранить Owner-only offline settings repair: подтвердить локального Owner, открыть существующий data dir и offline daemon lock, восстановить SecretPolicy с owner token, использовать тот же settings validator/revision writer; project source/candidate revisions связывать до save"
-why = "repair намеренно обходит только normal startup config failure: не обходит lock, validation, expected revision, settings.save transaction и response validation"
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-daemon/src/config/settings.rs"
 fate = "rewrite"
 stage = 7
 target = "config.md"
 why = "Remove growth thresholds and reaction settings with their consumers. Keep saved configuration readable and retain unrelated settings."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/config/settings/first_run.rs"
+fate = "keep"
+stage = 1
+target = "config.md"
+take = "Seed installed native profiles and initial routes through the unified settings writer."
+why = "First-use seeding preserves existing settings and delegates discovery to the harness inventory."
+src = "checked"
+edits = [{ stage = 9, what = "Read committed settings before seeding profiles and routes through the settings writer.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:16"], symbols = ["ensure_hot_start"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/crash.rs"
@@ -1679,6 +1676,24 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/daemon/maintenance_worker.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep periodic maintenance scheduling, config reload and shutdown-aware worker loops with daemon supervision."
+why = "Daemon supervision schedules worker operations; the shared retention entry points own the bounded Store passes."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/daemon/restart_recovery.rs"
+fate = "keep"
+stage = 6
+target = "daemon.md"
+take = "Keep startup reconciliation and the delayed recheck loop in daemon recovery."
+why = "Daemon startup sequences custody probes, Runtime retirement, committed event publication and Agent resume."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/daemon/workers.rs"
 fate = "rewrite"
 stage = 3
@@ -1687,9 +1702,8 @@ take = "Reuse shutdown-aware supervision, bounded backoff, sanitized failure evi
 why = "In daemon startup replace Task scheduler registration with the controller and remove its superseded tool-failure worker; keep workers for ordinary Agents and legacy folder drain."
 src = "checked"
 edits = [
-  { stage = 3, what = "Update registered worker names with daemon startup. Preserve supervision and failure reporting for retained workers.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:12-36", "crates/eliot-daemon/src/daemon/workers.rs:81-132", "crates/eliot-daemon/src/daemon/workers.rs:134-231"], symbols = ["WORKER_NAMES", "supervise_with"] },
-  { stage = 6, what = "Keep daemon worker restart/backoff and degraded reporting. Restarting a Runtime-facing actor reattaches to existing custody and does not recreate the native writer.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:81", "crates/eliot-daemon/src/daemon/workers.rs:134", "crates/eliot-daemon/src/daemon/workers.rs:146", "crates/eliot-daemon/src/daemon/workers.rs:231"] },
-  { stage = 5, what = "Keep the worker status projection aligned with the relocated check worker.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:10"], symbols = ["WORKER_NAMES"] },
+  { stage = 3, what = "Update registered worker names with daemon startup. Preserve supervision and failure reporting for retained workers.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:11", "crates/eliot-daemon/src/router/worker_status.rs:83", "crates/eliot-daemon/src/daemon/workers.rs:28"], symbols = ["WORKER_NAMES", "supervise_with"] },
+  { stage = 6, what = "Keep daemon worker restart/backoff and degraded reporting. Restarting a Runtime-facing actor reattaches to existing custody and does not recreate the native writer.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:83", "crates/eliot-daemon/src/daemon/workers.rs:16", "crates/eliot-daemon/src/daemon/workers.rs:28", "crates/eliot-daemon/src/daemon/workers.rs:127"] },
 ]
 
 [[entry]]
@@ -1771,6 +1785,15 @@ edits = [
   { stage = 12, what = "Remove the per-turn reset writer and its custody helpers. Keep stop-time WIP and the existing serialized, authorized Git effect path.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1521", "crates/eliot-daemon/src/git_monitor.rs:1527", "crates/eliot-daemon/src/git_monitor.rs:1537"], symbols = ["crate::work_truth::CheckpointRestoreWriter", "CheckpointRestoreWriter::spawn", "CheckpointRestoreWriter::close"] },
   { stage = 12, what = "Preserve Git index grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/git_monitor.rs:2377"], symbols = ["BTreeMap::entry"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/git_monitor/endpoint.rs"
+fate = "keep"
+stage = 4
+target = "integrator.md"
+take = "Keep approved endpoint validation and protocol selection shared by Git transport and project authority verification."
+why = "The Git port applies the same endpoint restrictions for registration checks and before native transport."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_monitor/work_commit.rs"
@@ -1934,12 +1957,30 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/script_file/cleanup.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep pinned-parent recursive directory removal and the Linux mount-point refusal."
+why = "The platform file layer owns the pinned directory path and link checks for cleanup."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/script_file/hard_links.rs"
 fate = "keep"
 stage = 0
 target = "security.md"
 take = "без правок"
 why = "перечисление имён NTFS для регенерируемых кэшей"
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/platform/script_file/measurement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep bounded directory walks, identity checks, and resumable scan cursors."
+why = "The platform file layer provides the same measurements to Router reporting and publication cache cleanup."
 src = "checked"
 
 [[entry]]
@@ -2158,6 +2199,18 @@ src = "checked"
 edits = [{ stage = 6, what = "Remove the launcher_update module with the launch-time vendor update hook. Route installed-version qualification through doctor.", refs = ["crates/eliot-daemon/src/plugin_host/mod.rs:4"] }]
 
 [[entry]]
+path = "crates/eliot-daemon/src/project_registration.rs"
+fate = "rewrite"
+stage = 12
+target = "config.md"
+take = "оставить разрешение регистраций и проверку checkout (load_registrations, resolve_registrations, verify_registration); удалить загрузку и правку правил (load_project_rules:63, rule_edit_registration:84, validate_project_rule_actions:105)"
+why = "файл — загрузка правил старого движка (projects.rs:1–3, LoadedProjectRules); произвольный движок правил не возвращается, на этапе 12 приходят только cron и on_event (config.md, раздел Триггеры)"
+src = "checked"
+edits = [
+  { stage = 12, what = "Remove legacy interpreter bindings from automation project configuration after the final Run consumer. Resolve trigger workflows and immutable templates through accepted config.", refs = ["crates/eliot-daemon/src/project_registration.rs:12"], symbols = ["eliot_core::api::ScriptInterpreter"] },
+]
+
+[[entry]]
 path = "crates/eliot-daemon/src/proxy.rs"
 fate = "keep"
 stage = 3
@@ -2198,10 +2251,10 @@ path = "crates/eliot-daemon/src/restart_capacity.rs"
 fate = "rewrite"
 stage = 6
 target = "daemon.md"
-take = "Use exact Runtime identity and committed scope to adopt live custody. Keep delayed rechecks for unproven records."
-why = "Both the first restart pass and the delayed recheck retain unresolved slots. They need to classify detached Runtime custody before releasing capacity."
+take = "Keep restart custody probes and retained-generation capacity settlement together."
+why = "The daemon recovery passes use the same custody and Store operations before releasing a reservation."
 src = "checked"
-edits = [{ stage = 6, what = "Change startup reconciliation and delayed rechecks to adopt live, exact-scope Runtime identities. Use old retained-generation exit proof for legacy records and keep unknown custody reserved.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:43", "crates/eliot-daemon/src/restart_capacity.rs:73", "crates/eliot-daemon/src/restart_capacity.rs:135", "crates/eliot-daemon/src/daemon.rs:591-598", "crates/eliot-daemon/src/daemon.rs:965"] }, { stage = 9, what = "Use committed capacity facts for restart reconciliation and submit its state changes through the writer.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:52", "crates/eliot-daemon/src/restart_capacity.rs:92-93", "crates/eliot-daemon/src/restart_capacity.rs:103", "crates/eliot-daemon/src/restart_capacity.rs:172"], symbols = ["reconcile_pass", "restart_capacity::reconcile", "restart_capacity::Reconcile"] }]
+edits = [{ stage = 6, what = "Change startup reconciliation and delayed rechecks to adopt live, exact-scope Runtime identities. Use old retained-generation exit proof for legacy records and keep unknown custody reserved.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:12", "crates/eliot-daemon/src/daemon/restart_recovery.rs:41", "crates/eliot-daemon/src/daemon/restart_recovery.rs:93", "crates/eliot-daemon/src/daemon/restart_recovery.rs:142"] }, { stage = 9, what = "Use committed capacity facts for restart reconciliation and submit its state changes through the writer.", refs = ["crates/eliot-daemon/src/restart_capacity.rs:27", "crates/eliot-daemon/src/daemon/restart_recovery.rs:45"], symbols = ["restart_capacity::commit", "reconcile_pass"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router.rs"
@@ -2359,7 +2412,7 @@ target = "cli-mcp.md"
 take = "список ролей генерировать из METHODS (auth.rs:242-287)"
 why = "этап 1 генерирует роли из реестра"
 src = "migration"
-edits = [{ stage = 1, what = "Derive admitted principals and remote eligibility from Core METHODS, before invoking a registered handler.", symbols = ["authorize_rpc_method"] }, { stage = 9, what = "Read authentication bindings from committed Store state and keep the final mutation's authority checks in its writer operation.", refs = ["crates/eliot-daemon/src/router/auth.rs:79-80", "crates/eliot-daemon/src/router/auth.rs:113-114", "crates/eliot-daemon/src/router/auth.rs:203", "crates/eliot-daemon/src/router/auth.rs:216"], symbols = ["authenticate"] }, { stage = 11, what = "Bind public HTTP provenance to remote authority and require the live Grant for invocation. Retain the existing local Owner and Agent admission paths.", refs = ["crates/eliot-daemon/src/router/auth.rs:25", "crates/eliot-daemon/src/router/auth.rs:180-211", "crates/eliot-daemon/src/router/auth.rs:323"], symbols = ["authorize_rpc_method"] }]
+edits = [{ stage = 1, what = "Derive admitted principals and remote eligibility from Core METHODS, before invoking a registered handler.", symbols = ["authorize_rpc_method"] }, { stage = 9, what = "Use a fresh pooled committed snapshot for credential resolution and remote Project prechecks. Keep mutation authority checks in the writer operation.", refs = ["crates/eliot-daemon/src/router/auth.rs:79-80", "crates/eliot-daemon/src/router/auth.rs:113-114", "crates/eliot-daemon/src/router/auth.rs:203", "crates/eliot-daemon/src/router/auth.rs:216"], symbols = ["authenticate"] }, { stage = 11, what = "Bind public HTTP provenance to remote authority and require the live Grant for invocation. Retain the existing local Owner and Agent admission paths.", refs = ["crates/eliot-daemon/src/router/auth.rs:25", "crates/eliot-daemon/src/router/auth.rs:180-211", "crates/eliot-daemon/src/router/auth.rs:323"], symbols = ["authorize_rpc_method"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/auth_login.rs"
@@ -2984,6 +3037,16 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/project_discovery.rs"
+fate = "keep"
+stage = 1
+target = "daemon.md"
+take = "Keep explicit project registration and read-only launch resolution on the registered router paths."
+why = "The Owner discovery path and launch paths keep their existing Git identity and settings revision checks."
+src = "checked"
+edits = [{ stage = 9, what = "Use committed project reads and submit project registration through the settings and Store writers.", refs = ["crates/eliot-daemon/src/router/project_discovery.rs:15", "crates/eliot-daemon/src/router/project_discovery.rs:178", "crates/eliot-daemon/src/router/project_discovery.rs:259"], symbols = ["discover_project", "upsert_discovered_project"] }]
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/provider_resilience.rs"
 fate = "keep"
 stage = 0
@@ -3081,6 +3144,15 @@ edits = [
   { stage = 6, what = "Keep the current session-growth policy until Stage 7. Any resulting Runtime restart uses exact scoped custody and session readback before another start.", refs = ["crates/eliot-daemon/src/router/session_growth.rs:11"] },
   { stage = 7, what = "Stop new growth reactions, then read back admitted compact and switch commands by their original identity.", refs = ["crates/eliot-daemon/src/router/session_growth.rs:177", "crates/eliot-daemon/src/router/session_growth.rs:234", "crates/eliot-daemon/src/router/session_growth.rs:242", "crates/eliot-daemon/src/router/session_growth.rs:246"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/settings_repair.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "сохранить Owner-only offline settings repair: подтвердить локального Owner, открыть существующий data dir и offline daemon lock, восстановить SecretPolicy с owner token, использовать тот же settings validator/revision writer; project source/candidate revisions связывать до save"
+why = "repair намеренно обходит только normal startup config failure: не обходит lock, validation, expected revision, settings.save transaction и response validation"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/sources.rs"
@@ -3244,6 +3316,18 @@ edits = [
   { stage = 2, what = "Drain committed Task exports while preserving legacy Agent bindings and checkpoints.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:100", "crates/eliot-daemon/src/router/work_truth.rs:158"] },
   { stage = 4, what = "Use committed Task definitions and frozen source/check evidence for folder Task cards and continuation. Keep launch Goal and Agent binding/checkpoint readback for pre-cutover Agents. The Agent work-truth worker and command/handoff callers still consume launch Goal and checkpoint evidence.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:778", "crates/eliot-daemon/src/router/work_truth.rs:808", "crates/eliot-daemon/src/router/work_truth.rs:900", "crates/eliot-daemon/src/router/work_truth.rs:914"], symbols = ["launch_goal_definition"] },
   { stage = 7, what = "Project work-truth diagnostics as a redacted owner Envelope deduplicated by the original evidence identity.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:205-206"], symbols = ["crate::router::attention::delivery::report_daemon_attention_with_id"] },
+]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/worker_status.rs"
+fate = "keep"
+stage = 5
+target = "daemon.md"
+take = "Keep worker names, status updates, and redacted failure reporting alongside the Router status projection."
+why = "The Router owns worker status and owner attention; daemon supervision publishes observations through this interface."
+src = "checked"
+edits = [
+  { stage = 5, what = "Keep the worker status projection aligned with the relocated check worker.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:11"], symbols = ["WORKER_NAMES"] },
 ]
 
 [[entry]]
@@ -3526,16 +3610,25 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/workspace_git/branch_retirement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep the branch and archive ref proof, detached-worktree guard, exact Git transaction and readback."
+why = "Workspace Git owns the bound local Git commands shared by Router and stand cleanup."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/workspace_git/containment.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Keep fresh remote containment and local content proof for cleanup and context-note callers."
-why = "Remote branch deletion and merge-proof classification need their existing exact checks. The Task journal uses ancestry of its frozen pushed OID."
+take = "Keep local content proofs and exact branch readback for cleanup and context-note callers."
+why = "Local evidence uses bounded Git observation. Fresh remote proof comes from the isolated cleanup transport."
 src = "checked"
 edits = [
-  { stage = 8, what = "Keep the ordinary Agent context consumer of the Git containment proof.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:45"], symbols = ["prove_containment"] },
-  { stage = 4, what = "Reuse bounded fresh-upstream transport and exact containment primitives for their cleanup and context-note callers. Task push reconciliation needs authoritative ref ancestry and sender status, rather than the cleanup-specific content verdict.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:20", "crates/eliot-daemon/src/workspace_git/containment.rs:193", "crates/eliot-daemon/src/workspace_git/containment.rs:480", "crates/eliot-daemon/src/router/cleanup.rs:3463", "crates/eliot-daemon/src/router/context_notes.rs:48"], symbols = ["prove_containment", "classify_branch", "branch_rev_parse"] },
+  { stage = 8, what = "Keep the ordinary Agent context consumer of the Git containment proof.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:11"], symbols = ["prove_containment"] },
+  { stage = 4, what = "Reuse exact local containment and branch readback for cleanup and context-note callers.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:11", "crates/eliot-daemon/src/workspace_git/containment.rs:183", "crates/eliot-daemon/src/router/context_notes.rs:48"], symbols = ["prove_containment", "branch_rev_parse"] },
 ]
 
 [[entry]]
@@ -3737,6 +3830,15 @@ edits = [
   { stage = 4, what = "Refuse fresh legacy folder launches after command receipt replay. The sole folder writer admits a Task and records its brief source.", symbols = ["submit_head_tx", "replay_command_binding"] },
   { stage = 4, what = "Keep legacy local integration admission and same-ID command readback separate from Task queue and Step admission. The router calls Store admission after freezing the legacy branch inputs.", refs = ["crates/eliot-store/src/admission.rs:720-743", "crates/eliot-daemon/src/router.rs:2398"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/agent_edits.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep edit-attribution writes inside the caller's existing transaction."
+why = "Own retained Git edit attribution writes used by observation, Workspace removal and Agent-tree deletion."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/agent_lifecycle.rs"
@@ -4028,6 +4130,15 @@ why = "сроки хранения Event (30 дней) остаются"
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/agent_custody.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep the shared exact Agent custody query at the Store boundary."
+why = "Agent deletion, handoff and provider probe recovery consult the same retained custody evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/failed_custody.rs"
 fate = "rewrite"
 stage = 6
@@ -4293,6 +4404,15 @@ edits = [
   { stage = 3, what = "Read the Event high-water and durable Task control sequence and hash from the verified SQLite backup snapshot.", refs = ["crates/eliot-store/src/online_backup.rs:33", "crates/eliot-store/src/online_backup.rs:99"], symbols = ["online_backup", "backup_control_boundary"] },
   { stage = 6, what = "Read Runtime source cursors and original bindings from the same Store snapshot as the owner control watermark.", refs = ["crates/eliot-store/src/online_backup.rs:33", "crates/eliot-store/src/online_backup.rs:99"] },
 ]
+
+[[entry]]
+path = "crates/eliot-store/src/chat_organization.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep display overlay writes in their callers' existing transactions."
+why = "The chat organization overlay is written by organization, handoff and Agent deletion."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/organization.rs"
