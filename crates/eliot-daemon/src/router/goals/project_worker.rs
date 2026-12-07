@@ -714,6 +714,7 @@ async fn check_after_edit(
                 &error,
                 None,
                 None,
+                true,
             )
             .await;
         }
@@ -855,6 +856,7 @@ async fn check_after_edit(
                         &error,
                         None,
                         None,
+                        true,
                     )
                     .await;
                 }
@@ -872,6 +874,7 @@ async fn check_after_edit(
                             &error,
                             failure,
                             None,
+                            true,
                         )
                         .await;
                     }
@@ -966,6 +969,8 @@ async fn check_after_edit(
                             ),
                             _ => (None, Some((event_seq, 0))),
                         };
+                        // The check process has exited, so its result is
+                        // final: record it without ever requeueing a rerun.
                         return handle_fingerprint_error(
                             router,
                             key,
@@ -974,6 +979,7 @@ async fn check_after_edit(
                             &error,
                             failure,
                             fast_check,
+                            false,
                         )
                         .await;
                     }
@@ -1090,7 +1096,7 @@ async fn pre_dispatch_fingerprint(
         Err(error) => {
             let event_seq = review.first().map_or(0, |event| event.seq);
             return Err(handle_fingerprint_error(
-                router, key, review, event_seq, &error, None, None,
+                router, key, review, event_seq, &error, None, None, true,
             )
             .await);
         }
@@ -1286,10 +1292,16 @@ async fn release_project_check_obligations(router: &Router, events: &[Event]) ->
 
 /// Any fingerprint failure anywhere in the check. A deadline trip leaves the
 /// obligation pending with a visible wait and re-runs the whole check from
-/// scratch; a genuine read failure records only the check process's own
+/// scratch, but only before the check process has exited: once it has, its
+/// result is final and a retry would repeat its side effects with no new
+/// edit. A genuine read failure records only the check process's own
 /// reported outcome, replaces any retry wait with the honest refused state,
 /// and never suppresses later checks with an uncertain verdict. Nothing is
 /// ever recorded for a fingerprint that never finished.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "One call per fingerprint site keeps the retry/refuse policy in a single place."
+)]
 async fn handle_fingerprint_error(
     router: &Router,
     key: &WorkKey,
@@ -1298,8 +1310,9 @@ async fn handle_fingerprint_error(
     error: &Error,
     failure: Option<String>,
     fast_check: Option<(i64, i32)>,
+    retry_on_deadline: bool,
 ) -> CheckDisposition {
-    if fingerprint_deadline_elapsed(error) {
+    if retry_on_deadline && fingerprint_deadline_elapsed(error) {
         // A failed release keeps checker_started rows a retry could never
         // claim, so say the check is stuck instead of promising one.
         if !release_project_check_obligations(router, review).await {
