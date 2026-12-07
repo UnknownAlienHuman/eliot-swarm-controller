@@ -314,7 +314,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "events"
 owner = "src/lib.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs", "src/source_batches.rs"]
+legacy_writers = []
 callers = [
     "src/automation.rs",
     "src/monitor.rs",
