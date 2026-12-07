@@ -1747,9 +1747,7 @@ impl TriggersEditRequest {
 
 impl super::discovery::Checked for RoutesQualificationRequest {
     type Reply = RoutesQualificationResponse;
-    const METHOD: &'static str = super::discovery::METHODS
-        [super::discovery::MethodHandler::RoutesQualification as usize]
-        .name;
+    const METHOD: &'static str = super::discovery::MethodHandler::RoutesQualification.name();
     fn check(&self) -> Result<()> {
         Ok(())
     }
@@ -1773,8 +1771,7 @@ impl super::discovery::Checked for RoutesQualificationRequest {
 
 impl super::discovery::Checked for RouteQualifyRequest {
     type Reply = RouteQualification;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::RouteQualify as usize].name;
+    const METHOD: &'static str = super::discovery::MethodHandler::RouteQualify.name();
     fn check(&self) -> Result<()> {
         super::agent_lifecycle::validate_ulid(&self.id)?;
         require_id(&self.route_id, "route id")
@@ -1792,8 +1789,7 @@ impl super::discovery::Checked for RouteQualifyRequest {
 
 impl super::discovery::Checked for TriggersGetRequest {
     type Reply = TriggersGetResponse;
-    const METHOD: &'static str =
-        super::discovery::METHODS[super::discovery::MethodHandler::TriggersGet as usize].name;
+    const METHOD: &'static str = super::discovery::MethodHandler::TriggersGet.name();
     fn check(&self) -> Result<()> {
         Ok(())
     }

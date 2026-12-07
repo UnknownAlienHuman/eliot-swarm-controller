@@ -1107,7 +1107,7 @@ macro_rules! define_methods {
         }
 
         impl MethodHandler {
-            const fn name(self) -> &'static str {
+            pub(crate) const fn name(self) -> &'static str {
                 match self {
                     $($(#[$attr])* Self::$variant => $name,)*
                 }
