@@ -15,11 +15,17 @@ use eliot_core::api::{
     SendTransfer,
 };
 
+<<<<<<< HEAD
 pub(super) fn delete_agent_tree_git_checkpoints_tx(
     tx: &Transaction<'_>,
 ) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM git_checkpoints WHERE agent IN (SELECT id FROM deleted_agents)",
+=======
+pub(super) fn delete_agent_tree_git_work_tasks_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM git_work_tasks WHERE agent IN (SELECT id FROM deleted_agents)",
+>>>>>>> origin/refactor/consolidate-git-work-tasks-writers
         [],
     )
 }
