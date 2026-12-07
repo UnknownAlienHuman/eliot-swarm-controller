@@ -33,8 +33,9 @@ const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
 /// adds bound launch frames, version 3 supports transferred Workspaces, and
-/// version 4 retains the bound launch's check policy on replay.
-pub const CONTROL_READER_VERSION: u8 = 4;
+/// version 4 retains the bound launch's check policy on replay, and version 5
+/// can finish an active restart-clean Workspace release after rollback.
+pub const CONTROL_READER_VERSION: u8 = 5;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1630,7 +1631,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     .is_none_or(serde_json::Value::is_null)
                 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1..=4 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=5 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (reader >= 4
                     || record
@@ -1869,6 +1870,16 @@ fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -
             ErrorCode::RollbackHeld,
             format!(
                 "Task {task} still owns a transferred Workspace; rollback requires control journal compatibility version 3"
+            ),
+        ));
+    }
+    if reader < 5
+        && let Some(task) = store.pending_nonterminal_restart_clean_cleanup_task()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Task {task} has a pending restart-clean Workspace release; rollback target control reader {reader} cannot finish it (requires compatibility version 5)"
             ),
         ));
     }

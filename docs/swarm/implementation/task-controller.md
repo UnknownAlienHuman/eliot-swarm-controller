@@ -144,12 +144,17 @@ base. An admitted cleanup step remains recoverable after a later Task edit.
 
 Bound launch writes require control journal compatibility version 2. Versions 0
 and 1 reject bound controls during rollback preflight. A transferred Workspace
-or active `restart_clean` release requires compatibility version 3. Production
-release `4cb6e303` advertises compatibility 4 and its rollback target
-`24a719a4` advertises compatibility 3; both decode version-3 control frames.
-Workspace transfer and restart-clean release are enabled. Rollback preflight
-refuses compatibility version 2 while a transferred Workspace exists. This was
-verified by the private stand rollback preflight after a bound Task retry.
+requires compatibility version 3. Production release `4cb6e303` advertises
+compatibility 4 and its rollback target `24a719a4` advertises compatibility 3;
+both decode version-3 control frames. Rollback preflight refuses compatibility
+version 2 while a transferred Workspace exists.
+
+Compatibility version 5 also advertises the ability to finish an active
+`restart_clean` Workspace release. Versions 3 and 4 can decode its custody but
+cannot complete its nonterminal cleanup. Rollback preflight therefore refuses
+targets below version 5 while such a cleanup is unsettled. Once it completes,
+this condition no longer blocks rollback. This rollback boundary is checked
+against the same Store snapshot as the control journal.
 
 ### Запуск Task
 
