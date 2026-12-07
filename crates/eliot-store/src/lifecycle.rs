@@ -333,7 +333,7 @@ impl Store {
         };
         update_command_state(tx, id, state, outcome.as_ref(), None, now)?;
         let mut events = Vec::new();
-        let state_name = command_state_name(state);
+        let state_name = state.as_str();
         events.push(insert_daemon_command_event(
             tx,
             now,

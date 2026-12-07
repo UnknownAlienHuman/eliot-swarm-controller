@@ -1190,7 +1190,11 @@ async fn load_project_work(
                 "project registration is no longer approved",
             )
         })?;
-    crate::automation::verify_project_registration(&router.inner.data_root, &registration).await?;
+    crate::project_registration::verify_project_registration(
+        &router.inner.data_root,
+        &registration,
+    )
+    .await?;
     let project_check = config
         .policy
         .as_ref()

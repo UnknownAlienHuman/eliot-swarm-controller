@@ -40,10 +40,12 @@ mod owner_rules_doctor;
 mod patch_digest;
 mod project_assignment;
 mod project_broadcast;
+mod project_discovery;
 mod provider_resilience;
 mod quota;
 mod resolution;
 mod routing;
+pub(super) mod settings_repair;
 mod sources;
 mod status;
 mod swarm_usage;
@@ -58,12 +60,12 @@ mod update_health;
 mod update_probe;
 mod wake;
 mod work_truth;
+mod worker_status;
 
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
 
-pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
-pub(crate) use plugin_host::{SecretSet, build_process_environment};
+pub(crate) use plugin_host::build_process_environment;
 
 use crate::harness_capabilities::HarnessCapabilities;
 use agent_reads::FleetObservationCache;
@@ -83,13 +85,15 @@ pub(crate) use goals::run_project_checks;
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
+pub(crate) use worker_status::WorkerReporter;
 
 use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions};
 use crate::{
     bus::Bus,
-    common::{now_ms, valid_environment_name},
+    common::{PAGE_MAX, now_ms, valid_environment_name},
     config::OnRestart,
-    monitor::Monitoring,
+    monitor::{GitBaseNoticeConfig, Monitoring},
+    redaction::SecretSet,
     workspaces::WorkspaceManager,
 };
 use eliot_core::{
@@ -134,7 +138,6 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-pub(crate) const PAGE_MAX: usize = 1_000;
 const EVENT_SCAN_MAX: usize = 1_000;
 const EVENT_RESPONSE_MAX_BYTES: usize = 900 * 1024;
 const EVENT_RESPONSE_WRAPPER_RESERVE_BYTES: usize = 4 * 1024;
@@ -767,7 +770,7 @@ impl Router {
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
                 previous_crash: Mutex::new(None),
                 worker_tasks: Mutex::new(
-                    crate::daemon::workers::WORKER_NAMES
+                    worker_status::WORKER_NAMES
                         .iter()
                         .map(|name| WorkerTaskStatus {
                             name: (*name).to_owned(),
@@ -1380,7 +1383,7 @@ impl Router {
         self.inner.monitoring.clone()
     }
 
-    pub(crate) fn set_git_base_notice_config(&self, config: crate::config::GitBaseNoticeConfig) {
+    pub(crate) fn set_git_base_notice_config(&self, config: GitBaseNoticeConfig) {
         self.inner.monitoring.set_git_base_notice_config(config);
     }
 
@@ -2340,13 +2343,12 @@ impl Router {
         single: bool,
         include_git_state: bool,
     ) {
-        let reporter = crate::daemon::workers::WorkerReporter::new(
-            self.clone(),
-            self.secret_policy_snapshot(),
-        );
+        let reporter = WorkerReporter::new(self.clone(), self.secret_policy_snapshot());
         self.inner
             .monitoring
-            .project_readbacks(registrations, single, include_git_state, &reporter)
+            .project_readbacks(registrations, single, include_git_state, &|event| {
+                reporter.project_readback(event)
+            })
             .await;
     }
 
@@ -2398,7 +2400,7 @@ impl Router {
         let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let response = crate::bootstrap::discover_project(
+        let response = project_discovery::discover_project(
             &self.inner.data_root,
             &self.inner.store,
             std::path::Path::new(&request.workspace),
@@ -2632,7 +2634,8 @@ impl Router {
                 "The selected session has no reported workspace",
             )
         })?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
+            .await?;
         let mut projects = [project];
         self.project_git_readbacks(&mut projects, true, true).await;
         let [project] = projects;
@@ -3810,11 +3813,14 @@ impl Router {
                 Some(&error),
             );
         }
+        let now = now_ms();
+        let retention = crate::config::load_daemon_config(&self.inner.data_root)?.retention;
         let report = crate::maintenance::run_now(
             &self.inner.store,
             &self.inner.data_root,
+            &retention,
             &policy,
-            now_ms(),
+            now,
         )
         .await?;
         let response = MaintenanceRunResponse {

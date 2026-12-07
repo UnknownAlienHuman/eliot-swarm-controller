@@ -1,5 +1,5 @@
 use super::support::{Failure, mutation_id, print_value_or_human};
-use eliot_core::{CommandState, api::ProjectBroadcastRequest, api::ProjectBroadcastResponse};
+use eliot_core::{api::ProjectBroadcastRequest, api::ProjectBroadcastResponse};
 use std::path::Path;
 
 pub(super) async fn run(
@@ -37,7 +37,7 @@ pub(super) async fn run(
                 outln!(
                     "{}  {} (turn {}, command {})",
                     recipient.agent,
-                    command_state_name(recipient.state),
+                    recipient.state.as_str(),
                     recipient.turn_id,
                     recipient.command_id
                 );
@@ -45,17 +45,4 @@ pub(super) async fn run(
         }
     });
     Ok(0)
-}
-
-fn command_state_name(state: CommandState) -> &'static str {
-    match state {
-        CommandState::Accepted => "accepted",
-        CommandState::Queued => "queued",
-        CommandState::Dispatched => "dispatched",
-        CommandState::Applied => "applied",
-        CommandState::Rejected => "rejected",
-        CommandState::Failed => "failed",
-        CommandState::Unknown => "unknown",
-        CommandState::Cancelled => "cancelled",
-    }
 }

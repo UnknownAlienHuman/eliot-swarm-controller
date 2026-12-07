@@ -3,7 +3,7 @@
 
 use super::{
     DiscoverPage, MAX_DISCOVER_PAGE_BYTES, MAX_OBSERVATION_CURSOR_BYTES, ObservationPage,
-    ObservationQuery, agent_views::text,
+    ObservationQuery, agent_views::text, validate_limit,
 };
 use crate::ErrorCode;
 use crate::{Error, Result};
@@ -279,16 +279,6 @@ impl AgentHistoryRequest {
 
 fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
-}
-
-fn validate_limit(value: usize) -> Result<()> {
-    if !(1..=super::MAX_LIMIT).contains(&value) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "limit must be between 1 and 1000",
-        ));
-    }
-    Ok(())
 }
 
 fn required_text<'de, D: serde::Deserializer<'de>>(
