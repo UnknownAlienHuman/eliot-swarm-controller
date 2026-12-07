@@ -3371,372 +3371,302 @@ pub(super) fn set_provider_wait_tx(
 }
 
 fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
-    let (reason, next_step, owner_action) = match reason {
+    let (next_step, owner_action) = match reason {
         "queued" => (
-            "queued",
             "The integrator will prepare this change when its repository is available.",
             None,
         ),
         "integration_unknown" => (
-            "integration_unknown",
             "Swarm will read the recorded origin ref again before allowing another push in this repository.",
             None,
         ),
         "integration_preflight" => (
-            "integration_preflight",
             "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
             Some(
                 "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
             ),
         ),
         "integration_target_configuration" => (
-            reason,
             "Swarm will requalify publication against the registered Git endpoint, ref and approved helper.",
             Some(
                 "Check the Project registration, approved publication origin, main ref and selected Git credential helper.",
             ),
         ),
         "integration_target_access" => (
-            reason,
             "Swarm will retry the bounded read of the approved Git endpoint and ref.",
             Some("Restore access for the approved Git credential source."),
         ),
         "integration_sender_access" => (
-            reason,
             "Swarm will reconcile the original send against its recorded Git ref before authorizing another push.",
             Some(
                 "Restore read access and check whether the approved credential may write the ref.",
             ),
         ),
         "integration_owner_gate" | "gate:merge" => (
-            "integration_owner_gate",
             "Swarm will recheck the approved Candidate, current policy and target before sending.",
             Some(
                 "Read the current Gate with swarm task gate. Use swarm task gate-decide to approve or reject it.",
             ),
         ),
         "integration_workflow_changed" => (
-            reason,
             "Swarm will recheck whether the current publication policy can use the existing evidence.",
             Some(
                 "Restore the prior check/review policy or re-admit the work for checks and review under the new policy.",
             ),
         ),
         "integration_hardened_forge_steps" => (
-            reason,
             "Swarm will recheck the project publication policy.",
             Some("Select main-only Task publication for the hardened route."),
         ),
         "integration_hardened_target" => (
-            reason,
             "Swarm will check the selected hardened publication registration again.",
             Some("Set the approved origin to the configured github.com repository and main ref."),
         ),
         "integration_hardened_credential" => (
-            reason,
             "Swarm will recheck credential identity and repository scope.",
             Some("Restore the approved GitHub credential, App JWT or installation permissions."),
         ),
         "integration_hardened_scope" => (
-            reason,
             "Swarm will recheck the user and credential's repository write authorization.",
             Some(
                 "Use an approved credential with a verifiable repository write scope, or select a scoped App installation.",
             ),
         ),
         "integration_hardened_os" | "integration_hardened_network" => (
-            reason,
             "This host has no verified implementation of the requested isolation.",
             Some("Select a publication deployment with evidence for the requested isolation."),
         ),
         "integration_hardened_merge" => (
-            reason,
             "The selected direct sender is waiting for a compatible branch policy.",
             Some("Select a target where the expected-old direct update is allowed."),
         ),
         "integration_hardened_policy" => (
-            reason,
             "Swarm will retry reading the applicable GitHub protections.",
             Some(
                 "Restore complete ruleset and bypass read access and verify the protections on main.",
             ),
         ),
         "integration_hardened_visibility" => (
-            reason,
             "Swarm will retry reading the applicable ruleset bypass actors.",
             Some(
                 "Use an approved policy reader with write access to every applicable ruleset so GitHub returns the actor lists.",
             ),
         ),
         "integration_hardened_bypass" => (
-            reason,
             "An applicable ruleset permits bypass. Swarm will recheck the policy.",
             Some("Choose a target with no bypass actors under the supported hardened policy."),
         ),
         "integration_preparing" => (
-            reason,
             "Swarm will read origin/main and prepare and check the Candidate before sending.",
             None,
         ),
         "integration_readback" => (
-            reason,
             "Swarm will read the recorded origin ref to establish the outcome of this push.",
             None,
         ),
         "integration_forge_readback" => (
-            reason,
             "Swarm will read the recorded branch or pull request before sending another publication step.",
             None,
         ),
         "integration_forge_conflict" => (
-            reason,
             "Swarm will recheck GitHub for the exact recorded pull request identity and operation marker.",
             Some(
                 "Inspect the pull request on the owned head and restore the expected publication binding.",
             ),
         ),
         "integration_forge_unreadable" => (
-            reason,
             "Swarm will retry a bounded read of the recorded branch or pull request.",
             Some("Restore access for the approved Git or GitHub credential source."),
         ),
         "integration_forge_failed" => (
-            reason,
             "This publication step stopped before main. Swarm will wait for the Task to be readmitted.",
             Some(
                 "Check the recorded owned branch lease and publication events before readmitting the change.",
             ),
         ),
         "integration_ci_configuration" => (
-            reason,
             "Swarm will recheck the approved publication and CI policy on the next tick.",
             Some(
                 "Configure the approved GitHub repository and enable owned branch publication for this project.",
             ),
         ),
         "integration_ci_hardened" => (
-            reason,
             "Swarm will recheck the approved publication route and CI policy on the next tick.",
             Some(
                 "Select a publication route that supports external CI before enabling this policy.",
             ),
         ),
         "integration_ci_pending" | "integration_ci_missing" => (
-            reason,
             "Swarm will read the required CI results for the exact published OID at the next probe.",
             None,
         ),
         "integration_ci_unreadable" => (
-            reason,
             "Swarm will retry a bounded GitHub read for this OID.",
             Some("Check read access and the approved GitHub repository configuration."),
         ),
         "integration_ci_failed" | "integration_ci_producer" => (
-            reason,
             "Swarm will check for new CI evidence on the same published OID.",
             None,
         ),
         "integration_ci_deadline" => (
-            reason,
             "The CI wait expired. Swarm will try another bounded read at the recorded recovery time.",
             Some("Inspect the required CI checks and rerun them on the published OID."),
         ),
         "integration_origin_unreadable" => (
-            reason,
             "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",
             None,
         ),
         "integration_unexpected" => (
-            "integration_unexpected",
             "Publication preparation could not verify the required evidence for the journaled step.",
             Some(
                 "Inspect the Task integration events and restore the recorded Git inputs or required CheckRun evidence before readmitting publication.",
             ),
         ),
         "integration_failed" => (
-            "integration_failed",
             "Origin confirmed that both publication attempts left main unchanged.",
             Some("Inspect the Git transport before re-admitting the change."),
         ),
         "gate" => (
-            "gate",
             "The saved report waits for its Owner acceptance gate. Report approval becomes available in Stage 4.",
             None,
         ),
-        "provider" => (
-            "provider",
-            "Recheck this Task when its provider Hold is lifted.",
-            None,
-        ),
+        "provider" => ("Recheck this Task when its provider Hold is lifted.", None),
         "auth_required" => (
-            "auth_required",
             "The selected provider needs an Owner sign-in before this Task can launch. Resume the Task after sign-in completes.",
             Some("Sign in to the selected provider, then resume this Task."),
         ),
         "infra" => (
-            "infra",
             "Swarm will keep the Task held until the recorded infrastructure failure is resolved.",
             None,
         ),
         "infra:secret_scan" => (
-            "infra:secret_scan",
             "The Task stays held until its frozen range can be scanned.",
             Some(
                 "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
             ),
         ),
         "infra:cloud_import" => (
-            reason,
             "Swarm will retry the same terminal result before admitting a Candidate.",
             None,
         ),
         "blocked:secret_scan" => (
-            "blocked:secret_scan",
             "The affected range is held before review, analysis, or publication.",
             Some(
                 "Remove the secret from the candidate commit range and rotate the exposed credential.",
             ),
         ),
-        "children" => (
-            "children",
-            "Recheck after child planning or a child outcome.",
-            None,
-        ),
-        "dependency" => ("dependency", "Recheck when the dependency changes.", None),
+        "children" => ("Recheck after child planning or a child outcome.", None),
+        "dependency" => ("Recheck when the dependency changes.", None),
         "analysis" => (
-            "analysis",
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
         "gate:manager_claim" => (
-            reason,
             "Wait for the Owner to assign a manager.",
             Some("Call task.manager.start with the Task ID and current expected_rev."),
         ),
         "gate:claim" => (
-            reason,
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
         "claim_gate_approval" => (
-            reason,
             "The edited Task waits for approval of its exact revision before the retained Attempt can start.",
             Some("Read the current Task Gate and approve or reject it."),
         ),
         "claim_gate_approved" => (
-            reason,
             "Swarm will recheck the approved route, dependencies, writer scope and capacity before claiming.",
             None,
         ),
         "claim_gate_rejected" => (
-            reason,
             "Swarm will wait for a changed claim basis or a Task edit.",
             None,
         ),
         "retained_claim_gate_approved" => (
-            reason,
             "The exact edited revision is approved; Swarm will dispatch the retained Attempt.",
             None,
         ),
         "retained_claim_gate_rejected" => (
-            reason,
             "The retained Attempt will not start; edit the Task to request a new Gate or wait for its original claim deadline.",
             Some(
                 "Edit the Task to reopen approval, or let the original claim deadline expire safely.",
             ),
         ),
-        "replacement_gate_rejected" => (
-            reason,
-            "Swarm will wait for a changed replacement basis.",
-            None,
-        ),
+        "replacement_gate_rejected" => ("Swarm will wait for a changed replacement basis.", None),
         "replacement_route" => (
-            reason,
             "Swarm will recheck the configured replacement route and prior writer custody.",
             None,
         ),
         "cyber_policy" => (
-            reason,
             "OpenAI refused the executor turn under its cyber policy after the one reroute allowed for this Task revision. Swarm will not reroute it again.",
             Some("Edit or cancel the Task."),
         ),
         "cyber_policy_route" => (
-            reason,
             "Swarm will continue on the first route in the refused route's fallback list whose qualified profile has a model/list-verified cyber access program.",
             Some(
                 "Add a qualified route with an approved cyber access program to the refused route's fallback list, or edit or cancel the Task.",
             ),
         ),
         "review_custody" => (
-            "review_custody",
             "Swarm will assign a reviewer when the previous Runtime has drained.",
             None,
         ),
         "review_admission" => (
-            reason,
             "Swarm will assign a reviewer when custody, a qualified route and capacity permit.",
             None,
         ),
         "review_verdict" => (
-            reason,
             "Swarm will use the assigned reviewer's Verdict or revoke an expired assignment and retry within the review limit.",
             None,
         ),
         "review_route" => (
-            "review_route",
             "Swarm will retry reviewer admission when a qualified route has capacity.",
             None,
         ),
         "review_independent_route" => (
-            "review_independent_route",
             "Swarm will retry reviewer admission when a different qualified model has capacity.",
             None,
         ),
         "review_scan_pending" => (
-            "review_scan_pending",
             "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
             None,
         ),
         "gate:dependency" => (
-            reason,
             "Swarm will use the committed dependency graph until the edit is approved.",
             Some("Read the exact edit and approve or reject it with swarm task gate-decide."),
         ),
         "analysis_split_draining" => (
-            reason,
             "Swarm will apply the approved child plan after proving Runtime drain and final accounting.",
             None,
         ),
         "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
-            reason,
             "Drain the assigned role and retain the verdict for a gate decision.",
             Some("Review the proposed verdict."),
         ),
         "blocked:unclear" => (
-            reason,
             "Wait for an updated Task definition.",
             Some("Edit the Task to clarify the request or its constraints."),
         ),
         core::TASK_REMOTE_INPUT_WAIT => (
-            reason,
             "Swarm will keep this Attempt reserved and poll the same Copilot session.",
             Some("Respond in the bound Copilot task, or cancel this Swarm Task."),
         ),
         "blocked:owner_stop" => (
-            reason,
             "The Task waits for the Owner to lift the stop.",
             Some("Review the Task before lifting the stop."),
         ),
         "blocked:permission" => (
-            reason,
             "Wait for the required permission.",
             Some("Review the reported operation and grant the required permission if appropriate."),
         ),
         _ => (
-            reason,
             "Wait until the recorded Task blocker is resolved.",
             Some("Read the Task and resolve the reported blocker."),
         ),
+    };
+    let reason = if reason == "gate:merge" {
+        "integration_owner_gate"
+    } else {
+        reason
     };
     eliot_core::api::OwnerWait {
         reason: reason.to_owned(),
