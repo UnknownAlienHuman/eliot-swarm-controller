@@ -37,6 +37,60 @@ use eliot_core::{
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
+pub(super) fn delete_agent_tree_attention_wakes_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM attention_wakes WHERE recipient IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) struct InlineAttentionWake<'a> {
+    pub(super) woken_at: i64,
+    pub(super) recipient: i64,
+    pub(super) generation: i64,
+    pub(super) presentation_command: &'a str,
+}
+
+pub(super) fn spend_inline_attention_wakes_tx(
+    tx: &Transaction<'_>,
+    wake: InlineAttentionWake<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT OR IGNORE INTO attention_wakes(recipient, thread, woken_at)
+         SELECT DISTINCT recipient, thread, ?1 FROM messages
+         WHERE recipient = ?2 AND recipient_generation = ?3
+           AND presentation_command = ?4 AND presented_at IS NOT NULL AND wake = 1
+           AND thread LIKE 'attention-%' AND thread NOT LIKE 'attention-%-advisory'",
+        params![
+            wake.woken_at,
+            wake.recipient,
+            wake.generation,
+            wake.presentation_command
+        ],
+    )
+}
+
+pub(super) fn prune_orphan_attention_wakes_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        &format!(
+            "DELETE FROM attention_wakes WHERE rowid IN (
+                 {} LIMIT 512
+             )",
+            orphan_attention_wake_select("messages")
+        ),
+        [],
+    )
+}
+
+pub(super) fn orphan_attention_wake_select(messages: &str) -> String {
+    format!(
+        "SELECT w.rowid FROM attention_wakes w
+        WHERE NOT EXISTS (SELECT 1 FROM {messages} m WHERE m.thread = w.thread)"
+    )
+}
+
 // Same-generation handoffs can be recorded without sharing the checkout.
 macro_rules! untransferred_resume_lineage_sql {
     () => {

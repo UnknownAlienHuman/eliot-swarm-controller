@@ -755,15 +755,7 @@ impl Store {
         // A spent attention wake lives only as long as mail on its thread:
         // once every message on the thread is gone, the bound can go. A new
         // mail on the same thread (same incident re-mailed) then wakes again.
-        db!(tx.execute(
-            &format!(
-                "DELETE FROM attention_wakes WHERE rowid IN (
-                 {} LIMIT 512
-             )",
-                orphan_attention_wake_select("messages")
-            ),
-            [],
-        ));
+        db!(coordination::prune_orphan_attention_wakes_tx(&tx));
         commit_transaction(tx, &self.write_faulted)?;
         self.retention_attention_advisory_cursor = advisory_cursor;
         Ok((deleted + advisory_deleted) as i64)
@@ -805,13 +797,6 @@ fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
         WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
           AND {owner_wait_closed}
         ORDER BY read_at, delivery_id LIMIT ?2"
-    )
-}
-
-fn orphan_attention_wake_select(messages: &str) -> String {
-    format!(
-        "SELECT w.rowid FROM attention_wakes w
-        WHERE NOT EXISTS (SELECT 1 FROM {messages} m WHERE m.thread = w.thread)"
     )
 }
 

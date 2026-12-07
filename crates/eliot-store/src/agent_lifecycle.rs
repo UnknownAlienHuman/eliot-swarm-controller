@@ -1097,10 +1097,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ));
     }
     delete_db!(coordination::delete_agent_tree_notices(tx));
-    delete_db!(tx.execute(
-        "DELETE FROM attention_wakes WHERE recipient IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
     for (table, column) in [
         ("artifacts", "agent"),
