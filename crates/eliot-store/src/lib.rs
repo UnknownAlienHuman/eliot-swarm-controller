@@ -6463,6 +6463,13 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
 }
 
 fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<Command>> {
+    Ok(load_linked_command_record(connection, parent)?.map(|record| record.command))
+}
+
+fn load_linked_command_record(
+    connection: &Connection,
+    parent: &str,
+) -> Result<Option<CommandRecord>> {
     let child_id: Option<String> = connection
         .query_row(
             "SELECT id FROM commands
@@ -6473,7 +6480,7 @@ fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<C
         .optional()
         .map_err(sql_error!())?;
     match child_id {
-        Some(id) => load_command(connection, &id),
+        Some(id) => load_command_record(connection, &id),
         None => Ok(None),
     }
 }
