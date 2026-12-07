@@ -3070,6 +3070,27 @@ pub(super) fn switch_child_id_reserved(
     .map_err(sql_error!())
 }
 
+fn delete_rejected_switch_child_reservations_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_child_id_reservations
+                 WHERE EXISTS (
+                    SELECT 1 FROM commands parent WHERE parent.id=switch_command
+                      AND parent.method='swarm.switch' AND parent.state='rejected'
+                 )",
+        [],
+    )
+}
+
+fn delete_switch_child_reservations_tx(
+    tx: &Transaction<'_>,
+    switch_command: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_child_id_reservations WHERE switch_command=?1",
+        [switch_command],
+    )
+}
+
 fn consume_switch_child_id(
     tx: &Connection,
     switch_id: &str,
