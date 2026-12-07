@@ -2483,12 +2483,6 @@ fn submit_tx_mode(
             now,
             &mut events,
         )?,
-        GitPublish => {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "git.publish has retired. Use checked Task Candidate publication.",
-            ));
-        }
         Notify | Emit | AttentionEmit => {
             let binding_error = if request.verb == "attention.emit" {
                 "attention.emit is a targetless command without Agent bindings"

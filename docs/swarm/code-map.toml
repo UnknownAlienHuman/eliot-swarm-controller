@@ -1042,12 +1042,9 @@ path = "crates/eliot-core/src/api/git.rs"
 fate = "rewrite"
 stage = 7
 target = "integrator.md"
-take = "Retire GitPublishTrigger (git.rs:327), GitPublishDefinitionArgs (:298), FrozenGitPublish (:367) and GitPublishOutcome (:464) with the project-check publication trigger. Keep the shared fetch DTOs and binding checks."
-why = "Automation, router admission and dispatch, publication, git_actions and Store rule/project validation still use the old DTOs. Replace their authority with the admitted Candidate and recorded step."
+take = "Keep fetch, diff, and the project-check event and publication-subject validators."
+why = "Task publication uses admitted Candidates and recorded steps. Historical git.publish commands read back through generic command arguments and outcomes."
 src = "checked"
-edits = [
-  { stage = 7, what = "Retire new dirty-worktree publication inputs. Retain old receipt decoding, fetch and diff.", refs = ["crates/eliot-core/src/api/git.rs:341", "crates/eliot-core/src/api/git.rs:370", "crates/eliot-core/src/api/git.rs:410", "crates/eliot-core/src/api/git.rs:518"] },
-]
 
 [[entry]]
 path = "crates/eliot-core/src/api/git_integrate.rs"
@@ -1250,7 +1247,7 @@ why = "проверки состояний команд уже есть и ну�
 src = "checked"
 edits = [
   { stage = 2, what = "Keep Agent command transitions for Store lifecycle and dispatch. Implement the pure Task reducer and ClaimFacts in eliot-core, with the table export sourced from that reducer and wired into Task admission through eliot-store.", refs = ["crates/eliot-core/src/command.rs:296"], symbols = ["command_transition_allowed"] },
-  { stage = 7, what = "Retire new legacy publication admission and retain command verb readback.", refs = ["crates/eliot-core/src/command.rs:62", "crates/eliot-core/src/command.rs:93"], symbols = ["GitPublish"] },
+  { stage = 7, what = "Read the retired git.publish verb as a historical string. Checked publication goes through Task." },
 ]
 
 [[entry]]
