@@ -4779,7 +4779,7 @@ pub(super) mod runtime {
                     .map_err(sql_error!())?;
                 let mut rearmed = 0;
                 for (op_id, raw, workflow_rev) in rows {
-                    let Some(workflow) = definitions::workflow_at_revision(tx, workflow_rev)?
+                    let Some(_workflow) = definitions::workflow_at_revision(tx, workflow_rev)?
                     else {
                         continue;
                     };
@@ -4787,16 +4787,9 @@ pub(super) mod runtime {
                     let Some(wait) = reason.wait.as_mut() else {
                         continue;
                     };
-                    let ttl = i64::try_from(workflow.limits.claim_ttl_min)
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "Task claim TTL exceeds Store range",
-                            )
-                        })?
-                        .saturating_mul(60_000);
                     wait.retry_at_ms = now;
-                    wait.expire_at_ms = Some(now.saturating_add(ttl));
+                    // A v2 rollback can retry this transfer before Start commits.
+                    wait.expire_at_ms = Some(i64::MAX);
                     wait.release_capability = false;
                     wait.detail =
                         "Reader-v3 Workspace capability deployed; retrying the retained start"
