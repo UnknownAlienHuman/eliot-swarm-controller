@@ -1102,8 +1102,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         []
     ));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
+    delete_db!(cleanup::delete_agent_tree_artifacts_tx(tx));
     for (table, column) in [
-        ("artifacts", "agent"),
         ("chat_organization", "agent"),
         ("git_checkpoints", "agent"),
         ("git_checkpoint_restore_points", "agent"),

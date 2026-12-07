@@ -24,6 +24,82 @@ const DAEMON_CUSTODY_LIMIT_PER_GENERATION: i64 = 512;
 const ARTIFACT_TOMBSTONE_BATCH: i64 = 128;
 const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
 
+pub(super) fn delete_agent_tree_artifacts_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) fn start_chat_directory_artifact_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE artifacts SET generation=1,body=json_set(body,'$.generation',1) WHERE agent=?1 AND generation=0 AND json_extract(body,'$.purpose')='Swarm chat directory'",[agent])
+}
+
+pub(super) struct ChatDirectoryResume<'a> {
+    pub(super) generation: i64,
+    pub(super) agent: i64,
+    pub(super) old_generation: i64,
+    pub(super) workspace: &'a str,
+    pub(super) agent_id: &'a str,
+}
+
+pub(super) fn resume_chat_directory_artifact_tx(
+    tx: &Transaction<'_>,
+    resume: ChatDirectoryResume<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE artifacts
+             SET generation = ?1, body = json_set(body, '$.generation', ?1)
+             WHERE agent = ?2 AND generation = ?3 AND path = ?4
+               AND json_extract(body, '$.agent') = ?5
+               AND json_extract(body, '$.generation') = ?3
+               AND json_extract(body, '$.path') = ?4
+               AND json_extract(body, '$.kind') = 'other'
+               AND json_extract(body, '$.purpose') = 'Swarm chat directory'
+               AND json_extract(body, '$.state') = 'registered'",
+        params![
+            resume.generation,
+            resume.agent,
+            resume.old_generation,
+            resume.workspace,
+            resume.agent_id
+        ],
+    )
+}
+
+pub(super) struct WorkspaceArtifactTransfer<'a> {
+    pub(super) successor_agent: i64,
+    pub(super) successor_generation: i64,
+    pub(super) successor_id: &'a str,
+    pub(super) ancestry_json: &'a str,
+    pub(super) predecessor_agent: i64,
+    pub(super) path: &'a str,
+}
+
+pub(super) fn transfer_workspace_artifacts_tx(
+    tx: &Transaction<'_>,
+    transfer: WorkspaceArtifactTransfer<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE artifacts SET agent=?1,generation=?2,
+         body=json_set(body,'$.agent',?3,'$.generation',?2,'$.tree',json(?4))
+         WHERE agent=?5 AND json_extract(body,'$.state')='registered'
+           AND ((path=?6 AND json_extract(body,'$.kind')='worktree')
+             OR (json_extract(body,'$.git.worktree')=?6 AND json_extract(body,'$.kind')='branch'))",
+        params![
+            transfer.successor_agent,
+            transfer.successor_generation,
+            transfer.successor_id,
+            transfer.ancestry_json,
+            transfer.predecessor_agent,
+            transfer.path
+        ],
+    )
+}
+
 // This slot belongs to the sole writer. The blocking worker owns its token
 // through the last file handle, including if the awaiting task is cancelled.
 pub(super) type CacheWorkspaceSlot = Arc<Mutex<Weak<String>>>;
