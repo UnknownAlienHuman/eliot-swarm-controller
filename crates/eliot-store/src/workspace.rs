@@ -1876,12 +1876,14 @@ pub(super) fn admit_workspace_preparation(
         workspace.start_command_id = request.id.clone();
         workspace.target_generation = target;
         workspace.phase = WorkspacePhase::Creating;
-        workspace.outcome = Some(json!({
+        let mut outcome = json!({
             "stage": "creation",
             "reuse": true,
             "native_git_write_dispatched": false,
             "resume_previous": resume_previous,
-        }));
+        });
+        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut outcome);
+        workspace.outcome = Some(outcome);
         workspace.updated_at = now;
         persist_workspace(tx, &old, &workspace)?;
         events.push(workspace_event(tx, &workspace, now)?);

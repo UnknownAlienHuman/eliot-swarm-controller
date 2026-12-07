@@ -1847,7 +1847,7 @@ impl WorkspaceGit {
         creation_identity: &str,
         deadline: Instant,
     ) -> Result<ScratchReclaimScan> {
-        let subject = self.subject(preparation, deadline).await?;
+        let subject = self.subject_inner(preparation, deadline, true).await?;
         let root = &subject.target.root;
         let mut directories = BTreeSet::new();
         for name in scratch {
@@ -1916,7 +1916,7 @@ impl WorkspaceGit {
         scan: &ScratchReclaimScan,
         deadline: Instant,
     ) -> Result<()> {
-        self.confirm_subject(preparation, &scan.subject, deadline)
+        self.confirm_subject_mode(preparation, &scan.subject, deadline, true)
             .await?;
         scan.git
             .require_creation_identity(&scan.creation_identity)?;
