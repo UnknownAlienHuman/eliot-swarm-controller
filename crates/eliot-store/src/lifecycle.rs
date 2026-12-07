@@ -1975,10 +1975,8 @@ fn mark_lost_turn_unknown_tx(
         )?;
         let exists = load_turn(tx, agent_num, generation, turn_id)?.is_some();
         if exists {
-            db!(tx.execute(
-                "UPDATE turns SET state = 'unknown', completed_at = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
-                params![now, agent_num, generation, turn_id],
+            db!(mark_active_turn_unknown(
+                tx, now, agent_num, generation, turn_id
             ));
         } else {
             let start_command_id = command_id_for_turn_tx(tx, agent_num, generation, turn_id)?;
@@ -2391,12 +2389,8 @@ fn settle_owner_interrupted_turn_tx(
     } else if turn.outcome != Some(core::TurnOutcome::Interrupted) {
         return Ok(());
     }
-    let changed = db!(tx.execute(
-        "UPDATE turns SET state = 'completed', status = 'interrupted_by_owner',
-           outcome = 'interrupted', completed_at = COALESCE(completed_at, ?4),
-           resolution_source = 'owner'
-         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-        params![agent_num, generation, turn_id, now],
+    let changed = db!(complete_owner_interrupted_turn(
+        tx, agent_num, generation, turn_id, now
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -2549,10 +2543,8 @@ fn mark_stop_turn_unknown_tx(
         None,
         now,
     )?;
-    let changed = db!(tx.execute(
-        "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
-         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",
-        params![now, agent_num, generation, turn_id],
+    let changed = db!(mark_stopped_turn_unknown(
+        tx, now, agent_num, generation, turn_id
     ));
     if changed != 1 {
         return Ok(());

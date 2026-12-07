@@ -871,10 +871,8 @@ pub(crate) fn end_native_children_with_parent_tx(
                 .map_err(sql_error!())?
         };
         for turn_id in running {
-            db!(tx.execute(
-                "UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2
-                 AND turn_id = ?3 AND state = 'running'",
-                params![child, generation, turn_id],
+            db!(mark_running_native_child_turn_unknown(
+                tx, child, generation, &turn_id
             ));
             events.push(insert_daemon_event(
                 tx,
@@ -964,7 +962,9 @@ fn mark_one_native_child_unavailable_tx(
             .map_err(sql_error!())?
     };
     for turn_id in running {
-        let changed = db!(tx.execute("UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'running'", params![child_num, generation, turn_id]));
+        let changed = db!(mark_running_native_child_turn_unknown(
+            tx, child_num, generation, &turn_id
+        ));
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
