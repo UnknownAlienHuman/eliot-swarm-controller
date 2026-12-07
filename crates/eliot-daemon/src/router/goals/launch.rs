@@ -107,20 +107,9 @@ pub(in crate::router) async fn resolve_task_launch_goal(
     {
         defaults.remove("check_timeout_retry_safe");
     }
-    defaults.entry("text").or_insert_with(|| {
-        args.get("text")
-            .and_then(Value::as_str)
-            .and_then(|prompt| {
-                crate::git_actions::task_publication::launch_goal_from_prompt(
-                    prompt,
-                    &router.secret_policy_snapshot(),
-                )
-            })
-            .map_or_else(
-                || json!("Complete the assigned project work and satisfy the Goal check."),
-                Value::String,
-            )
-    });
+    defaults
+        .entry("text")
+        .or_insert_with(|| json!(crate::common::MANAGED_LAUNCH_DEFAULT_GOAL));
     let mut goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
     if let Some(policy) = project_policy.as_ref() {

@@ -3,6 +3,7 @@
 pub(crate) mod hardened;
 
 use super::*;
+use crate::common::MANAGED_LAUNCH_DEFAULT_GOAL;
 use crate::git_integration::IntegrationLease;
 use crate::git_monitor::endpoint::validate_approved_endpoint;
 #[cfg(windows)]
@@ -35,6 +36,7 @@ const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
+const REBUILT_CANDIDATE_SUBJECT: &str = "Prepare rebuilt Task candidate";
 
 fn local_identity() -> Vec<String> {
     [
@@ -67,42 +69,76 @@ fn goal_sentence(goal: &str) -> &str {
         .trim_end_matches('.')
 }
 
-/// Default for a newly admitted managed launch. Screen the complete sentence
-/// before bounding it, since a truncated credential may miss the privacy check.
-pub(crate) fn launch_goal_from_prompt(prompt: &str, policy: &SecretPolicy) -> Option<String> {
-    let sentence = goal_sentence(prompt);
-    if sentence.contains(['\\', '/']) {
-        // Prompts are private input. Leave paths and URLs out of inferred Goals.
-        return None;
+fn single_line_title(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(|c| c.is_control() || is_bidi_control(c))
+}
+
+fn changed_paths_title(paths: &[String]) -> String {
+    let Some((first, rest)) = paths.split_first() else {
+        return "Update repository files".to_owned();
+    };
+    if rest.is_empty() {
+        return format!("Update {first}");
     }
-    let mut goal = public_prose(sentence, &local_identity(), policy)?;
-    if goal.len() > PUBLIC_GOAL_MAX_BYTES {
-        let end = goal.floor_char_boundary(PUBLIC_GOAL_MAX_BYTES);
-        goal.truncate(goal[..end].rfind(' ').unwrap_or(end));
-    }
-    Some(goal)
+    let parent = first.rsplit_once('/').map(|(dir, _)| dir);
+    let common = std::iter::successors(parent, |dir| dir.rsplit_once('/').map(|(dir, _)| dir))
+        .find(|dir| {
+            rest.iter().all(|path| {
+                path.strip_prefix(*dir)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            })
+        });
+    let count = paths.len();
+    common.map_or_else(
+        || format!("Update {count} files"),
+        |dir| format!("Update {count} files in {dir}"),
+    )
+}
+
+fn automatic_title(subject: Option<&str>, paths: &[String], policy: &SecretPolicy) -> String {
+    let safe = |text: &str| single_line_title(text) && !policy.contains_native_secret(text);
+    let mut title = if let Some(subject) = subject.filter(|subject| safe(subject)) {
+        subject.to_owned()
+    } else {
+        let title = changed_paths_title(paths);
+        if paths.is_empty() || safe(&title) {
+            title
+        } else if paths.len() == 1 {
+            "Update 1 file".to_owned()
+        } else {
+            format!("Update {} files", paths.len())
+        }
+    };
+    title.truncate(title_limit(&title));
+    title
 }
 
 fn publication_text(
     goal: &str,
+    subject: Option<&str>,
     checks: &[String],
-    files: usize,
+    paths: &[String],
     policy: &SecretPolicy,
 ) -> TaskPublicationText {
     let local_identity = local_identity();
-    let goal = public_prose(goal_sentence(goal), &local_identity, policy)
-        .filter(|value| value.len() <= PUBLIC_GOAL_MAX_BYTES);
+    let files = paths.len();
     let file_summary = if files == 1 {
         "Changed 1 repository file.".to_owned()
     } else {
         format!("Changed {files} repository files.")
     };
-    let (title, mut description) = match goal {
-        Some(goal) => {
-            let end = title_end(&goal);
-            (goal[..end].to_owned(), format!("{goal}. {file_summary}"))
+    let (title, mut description) = if goal == MANAGED_LAUNCH_DEFAULT_GOAL {
+        (automatic_title(subject, paths, policy), file_summary)
+    } else {
+        match public_prose(goal_sentence(goal), &local_identity, policy)
+            .filter(|value| value.len() <= PUBLIC_GOAL_MAX_BYTES)
+        {
+            Some(goal) => {
+                let end = title_end(&goal);
+                (goal[..end].to_owned(), format!("{goal}. {file_summary}"))
+            }
+            None => ("Update repository files".to_owned(), file_summary),
         }
-        None => ("Update repository files".to_owned(), file_summary),
     };
     let names: Vec<String> = checks
         .iter()
@@ -130,15 +166,17 @@ fn publication_text(
 /// 72-column convention for single-column scripts. For pure ASCII the cut
 /// matches the old byte window exactly.
 fn title_end(goal: &str) -> usize {
-    const TITLE_CHARS: usize = 72;
-    if goal.chars().count() <= TITLE_CHARS {
-        return goal.len();
+    let end = title_limit(goal);
+    if end == goal.len() {
+        return end;
     }
-    let end = goal
-        .char_indices()
-        .nth(TITLE_CHARS)
-        .map_or(goal.len(), |(index, _)| index);
     goal[..end].rfind(' ').unwrap_or(end)
+}
+
+fn title_limit(text: &str) -> usize {
+    text.char_indices()
+        .nth(72)
+        .map_or(text.len(), |(index, _)| index)
 }
 
 /// Explicit bidirectional controls: rejected alongside Cc controls so a
@@ -621,7 +659,12 @@ impl PublicationGit {
         let paths = self
             .changed_paths(&candidate.base, &candidate.commit)
             .await?;
-        let text = publication_text(goal, checks, paths.len(), policy);
+        let subject = if goal == MANAGED_LAUNCH_DEFAULT_GOAL {
+            self.candidate_subject(&candidate.commit).await
+        } else {
+            None
+        };
+        let text = publication_text(goal, subject.as_deref(), checks, &paths, policy);
         let message = format!(
             "{}\n\n{}\n\n{}\n",
             text.title,
@@ -635,6 +678,26 @@ impl PublicationGit {
             message.as_bytes(),
         )
         .await
+    }
+
+    async fn candidate_subject(&self, commit: &str) -> Option<String> {
+        let output = self
+            .require_success(&[
+                "show",
+                "--no-patch",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%s",
+                commit,
+                "--",
+            ])
+            .await
+            .ok()?;
+        let subject = std::str::from_utf8(&output)
+            .ok()?
+            .trim_end_matches(['\r', '\n']);
+        (subject != REBUILT_CANDIDATE_SUBJECT && single_line_title(subject))
+            .then(|| subject.trim().to_owned())
     }
 
     pub(crate) async fn frozen_publication_text(
@@ -695,8 +758,15 @@ impl PublicationGit {
         if !is_git_oid(&tree) {
             return Err(unavailable("Git rebuild returned an invalid tree"));
         }
+        // The rebuilt object becomes the next Candidate, so keep the
+        // executor's subject available to a later squash or rebuild.
+        let subject = self
+            .candidate_subject(&candidate.commit)
+            .await
+            .unwrap_or_else(|| REBUILT_CANDIDATE_SUBJECT.to_owned());
+        let message = format!("{subject}\n");
         let commit = self
-            .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
+            .commit_tree(&step.id, &tree, base, message.as_bytes())
             .await?;
         let (original_patch, rebuilt_patch) = tokio::try_join!(
             self.patch_id(&candidate.base, &candidate.commit),
