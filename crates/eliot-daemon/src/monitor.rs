@@ -9,7 +9,7 @@ use crate::{
     git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
     router::SecretSet,
-    workspace_git::DiffCheckout,
+    workspace_git::{DiffCheckout, watch_checkout},
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -1867,10 +1867,7 @@ impl Monitoring {
             if std::thread::Builder::new()
                 .name("eliot-fs-watch".to_owned())
                 .spawn(move || {
-                    let _ = sender.send(WorkspaceInvalidation::watch(
-                        &workspace,
-                        common_dir.as_deref(),
-                    ));
+                    let _ = sender.send(watch_checkout(&workspace, common_dir.as_deref()));
                 })
                 .is_err()
             {

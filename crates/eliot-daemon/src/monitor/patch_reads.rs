@@ -5,7 +5,7 @@ use crate::{
     fs_invalidation::{FilesystemRevision, WorkspaceInvalidation},
     git_monitor::{GitProbe, PatchRead},
     monitor::Monitoring,
-    workspace_git::{CheckoutReadStamp, DiffCheckout},
+    workspace_git::{CheckoutReadStamp, DiffCheckout, watch_checkout},
 };
 use eliot_core::Result;
 use eliot_plugin::sync::LockExt;
@@ -76,12 +76,11 @@ impl Monitoring {
             let common = common.map(str::to_owned);
             // A retained inactive checkout has no process-monitor slot. Use
             // the same watcher engine for an admitted, bounded readback slot.
-            slot.fallback = tokio::task::spawn_blocking(move || {
-                WorkspaceInvalidation::watch(&path, common.as_deref()).ok()
-            })
-            .await
-            .ok()
-            .flatten();
+            slot.fallback =
+                tokio::task::spawn_blocking(move || watch_checkout(&path, common.as_deref()).ok())
+                    .await
+                    .ok()
+                    .flatten();
         }
         let before = slot.proof(self, workspace, common).await;
         if let (Some(proof), Some(cached)) = (before.as_ref(), slot.cached.as_ref())
