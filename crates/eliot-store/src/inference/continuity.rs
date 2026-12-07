@@ -344,12 +344,15 @@ impl Store {
                 .into_iter()
                 .filter(|id| inference_id_expired(id, expired_through))
             {
-                pruned_writes += tx
-                    .execute(
-                        "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
-                        params![id, owner(client), new_write_floor],
-                    )
-                    .map_err(sql_error!())?;
+                pruned_writes += delete_expired_inference_write(
+                    tx,
+                    ExpiredInferenceWrite {
+                        id: &id,
+                        principal: &owner(client),
+                        through_sequence: new_write_floor,
+                    },
+                )
+                .map_err(sql_error!())?;
             }
 
             let retention_receipts: i64 = tx.query_row(

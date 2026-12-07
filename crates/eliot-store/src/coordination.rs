@@ -77,6 +77,58 @@ use serde_json::{Value, json};
 const MAIL_SEND_METHOD: &str = "mail.send";
 const MAIL_ACK_METHOD: &str = "mail.ack";
 const VAR_SET_METHOD: &str = "var.set";
+
+pub(super) fn delete_agent_tree_notices(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM mail_notices WHERE recipient IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) fn clear_orphaned_notice_reservations(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE mail_notices SET open_notice_command = NULL
+             WHERE open_notice_command IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = mail_notices.open_notice_command)",
+        [],
+    )
+}
+
+pub(super) fn mark_notice_accepted_at_input(
+    connection: &rusqlite::Connection,
+    accepted_at: i64,
+    recipient: i64,
+    notice_command: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE mail_notices SET last_notice_at = ?1
+         WHERE recipient = ?2 AND open_notice_command = ?3",
+        params![accepted_at, recipient, notice_command],
+    )
+}
+
+pub(super) struct MailNoticeCommandCleanup<'connection> {
+    statement: rusqlite::Statement<'connection>,
+}
+
+impl<'connection> MailNoticeCommandCleanup<'connection> {
+    pub(super) fn prepare(connection: &'connection rusqlite::Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            statement: connection.prepare(
+                "UPDATE mail_notices SET open_notice_command=NULL WHERE open_notice_command=?1",
+            )?,
+        })
+    }
+
+    pub(super) fn clear(&mut self, command_id: &str) -> rusqlite::Result<usize> {
+        self.statement.execute([command_id])
+    }
+}
+
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 

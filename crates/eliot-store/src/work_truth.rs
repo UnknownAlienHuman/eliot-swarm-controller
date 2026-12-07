@@ -15,33 +15,6 @@ use eliot_core::api::{
     SendTransfer,
 };
 
-const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
-
-pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {
-    if checkpoint_restore_overlaps(conn, workspace)? {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "workspace is reserved for checkpoint restore",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) -> Result<bool> {
-    let mut statement = conn
-        .prepare("SELECT workspace FROM checkpoint_restore_intents")
-        .map_err(sql_error!())?;
-    let paths = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error!())?;
-    for path in paths {
-        if workspace::workspace_paths_overlap(workspace, &path.map_err(sql_error!())?) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(tx, workspace)?;
     let mut statement = tx
@@ -97,6 +70,7 @@ pub struct JournalTurn {
 pub struct LegacyJournalReadback {
     pub references: Vec<String>,
     pub turns: Vec<(String, JournalTurn)>,
+    pub heading_may_be_report_text: bool,
 }
 
 /// Copy the already-bound Git task through a lifecycle change in the same
@@ -194,57 +168,6 @@ pub(super) fn inherit_work_task_generation_tx(
 }
 
 impl Store {
-    /// Older daemons still own unfinished checkpoint resets and their custody.
-    pub fn require_legacy_checkpoint_restores_drained(&self) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let pending: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT id FROM checkpoint_restore_intents
-                 UNION ALL
-                 SELECT id FROM writes WHERE principal='owner' AND method=?1 AND result='null'
-                 LIMIT 1",
-                [CHECKPOINT_RESTORE],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(id) = pending {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!(
-                    "legacy checkpoint restore {id} is unsettled. Use a compatible previous daemon to inspect and settle the original reset before retrying startup"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn retained_checkpoint_restore_release(
-        &self,
-        action_id: &str,
-        restore_id: &str,
-    ) -> Result<Value> {
-        self.ensure_committed_reads()?;
-        let Some((principal, method, digest, result)) = write_binding(&self.connection, action_id)?
-        else {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "fresh checkpoint restore releases are retired",
-            ));
-        };
-        if principal != "owner"
-            || method != "checkpoint.restore.release"
-            || digest != canonical::digest(&json!({"restore_id": restore_id}))?
-        {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "restore release id is already bound",
-            ));
-        }
-        decode_json(&result)
-    }
-
     /// Read at most one outstanding event per Agent, in sequence order.
     pub fn work_truth_events(&self, deferred: &BTreeSet<String>) -> Result<Vec<Event>> {
         let floor = self.event_bounds()?.pruned_through;
@@ -749,6 +672,7 @@ impl Store {
         event: &Event,
         turn_id: &str,
         destination: Option<&str>,
+        heading: &str,
     ) -> Result<Option<LegacyJournalReadback>> {
         self.ensure_committed_reads()?;
         let in_legacy_window: bool = db!(self.connection.query_row(
@@ -772,8 +696,27 @@ impl Store {
                 .get(0)))
         .collect::<rusqlite::Result<Vec<String>>>()
         .map_err(sql_error!())?;
+        // A legacy ref can be inherited by another Agent. Check the projected
+        // reports of every Agent sharing a candidate ref for a quoted heading.
+        let mut candidate_refs = references.clone();
+        candidate_refs.extend(destination.map(str::to_owned));
+        let heading_may_be_report_text = heading.contains(core::api::REDACTION_MARKER)
+            || db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE agent IN (
+                    SELECT ?1 UNION SELECT agent FROM git_checkpoints
+                    WHERE task_ref IN (SELECT value FROM json_each(?2))
+                    UNION SELECT agent FROM git_work_tasks
+                    WHERE task_ref IN (SELECT value FROM json_each(?2))
+                 ) AND instr(final_text, ?3)>0)",
+                params![agent, encode_json(&candidate_refs)?, heading],
+                |row| row.get::<_, bool>(0),
+            ));
         if references.is_empty() {
-            return Ok(None);
+            return Ok(Some(LegacyJournalReadback {
+                references,
+                turns: Vec::new(),
+                heading_may_be_report_text,
+            }));
         }
         let mut query = db!(self.connection.prepare_cached(
             "SELECT t.turn_id,COALESCE(t.outcome,t.state),t.completed_at,t.final_text
@@ -798,7 +741,11 @@ impl Store {
         )
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error!())?;
-        Ok(Some(LegacyJournalReadback { references, turns }))
+        Ok(Some(LegacyJournalReadback {
+            references,
+            turns,
+            heading_may_be_report_text,
+        }))
     }
 
     /// Settle a Git-proven turn against its original task ref and Store cursor.

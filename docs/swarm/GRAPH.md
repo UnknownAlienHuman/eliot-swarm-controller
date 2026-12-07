@@ -53,9 +53,9 @@ Outbox и export_pending — служебные записи атомарног�
 
 | Крейт | Внутренние зависимости | Обязанность |
 | --- | --- | --- |
-| eliot-core | Нет | Типы, reducer, Checked, METHODS, ErrorCode; без IO |
+| eliot-core | Нет | Типы, reducer, Checked, METHODS, ErrorCode, общие ограничения; без IO |
 | eliot-store | eliot-core | Единственный rusqlite, транзакции и чтение состояния |
-| eliot-plugin | eliot-core | Общий протокол runtime, транспорт, ограничения |
+| eliot-plugin | eliot-core | Общий протокол runtime и транспорт; ограничения берёт из eliot-core |
 | Каждый vendor plugin | eliot-core, eliot-plugin | Нативный перевод протокола; не зависит от другого plugin |
 | eliot-client | eliot-core | RPC, подключение, безопасное чтение data-dir, запуск демона |
 | eliot-daemon | eliot-core, eliot-store, eliot-plugin, eliot-client | Server API, контроллеры, супервизия; общие клиентские проверки не дублируются |

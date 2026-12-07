@@ -9,7 +9,10 @@ use crate::{
     restart_capacity,
     router::Router,
 };
-use eliot_client::MAX_RPC_FRAME_BYTES;
+use eliot_client::{
+    MAX_RPC_FRAME_BYTES,
+    data_dir::{AGENT_MCP_PORT_FILE, retained_agent_mcp_port},
+};
 use eliot_core::ErrorCode;
 use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 use eliot_core::{
@@ -21,13 +24,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
+    future::Future,
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     sync::{Mutex, watch},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
@@ -192,27 +197,28 @@ fn compact_store_with_preflight(
 /// Open the private local daemon, recover durable state without replaying any
 /// external effects, and serve concurrent local RPC connections.
 pub async fn run(path: PathBuf) -> Result<()> {
-    run_with_update(path, None, None).await
+    run_with_update(path, None, std::future::ready(Ok(None))).await
 }
 
-/// Run the daemon with the process-local Agent MCP bridge endpoint supplied by
-/// the foreground CLI. The endpoint is runtime-only and never persisted.
-pub async fn run_with_agent_mcp_url(path: PathBuf, url: String) -> Result<()> {
-    run_with_update(path, None, Some(url)).await
-}
+type AgentMcpStartup = (
+    NonZeroU16,
+    Option<JoinHandle<std::result::Result<(), String>>>,
+);
 
-pub async fn run_for_update_with_agent_mcp_url(
+/// Start the local bridge under the daemon lock. The Linux container supervisor
+/// can supply its already-bound port without a serving task in this process.
+pub async fn run_with_agent_mcp(
     path: PathBuf,
-    attempt: &str,
-    url: String,
+    attempt: Option<&str>,
+    start_bridge: impl Future<Output = Result<AgentMcpStartup>>,
 ) -> Result<()> {
-    run_with_update(path, Some(attempt), Some(url)).await
+    run_with_update(path, attempt, async { start_bridge.await.map(Some) }).await
 }
 
 async fn run_with_update(
     path: PathBuf,
     attempt: Option<&str>,
-    agent_mcp_url: Option<String>,
+    start_bridge: impl Future<Output = Result<Option<AgentMcpStartup>>>,
 ) -> Result<()> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
     #[cfg(windows)]
@@ -366,6 +372,26 @@ async fn run_with_update(
             Some(&error),
         );
     }
+    let (agent_mcp_url, bridge) = if let Some((port, bridge)) = start_bridge.await? {
+        if retained_agent_mcp_port(data_dir.path()) != Some(port)
+            && let Err(error) = crate::platform::data_dir::replace_file_atomically(
+                data_dir.path(),
+                AGENT_MCP_PORT_FILE,
+                port.to_string().as_bytes(),
+                true,
+            )
+        {
+            logging::record(
+                &policy,
+                "daemon.agent_mcp_port_persist_failed",
+                &[],
+                Some(&error),
+            );
+        }
+        (Some(format!("http://127.0.0.1:{port}/mcp")), bridge)
+    } else {
+        (None, None)
+    };
     // Keep the supervision future out of the parent startup futures while
     // synchronous Store migrations are using the main thread's stack.
     let outcome = Box::pin(run_owned(
@@ -378,6 +404,11 @@ async fn run_with_update(
         agent_mcp_url,
     ))
     .await;
+    // Release the listener before another startup can acquire the daemon lock.
+    if let Some(bridge) = bridge {
+        bridge.abort();
+        let _ = bridge.await;
+    }
     logging::record(
         &policy,
         if outcome.is_ok() {
@@ -565,10 +596,9 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
-    store.require_legacy_checkpoint_restores_drained()?;
-    store.require_legacy_publication_drained()?;
     store.retire_completed_review_assignments()?;
-    crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
+    crate::config::load_automation_config(data_dir.path())?;
+    crate::automation::check_project_overlays(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
@@ -1058,11 +1088,13 @@ async fn spawn_workers(
     // batches cannot add to each other's concurrency limit.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        if let Err(error) = capacity
+        let accepted = capacity
             .router
             .recover_accepted_commands(update_attempt.as_deref())
-            .await
-        {
+            .await;
+        let accepted_complete = accepted.is_ok();
+        let accepted_retry = matches!(&accepted, Ok(Some(_)));
+        if let Err(error) = accepted {
             logging::record(
                 &capacity.policy,
                 "daemon.command_recovery_failed",
@@ -1077,8 +1109,13 @@ async fn spawn_workers(
             .router
             .recover_restart_agents(capacity.on_restart)
             .await;
-        capacity.router.finish_update_boot(boot.is_ok());
-        let retry_resume = boot.is_err();
+        // A settled Provider Hold leaves one Agent waiting for retry after a
+        // complete scan. It must not make the update's rollback coverage look
+        // incomplete or hide decisions for unrelated Agents.
+        capacity
+            .router
+            .finish_update_boot(accepted_complete && boot.is_ok());
+        let retry_resume = accepted_retry || boot.as_ref().map_or(true, Option::is_some);
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,
@@ -1699,6 +1736,12 @@ async fn shutdown_supervision(
         );
     }
     monitoring.finish_git().await;
+    // RPC and worker producers are gone, but a cancelled control request may
+    // have detached its blocking witness (or its successor ACK). The append
+    // guard stays with that work through control.head publication and ACK.
+    // Join it before run_owned returns and releases the daemon lock: a new
+    // daemon must never recover while the old writer can still replace head.
+    let _control_journal = store.task_control_journal.append.lock().await;
     outcome
 }
 

@@ -5191,7 +5191,7 @@ fn require_bound_executor_start_on(conn: &Connection, intent: &TaskRuntimeIntent
 mod workspaces {
     //! Workspace custody attached to a Task Attempt's committed start.
 
-    use super::runtime::{load_task_runtime_intent_on, scope_matches_attempt};
+    use super::runtime::{decode_runtime_json, load_task_runtime_intent_on, scope_matches_attempt};
     use super::*;
 
     impl Store {
@@ -5516,6 +5516,31 @@ mod workspaces {
                     ],
                 ))
             })
+        }
+
+        /// Resolve a card revision that this Workspace's Attempt could have written.
+        pub fn task_cleanup_card_definition(
+            &self,
+            scope: &CommandScope,
+            revision: i64,
+        ) -> Result<Option<TaskDefinition>> {
+            self.ensure_committed_reads()?;
+            // A correction writes the card before dispatch, so even a
+            // superseded correction can have left its card in the Workspace.
+            let definition: Option<String> = db!(self
+                .connection
+                .query_row(
+                    "SELECT e.definition FROM export_pending e
+                 WHERE e.task_id=?1 AND e.rev=?4 AND EXISTS (
+                   SELECT 1 FROM task_runtime_intents i WHERE i.task_id=e.task_id
+                     AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=e.rev
+                     AND i.kind IN ('start','revision_changed')
+                 )",
+                    params![scope.task, scope.r#gen, scope.attempt_id, revision],
+                    |row| row.get(0),
+                )
+                .optional());
+            definition.as_deref().map(decode_runtime_json).transpose()
         }
 
         /// Accept a closed mutator and authoritative Git readback of an absent

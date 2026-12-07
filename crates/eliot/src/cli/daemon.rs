@@ -171,36 +171,28 @@ pub(crate) async fn run_daemon(
             Ok(0)
         }
         None if foreground => {
-            #[cfg(target_os = "linux")]
-            if let Ok(url) = std::env::var("ELIOT_CONTAINER_MCP_URL") {
-                let result = match args.upgrade_attempt.as_deref() {
-                    Some(attempt) => {
-                        eliot_daemon::operator::run_for_update_with_agent_mcp_url(
-                            data_dir, attempt, url,
-                        )
-                        .await
-                    }
-                    None => eliot_daemon::run_with_agent_mcp_url(data_dir, url).await,
-                };
-                return result.map(|_| 0).map_err(Failure::for_read);
-            }
-            let bridge = mcp::AgentMcpBridge::bind(data_dir.clone())
-                .await
-                .map_err(Failure::new_from_message)?;
-            let url = bridge.url();
-            let server = tokio::spawn(bridge.serve());
-            let result = match args.upgrade_attempt.as_deref() {
-                Some(attempt) => {
-                    eliot_daemon::operator::run_for_update_with_agent_mcp_url(
-                        data_dir, attempt, url,
-                    )
-                    .await
+            let bridge_root = data_dir.clone();
+            let bridge = async move {
+                #[cfg(target_os = "linux")]
+                if let Some(port) = std::env::var("ELIOT_CONTAINER_MCP_URL")
+                    .ok()
+                    .and_then(|url| {
+                        url.strip_prefix("http://127.0.0.1:")?
+                            .strip_suffix("/mcp")?
+                            .parse()
+                            .ok()
+                    })
+                {
+                    return Ok((port, None));
                 }
-                None => eliot_daemon::run_with_agent_mcp_url(data_dir, url).await,
+                let bridge = mcp::AgentMcpBridge::bind(bridge_root)
+                    .await
+                    .map_err(|message| eliot_core::Error::new(ErrorCode::Unavailable, message))?;
+                Ok((bridge.port(), Some(tokio::spawn(bridge.serve()))))
             };
-            server.abort();
-            let _ = server.await;
-            result.map_err(Failure::for_read)?;
+            eliot_daemon::run_with_agent_mcp(data_dir, args.upgrade_attempt.as_deref(), bridge)
+                .await
+                .map_err(Failure::for_read)?;
             Ok(0)
         }
         None => {

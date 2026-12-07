@@ -38,26 +38,14 @@ pub(super) async fn resolve_registrations(
     Ok(registrations)
 }
 
-/// Resolve one current Owner-approved project checkout for legacy Rule preflight.
-pub(super) async fn legacy_rule_registration(
-    data_root: &Path,
-    project_id: &str,
-) -> Result<RegistrationSnapshot> {
-    let (_, configured) = config::settings::project_configs_snapshot(data_root)?;
-    let project = configured
-        .into_iter()
-        .find(|project| project.id == project_id)
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project is not registered"))?;
-    let git = WorkspaceGit::new()?;
-    let registration = resolve_registration(&git, project).await?;
-    verify_registration(data_root, &registration).await?;
-
-    let checkout = Path::new(&registration.checkout);
-    reject_links(checkout)?;
-    reject_unsupported_project_overlay(checkout)?;
-    let rules = checkout.join(".eliot").join("rules");
-    reject_links(&rules)?;
-    Ok(registration)
+pub(crate) async fn check_project_overlays(data_root: &Path) -> Result<()> {
+    let configured = config::load_project_registration_config(data_root)?;
+    for registration in resolve_registrations(configured).await? {
+        let checkout = Path::new(&registration.checkout);
+        reject_links(checkout)?;
+        reject_unsupported_project_overlay(checkout)?;
+    }
+    Ok(())
 }
 
 /// Re-read owner policy and Git identity before registration-dependent dispatch.

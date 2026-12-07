@@ -17,6 +17,12 @@ pub struct TaskExport {
     pub definition: TaskDefinition,
 }
 
+pub enum TaskExportReadiness {
+    AwaitingAck,
+    Ready(Box<TaskExport>),
+    Exhausted,
+}
+
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 pub(super) const TASK_GATE_DECIDE: &str = "task.gate.decide";
 pub(super) const TASK_REPLACEMENT_DISK_WAIT: &str = "replacement_disk_reserve";
@@ -1917,6 +1923,7 @@ impl Store {
         {
             let receipt: LaunchTaskReceipt = decode(&raw)?;
             if receipt.launch_digest == canonical::digest_serializable(launch)? {
+                self.ensure_task_control_receipt_durable(&launch.id)?;
                 return Ok(Some(receipt.response));
             }
         }
@@ -2190,8 +2197,15 @@ impl Store {
 
     /// Fetch one oldest pending revision per Task. Advance the cursor even if
     /// one repository operation fails, so it cannot starve other Tasks.
-    pub fn next_task_export(&self, after: &str, retry_blocked: bool) -> Result<Option<TaskExport>> {
-        self.ensure_task_control_durable()?;
+    pub fn next_task_export(
+        &self,
+        after: &str,
+        retry_blocked: bool,
+    ) -> Result<TaskExportReadiness> {
+        self.ensure_writer_healthy()?;
+        if self.pending_task_control(None)?.is_some() {
+            return Ok(TaskExportReadiness::AwaitingAck);
+        }
         let row = self.connection.query_row(
             "SELECT p.task_id,p.rev,p.parent_rev,parent.exported_oid,p.definition
               FROM export_pending p
@@ -2201,16 +2215,18 @@ impl Store {
                 AND (?2 OR p.blocked_reason IS NULL) ORDER BY p.task_id,p.rev LIMIT 1",
             params![after,retry_blocked], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get::<_, String>(4)?)),
         ).optional().map_err(sql_error!())?;
-        row.map(|(task_id, rev, parent_rev, parent_oid, definition)| {
-            Ok(TaskExport {
-                task_id,
-                rev,
-                parent_rev,
-                parent_oid,
-                definition: decode(&definition)?,
-            })
-        })
-        .transpose()
+        match row {
+            Some((task_id, rev, parent_rev, parent_oid, definition)) => {
+                Ok(TaskExportReadiness::Ready(Box::new(TaskExport {
+                    task_id,
+                    rev,
+                    parent_rev,
+                    parent_oid,
+                    definition: decode(&definition)?,
+                })))
+            }
+            None => Ok(TaskExportReadiness::Exhausted),
+        }
     }
 
     pub fn record_task_export(&mut self, task_id: &str, rev: i64, oid: &str) -> Result<()> {
@@ -2247,6 +2263,10 @@ impl Store {
 
     pub fn next_task_export_notice(&self, after: &str) -> Result<Option<TaskExportNotice>> {
         self.ensure_committed_reads()?;
+        // A control can commit after the export pass and before notice delivery.
+        if self.pending_task_control(None)?.is_some() {
+            return Ok(None);
+        }
         self.connection
             .query_row(
                 "SELECT task_id,rev,notice_id,blocked_reason FROM export_pending
@@ -2299,6 +2319,32 @@ impl Store {
 
     pub fn next_task_control(&self, after: i64) -> Result<Option<(i64, String, String)>> {
         self.task_control_reader()?.next_pending(after)
+    }
+
+    /// The pending frame for an admitted ID, or the current tail for a drain.
+    pub fn pending_task_control(&self, id: Option<&str>) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        let sql = if id.is_some() {
+            "SELECT control_seq FROM task_admissions WHERE control_record IS NOT NULL AND id=?1"
+        } else {
+            "SELECT control_seq FROM task_admissions WHERE control_record IS NOT NULL AND ?1 IS NULL
+             ORDER BY control_seq DESC LIMIT 1"
+        };
+        self.connection
+            .query_row(sql, [id], |row| row.get(0))
+            .optional()
+            .map_err(sql_error!())
+    }
+
+    /// A readback can see committed admission while its journal append is in progress.
+    pub fn ensure_task_control_receipt_durable(&self, id: &str) -> Result<()> {
+        if self.pending_task_control(Some(id))?.is_some() {
+            return Err(Error::new(
+                ErrorCode::AdmissionUnknown,
+                "Task control journal acknowledgement is pending; read back the original ID",
+            ));
+        }
+        Ok(())
     }
 
     pub fn task_control_reader(&self) -> Result<TaskControlReader<'_>> {
