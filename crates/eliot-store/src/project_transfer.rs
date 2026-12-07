@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    GoalStatus, HandoffRequest, HierarchyLimits, PROJECT_TRANSFER_METHOD, ProjectAssignment,
+    HandoffRequest, HierarchyLimits, PROJECT_TRANSFER_METHOD, ProjectAssignment,
     ProjectManagerIdentity, ProjectTransferAction, ProjectTransferBlocker, ProjectTransferOutcome,
     ProjectTransferRequest, ProjectTransferResult, ReparentRequest,
 };
@@ -622,16 +622,6 @@ fn blockers(
         found.push(blocker(code, Some(id)));
     }
 
-    let mut goals = tx.prepare(
-        "SELECT CAST(round_key AS TEXT) FROM goal_markers WHERE agent IN (?1,?2) AND state IN ('running','unknown')
-         ORDER BY round_key LIMIT ?3",
-    ).map_err(sql_error!())?;
-    read_blockers(&mut found, &mut goals, managers, limit, |id| {
-        blocker("goal_round_unresolved", Some(id))
-    })?;
-    if goals::eliot_goal_status(tx, from_num)? == Some(GoalStatus::Blocked) {
-        found.push(blocker("source_goal_blocked", Some(from.id.clone())));
-    }
     Ok(found)
 }
 
@@ -944,7 +934,6 @@ fn commit_transfer(
             now,
         )?);
     }
-    let goal_revision = goals::transfer_goal_tx(tx, from, to, policy, false, now, &mut events)?;
     let (claims, _, _) = attribution::transfer_claims_tx(tx, from, to, policy, now, &mut events)?;
     if let Some(path) = &value.assignment.workspace {
         workspace::transfer_workspace_custody(tx, path, from, to, now, &mut events)?;
@@ -978,7 +967,7 @@ fn commit_transfer(
     value.assignment = assignment;
     value.moved = moved.value.moved;
     value.claims = claims;
-    value.goal_revision = goal_revision;
+    value.goal_revision = None;
     Ok(events)
 }
 

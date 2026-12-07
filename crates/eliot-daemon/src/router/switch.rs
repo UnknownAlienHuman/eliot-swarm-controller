@@ -3,8 +3,8 @@ use super::routing::HandoffRoute;
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchLaunch,
-    SwitchRequest, SwitchResponse,
+    HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchRequest,
+    SwitchResponse,
 };
 use eliot_store::{
     PreparedSwitchBrief, SwitchLaunchCheckout, SwitchLiveCheckout, SwitchReservation,
@@ -209,44 +209,6 @@ impl Router {
         }
     }
 
-    /// Reserve an ordinary routed switch to continue a completed Goal audit.
-    /// The Store binds the cycle and this command ID before any preparation.
-    pub(crate) async fn reserve_goal_audit_switch(
-        &self,
-        source: &Agent,
-        revision: i64,
-    ) -> Result<()> {
-        let source = self
-            .inner
-            .store
-            .lock()
-            .await
-            .get_agent(&source.id)?
-            .filter(|current| current.generation == source.generation)
-            .ok_or_else(|| {
-                Error::new(ErrorCode::StaleGeneration, "audit source generation moved")
-            })?;
-        let role = source
-            .profile_choice
-            .as_ref()
-            .map(|choice| choice.role.clone())
-            .unwrap_or_else(|| "default".to_owned());
-        let request = SwitchRequest {
-            id: ulid::Ulid::generate().to_string(),
-            from: source.id.clone(),
-            from_generation: source.generation,
-            task_command: String::new(),
-            commands: Vec::new(),
-            launch: SwitchLaunch {
-                role: Some(role),
-                ..SwitchLaunch::default()
-            },
-        };
-        self.swarm_switch_inner(&request, &Principal::Owner, None, Some(revision))
-            .await?;
-        Ok(())
-    }
-
     pub(super) async fn swarm_switch(
         &self,
         params: RpcParams<'_, SwitchRequest>,
@@ -260,7 +222,7 @@ impl Router {
             ));
         }
         let request = params.decode()?;
-        self.swarm_switch_inner(&request, principal, owner_process, None)
+        self.swarm_switch_inner(&request, principal, owner_process)
             .await
     }
 
@@ -269,7 +231,6 @@ impl Router {
         request: &SwitchRequest,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-        audit_revision: Option<i64>,
     ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
@@ -328,7 +289,6 @@ impl Router {
                     &policy,
                     SwitchReservation {
                         owner_process,
-                        audit_revision,
                         source_checkout: source_identity
                             .as_ref()
                             .map(|(root, key)| (root.as_str(), key.as_str())),
@@ -628,7 +588,6 @@ impl Router {
                         provider_failover: provider_failure.is_some(),
                         ..Default::default()
                     },
-                    false,
                 )
                 .await?;
             if let Some((_, choice, identity)) = provider_route {

@@ -1430,26 +1430,7 @@ claims do not. An exact live destination glob collision or destination claim-cap
 overflow rejects the operation rather than overwriting B's claim. Known secrets in
 notes are redacted; known-secret identifiers refuse the transfer. An Agent handoff
 transfers no claims: live claims stay on A.
-Claims never prove ownership or silently reassign work. An Owner handoff transfers
-only a quiescent Eliot Goal when B has none: clear A's Goal and install its
-definition/budgets/counters on B's generation with a new revision and no
-inherited idle/round key. It arrives paused, except that a
-[switch](#agent-switch-implemented) keeps an active Goal active and its first round
-waits for the turn of the brief. A cleared destination Goal row may supply the next revision;
-another destination Goal refuses. Completed/cleared source Goals stay historical. A
-blocked source Goal moves only through its
-[audit continuation](automation.md#goal-audit-and-continuation): that handoff installs
-the same definition on B at a new revision with a fresh budget, active, with the
-auditor's text in the brief. A Goal blocked by a scope finding or `check_unrunnable`,
-or one whose audit cycles are spent, waits for the Owner's new `set` or clear; no
-other handoff moves a blocked Goal. Without a transferable source Goal, B keeps its own Goal unchanged.
-An Agent handoff transfers no Goal: both Goals stay put. A private additive used-turn
-baseline preserves consumed turns and charges each subsequent B turn immediately,
-including across another handoff. Cadence re-anchors at handoff; reserved continuations
-and running/unknown Goal markers on either Agent refuse, except that an unknown round
-of a lost or failed source stays burned and does not block its successor. A paused
-Goal needs an explicit resume; reserved/unknown continuations are never copied. Native Goals
-remain `unsupported` until the relevant adapters expose them. An Owner handoff
+Claims never prove ownership or silently reassign work. An Owner handoff
 transfers controlled children through the same re-parent transaction and its
 limits. Observed native children keep their harness-owned parentage. An Agent
 handoff leaves children in place. Validation failure rolls back the transfer.

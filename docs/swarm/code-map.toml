@@ -2690,16 +2690,11 @@ src = "migration"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goal_audit.rs"
-fate = "rewrite"
-stage = 3
-target = "task-controller.md"
-why = "The Goal driver calls the legacy audit worker and router routing calls its audit profile helper. Preserve those paths for retained Agent Goals."
+fate = "delete"
+stage = 7
+why = "Startup refuses until Agent Goal audit work has drained."
 src = "checked"
-take = "Reuse bounded role launch, verified evidence, stop/drain and continuation patterns for the Task analyst."
-edits = [
-  { stage = 9, what = "Read committed audit work and submit audit launch and continuation through the writer.", refs = ["crates/eliot-daemon/src/router/goal_audit.rs:49", "crates/eliot-daemon/src/router/goal_audit.rs:90-91", "crates/eliot-daemon/src/router/goal_audit.rs:119", "crates/eliot-daemon/src/router/goal_audit.rs:142", "crates/eliot-daemon/src/router/goal_audit.rs:194", "crates/eliot-daemon/src/router/goal_audit.rs:247", "crates/eliot-daemon/src/router/goal_audit.rs:300"], symbols = ["drive_goal_audits", "drive_goal_audit_page", "launch_goal_audit", "continue_goal_after_audit"] },
-  { stage = 3, what = "Use the Task analysis subject and fenced analyst receipt for new Tasks. Keep legacy audit profile and continuation until their Agent callers retire.", refs = ["crates/eliot-daemon/src/router/goal_audit.rs:7", "crates/eliot-daemon/src/router/goal_audit.rs:42", "crates/eliot-daemon/src/router/goal_audit.rs:57", "crates/eliot-daemon/src/router/goal_audit.rs:137", "crates/eliot-daemon/src/router/goal_audit.rs:239"], symbols = ["prepare_audit_profile", "drive_goal_audits", "launch_goal_audit", "continue_goal_after_audit"] },
-]
+take = "Task analysis and handoff own new managed work."
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goal_scope.rs"
@@ -2716,31 +2711,21 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goals.rs"
-fate = "rewrite"
+fate = "keep"
 stage = 7
 target = "task-controller.md"
-take = "цели переписать на Task; требование владельца сохраняется (аудит и продолжение)"
-why = "этап 7: оставшиеся цели на Task"
+why = "Agent Goal RPCs retain exact historical readback after the driver is removed."
 src = "checked"
-edits = [
-  { stage = 9, what = "Submit retained goal transitions through the writer and read committed eligibility and progress.", refs = ["crates/eliot-daemon/src/router/goals.rs:316", "crates/eliot-daemon/src/router/goals.rs:345", "crates/eliot-daemon/src/router/goals.rs:396-397", "crates/eliot-daemon/src/router/goals.rs:408", "crates/eliot-daemon/src/router/goals.rs:471", "crates/eliot-daemon/src/router/goals.rs:510", "crates/eliot-daemon/src/router/goals.rs:554", "crates/eliot-daemon/src/router/goals.rs:598", "crates/eliot-daemon/src/router/goals.rs:630", "crates/eliot-daemon/src/router/goals.rs:702", "crates/eliot-daemon/src/router/goals.rs:753", "crates/eliot-daemon/src/router/goals.rs:1153-1154", "crates/eliot-daemon/src/router/goals.rs:1191", "crates/eliot-daemon/src/router/goals.rs:1243", "crates/eliot-daemon/src/router/goals.rs:1473", "crates/eliot-daemon/src/router/goals.rs:1659-1660", "crates/eliot-daemon/src/router/goals.rs:1677", "crates/eliot-daemon/src/router/goals.rs:1714", "crates/eliot-daemon/src/router/goals.rs:1879", "crates/eliot-daemon/src/router/goals.rs:1913", "crates/eliot-daemon/src/router/goals.rs:1981-1982", "crates/eliot-daemon/src/router/goals.rs:2040", "crates/eliot-daemon/src/router/goals.rs:2137"], symbols = ["goal_set", "goal_get", "goal_check_deadlines", "goal_pause", "goal_clear", "goal_resume", "goal_round_close", "goal_round_with_cancellation", "publication_check_project", "settle_goal_round_error", "commit_goal_round", "run_goal_driver", "spawn_auto_round", "idle_goal_is_eligible", "goal_auto_round_will_check", "drive_goal_at_idle", "reconcile_idle_goals", "drain_pending_reconcile"] },
-  { stage = 3, what = "Remove Goal-specific counter resets and failure notes when the Task detector replaces legacy repeat attention; retain procedural legacy Goal outcomes through drain.", refs = ["crates/eliot-daemon/src/router/goals.rs:365", "crates/eliot-daemon/src/router/goals.rs:529", "crates/eliot-daemon/src/router/goals.rs:573", "crates/eliot-daemon/src/router/goals.rs:1210", "crates/eliot-daemon/src/router/goals.rs:1283", "crates/eliot-daemon/src/router/goals.rs:1290", "crates/eliot-daemon/src/router/goals.rs:1303"], symbols = ["reset_goal_repeat_failures", "note_goal_failure"] },
-  { stage = 3, what = "Extract verified result, independent check, retry and continuation semantics for Tasks from the Goal round and driver. Keep Goal reconciliation and audits for previously launched folders and ordinary Agent Goals.", refs = ["crates/eliot-daemon/src/router/goals.rs:674-708", "crates/eliot-daemon/src/router/goals.rs:1190-1313", "crates/eliot-daemon/src/router/goals.rs:1438-1483", "crates/eliot-daemon/src/router/goals.rs:1954-1970", "crates/eliot-daemon/src/router/goals.rs:2036-2045"], symbols = ["goal_round_with_cancellation", "real_goal_check", "run_goal_driver"] },
-  { stage = 3, what = "Use the legacy check runner, bounded output, dirty-worktree evidence and continuation text as donors for checks and Task feedback. Keep legacy Goal checks for retained Agent callers.", refs = ["crates/eliot-daemon/src/router/goals.rs:228", "crates/eliot-daemon/src/router/goals.rs:2198", "crates/eliot-daemon/src/router/goals.rs:2271", "crates/eliot-daemon/src/router/goals.rs:2327", "crates/eliot-daemon/src/router/goals.rs:2445", "crates/eliot-daemon/src/router/goals.rs:2451"], symbols = ["real_goal_check", "goal_check_result", "task_work_present", "goal_continuation_text"] },
-  { stage = 4, what = "Keep legacy Agent Goal rounds, exact check publication and retirement readback during folder drain. New folder continuation consumes committed Task/CheckRun/IntegrationStep evidence, with no duplicate legacy completion event.", refs = ["crates/eliot-daemon/src/router/goals.rs:745", "crates/eliot-daemon/src/router/goals.rs:1132", "crates/eliot-daemon/src/router/goals.rs:2028", "crates/eliot-daemon/src/router/goals/project_worker.rs:1159"], symbols = ["reconcile_idle_goals", "publish_goal_worktree_pass"] },
-  { stage = 7, what = "Check Task rev/gen/subject and any applicable Gate in Store admission. Preserve the original authority and exact receipt fence of ordinary Agent operations.", refs = ["crates/eliot-daemon/src/router/goals.rs:547", "crates/eliot-daemon/src/router/goals.rs:583", "crates/eliot-daemon/src/router/goals.rs:738"], symbols = ["super::owner_inbox::check_binding"] },
-  { stage = 7, what = "Move the remaining Task-owned goal admission to Task create, edit, stop and resume with stable receipts. Preserve ordinary Agent scope and current project-manager leases.", refs = ["crates/eliot-daemon/src/router/goals.rs:302", "crates/eliot-daemon/src/router/goals.rs:407", "crates/eliot-daemon/src/router/goals.rs:444", "crates/eliot-daemon/src/router/goals.rs:494", "crates/eliot-daemon/src/router/goals.rs:530", "crates/eliot-daemon/src/router/goals.rs:566"], symbols = ["crate::router::goals"] },
-  { stage = 5, what = "Keep legacy Goal round locks, shutdown and exact checked-worktree evidence after relocation.", refs = ["crates/eliot-daemon/src/router/goals.rs:721-726", "crates/eliot-daemon/src/router/goals.rs:1111"], symbols = ["workspace_check_lock", "wait_for_cancellation", "publish_goal_worktree_pass"] },
-]
+take = "Read retained Goal rows and receipts. Refuse fresh Goal mutations."
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goals/launch.rs"
 fate = "keep"
 stage = 5
-target = "plugins/checks.md"
-take = "Resolve approved policy for Task intake and keep the Agent Goal freeze for retained launches during drain."
-why = "New managed direct and queued launches must admit a Task or return a refusal. The retained Agent queue still needs its existing policy reader."
+target = "task-controller.md"
+why = "New managed launches classify approved policy before Task admission."
 src = "checked"
+take = "Resolve Project policy and explicit Goals for Task intake."
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goals/project_worker.rs"
@@ -2756,11 +2741,9 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goals/program.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 7
-target = "task-controller.md"
-take = "разрешение проверки цели без исполнения переходит на Task"
-why = "следует за goals.rs"
+why = "The retired Agent Goal checker no longer resolves its executable. Task checks own command resolution."
 src = "checked"
 
 [[entry]]
@@ -4102,30 +4085,21 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-store/src/goals.rs"
-fate = "rewrite"
-stage = 3
+fate = "keep"
+stage = 7
 target = "task-controller.md"
-why = "The legacy Agent Goal driver, assignment retirement guard, launch configuration and switch/resume callers still use this Store owner."
+why = "Retirement removes Agent Goal writes and preserves exact historical readback."
 src = "checked"
-take = "Reuse Goal check, continuation, evidence and exact replay patterns on the Task path."
-edits = [
-  { stage = 7, what = "Retain exact goal.set receipt readback after removing its standalone Agent Goal writer. The launch writers and existing rounds remain during drain.", symbols = ["goal_set_replay"] },
-  { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents. Agent Goal reconciliation, folder retirement, launch admission and switch/resume still use these paths.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
-  { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents. Agent Goal reconciliation, folder retirement, launch admission and switch/resume still use these paths.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
-  { stage = 7, what = "Retire final Goal pass as publication authority with the Agent rule cutover; preserve retained outcome and review provenance.", refs = ["crates/eliot-store/src/goals.rs:3526", "crates/eliot-store/src/goals.rs:3622", "crates/eliot-store/src/goals.rs:3668"], symbols = ["ProjectCheckPassed", "project_check_passed_event"] },
-]
+take = "Read legacy definitions, custody markers and receipts."
 
 [[entry]]
 path = "crates/eliot-store/src/goals/"
-fate = "rewrite"
-stage = 3
+fate = "keep"
+stage = 7
 target = "task-controller.md"
-why = "The covered audit.rs is called by router/goal_audit.rs and legacy switch paths. Task analysis uses its own Attempt and subject while legacy Goal audit drains."
+why = "The Store owns the immutable retirement decision inputs."
 src = "checked"
-take = "Reuse exact audit-cycle custody, context evidence, idempotent settlement and bounded retries."
-edits = [
-  { stage = 3, what = "Use the Task Attempt, Verdict and Stop transaction for new analysis; keep Goal audit readback for ordinary Agents and retained folder executions.", refs = ["crates/eliot-store/src/goals/audit.rs:224", "crates/eliot-store/src/goals/audit.rs:450", "crates/eliot-store/src/goals/audit.rs:522", "crates/eliot-store/src/goals/audit.rs:718", "crates/eliot-store/src/goals/audit.rs:857", "crates/eliot-store/src/goals/audit.rs:924"], symbols = ["goal_audit_candidates", "goal_audit_evidence", "settle_goal_audit", "end_goal_audit"] },
-]
+take = "Read outstanding launch, custody and continuation records in one snapshot."
 
 [[entry]]
 path = "crates/eliot-store/src/handoff.rs"
@@ -6697,15 +6671,11 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-store/src/goals/audit.rs"
+fate = "delete"
+stage = 7
+why = "Startup refuses if a retained Agent Goal audit still needs the retired runner."
 src = "checked"
-fate = "keep"
-stage = 3
-target = "task-controller.md"
-why = "Router Goal audit and legacy switch still need exact audit custody while the new Task analyst uses fenced Attempt facts."
-take = "Reuse bounded audit and confirmed drain patterns."
-edits = [
-  { stage = 3, what = "Create Task analysis through the shared Store transition path and retain legacy audit readback until Agent migration.", refs = ["crates/eliot-store/src/goals/audit.rs:224", "crates/eliot-store/src/goals/audit.rs:450", "crates/eliot-store/src/goals/audit.rs:522", "crates/eliot-store/src/goals/audit.rs:718", "crates/eliot-store/src/goals/audit.rs:833", "crates/eliot-store/src/goals/audit.rs:857"], symbols = ["goal_audit_candidates", "goal_audit_evidence", "settle_goal_audit"] },
-]
+take = "Task analysis owns new managed work."
 
 [[entry]]
 path = "crates/eliot-store/src/goals/drain.rs"

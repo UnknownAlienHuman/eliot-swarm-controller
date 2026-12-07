@@ -1444,15 +1444,6 @@ impl Store {
             else {
                 return Ok(none());
             };
-            if agent.is_terminal() {
-                // Another process's unfinished round can never complete.
-                tx.execute(
-                    "UPDATE goal_markers SET state = 'unknown', updated_at = ?1
-                     WHERE agent = ?2 AND state = 'running' AND holder <> ?3",
-                    params![now, num, self.goal_holder],
-                )
-                .map_err(sql_error!())?;
-            }
             let request = SwitchRequest {
                 id: Ulid::generate().to_string(),
                 from: agent.id.clone(),

@@ -3,8 +3,8 @@
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
+    LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
+    SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -188,7 +188,6 @@ pub(super) fn project_into(
     project_harness_auth(connection, now, items, &mut liveness, &[])?;
     project_agents(connection, now, items, &mut liveness, &[])?;
     project_resume_failures(connection, now, items, &mut liveness, &[])?;
-    project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_trigger_waits(connection, now, items, &mut liveness, &[])?;
@@ -307,7 +306,7 @@ pub(crate) fn project_item(
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
         OwnerInboxKind::HarnessAuth => (project_harness_auth, subject),
         OwnerInboxKind::Agent => (project_resume_failures, subject),
-        OwnerInboxKind::BlockedGoal => (project_goals, subject),
+        OwnerInboxKind::BlockedGoal => return Ok(None),
         OwnerInboxKind::Handoff if subject.starts_with("refusal:") => {
             let Some((_, seq)) = subject.rsplit_once(':') else {
                 return Ok(None);
@@ -322,7 +321,6 @@ pub(crate) fn project_item(
             }
             Some(("switch", id)) if kind == OwnerInboxKind::Stuck => (project_switch_fences, id),
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
-            Some(("goal", goal)) if kind == OwnerInboxKind::Stuck => (project_goals, goal),
             Some(("timer", timer)) if kind == OwnerInboxKind::Stuck => (project_timers, timer),
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
@@ -406,15 +404,6 @@ pub(crate) fn project_item(
                 return Ok(None);
             };
             projector(db, now, &mut items, &mut stats, &[&seq])?;
-        }
-        "blocked_goal" | "goal" => {
-            let Some((agent, mode)) = key.split_once(':') else {
-                return Ok(None);
-            };
-            let Ok(agent) = eliot_core::parse_agent_id(agent) else {
-                return Ok(None);
-            };
-            projector(db, now, &mut items, &mut stats, &[&agent, &mode])?;
         }
         "timer" => {
             let principal_len = if let Some(rest) = key.strip_prefix("project:") {
@@ -3183,201 +3172,6 @@ fn agent_wait_evidence(
             Some(AgentWaitEvidence::SelfWake)
         }
         _ => None,
-    }
-}
-
-fn project_goals(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let deferral_limit_reason = crate::goals::COMPLETION_DEFERRAL_LIMIT_REASON;
-    let sql = format!("SELECT g.agent,g.mode,g.generation,g.revision,json_extract(g.state,'$.status'),g.updated_at,
-       a.generation=g.generation AND a.state IN ('idle','busy','waiting')
-         AND NOT EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-            AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'),
-       EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode AND m.generation=g.generation AND m.revision=g.revision AND m.state='running'),
-       a.state IN ('busy','waiting') AND a.generation=g.generation AND EXISTS(
-         SELECT 1 FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
-           AND t.turn_id=a.active_turn AND t.state='running'
-       ) AND (
-         EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id AND s.generation=a.generation
-           AND s.state='open' AND s.health IN ('ok','slow')
-           AND s.source NOT IN ('daemon','os','git','workspace_process'))
-         OR EXISTS(SELECT 1 FROM processes p WHERE p.owner IN (
-           'agent:a'||a.id||'#'||a.generation,'workspace:a'||a.id||'#'||a.generation)
-           AND p.state='running')
-       ),
-       COALESCE((SELECT MAX(e.seq) FROM events e WHERE e.agent=g.agent AND e.generation=g.generation AND e.kind='goal.changed'),0),
-       json_extract(g.state,'$.cadence_anchor_ms') + json_extract(g.definition,'$.cadence_ms')
-           * (COALESCE(json_extract(g.state,'$.last_committed_slot'),0) + 1),
-       COALESCE(json_extract(g.state,'$.paused_reason') = '{deferral_limit_reason}',0),
-       EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-            AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'),
-       json_extract(g.state,'$.audit_history'),
-       COALESCE(json_extract(g.state,'$.audit_cycle.blocked_reason'),
-                json_extract(g.state,'$.audit_retry_reason'))
-       FROM goals g JOIN agents a ON a.id=g.agent WHERE (json_extract(g.state,'$.status') IN ('active','blocked')
-         OR (json_extract(g.state,'$.status') = 'paused'
-             AND json_extract(g.state,'$.paused_reason') = '{deferral_limit_reason}'))
-         AND ((a.archived=0 AND a.generation=g.generation
-                 AND a.state NOT IN ('stopped','lost','failed')
-                 AND NOT EXISTS(SELECT 1 FROM agent_successors s
-                   WHERE s.agent=g.agent AND s.generation=g.generation))
-              OR EXISTS(SELECT 1 FROM goal_markers m WHERE m.agent=g.agent AND m.mode=g.mode
-                   AND m.generation=g.generation AND m.revision=g.revision AND m.state='unknown'))");
-    let mut stmt = projection_query(db, &sql, "g.agent=?1 AND g.mode=?2", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, bool>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, i64>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, bool>(11)?,
-                r.get::<_, bool>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<String>>(14)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            agent,
-            raw_mode,
-            generation,
-            revision,
-            raw_state,
-            since,
-            reconciler_active,
-            round_active,
-            turn_active,
-            event_seq,
-            timer_due,
-            deferral_paused,
-            unknown,
-            raw_audit_history,
-            audit_reason,
-        ) = row.map_err(sql_error!())?;
-        let audit_history = raw_audit_history
-            .as_deref()
-            .map(serde_json::from_str::<Vec<eliot_core::api::GoalAuditHistoryEntry>>)
-            .transpose()
-            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid Goal audit history"))?
-            .unwrap_or_default();
-        if audit_history.len() > 8 {
-            return Err(crate::Error::new(
-                ErrorCode::Corrupt,
-                "Goal audit history exceeds its retained bound",
-            ));
-        }
-        let state = match raw_state.as_str() {
-            "active" => GoalStatus::Active,
-            "blocked" => GoalStatus::Blocked,
-            "paused" => GoalStatus::Paused,
-            "cleared" => GoalStatus::Cleared,
-            "completed" => GoalStatus::Completed,
-            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal status")),
-        };
-        let status = match state {
-            GoalStatus::Active | GoalStatus::Blocked | GoalStatus::Paused => state,
-            GoalStatus::Cleared | GoalStatus::Completed => continue,
-        };
-        let result = liveness::mover(
-            &LivenessObject::Goal {
-                state: status,
-                since,
-                owner_item: status == GoalStatus::Blocked || deferral_paused || unknown,
-                round_active: round_active
-                    || (!turn_active && reconciler_active && timer_due.is_none()),
-                turn_active: turn_active && reconciler_active,
-                timer_due: timer_due.filter(|_| reconciler_active),
-            },
-            now,
-        );
-        tally(stats, &result);
-        let mode = match raw_mode.as_str() {
-            "eliot" => GoalMode::Eliot,
-            "native" => GoalMode::Native,
-            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal mode")),
-        };
-        let subject = format!("a{agent}:{}", mode_name(mode));
-        if status == GoalStatus::Blocked || deferral_paused || unknown {
-            let reason = if unknown {
-                "goal_round_outcome_unknown"
-            } else if deferral_paused {
-                deferral_limit_reason
-            } else {
-                audit_reason.as_deref().unwrap_or("goal_blocked")
-            };
-            let clear = action(
-                "clear",
-                "goal.clear",
-                json!({"agent":format!("a{agent}"),"mode":mode_name(mode)}),
-            );
-            let mut projected = item(
-                OwnerInboxKind::BlockedGoal,
-                subject,
-                format!(
-                    "g{generation}:goal:{revision}:event:{event_seq}:audit:{}",
-                    eliot_core::api::inference::sha256_hex(
-                        serde_json::to_string(&audit_history)
-                            .map_err(|_| crate::Error::new(
-                                ErrorCode::Internal,
-                                "serialize Goal audit history"
-                            ))?
-                            .as_bytes()
-                    )
-                ),
-                now,
-                since,
-                reason,
-                None,
-                vec![clear],
-            );
-            projected.outcome_unknown = unknown;
-            projected.audit_history = (!audit_history.is_empty()).then_some(audit_history);
-            items.push(projected);
-        } else if let Mover::Stuck { reason } = result {
-            let inspect = action(
-                "inspect",
-                "goal.get",
-                json!({"agent":format!("a{agent}"),"mode":mode_name(mode)}),
-            );
-            let round = crate::goals::stuck_goal_round_args(db, agent, mode_name(mode), now)?
-                .map(|args| action("round", "goal.round", args));
-            let (recommended, choices) = if let Some(round) = round {
-                (Some(round.clone()), vec![round, inspect])
-            } else {
-                (None, vec![inspect])
-            };
-            items.push(item(
-                OwnerInboxKind::Stuck,
-                format!("goal:{subject}"),
-                format!("g{generation}:goal:{revision}:event:{event_seq}"),
-                now,
-                since,
-                reason,
-                recommended,
-                choices,
-            ));
-        }
-    }
-    Ok(())
-}
-fn mode_name(mode: GoalMode) -> &'static str {
-    match mode {
-        GoalMode::Eliot => "eliot",
-        GoalMode::Native => "native",
     }
 }
 

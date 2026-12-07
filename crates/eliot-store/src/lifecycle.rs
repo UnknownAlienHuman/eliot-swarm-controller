@@ -1923,7 +1923,6 @@ pub(super) fn stop_exited_idle_on_restart_tx(
             "undelivered_input": undelivered_input,
         }),
     )?);
-    super::goals::pause_for_restart_tx(tx, agent, generation, "daemon_restart", now, events)?;
     Ok(true)
 }
 
@@ -2120,9 +2119,6 @@ pub(super) fn transition_lost_tx(
         Some(generation),
         data,
     )?);
-    if reason == core::DAEMON_RESTART_REASON {
-        super::goals::pause_for_restart_tx(tx, agent_num, generation, reason, now, events)?;
-    }
     super::native_children::end_native_children_with_parent_tx(
         tx,
         Some((agent_num, generation)),
@@ -2248,7 +2244,6 @@ fn fail_start_tx(
     // harness exit (exit_code/NTSTATUS) rides from the outcome into the
     // `agent.failed` event. The outcome's own stderr tails stay on the
     // command outcome that `swarm why` already correlates.
-    super::goals::pause_for_failed_start_tx(tx, agent_num, generation, now, events)?;
     let mut data = json!({"agent_id": agent.id, "command_id": command_id, "reason": reason});
     if let Some(record) = super::load_command_record(tx, command_id)?
         && let Some(outcome) = record.command.outcome
@@ -2462,7 +2457,7 @@ pub(super) fn stop_agent_tx(
     }
     if agent.state == AgentState::Stopped {
         super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
-        return super::goals::pause_for_stop_tx(tx, agent_num, generation, now, events);
+        return Ok(());
     }
     if agent.state == AgentState::Failed {
         return Ok(());
@@ -2536,7 +2531,6 @@ pub(super) fn stop_agent_tx(
             json!({"agent_id": agent.id, "command_id": command_id}),
         ),
     )?);
-    super::goals::pause_for_stop_tx(tx, agent_num, generation, now, events)?;
     super::native_children::end_native_children_with_parent_tx(
         tx,
         Some((agent_num, generation)),
