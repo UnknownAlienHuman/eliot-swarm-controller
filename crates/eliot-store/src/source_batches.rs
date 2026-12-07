@@ -96,9 +96,9 @@ fn warning_batch_id(native_id: &str, batch_id: &str) -> bool {
         })
 }
 
-/// A merged warning is acknowledged by its original sequence without a
-/// second event.
-fn warning_replay(seq: i64, refused: Vec<usize>) -> BatchCommit {
+/// An exact retained singleton is acknowledged by its original sequence
+/// without a second event or a new source checkpoint.
+fn singleton_replay(seq: i64, refused: Vec<usize>) -> BatchCommit {
     BatchCommit {
         ack: BatchAck {
             first_seq: seq,
@@ -2238,7 +2238,7 @@ impl Store {
                     ));
                 }
                 if retained.last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
-                    return Ok(warning_replay(seq, refused));
+                    return Ok(singleton_replay(seq, refused));
                 }
                 // Each new batch carries one occurrence, so identical warnings
                 // merge into this row by adding the incoming increment to the
@@ -2259,7 +2259,7 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 }
-                return Ok(warning_replay(seq, refused));
+                return Ok(singleton_replay(seq, refused));
             }
             // First occurrence takes the ordinary insert path below; it
             // already carries the stamped batch identity, so a resend merges
@@ -2340,6 +2340,44 @@ impl Store {
                 ErrorCode::SourceIntegrity,
                 "the last batch id was reused with different content or cursor",
             ));
+        }
+        // A live Muse view can replay an old retry fact after its key leaves
+        // the adapter's bounded cursor cache. The native id is deterministic,
+        // but the last-batch receipt has since advanced. Prove the exact fact
+        // against retained Store content before treating it as a replay.
+        if projection.harness == "muse"
+            && !projection.is_terminal()
+            && source.state == "open"
+            && batch.source == "stream"
+            && batch.cursor.is_none()
+            && let [event] = batch.events.as_slice()
+            && event.kind == "turn.notice"
+            && event.data["kind"] == "retrying"
+            && projection.active_turn.as_deref() == event.data["turn_id"].as_str()
+        {
+            let retained: Option<i64> = tx
+                .query_row(
+                    "SELECT e.seq FROM events e
+                     WHERE e.agent=?1 AND e.generation=?2 AND e.source=?3
+                       AND e.native_id=?4 AND e.kind='turn.notice'
+                       AND e.payload_digest=?5 AND e.cursor IS NULL
+                       AND EXISTS (SELECT 1 FROM source_owners o
+                           WHERE o.agent=e.agent AND o.generation=e.generation
+                             AND o.family='turn' AND o.source=e.source)",
+                    params![
+                        agent_num,
+                        batch.generation,
+                        batch.source,
+                        event.native_id,
+                        event_payload_digests[0].as_slice()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            if let Some(seq) = retained {
+                return Ok(singleton_replay(seq, refused));
+            }
         }
         if source.state != "open" {
             return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
