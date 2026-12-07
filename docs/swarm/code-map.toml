@@ -1068,6 +1068,7 @@ why = "цели с аудитом — требование владельца (v
 src = "checked"
 edits = [
   { stage = 4, what = "Translate the folder-specific Goal template into the admitted Task definition with source and checks. Preserve ordinary Agent Goal DTOs and retained assignment evidence. Folder definition parsing, settings reload and assignment preparation consume AssignmentGoal.", refs = ["crates/eliot-core/src/api/goals.rs:188", "crates/eliot-core/src/api/goals.rs:202"], symbols = ["AssignmentGoal"] },
+  { stage = 7, what = "Retire adaptive Agent Goal check-deadline calculation after the Goal driver cutover. Keep legacy daemon status decoding.", symbols = ["derive_goal_check_deadline_ms", "goal_check_digest", "GoalCheckDeadlineStatus"] },
 ]
 
 [[entry]]
