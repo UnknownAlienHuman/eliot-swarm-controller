@@ -616,7 +616,7 @@ impl Router {
 /// The retention view for one configuration read: known windows, or the
 /// typed read failure with unknown windows (never unbounded, no advisory).
 fn retention_view_of(
-    config: Result<crate::config::RetentionConfig>,
+    config: Result<crate::maintenance::RetentionConfig>,
     pruned_through: i64,
     space: eliot_store::RetentionSpaceStatus,
     db_bytes: u64,
@@ -636,14 +636,14 @@ fn retention_view_of(
                 line.truncate(end);
                 line.push_str("...");
             }
-            (crate::config::RetentionConfig::default(), Some(line))
+            (crate::maintenance::RetentionConfig::default(), Some(line))
         }
     };
     let known = config_error.is_none();
     let events_seconds = known.then(|| retention.events_retention_seconds());
     let events_days = retention.events_days.or_else(|| {
         (known && retention.events_seconds.is_none())
-            .then_some(crate::config::DEFAULT_EVENT_RETENTION_DAYS)
+            .then_some(crate::maintenance::DEFAULT_EVENT_RETENTION_DAYS)
     });
     let maintenance_interval_seconds =
         known.then(|| retention.maintenance_interval_seconds() as i64);

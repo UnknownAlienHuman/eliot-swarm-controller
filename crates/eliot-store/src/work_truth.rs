@@ -64,13 +64,6 @@ pub struct JournalTurn {
     pub outcome: String,
     pub completed_at: i64,
     pub final_text: Option<String>,
-    pub legacy_covered: bool,
-}
-
-pub struct LegacyJournalReadback {
-    pub references: Vec<String>,
-    pub turns: Vec<(String, JournalTurn)>,
-    pub heading_may_be_report_text: bool,
 }
 
 /// Copy the already-bound Git task through a lifecycle change in the same
@@ -632,7 +625,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Read one closed projected turn and whether the legacy Git tip covers it.
+    /// Read one closed projected turn.
     pub fn journal_turn(
         &self,
         agent: &str,
@@ -643,12 +636,8 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT COALESCE(t.outcome, t.state), t.completed_at, t.final_text,
-                        t.start_command_id,
-                        COALESCE(t.completed_at <= c.journaled_through, 0)
+                        t.start_command_id
                  FROM turns AS t
-                 LEFT JOIN git_checkpoints AS c
-                   ON c.agent = t.agent AND c.generation = t.generation
-                  AND (t.start_command_id IS NULL OR c.task_command = t.start_command_id)
                  WHERE t.agent = ?1 AND t.generation = ?2 AND t.turn_id = ?3
                    AND t.state <> 'running' AND t.completed_at IS NOT NULL",
                 params![parse_agent_id(agent)?, generation, turn_id],
@@ -658,7 +647,6 @@ impl Store {
                         completed_at: row.get(1)?,
                         final_text: row.get(2)?,
                         command: row.get(3)?,
-                        legacy_covered: row.get(4)?,
                     })
                 },
             )
@@ -666,86 +654,52 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Rematerialize a suffix of the old exporter’s 32-turn batch at cutover.
-    pub fn legacy_journal_readback(
-        &self,
-        event: &Event,
-        turn_id: &str,
-        destination: Option<&str>,
-        heading: &str,
-    ) -> Result<Option<LegacyJournalReadback>> {
+    /// Verify a live or retained Store has no pre-cutover turn left to export.
+    pub fn require_legacy_journal_drained(&self) -> Result<()> {
         self.ensure_committed_reads()?;
-        let in_legacy_window: bool = db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_truth_cursor
-                WHERE id=1 AND ?1>seq AND ?1<=legacy_readback_through)",
-            [event.seq],
+        let (columns, per_agent, cutoff): (i64, bool, bool) = db!(self.connection.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(name='agent'),0),
+                    COALESCE(MAX(name='legacy_readback_through'),0)
+             FROM pragma_table_info('work_truth_cursor')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ));
+        if columns == 0 {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "legacy Agent journal cursor is missing",
+            ));
+        }
+        let floor = self.event_bounds()?.pruned_through;
+        let own = if per_agent {
+            "LEFT JOIN work_truth_cursor own ON own.agent=e.agent"
+        } else {
+            "LEFT JOIN work_truth_cursor own ON 0"
+        };
+        let window = if cutoff {
+            "AND e.seq<=legacy.legacy_readback_through"
+        } else {
+            ""
+        };
+        let pending: bool = db!(self.connection.query_row(
+            &format!(
+                "SELECT EXISTS(
+                SELECT 1 FROM events e JOIN agents a ON a.id=e.agent
+                JOIN work_truth_cursor legacy ON legacy.id=1 {own}
+                WHERE e.seq>MAX(?1,legacy.seq,COALESCE(own.seq,0)) {window}
+                  AND e.kind IN ('turn.completed','turn.resolved')
+             )"
+            ),
+            [floor],
             |row| row.get(0),
         ));
-        if !in_legacy_window {
-            return Ok(None);
-        }
-        let agent = parse_agent_id(event.agent.as_deref().unwrap_or_default())?;
-        let mut refs = db!(self.connection.prepare_cached(
-            "SELECT task_ref FROM (
-                SELECT task_ref FROM git_checkpoints WHERE agent=?1 AND generation=?2
-                UNION SELECT task_ref FROM git_work_tasks WHERE agent=?1 AND generation=?2
-             ) WHERE task_ref IS NOT NULL AND task_ref IS NOT ?3",
-        ));
-        let references = db!(refs
-            .query_map(params![agent, event.generation, destination], |row| row
-                .get(0)))
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(sql_error!())?;
-        // A legacy ref can be inherited by another Agent. Check the projected
-        // reports of every Agent sharing a candidate ref for a quoted heading.
-        let mut candidate_refs = references.clone();
-        candidate_refs.extend(destination.map(str::to_owned));
-        let heading_may_be_report_text = heading.contains(core::api::REDACTION_MARKER)
-            || db!(self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE agent IN (
-                    SELECT ?1 UNION SELECT agent FROM git_checkpoints
-                    WHERE task_ref IN (SELECT value FROM json_each(?2))
-                    UNION SELECT agent FROM git_work_tasks
-                    WHERE task_ref IN (SELECT value FROM json_each(?2))
-                 ) AND instr(final_text, ?3)>0)",
-                params![agent, encode_json(&candidate_refs)?, heading],
-                |row| row.get::<_, bool>(0),
+        if pending {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "legacy Agent journal turns are still pending; settle them on the previous release before retiring their journal metadata",
             ));
-        if references.is_empty() {
-            return Ok(Some(LegacyJournalReadback {
-                references,
-                turns: Vec::new(),
-                heading_may_be_report_text,
-            }));
         }
-        let mut query = db!(self.connection.prepare_cached(
-            "SELECT t.turn_id,COALESCE(t.outcome,t.state),t.completed_at,t.final_text
-             FROM turns t JOIN turns first ON first.agent=t.agent AND first.generation=t.generation
-             WHERE first.agent=?1 AND first.generation=?2 AND first.turn_id=?3
-               AND t.state<>'running' AND (t.completed_at,t.rowid)>=(first.completed_at,first.rowid)
-             ORDER BY t.completed_at,t.rowid LIMIT 32",
-        ));
-        let turns = db!(
-            query.query_map(params![agent, event.generation, turn_id], |row| {
-                Ok((
-                    row.get(0)?,
-                    JournalTurn {
-                        command: None,
-                        outcome: row.get(1)?,
-                        completed_at: row.get(2)?,
-                        final_text: row.get(3)?,
-                        legacy_covered: false,
-                    },
-                ))
-            })
-        )
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
-        Ok(Some(LegacyJournalReadback {
-            references,
-            turns,
-            heading_may_be_report_text,
-        }))
+        Ok(())
     }
 
     /// Settle a Git-proven turn against its original task ref and Store cursor.

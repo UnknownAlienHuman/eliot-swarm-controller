@@ -122,10 +122,10 @@ impl Store {
                 "Gate decisions require Owner authority",
             ));
         }
-        // A remote manager decides review, analysis and dependency Gates.
+        // A delegated manager decides review, analysis and dependency Gates.
         // Claim binds an Owner route; merge publishes main; cleanup deletes.
-        let fence = self.remote_fence();
-        let remote = fence.is_some();
+        let fence = self.delegated_task_fence();
+        let delegated = fence.is_some();
         let admission = self.task_admission(
             principal,
             &request.id,
@@ -144,18 +144,22 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut events = Vec::new();
-                let cleanup = !remote && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
+                let cleanup = !delegated && Self::decide_cleanup_task_gate_tx(tx, request, now)?;
                 if !cleanup
                     && !decide_verdict_gate_tx(tx, request, now, &mut events)?
                     && !decide_dependency_gate_tx(tx, request, fence.as_ref(), now)?
-                    && (remote
+                    && (delegated
                         || !Self::decide_claim_task_gate_tx(tx, request, now, &mut events, replaying)?
                             && !Self::decide_merge_task_gate_tx(tx, request, now)?)
                 {
-                    return Err(if remote {
+                    return Err(if delegated {
                         Error::new(
                             ErrorCode::NotAllowed,
-                            "A remote manager decides only current review, analysis and dependency Gates",
+                            if matches!(fence, Some(super::super::tasks::DelegatedTaskFence::Project { .. })) {
+                                "A Project manager decides only current review, analysis and dependency Gates"
+                            } else {
+                                "A remote manager decides only current review, analysis and dependency Gates"
+                            },
                         )
                     } else {
                         stale_task_gate()

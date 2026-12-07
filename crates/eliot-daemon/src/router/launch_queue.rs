@@ -373,7 +373,7 @@ impl Router {
                 "queued launch workspace is unavailable",
             )
         })?;
-        let resolved = crate::bootstrap::discover_project(
+        let resolved = super::project_discovery::discover_project(
             &self.inner.data_root,
             &self.inner.store,
             &workspace,

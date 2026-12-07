@@ -9,8 +9,8 @@
 //! retained row, same id plus a different payload rejects with `id_conflict`.
 
 use super::{
-    Event, Store, canonical, command_binding, commit_transaction, encode_json, load_agent_by_num,
-    validate_id_age, validate_mutation_admission, write_binding,
+    Event, MAX_PAGE_ENTRIES, Store, canonical, command_binding, commit_transaction, encode_json,
+    load_agent_by_num, validate_id_age, validate_mutation_admission, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -22,6 +22,35 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+pub(super) const DIGEST_DELIVERED: &str = "delivered_at IS NOT NULL";
+
+pub(super) fn prune_digest_select() -> String {
+    format!(
+        "SELECT id FROM completion_digests
+        WHERE {DIGEST_DELIVERED} AND delivered_at <= ?1 ORDER BY delivered_at,id LIMIT ?2"
+    )
+}
+
+pub(super) fn delete_agent_tree_digests_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM completion_digests WHERE parent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) fn prune_delivered_digests_tx(
+    tx: &Transaction<'_>,
+    delivery_cutoff: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        &format!(
+            "DELETE FROM completion_digests WHERE id IN ({})",
+            prune_digest_select()
+        ),
+        params![delivery_cutoff, MAX_PAGE_ENTRIES as i64],
+    )
+}
 
 // `a` is the recipient’s exact closed generation. Match both the retained
 // restart loss and the unread, delivered result it registered while live.
