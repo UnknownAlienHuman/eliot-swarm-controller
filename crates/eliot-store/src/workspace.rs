@@ -685,13 +685,16 @@ pub(super) fn transfer_workspace_custody(
         ],
     ));
     let ancestry = encode_json(&json!([format!("{}:{}", to.id, to.generation)]))?;
-    db!(tx.execute(
-        "UPDATE artifacts SET agent=?1,generation=?2,
-         body=json_set(body,'$.agent',?3,'$.generation',?2,'$.tree',json(?4))
-         WHERE agent=?5 AND json_extract(body,'$.state')='registered'
-           AND ((path=?6 AND json_extract(body,'$.kind')='worktree')
-             OR (json_extract(body,'$.git.worktree')=?6 AND json_extract(body,'$.kind')='branch'))",
-        params![to_num, to.generation, to.id, ancestry, from_num, path],
+    db!(cleanup::transfer_workspace_artifacts_tx(
+        tx,
+        cleanup::WorkspaceArtifactTransfer {
+            successor_agent: to_num,
+            successor_generation: to.generation,
+            successor_id: &to.id,
+            ancestry_json: &ancestry,
+            predecessor_agent: from_num,
+            path,
+        },
     ));
     close_drained_workspace_process_source(tx, from_num, workspace.target_generation, now, events)?;
     Ok(())

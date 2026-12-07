@@ -132,7 +132,7 @@ callers = ["src/router/launch_queue.rs"]
 [[table]]
 name = "artifacts"
 owner = "src/cleanup.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/workspace.rs"]
+legacy_writers = []
 callers = [
     "src/operator.rs",
     "src/plugin_host/host.rs",

@@ -219,7 +219,7 @@ fn dispatch_launch_tx(
         },
     )?;
     if agent.chat {
-        db!(tx.execute("UPDATE artifacts SET generation=1,body=json_set(body,'$.generation',1) WHERE agent=?1 AND generation=0 AND json_extract(body,'$.purpose')='Swarm chat directory'",[agent_num]));
+        db!(cleanup::start_chat_directory_artifact_tx(tx, agent_num));
     }
     install_initial_source_plan(tx, agent_num, 1, now)?;
     update_command_state(tx, id, CommandState::Dispatched, None, Some(1), now)?;
@@ -434,23 +434,15 @@ fn dispatch_resume_tx(
     if agent.chat
         && let Some(workspace) = agent.workspace.as_deref()
     {
-        db!(tx.execute(
-            "UPDATE artifacts
-             SET generation = ?1, body = json_set(body, '$.generation', ?1)
-             WHERE agent = ?2 AND generation = ?3 AND path = ?4
-               AND json_extract(body, '$.agent') = ?5
-               AND json_extract(body, '$.generation') = ?3
-               AND json_extract(body, '$.path') = ?4
-               AND json_extract(body, '$.kind') = 'other'
-               AND json_extract(body, '$.purpose') = 'Swarm chat directory'
-               AND json_extract(body, '$.state') = 'registered'",
-            params![
-                next_generation,
-                agent_num,
+        db!(cleanup::resume_chat_directory_artifact_tx(
+            tx,
+            cleanup::ChatDirectoryResume {
+                generation: next_generation,
+                agent: agent_num,
                 old_generation,
                 workspace,
-                agent.id
-            ],
+                agent_id: &agent.id,
+            },
         ));
     }
     coordination::sync_owner_wait_tx(
