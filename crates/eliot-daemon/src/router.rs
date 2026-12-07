@@ -104,14 +104,13 @@ use eliot_core::{
         EventsSubscribeRequest, EventsSubscribeResponse, GitFetchDefinitionArgs,
         HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals,
         HeavyEpisodeView, LaunchCommandArgs, MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS,
-        MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, MaintenancePurgeLegacyAttentionRequest,
-        MaintenancePurgeLegacyAttentionResponse, MaintenanceRunRequest, MaintenanceRunResponse,
-        ObserveHeavyRequest, ObserveHeavyResponse, ProjectCheckConfiguration,
-        ProjectDiscoverRequest, ProjectRegistrationView, ProviderClearHoldRequest,
-        ProviderHoldsRequest, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, ShutdownMode,
-        SwarmWaitRequest, SwarmWaitResponse, UsageScopeView, UsageSummaryRequest,
-        UsageSummaryResponse, WaitEntryResult, WorkerTaskHealth, WorkerTaskStatus,
-        fair_excerpt_cap, is_supported_harness,
+        MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, MaintenanceRunRequest,
+        MaintenanceRunResponse, ObserveHeavyRequest, ObserveHeavyResponse,
+        ProjectCheckConfiguration, ProjectDiscoverRequest, ProjectRegistrationView,
+        ProviderClearHoldRequest, ProviderHoldsRequest, SWITCH_BLANK_SCOPE_ARG,
+        SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SwarmWaitRequest, SwarmWaitResponse,
+        UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
+        WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap, is_supported_harness,
     },
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
@@ -3831,35 +3830,6 @@ impl Router {
             Error::new(
                 ErrorCode::Internal,
                 "maintenance.run result could not be encoded",
-            )
-        })
-    }
-
-    /// Preview or explicitly purge owner-sent legacy advisory-attention mail.
-    async fn maintenance_purge_legacy_attention_advisories(
-        &self,
-        params: RpcParams<'_, eliot_core::api::MaintenancePurgeLegacyAttentionRequest>,
-        principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::MaintenancePurgeLegacyAttentionResponse>> {
-        require_owner(principal)?;
-        let request: MaintenancePurgeLegacyAttentionRequest = params.decode()?;
-        request.validate()?;
-        let (matching_count, deleted_count) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .purge_legacy_attention_advisories(request.expected_message_count)?;
-        let response = MaintenancePurgeLegacyAttentionResponse {
-            matching_count,
-            deleted_count,
-            applied: request.expected_message_count.is_some(),
-        };
-        request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "legacy attention advisory purge result could not be encoded",
             )
         })
     }

@@ -817,9 +817,6 @@ macro_rules! swarm_methods {
             MaintenanceRun: "maintenance.run", $crate::api::MaintenanceRunRequest => $crate::api::MaintenanceRunResponse,
                 true, [Owner], false, 30, direct maintenance_run(request, principal),
                 checked, "Run the bounded retention pass now and report pruned counts.", {};
-            MaintenancePurgeLegacyAttentionAdvisories: "maintenance.purge_legacy_attention_advisories", $crate::api::MaintenancePurgeLegacyAttentionRequest => $crate::api::MaintenancePurgeLegacyAttentionResponse,
-                true, [Owner], false, 30, direct maintenance_purge_legacy_attention_advisories(request, principal),
-                checked, "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.", {};
             CommandSubmit: "command.submit", $crate::api::CommandSubmitRequest => $crate::api::CommandSubmitResponse,
                 true, [Owner, Agent], false, 30, direct rpc_command_submit(request, principal, context),
                 checked, "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};

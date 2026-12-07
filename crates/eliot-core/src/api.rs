@@ -196,7 +196,6 @@ pub use instructions::{
     InstructionReadStatus, InstructionSourceStatus,
 };
 pub use maintenance::{
-    MaintenancePurgeLegacyAttentionRequest, MaintenancePurgeLegacyAttentionResponse,
     MaintenanceRunRequest, MaintenanceRunResponse, RetentionPreviewRequest,
     RetentionPreviewResponse, RetentionPreviewRow,
 };

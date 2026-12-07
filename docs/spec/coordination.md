@@ -864,12 +864,8 @@ advisory self-copy is generated. Notices carry a short bounded diagnosis and poi
 the `x.user.agent.attention` event for details; they contain no native transcript or
 replay of the Agent's prompt or job.
 
-The legacy advisory-attention messages retained by older versions can be previewed and
-purged by the owner-only `maintenance.purge_legacy_attention_advisories` operation. The
-default call reports an exact count across read and unread rows; applying requires that
-count and rechecks it atomically before deletion. Scheduled retention also removes
-expired unread advisories for terminal recipients using the same
-[legacy advisory provenance](core.md#retention). See the [maintenance API](api.md) contract.
+Scheduled retention removes expired unread legacy advisory-attention mail for
+terminal recipients using the [legacy advisory provenance](core.md#retention).
 
 A completion digest (`swarm.digest`, see [api](api.md#waiting)) reuses the same
 ordinary queued mail and wake policy for a different purpose: exactly one coalesced

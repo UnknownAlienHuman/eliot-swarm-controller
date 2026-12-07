@@ -509,7 +509,6 @@ readback](automation.md#historical-agent-goals) and the
 | `daemon.status/shutdown` | owner-only current state/admission and exact drain/force |
 | `autonomy.get` | Owner-only windowed autonomy counts and source coverage |
 | `maintenance.run` | owner-only immediate bounded retention pass reporting pruned counts |
-| `maintenance.purge_legacy_attention_advisories` | owner-only dry-run count and exact-count purge of owner-sent legacy advisory-attention mail |
 | `agent.list/get/result` | scoped, paginated Agent state and exact results; `agent.get` includes metadata-only owner-rules revision/digest/delivery evidence |
 | `agent.processes/stats` | scoped process records and ephemeral OS samples |
 | `agent.git/edits` | current Git snapshot with complete work line counts when available, and paginated native-attributed edits |
@@ -1073,16 +1072,6 @@ pruned counts and the retained-event watermark `pruned_through`. A rejected
 settings reload fails the call instead of pruning under stale windows. The
 manual pass adds no new retention semantics; the contract stays in
 [core](core.md#retention).
-
-`maintenance.purge_legacy_attention_advisories` is owner-only. An empty request
-is a read-only dry-run that returns the exact number of deliveries matching the
-[legacy advisory provenance](core.md#retention), including both read and unread rows. To
-apply the purge, the owner supplies that number as `expected_message_count`; the
-Store rechecks the count and deletes the matching rows in one immediate
-transaction. A changed count returns a conflict without deleting anything, so
-the owner must run the dry-run again. The CLI command
-`swarm maintenance purge-legacy-attention-advisories` previews by default;
-`--apply --expected-count <COUNT>` explicitly applies the preview.
 
 `project.list` and `project.get` are owner-only readbacks of the owner-registered
 canonical checkout, repository common directory, explicit profile/action allowlists and
@@ -3822,7 +3811,7 @@ swarm status
 swarm auth login --harness H [--json]
 swarm autonomy [--since TIME] [--json]
 swarm store compact | retention-preview [--commands-days N] [--events-days N] [--events-seconds N] [--mail-days N] [--processes-seconds N]
-swarm maintenance compact | run | purge-legacy-attention-advisories [--apply --expected-count N]
+swarm maintenance compact | run
 swarm cleanup plan [--scope self_tree|project|all] [--project PROJECT] [--older-than UNIX_MS] [--after TOKEN]
 swarm cleanup apply <PLAN_ID> [--artifact ID]... [--delete-remote]
 swarm cleanup apply-all [--scope all|project] [--project PROJECT] [--older-than TIMESTAMP]
