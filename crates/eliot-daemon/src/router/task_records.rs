@@ -102,10 +102,23 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        let local_manager = matches!(principal, Principal::Agent { .. });
+        if local_manager {
+            self.inner
+                .store
+                .lock()
+                .await
+                .require_project_manager_task_project(
+                    &principal_name(principal),
+                    Some(&request.definition.project_id),
+                )?;
+        }
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        if !local_manager {
+            self.flush_task_controls(&mut store)?;
+        }
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
@@ -114,8 +127,10 @@ impl Router {
                 store.create_task(name, &request, workflow, scope_admission, &policy, now_ms())
             })
         })?;
-        self.flush_task_controls(&mut store)?;
-        crate::rpc_latency::record_owner_ack();
+        if !local_manager {
+            self.flush_task_controls(&mut store)?;
+            crate::rpc_latency::record_owner_ack();
+        }
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -323,7 +338,11 @@ impl Router {
         }
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let selection = LaunchCommandArgs::read(&launch.args)?;
-        super::check_named_launch_selectors(&launch.args, &selection, principal)?;
+        super::command_admission::check_named_launch_selectors(
+            &launch.args,
+            &selection,
+            principal,
+        )?;
         if ["auth", "access", "cmd", "owner_override"]
             .iter()
             .any(|key| launch.args.get(key).is_some())
@@ -927,6 +946,12 @@ impl Router {
             self.reauthorize_remote_on(&store, principal, "task.list", params.as_value())?
         {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
+        } else if matches!(principal, Principal::Agent { .. }) {
+            let project = store.require_project_manager_task_project(
+                &principal_name(principal),
+                request.project_id.as_deref(),
+            )?;
+            store.list_tasks_scoped(&request, &policy, Some(&[project]))?
         } else {
             store.list_tasks(&request, &policy)?
         };
@@ -949,8 +974,10 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
+        let local_manager =
+            matches!(principal, Principal::Agent { .. }).then(|| principal_name(principal));
         if task_plan_section(&request.section).is_some()
-            && matches!(principal, Principal::RemoteAccess(..))
+            && (matches!(principal, Principal::RemoteAccess(..)) || local_manager.is_some())
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -968,6 +995,9 @@ impl Router {
         let project = move |store: &Store| {
             if let Some((router, principal, scope)) = &remote {
                 router.reauthorize_remote_on(store, principal, "task.get", scope)?;
+            }
+            if let Some(principal) = &local_manager {
+                store.require_project_manager_task(principal, &request.task_id)?;
             }
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;

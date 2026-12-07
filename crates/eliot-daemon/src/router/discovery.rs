@@ -4,7 +4,7 @@ use super::{RpcParams, RpcReply};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
-    api::{ProfileCommandIssue, discovery::*},
+    api::{PROJECT_MANAGER_TASK_METHODS, ProfileCommandIssue, discovery::*},
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -121,6 +121,19 @@ fn grant_help_values(value: &mut Value, principal: &Principal) {
 }
 
 impl Router {
+    async fn can_discover_project_manager_tasks(&self, principal: &Principal) -> Result<bool> {
+        if !matches!(principal, Principal::Agent { .. }) {
+            return Ok(true);
+        }
+        Ok(self
+            .inner
+            .store
+            .lock()
+            .await
+            .project_manager_task_project(&super::principal_name(principal))?
+            .is_some())
+    }
+
     fn discovery_principal<'a>(
         &self,
         principal: &'a Principal,
@@ -184,9 +197,11 @@ impl Router {
             super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
         }
         let query = request.query.as_deref().unwrap_or("");
+        let manager_tasks = self.can_discover_project_manager_tasks(principal).await?;
         let mut selected: Vec<_> = METHODS
             .iter()
             .filter(|m| visible(m, principal))
+            .filter(|m| manager_tasks || !PROJECT_MANAGER_TASK_METHODS.contains(&m.name))
             .filter(|m| request.after.as_deref().is_none_or(|after| m.name > after))
             .map(|m| (m, grant_documentation(m.summary, principal)))
             .filter(|(m, summary)| m.name.contains(query) || summary.contains(query))
@@ -200,8 +215,12 @@ impl Router {
             let mut row = MethodSummary {
                 method: entry.name.to_owned(),
                 summary: request.full.then(|| summary.into_owned()),
-                request_schema: request.include_schemas.then(entry.input),
-                response_schema: request.include_schemas.then(entry.output),
+                request_schema: request
+                    .include_schemas
+                    .then(|| entry.request_schema().clone()),
+                response_schema: request
+                    .include_schemas
+                    .then(|| entry.response_schema().clone()),
             };
             if request.include_schemas {
                 if matches!(principal, Principal::RemoteAccess(..)) {
@@ -282,9 +301,11 @@ impl Router {
         request.validate()?;
         let current = self.discovery_principal(principal, "api.help")?;
         let principal = current.as_ref();
+        let manager_tasks = !PROJECT_MANAGER_TASK_METHODS.contains(&request.method.as_str())
+            || self.can_discover_project_manager_tasks(principal).await?;
         let Some(method) = METHODS
             .iter()
-            .find(|m| m.name == request.method && visible(m, principal))
+            .find(|m| m.name == request.method && manager_tasks && visible(m, principal))
         else {
             return Err(unavailable_method(&request.method, principal));
         };
@@ -386,9 +407,10 @@ impl Router {
         // for the full JSON Schemas (fields, one example, limits).
         // `full: true` restores both schemas for callers that need exact
         // shapes.
-        let fields: Vec<String> = compact_field_descriptors(&(method.input)());
+        let input = method.request_schema();
+        let fields: Vec<String> = compact_field_descriptors(input);
         let (request_schema, response_schema) = if full {
-            (Some((method.input)()), Some((method.output)()))
+            (Some(input.clone()), Some(method.response_schema().clone()))
         } else {
             (None, None)
         };
@@ -427,8 +449,7 @@ fn mutation_id_help(method: &Method) -> &'static str {
     if is_read_only(method.name) {
         "Read-only operation."
     } else if !is_mutation_id_method(method.name) {
-        let input = (method.input)();
-        let properties = &input["properties"];
+        let properties = &method.request_schema()["properties"];
         if properties.get("expected_revision").is_some() || properties.get("expected_rev").is_some()
         {
             "The expected revision guards this edit. Read back the file after an uncertain result."

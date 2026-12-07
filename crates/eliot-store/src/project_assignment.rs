@@ -1,7 +1,8 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    PROJECT_ASSIGNMENT_CLAIM_ACTION, ProjectAssignment, ProjectAssignmentClaimRequest,
+    PROJECT_ASSIGNMENT_CLAIM_ACTION, PROJECT_MANAGER_TASK_AUTHORITY_ARG,
+    PROJECT_MANAGER_TASK_METHODS, ProjectAssignment, ProjectAssignmentClaimRequest,
     ProjectAssignmentLaunchRequest, ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest,
     ProjectAssignmentResult, ProjectAssignmentState, ProjectManagerIdentity,
 };
@@ -70,6 +71,20 @@ impl<'a> AssignmentWrite<'a> {
 }
 
 impl Store {
+    pub fn project_manager_task_project(&self, principal: &str) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        local_task_project_on(&self.connection, principal)
+    }
+
+    pub fn require_project_manager_task_project(
+        &self,
+        principal: &str,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        self.ensure_committed_reads()?;
+        require_local_task_project_on(&self.connection, principal, requested)
+    }
+
     pub fn project_assignment(&self, principal: &str, project: &str) -> Result<ProjectAssignment> {
         self.ensure_committed_reads()?;
         authorize_project(&self.connection, principal, project)?;
@@ -268,6 +283,9 @@ impl Store {
             };
             launch.args["registered_project"] = json!(request.project);
             launch.args[MANAGER_LAUNCH_ARG] = json!(registration.revision);
+            if request.task_authority {
+                launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
+            }
             let mut admission = admission::submit_tx(
                 tx,
                 "owner",
@@ -435,6 +453,51 @@ fn manager_live(state: AgentState) -> bool {
     )
 }
 
+pub(super) fn local_task_project_on(conn: &Connection, principal: &str) -> Result<Option<String>> {
+    let (num, id) = match hierarchy::parse_caller(conn, principal) {
+        Ok(hierarchy::Caller::Agent { num, id, .. }) => (num, id),
+        Ok(hierarchy::Caller::Owner) => return Ok(None),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::StaleGeneration | ErrorCode::NotAllowed
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(agent) = load_agent_by_num(conn, num)? else {
+        return Ok(None);
+    };
+    let project = agent.project;
+    let assignment = read_assignment(conn, &project)?;
+    if !matches!(assignment.manager, Some(ProjectManagerIdentity::Local { agent, .. }) if agent == id)
+        || assignment.task_methods.is_empty()
+        || projects::project_registration_tx(conn, &project)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(project))
+}
+
+pub(super) fn require_local_task_project_on(
+    conn: &Connection,
+    principal: &str,
+    requested: Option<&str>,
+) -> Result<String> {
+    local_task_project_on(conn, principal)?
+        .filter(|project| requested.is_none_or(|requested| requested == project))
+        .ok_or_else(local_task_scope_refusal)
+}
+
+pub(super) fn local_task_scope_refusal() -> Error {
+    Error::new(
+        ErrorCode::NotAllowed,
+        "Task access requires an active Project manager delegation",
+    )
+}
+
 type AssignmentRow = (Option<i64>, Option<i64>, i64, i64);
 
 fn load_row(conn: &Connection, project: &str) -> Result<Option<AssignmentRow>> {
@@ -466,22 +529,27 @@ fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> 
 
 pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<ProjectAssignment> {
     let (num, generation, epoch, revision) = load_row(conn, project)?.unwrap_or((None, None, 0, 0));
-    let (workspace, start_command_id, state, remote): (
+    let (workspace, start_command_id, state, remote, task_authority): (
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
+        bool,
     ) = conn
         .query_row(
-            "SELECT a.workspace_path, a.start_command, c.state, a.remote_manager
+            "SELECT a.workspace_path, a.start_command, c.state, a.remote_manager,
+                    COALESCE(c.state='applied' AND c.principal='owner' AND c.verb='launch'
+                        AND c.target=a.manager AND json_extract(c.args,'$.registered_project')=a.project
+                        AND json_type(c.args, ?2)='true', 0)
              FROM project_assignments a LEFT JOIN commands c ON c.id=a.start_command
              WHERE a.project=?1",
-            [project],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            params![project, format!("$.{PROJECT_MANAGER_TASK_AUTHORITY_ARG}")],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()
         .map_err(sql_error!())?
         .unwrap_or_default();
+    let mut task_methods = Vec::new();
     let (manager, state) = if let Some(remote) = remote {
         (
             Some(serde_json::from_str(&remote).map_err(|_| {
@@ -498,6 +566,19 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
             Some("accepted" | "queued" | "dispatched") => ProjectAssignmentState::Starting,
             _ => match load_agent_by_num(conn, num)? {
                 Some(agent) if agent.generation == generation && manager_live(agent.state) => {
+                    if task_authority
+                        && agent.project == project
+                        && agent.own_identity
+                        && !agent.archived
+                        && !agent.chat
+                        && !agent.observe_only
+                        && agent.parent.is_none()
+                    {
+                        task_methods = PROJECT_MANAGER_TASK_METHODS
+                            .iter()
+                            .map(|method| (*method).to_owned())
+                            .collect();
+                    }
                     ProjectAssignmentState::Active
                 }
                 _ => ProjectAssignmentState::Blocked,
@@ -521,6 +602,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         state,
         workspace,
         start_command_id,
+        task_methods,
     })
 }
 

@@ -1217,6 +1217,7 @@ fn subtree_members_tx(
     } else {
         "0"
     };
+    let task_authority_arg = core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG;
     let sql = format!(
         "SELECT c.id, 0, c.state, c.created_at,
                 (
@@ -1225,6 +1226,10 @@ fn subtree_members_tx(
                       AND t.turn_id = c.turn_id AND t.state IN ('running', 'unknown')
                 ),
                 (EXISTS(SELECT 1 FROM workspaces w WHERE w.start_command_id = c.id)
+                  OR (json_type(c.args, '$.{task_authority_arg}')='true'
+                      AND EXISTS(SELECT 1 FROM project_assignments a
+                                 WHERE a.project=json_extract(c.args, '$.registered_project')
+                                   AND a.start_command=c.id))
                   OR (c.verb = 'worktree.remove' AND c.state = 'failed'
                       AND (json_extract(c.outcome,'$.native_git_write_dispatched') = 1
                         OR (json_extract(c.outcome,'$.native_git_write_dispatched') IS NULL
@@ -1302,15 +1307,14 @@ pub(super) fn delete_commands_tx<'a>(
     tx: &Transaction<'_>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> rusqlite::Result<i64> {
-    let mut clear = tx
-        .prepare("UPDATE mail_notices SET open_notice_command=NULL WHERE open_notice_command=?1")?;
+    let mut clear = coordination::MailNoticeCommandCleanup::prepare(tx)?;
     let mut clear_messages = tx.prepare(
         "UPDATE messages SET presentation_command=NULL WHERE presentation_command=?1 AND presented_at IS NULL",
     )?;
     let mut delete = prepare_command_deleter(tx)?;
     let mut deleted = 0;
     for id in ids {
-        clear.execute([id])?;
+        clear.clear(id)?;
         clear_messages.execute([id])?;
         deleted += delete.delete(id)? as i64;
     }
