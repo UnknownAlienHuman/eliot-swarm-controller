@@ -942,7 +942,7 @@ impl Store {
         result
     }
 
-    pub fn sync_project_check_cap_wait(
+    pub fn sync_project_check_fingerprint_wait(
         &mut self,
         agent: &str,
         generation: i64,

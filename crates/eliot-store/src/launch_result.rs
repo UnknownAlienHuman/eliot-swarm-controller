@@ -55,6 +55,18 @@ impl Store {
         Ok(changed == 1)
     }
 
+    pub fn release_project_check_obligation(&mut self, event: &Event) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        self.connection
+            .execute(
+                "UPDATE project_check_obligations SET state='not_started'
+             WHERE completion_seq=?1 AND state='checker_started'",
+                [event.seq],
+            )
+            .map_err(sql_error!())?;
+        Ok(())
+    }
+
     pub fn settle_project_check_obligation(
         &mut self,
         event: &Event,
