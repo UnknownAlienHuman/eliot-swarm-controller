@@ -4,17 +4,32 @@
 //! prepares an isolated transport view, runs only the frozen fetch, CAS-updates
 //! the tracking ref, and returns exact readback or an explicit uncertain result.
 
+pub(crate) mod containment;
 pub(crate) mod task_publication;
 
+#[cfg(not(any(windows, unix)))]
+use self::{
+    unsupported_private_git_directory as create_private_directory_new,
+    unsupported_private_git_directory as ensure_private_root,
+    unsupported_private_git_directory as validate_private_root,
+};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
+#[cfg(any(windows, unix))]
+use crate::platform::data_dir::{ensure_private_file, ensure_private_root};
 use crate::{
-    automation,
+    common::parse_positive_duration_ms,
     daemon_process::capture_bounded,
-    git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links},
-    platform::OwnedChild,
-    workspace_git::WorkspaceGit,
+    git_monitor::{
+        GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
+        reject_links,
+    },
+    platform::{OwnedChild, script_file::cleanup::remove_dir_all},
+    project_registration::verify_project_registration,
+    workspace_git::{WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
+#[cfg(any(windows, unix))]
+use eliot_client::data_dir::validate_private_root;
 use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
 use eliot_core::{
@@ -50,23 +65,17 @@ const GIT_READ_TIME: Duration = Duration::from_secs(15);
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
 const PRIVATE_REMOTE: &str = "eliot-approved";
 
+pub(crate) fn git_fetch_timeout_ms(timeout: Option<&str>) -> Result<i64> {
+    match timeout {
+        Some(timeout) => parse_positive_duration_ms(timeout),
+        None => Ok(eliot_core::api::DEFAULT_GIT_FETCH_TIMEOUT_MS),
+    }
+}
+
 pub(crate) struct GitFetchExecution {
     pub state: CommandState,
     pub outcome: Value,
     pub cleanup_view: Option<PathBuf>,
-}
-
-pub(crate) fn validate_approved_endpoint(endpoint: &str) -> Result<()> {
-    if Path::new(endpoint).is_absolute() {
-        if endpoint.chars().any(char::is_control) || endpoint.contains("::") {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "absolute local Git endpoint contains an unsupported delimiter",
-            ));
-        }
-        return Ok(());
-    }
-    endpoint_protocol(endpoint).map(|_| ())
 }
 
 struct RepositoryBinding {
@@ -182,11 +191,11 @@ pub(crate) async fn prepare_fetch(
             )
         })?
         .clone();
-    let timeout_ms = automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+    let timeout_ms = git_fetch_timeout_ms(definition.timeout.as_deref())?;
     let advertisement_deadline = operation_deadline(timeout_ms)?;
     endpoint_protocol(&endpoint)?;
 
-    automation::verify_project_registration(data_root, registration).await?;
+    verify_project_registration(data_root, registration).await?;
     let binding = repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
     let git = GitProbe::new()?;
     verify_remote_configuration(&git, &binding, &definition.remote, &endpoint).await?;
@@ -204,7 +213,7 @@ pub(crate) async fn prepare_fetch(
         advertisement_deadline,
     )
     .await?;
-    automation::verify_project_registration(data_root, registration).await?;
+    verify_project_registration(data_root, registration).await?;
     let current_binding =
         repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
     verify_remote_configuration(&git, &current_binding, &definition.remote, &endpoint).await?;
@@ -266,7 +275,7 @@ pub(crate) async fn execute(
         Ok(view) => view,
         Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", None),
     };
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -296,7 +305,7 @@ pub(crate) async fn execute(
     {
         return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
     }
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -512,7 +521,7 @@ pub(crate) async fn execute(
             Some(view),
         );
     }
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -601,7 +610,7 @@ pub(crate) async fn execute(
         || verify_remote_configuration(&git, &repo, &frozen.remote, &frozen.endpoint)
             .await
             .is_err()
-        || automation::verify_project_registration(data_root, registration)
+        || verify_project_registration(data_root, registration)
             .await
             .is_err()
         || verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
@@ -708,7 +717,7 @@ pub(crate) fn cleanup_after_settlement(data_root: &Path, view: &Path) {
     {
         return;
     }
-    let _ = crate::router::remove_dir_all(&parent, view);
+    let _ = remove_dir_all(&parent, view);
 }
 
 /// Merge the pinned commits in a private bare directory. The source object
@@ -973,54 +982,6 @@ fn validate_refs(remote: &str, source_ref: &str, tracking_ref: &str) -> Result<(
         ));
     }
     Ok(())
-}
-
-fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
-    let path = Path::new(endpoint);
-    if path.is_absolute() {
-        reject_links(path)?;
-        let canonical = canonical_root(endpoint)?;
-        if !canonical.is_dir() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "absolute local Git endpoint must be an existing repository directory",
-            ));
-        }
-        return Ok("file");
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "git.fetch endpoint is not a supported URL",
-        )
-    })?;
-    if url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.as_str() != endpoint
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.fetch endpoint must be a canonical direct URL without credentials or query data",
-        ));
-    }
-    match url.scheme() {
-        "https" if url.host_str().is_some() => Ok("https"),
-        "http" if url.host_str().is_some() => Ok("http"),
-        "git" if url.host_str().is_some() => Ok("git"),
-        "file"
-            if url
-                .host_str()
-                .is_none_or(|host| host.is_empty() || host == "localhost") =>
-        {
-            Ok("file")
-        }
-        _ => Err(Error::new(
-            ErrorCode::Unsupported,
-            "git.fetch supports only approved HTTPS and local file endpoints",
-        )),
-    }
 }
 
 fn native_endpoint_argument(endpoint: &str) -> Result<String> {
@@ -1500,39 +1461,33 @@ fn create_private_environment_root(root: &Path) -> Result<()> {
     create_private_directory_new(root)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn create_private_directory_new(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
     validate_private_root(parent)?;
+    #[cfg(windows)]
     if !crate::platform::windows::create_private_directory(path)? {
         return Err(Error::new(
             ErrorCode::BadState,
             "private Git directory already exists and will not be reused",
         ));
     }
-    validate_private_root(path)
-}
-
-#[cfg(unix)]
-fn create_private_directory_new(path: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
-    validate_private_root(parent)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder
-        .create(path)
-        .map_err(|_| unavailable("private Git directory could not be created"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(path)
+            .map_err(|_| unavailable("private Git directory could not be created"))?;
+    }
     validate_private_root(path)
 }
 
 #[cfg(not(any(windows, unix)))]
-fn create_private_directory_new(path: &Path) -> Result<()> {
-    let _ = path;
+fn unsupported_private_git_directory(_: &Path) -> Result<()> {
     Err(Error::new(
         ErrorCode::Unsupported,
         "private Git directories are unsupported on this platform",
@@ -1540,13 +1495,7 @@ fn create_private_directory_new(path: &Path) -> Result<()> {
 }
 
 fn create_transport_environment(root: &Path) -> Result<TransportEnvironment> {
-    let environment = TransportEnvironment {
-        global_config: root.join(".eliot-empty-global"),
-        home: root.join(".eliot-home"),
-        xdg_config: root.join(".eliot-xdg"),
-        hooks: root.join(".eliot-hooks"),
-        template: root.join(".eliot-template"),
-    };
+    let environment = transport_environment(root);
     write_private_file_new(&environment.global_config, b"")?;
     for directory in [
         &environment.home,
@@ -2330,63 +2279,6 @@ fn not_allowed(message: &str) -> Error {
     Error::new(ErrorCode::NotAllowed, message)
 }
 
-fn ensure_private_root(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        crate::platform::windows::ensure_private_root(path)
-    }
-    #[cfg(unix)]
-    {
-        crate::platform::unix::ensure_private_root(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git directories are unsupported on this platform",
-        ))
-    }
-}
-
-fn validate_private_root(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        eliot_client::platform::windows::validate_private_root(path)
-    }
-    #[cfg(unix)]
-    {
-        eliot_client::platform::unix::validate_private_root(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git directories are unsupported on this platform",
-        ))
-    }
-}
-
-fn ensure_private_file(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        crate::platform::windows::ensure_private_file(path)
-    }
-    #[cfg(unix)]
-    {
-        crate::platform::unix::ensure_private_file(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git files are unsupported on this platform",
-        ))
-    }
-}
-
 fn unavailable(message: &str) -> Error {
     Error::new(ErrorCode::Unavailable, message)
 }
@@ -2437,21 +2329,6 @@ async fn verify_registered_object_graph(
         OsString::from(oid),
     ];
     run_owned_git(process, &repo.checkout, &args, &[], deadline, cancellation).await
-}
-
-/// Strict branch names for cleanup transport operations. Mirrors the branch
-/// deletion admissibility rule: no metacharacters, no traversal, no lock
-/// suffixes that git itself would refuse or misread.
-pub(crate) fn valid_cleanup_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 256
-        && !branch.contains('\0')
-        && !branch.starts_with('-')
-        && !branch.chars().any(char::is_control)
-        && !branch.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
-        && !branch.contains("..")
-        && !branch.ends_with('/')
-        && !branch.ends_with(".lock")
 }
 
 fn valid_cleanup_remote(remote: &str) -> bool {

@@ -1,4 +1,4 @@
-use super::io_error;
+use super::{io_error, is_reparse_point};
 #[cfg(windows)]
 use eliot_client::data_dir::check_acl_repair_target;
 use eliot_client::data_dir::{
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
@@ -79,6 +79,37 @@ pub fn create_stand_root(path: &Path) -> Result<()> {
             "private stands are unsupported on this platform",
         ))
     }
+}
+
+pub fn check_directory_chain(path: &Path) -> Result<()> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "stand path must not contain a parent-directory component",
+        ));
+    }
+    for ancestor in path
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+    {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
+            Error::new(
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    ErrorCode::NotFound
+                } else {
+                    ErrorCode::PlatformIo
+                },
+                format!("inspect stand directory: {error}"),
+            )
+        })?;
+        if !metadata.is_dir() || is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "stand path must name a directory without symbolic links or reparse points",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_stand_directory(path: &Path) -> Result<()> {

@@ -1,5 +1,8 @@
 //! Durable self-scoped Agent wake registrations (#833 item 3).
 
+use super::background_wakes::{
+    WaitingBackgroundWakeCancellation, cancel_waiting_background_wake_tx, unique_wake_command_id,
+};
 use super::{
     Error, Result, Store, canonical, command_binding, commit_transaction, digest_id_bound,
     encode_json, format_agent_id, insert_write_tx, load_agent_by_num, load_turn, parse_agent_id,
@@ -12,7 +15,6 @@ use eliot_core::{
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
-use ulid::Ulid;
 
 const AGENT_WAKE_METHOD: &str = "agent.wake";
 const MAX_ACTIVE_AGENT_WAKES: i64 = 1_024;
@@ -201,11 +203,13 @@ impl Store {
                 "Agent already has an active wake for this generation",
             ));
         }
-        db!(tx.execute(
-            "UPDATE background_process_wakes
-             SET state = 'cancelled', settled_at = ?1
-             WHERE agent = ?2 AND generation = ?3 AND state = 'waiting'",
-            params![now, agent_num, generation],
+        db!(cancel_waiting_background_wake_tx(
+            &tx,
+            WaitingBackgroundWakeCancellation {
+                agent: agent_num,
+                generation,
+                settled_at: now,
+            },
         ));
         let delivery_command_id = unique_wake_command_id(&tx, &request.id)?;
         let response = AgentWakeResponse {
@@ -876,35 +880,4 @@ fn wake_agent_num(tx: &Transaction<'_>, id: &str, generation: i64) -> Result<Opt
     )
     .optional()
     .map_err(sql_error!())
-}
-
-pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
-    for _ in 0..8 {
-        let id = Ulid::generate().to_string();
-        let reserved_wake_id: bool = tx
-            .query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM agent_wakes
-                     WHERE id = ?1 OR delivery_command_id = ?1
-                 ) OR EXISTS(
-                     SELECT 1 FROM background_process_wakes
-                     WHERE id = ?1 OR delivery_command_id = ?1
-                 )",
-                [&id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if id != wake_id
-            && command_binding(tx, &id)?.is_none()
-            && write_binding(tx, &id)?.is_none()
-            && !digest_id_bound(tx, &id)?
-            && !reserved_wake_id
-        {
-            return Ok(id);
-        }
-    }
-    Err(Error::new(
-        ErrorCode::Capacity,
-        "could not reserve a unique wake delivery command id",
-    ))
 }

@@ -1,7 +1,6 @@
 //! Read-only Git checkout identities rooted in an existing registration.
 
 use super::*;
-use crate::daemon::workers::WorkerReporter;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::fs_invalidation::{WatchChange, watch_unavailable};
@@ -25,6 +24,20 @@ const PROJECT_WATCH_BINDINGS_UNAVAILABLE: &str =
     "project Git watcher cannot cover the checkout bindings";
 #[cfg(any(windows, target_os = "linux"))]
 const PROJECT_WATCH_CHECKOUTS: usize = 256;
+
+pub(crate) enum ProjectReadbackEvent<'a> {
+    Failed {
+        repository: &'a str,
+        error: &'a Error,
+    },
+    RevisionSettled {
+        repository: &'a str,
+        count: u64,
+    },
+}
+
+pub(crate) type ProjectReadbackReporter<'a> =
+    &'a (dyn for<'event> Fn(ProjectReadbackEvent<'event>) + Sync);
 
 #[derive(Default)]
 pub(crate) struct ProjectReadCache {
@@ -106,7 +119,7 @@ impl ProjectReadCache {
         single: bool,
         include_git_state: bool,
         force_fallback: bool,
-        reporter: &WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) {
         let mut groups = BTreeMap::<String, Vec<&mut ProjectRegistrationView>>::new();
         for registration in &mut *registrations {
@@ -164,7 +177,7 @@ impl ProjectReadCache {
                             Err(error) => (None, Vec::new(), Some(error.clone())),
                         };
                     match request_failure {
-                        Some(error) => self.report_request_failure(&common, &error, reporter),
+                        Some(error) => self.report_request_failure(&common, &error, report),
                         None => self.clear_request_failure(&common),
                     };
                     let mut group = group;
@@ -218,7 +231,7 @@ impl ProjectReadCache {
         &self,
         common: &str,
         registrations: &[String],
-        reporter: &WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) -> bool {
         let observation = self.entries.lock_recover().get(common).cloned();
         let (entry, settling_since) = match observation.as_deref() {
@@ -244,7 +257,10 @@ impl ProjectReadCache {
                 Arc::new(ProjectObservation::Current(Arc::clone(entry))),
             );
             if let Some(count) = burst {
-                reporter.project_revision_settled(common, count);
+                report(ProjectReadbackEvent::RevisionSettled {
+                    repository: common,
+                    count,
+                });
             }
         }
         true
@@ -275,7 +291,7 @@ impl ProjectReadCache {
             .insert(common, Arc::new(observation));
     }
 
-    fn record_fallback(&self, common: String, error: Error, reporter: &WorkerReporter) {
+    fn record_fallback(&self, common: String, error: Error, report: ProjectReadbackReporter<'_>) {
         {
             let mut entries = self.entries.lock_recover();
             if let Some(ProjectObservation::Fallback(previous)) =
@@ -290,13 +306,21 @@ impl ProjectReadCache {
                 Arc::new(ProjectObservation::Fallback(error.clone())),
             );
         }
-        reporter.project_read_failed(&common, &error);
+        report(ProjectReadbackEvent::Failed {
+            repository: &common,
+            error: &error,
+        });
     }
 
     /// Log a request-path live Git read failure only on transition, mirroring
     /// [`Self::record_fallback`]. Legacy callers and opted-in polls in
     /// fallback otherwise log the same failure on every poll.
-    fn report_request_failure(&self, common: &str, error: &Error, reporter: &WorkerReporter) {
+    fn report_request_failure(
+        &self,
+        common: &str,
+        error: &Error,
+        report: ProjectReadbackReporter<'_>,
+    ) {
         {
             let mut failures = self.request_failures.lock_recover();
             if let Some(previous) = failures.get(common)
@@ -307,7 +331,10 @@ impl ProjectReadCache {
             }
             failures.insert(common.to_owned(), error.clone());
         }
-        reporter.project_read_failed(common, error);
+        report(ProjectReadbackEvent::Failed {
+            repository: common,
+            error,
+        });
     }
 
     fn clear_request_failure(&self, common: &str) {
@@ -318,7 +345,7 @@ impl ProjectReadCache {
         &self,
         common: String,
         mut pending: PendingProjectWatch,
-        reporter: &WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) {
         let mut first_warning = None;
         {
@@ -345,15 +372,15 @@ impl ProjectReadCache {
             }
         }
         if let Some(count) = first_warning {
-            reporter.project_read_failed(
-                &common,
-                &Error::new(
+            report(ProjectReadbackEvent::Failed {
+                repository: &common,
+                error: &Error::new(
                     ErrorCode::Unavailable,
                     format!(
                         "project Git checkout revision changed during three consecutive observations ({count} invalidated observations)"
                     ),
                 ),
-            );
+            });
         }
     }
 }
@@ -818,7 +845,7 @@ impl WorkspaceGit {
     pub(crate) async fn refresh_project_readbacks(
         cache: &ProjectReadCache,
         registrations: &[ProjectRegistrationView],
-        reporter: &WorkerReporter,
+        report: ProjectReadbackReporter<'_>,
     ) {
         let mut groups = BTreeMap::<String, Vec<String>>::new();
         for registration in registrations {
@@ -833,7 +860,7 @@ impl WorkspaceGit {
             .for_each_concurrent(4, |(common, paths)| {
                 let git = &git;
                 async move {
-                    if cache.verified(&common, &paths, reporter).await {
+                    if cache.verified(&common, &paths, report).await {
                         return;
                     }
                     let previous = cache.take_reusable(&common);
@@ -852,9 +879,9 @@ impl WorkspaceGit {
                             cache.record_ready(common, readback);
                         }
                         Ok(ObserveOutcome::Unverified(pending)) => {
-                            cache.record_pending(common, pending, reporter);
+                            cache.record_pending(common, pending, report);
                         }
-                        Err(error) => cache.record_fallback(common, error, reporter),
+                        Err(error) => cache.record_fallback(common, error, report),
                     }
                 }
             })

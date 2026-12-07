@@ -166,10 +166,14 @@ impl Store {
             ));
         }
         for (family, mechanism) in plan {
-            db!(tx.execute(
-                "INSERT INTO source_owners(agent, generation, family, source, mechanism)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![agent_num, generation, family, INITIAL_SOURCE, mechanism],
+            db!(insert_manifest_source_owner_tx(
+                &tx,
+                ManifestSourceOwner {
+                    agent: agent_num,
+                    generation,
+                    family,
+                    mechanism,
+                },
             ));
         }
         commit_transaction(tx, &self.write_faulted)

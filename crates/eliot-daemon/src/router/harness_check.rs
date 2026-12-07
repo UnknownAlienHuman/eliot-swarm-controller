@@ -355,7 +355,7 @@ impl Router {
             return Err((Box::new(error), "launch"));
         }
         let admission = self
-            .admit_check_command(prepared)
+            .admit_prepared_owner_submission(prepared)
             .await
             .map_err(|error| (Box::new(error), "launch"))?;
         let send = admission.linked_command.as_ref().ok_or_else(|| {
@@ -711,7 +711,7 @@ impl Router {
             return Ok(None);
         }
         let admission = self
-            .admit_check_command(prepared)
+            .admit_prepared_owner_submission(prepared)
             .await
             .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
         Ok(Some(admission))
@@ -1002,7 +1002,7 @@ impl Router {
             stop.target = Some(agent.id.clone());
             stop.expected_generation = Some(agent.generation);
             if let Ok(prepared) = self.prepare_submission(stop, &Principal::Owner).await
-                && let Ok(admission) = self.admit_check_command(prepared).await
+                && let Ok(admission) = self.admit_prepared_owner_submission(prepared).await
             {
                 let stop_by = Instant::now() + CHECK_CLEANUP_WAIT;
                 let _ = tokio::time::timeout_at(
@@ -1070,26 +1070,6 @@ impl Router {
         self.agent_delete(super::RpcParams::new(&params), &Principal::Owner)
             .await?;
         Ok(())
-    }
-
-    async fn admit_check_command(&self, prepared: PreparedSubmission) -> Result<Admission> {
-        let admission = {
-            let mut store = self.inner.store.lock().await;
-            let admission = self.admit_prepared_submission(
-                &mut store,
-                "owner",
-                prepared,
-                SubmissionContext::default(),
-            )?;
-            self.publish_locked(&admission.events);
-            admission
-        };
-        self.inner.bus.note_unknown_command(&admission.command);
-        if admission.is_new && command_needs_worker(&admission.command) {
-            self.schedule_admission(&admission);
-        }
-        self.signal_progress();
-        Ok(admission)
     }
 }
 

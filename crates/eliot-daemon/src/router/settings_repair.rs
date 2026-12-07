@@ -8,7 +8,7 @@ use eliot_core::api::{
 };
 use eliot_core::{Error, Result, SecretPolicy};
 
-use super::{profiles_edit, settings};
+use crate::config::{profiles_edit, settings};
 use crate::platform::DataDir;
 use crate::platform::data_dir::DaemonLock;
 
@@ -75,7 +75,7 @@ pub(crate) async fn resolve_projects_for_save(
     Ok(Some(settings::ResolvedProjects {
         source_revision: source.as_deref().map(profiles_edit::revision_of),
         candidate_revision: profiles_edit::revision_of(&candidate),
-        inputs: crate::automation::project_registration_inputs(
+        inputs: crate::project_registration::project_registration_inputs(
             settings::project_configs_for_settings(&candidate)?,
         )
         .await?,

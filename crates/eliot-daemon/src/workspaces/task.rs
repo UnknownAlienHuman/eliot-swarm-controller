@@ -321,6 +321,82 @@ impl WorkspaceManager {
         })
     }
 
+    /// An ordinary Task result must not carry commits from main after its frozen base.
+    /// Integration rework has a separate, explicitly recorded publication base.
+    pub(crate) async fn task_result_includes_newer_main(
+        &self,
+        input: &WorkspacePreparationInput,
+        commit: &str,
+    ) -> Result<bool> {
+        let root = Path::new(&input.worktree_path);
+        let git = GitProbe::new()?;
+        for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
+            let main = git
+                .workspace_command(
+                    root,
+                    &["rev-parse", "--verify", reference],
+                    Instant::now() + CLEANUP_TIME,
+                )
+                .await?;
+            if main.code != 0 {
+                continue;
+            }
+            let main = std::str::from_utf8(&main.stdout).unwrap_or_default().trim();
+            if !eliot_core::api::is_git_oid(main) {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Task result main ref could not be verified",
+                ));
+            }
+            let common = git
+                .workspace_command(
+                    root,
+                    &["merge-base", commit, main],
+                    Instant::now() + CLEANUP_TIME,
+                )
+                .await?;
+            if common.code == 1 {
+                continue;
+            }
+            if common.code != 0 {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Task result main ancestry could not be verified",
+                ));
+            }
+            let common = std::str::from_utf8(&common.stdout)
+                .unwrap_or_default()
+                .trim();
+            if !eliot_core::api::is_git_oid(common) {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Task result main ancestry is unavailable",
+                ));
+            }
+            if common == input.base_oid {
+                continue;
+            }
+            let newer = git
+                .workspace_command(
+                    root,
+                    &["merge-base", "--is-ancestor", &input.base_oid, common],
+                    Instant::now() + CLEANUP_TIME,
+                )
+                .await?;
+            match newer.code {
+                0 => return Ok(true),
+                1 => {}
+                _ => {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "Task result frozen-base ancestry could not be verified",
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn reconcile_revoked_task_workspace(
         &self,
         stop: &CommandScope,
@@ -465,8 +541,11 @@ impl WorkspaceManager {
                     self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
                         .await?
                 };
-                crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                    .await?;
+                crate::project_registration::verify_project_registration(
+                    &self.inner.data_root,
+                    registration,
+                )
+                .await?;
                 let handoff = match (handoff, rejected.as_ref(), explicit_base) {
                     (None, Some(rework), Some(pinned)) => {
                         require_task_seed_ancestry(
@@ -618,8 +697,11 @@ impl WorkspaceManager {
                 self.fetch_task_base(registration, frozen.base_oid, kind, shutdown.clone())
                     .await?;
             }
-            crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                .await
+            crate::project_registration::verify_project_registration(
+                &self.inner.data_root,
+                registration,
+            )
+            .await
         }
         .await;
         if *shutdown.borrow() {
