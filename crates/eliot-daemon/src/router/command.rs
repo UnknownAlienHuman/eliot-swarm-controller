@@ -537,20 +537,7 @@ impl Router {
             self.settle_workspace_prepare_error(command, &error).await;
             return false;
         }
-        if command.verb == "launch" && !self.capture_launch_instruction_delivery(id, command).await
-        {
-            return false;
-        }
-        if command.verb == "launch"
-            && command
-                .args
-                .get(eliot_core::PROJECT_CHECK_GOAL_ARG)
-                .is_some()
-            && !self.capture_launch_goal_baseline(id, command).await
-        {
-            return false;
-        }
-        true
+        command.verb != "launch" || self.capture_launch_instruction_delivery(id, command).await
     }
 
     /// Inventory the actual execution checkout after workspace preparation,
@@ -843,56 +830,6 @@ impl Router {
             .harness;
         let owner_rules = self.read_owner_rules_receipt(&harness)?;
         store.dispatch_resume(id, now_ms(), executable, owner_rules.as_ref())
-    }
-
-    /// Record A3's starting point in the final workspace before native start.
-    async fn capture_launch_goal_baseline(&self, id: &str, command: &Command) -> bool {
-        let result = async {
-            let agent = command.target.as_deref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "scoped launch has no Agent target",
-                )
-            })?;
-            let (goal, workspace) = {
-                let store = self.inner.store.lock().await;
-                let Some(goal) = store.launch_goal_scope_target(agent, id)? else {
-                    return Ok::<_, Error>(());
-                };
-                let workspace = store
-                    .get_agent(agent)?
-                    .and_then(|agent| agent.workspace)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "a scoped launch Goal needs an Agent workspace",
-                        )
-                    })?;
-                (goal, workspace)
-            };
-            let base = self
-                .goal_scope_base_for_workspace(&workspace, &goal.definition)
-                .await?;
-            self.inner.store.lock().await.set_launch_goal_scope(
-                id,
-                agent,
-                &workspace,
-                goal.revision,
-                base,
-                now_ms(),
-            )
-        }
-        .await;
-        if let Err(error) = result {
-            let write_faulted = self.inner.store.lock().await.is_write_faulted();
-            if write_faulted {
-                self.abandon_unreadable_command(id, &error).await;
-            } else {
-                self.reject_undispatched_error(id, &error).await;
-            }
-            return false;
-        }
-        true
     }
 
     /// Capture launch and resume start inputs: the admitted launch Agent,

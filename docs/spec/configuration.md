@@ -1155,44 +1155,20 @@ project: `worktree` (the default for registered projects) prepares one standard
 worktree per top-level launch without any flag, while `shared` keeps sharing
 the registered checkout as before. Any other value is invalid.
 `format` remains an optional explicit argv array (1–32 nonempty arguments, at most
-4 KiB each); the daemon never parses it through a shell. The project's shared check
-and Goal defaults live in its canonical `[projects.ID.policy]` settings block:
-`policy.check.argv` is the explicit check argv. `policy.check.deadline_ms`
-sets the optional bounded deadline. Omission uses the
-[Goal check default](automation.md#goal-loop) for Goal rounds.
-`policy.check.at_turn_end` reserves that check for the idle Goal driver when
-true. The argv has the same 1–32 nonempty argument and 4 KiB per argument
-limits. After a Git-confirmed `file.changed` hint or dirty `git.changed`
-snapshot settles, the daemon runs `format` and then the Agent's resolved
-launch Goal check with the Goal's argv and working directory. The fast check
-uses 60 seconds when no deadline is set.
+4 KiB each); the daemon never parses it through a shell. The canonical Project policy lives in `[projects.ID.policy]`.
+`policy.check.argv` is the explicit check argv with 1–32 nonempty arguments
+and at most 4 KiB per argument. `policy.check.deadline_ms` sets the bounded
+deadline. Managed launches match the check and its deadline against the
+accepted workflow, then admit a Task. If the Task path cannot preserve a
+supplied route, checkout, or legacy Goal override, admission returns an
+explicit refusal.
 
-The Owner can enable `policy.check.check_timeout_retry_safe` for a pure
-check that is safe to repeat. It authorizes the [Goal timeout retry](automation.md#goal-loop)
-for the approved command.
-
-`policy.budget.max_rounds` supplies the legacy Agent Goal limit (accepted range
-1–16). The legacy Agent Goal driver uses three rounds for a project check when
-the limit is omitted. Managed launches admitted as Tasks resolve `policy.check.argv`
-against the accepted workflow and use the Task lifecycle. `policy.budget.max_audits` bounds the
-[audit and continuation](automation.md#goal-audit-and-continuation) cycles of a blocked
-Goal (2 when omitted; accepted range 0–8; 0 leaves every block for the Owner).
-`policy.budget.max_cost` is retained for legacy definitions in their verbatim
-native session cost unit. Cost is accounting only. Provider quota governs
-admission. The policy's `scope` and `check_inputs` supply the corresponding Goal defaults. A policy
-that sets a budget, scope, or check inputs requires a check. The Owner can override
-each Goal field independently, including clearing nullable limits or scope lists.
-Agent and project-rule launches that inherit policy can lower budgets and the check
-deadline, add protected check inputs, and narrow scope. When the policy omits
-its deadline, an Agent or project rule can set at most 60 seconds. A path must match both the
-project scope and an explicit launch scope. Null limits, empty scope or check-input
-lists, and a cadence that replaces idle checks require an explicit opt-out.
-Executable check overrides and escalation require Owner authority.
-
-Only the Owner can grant `no_policy` with a nonblank reason. An exception skips
-both the policy-installed Goal and the Agent's fast project check. The caller can still supply a separate Goal within
-their existing authority. `swarm show` and the project's opt-out list show the
-retained reason. An ordinary switch within the same project carries it forward.
+The independent edit-debounced Project worker can run the registered formatter
+and fast check after a Git-confirmed change. The fast check uses 60 seconds
+when no deadline is configured. `policy.check.at_turn_end` reserves the
+check for managed work instead of this edit-debounced path. An Owner may give
+a nonblank `no_policy` reason to launch with a Project policy exception.
+Its reason remains visible in Agent and Project readback.
 
 The settings API reads and saves this same canonical policy with the other project
 settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` values are accepted
@@ -1729,7 +1705,7 @@ a child inherits its manager's previously frozen native route.
 
 The reserve applies to new Agent children, automated assignments, and rule and
 timer launches, including explicit profile choices. Owner-initiated launches and
-messages, in-flight turns, and Goal continuations of existing Agents are exempt.
+messages and in-flight turns are exempt.
 Provider holds and real provider limits retain their existing force.
 An automatic role with an explicitly configured positive reserve or
 `quota_unknown = "hold"` ranks eligible candidates by lowest observed weekly
@@ -1784,8 +1760,8 @@ The daemon evaluates this every five seconds for root and child Agents outside c
   exception for the lineage for 30 minutes. The source turn and its effects
   stay in the original session, and uncertain input is excluded from transfer.
   Setting `auto_handoff = false` disables this automatic continuation.
-- a quota or rate-limit hold on an idle Agent that still owes work: its held turn did
-  not finish, input is waiting or was refused by the hold, or a Goal is active;
+- a quota or rate-limit hold on an idle Agent whose held turn did not finish
+  or whose input is waiting or was refused by the hold;
 - a lost or failed session of this daemon's lifetime with the same kinds of owed work,
   20 seconds after the loss so native process-loss recovery can reopen it first.
 - an adapter-classified broken native session. The exact generation is fenced
@@ -1987,7 +1963,7 @@ secrets then reach the process. It is not default. Route/account selectors still
 explicit. Credential rotation may change authentication success but must not silently
 select another account/provider.
 
-Goal checks and Run scripts use one explicit platform base environment, built after
+Run scripts use one explicit platform base environment, built after
 clearing the daemon environment. It includes `PATH`, temporary-directory variables and
 the platform home/profile variables; Windows also carries `SystemRoot`, `SystemDrive`,
 `WINDIR`, `PATHEXT` and `COMSPEC`, while Unix carries the user and locale variables.
@@ -1995,7 +1971,7 @@ Windows still requires `SystemRoot` and `PATHEXT` before spawn. The base does no
 arbitrary daemon or Agent variables, profile secrets, or route/account credentials and
 selectors. Project script `run.env` is separate from profile `env` and `pass_env`: only
 Run scripts add literal values for owner-approved `run_env` names and their Run identity.
-Goal checks receive no action-specific environment. `run_env` cannot name
+`run_env` cannot name
 Eliot/Agent/Run identity, credential, route/account, native-store selector, Git identity,
 `PATH` or other reserved environment names; names compare case-insensitively on Windows.
 Project values cannot override the role-specific Run variables.
@@ -2249,20 +2225,8 @@ same bounded Git and Store evidence as a switch and retains the original task
 binding. The generated linked SEND is identified by its restart intent and
 cannot become a replacement task. No uncertain input is replayed.
 Resume uses the Agent's frozen profile and any inherited effective
-configuration from the retained generation. Goals and project assignments
-follow the Agent to its new generation. An unknown Goal round from an older
-generation does not block a clean idle session from reopening when checker
-closure is recorded for that exact round, including proof that the checker
-never spawned. Without exact checker evidence, the fence remains and
-`swarm why` names the blocking round. After verifying that the checker and
-its descendants have exited or never started, the Owner can record
-`swarm goal round close A --round KEY`. Add `--generation` and `--revision`
-when more than one historical marker matches. Swarm refuses an assertion
-while retained process custody for that generation is running or uncertain.
-The receipt records an Owner assertion, distinct from observed checker
-closure. Repeating the same bound assertion returns its original receipt.
-The round key remains burned and the Goal remains
-paused until its unresolved work is settled. Hold leaves those sessions for
+configuration from the retained generation. Project assignments follow the
+Agent to its new generation. Hold leaves those sessions for
 explicit resume. Previously admitted commands still follow durable command
 recovery. Interrupted turns and uncertain effects stay `unknown` under either
 policy: they are named, never replayed.

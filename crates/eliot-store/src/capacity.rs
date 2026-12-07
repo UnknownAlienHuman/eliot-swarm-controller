@@ -2138,7 +2138,7 @@ fn has_physical_exit_tx(connection: &Connection, agent: i64, generation: i64) ->
         && native_sources_closed_tx(connection, agent, generation)?)
 }
 
-fn has_process_custody_exit_tx(
+pub(super) fn has_process_custody_exit_tx(
     connection: &Connection,
     agent: i64,
     generation: i64,

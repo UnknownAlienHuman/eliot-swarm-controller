@@ -525,6 +525,8 @@ pub struct HarnessCapabilities {
     pub native_route: NativeRoute,
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
+    /// Native Task session readiness can be read before reserving a correction input.
+    pub task_input_readiness_probe: bool,
     /// Runs a bounded, read-only native negotiation for Task route support.
     pub task_route_capability_probe: Option<TaskRouteCapabilityProbe>,
     /// Task routes require Attempt-scoped shell identity: a profile with

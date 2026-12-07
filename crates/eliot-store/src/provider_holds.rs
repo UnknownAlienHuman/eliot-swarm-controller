@@ -787,7 +787,7 @@ pub(super) fn apply_task_turn_outcome_tx(
     now: i64,
 ) -> Result<Change<Option<TaskProviderTransition>>> {
     let scope = &outcome.scope;
-    let route: Option<(String, bool, bool)> = tx.query_row(
+    let route: Option<(String, bool, bool, i64, Option<i64>)> = tx.query_row(
         "SELECT a.route_binding_json,
            t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=i.gen
              AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev,
@@ -796,7 +796,12 @@ pub(super) fn apply_task_turn_outcome_tx(
              AND a.status='running' AND (
                (a.role='manager' AND t.status='held' AND t.held_reason='children')
                OR (a.role='reviewer' AND t.status='review')
-               OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis'))
+               OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')),
+           i.created_at,
+           (SELECT MIN(e.seq) FROM events e WHERE e.task_id=i.task_id AND e.task_gen=i.gen
+            AND e.attempt_id=i.attempt_id AND e.runtime_id=i.op_id AND e.source='runtime'
+            AND e.kind='turn.started' AND e.current=1 AND e.native_id IS NOT NULL
+            AND json_extract(e.data,'$.turn_id')=?5)
          FROM task_runtime_intents i
          JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
          JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
@@ -807,9 +812,9 @@ pub(super) fn apply_task_turn_outcome_tx(
                AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))",
         params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
             outcome.turn_id, scope.rev, scope.op_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional().map_err(sql_error!())?;
-    let Some((route, current, auxiliary)) = route else {
+    let Some((route, current, auxiliary, started_at, start_seq)) = route else {
         return Ok(Change {
             value: None,
             events: Vec::new(),
@@ -833,6 +838,19 @@ pub(super) fn apply_task_turn_outcome_tx(
             value: None,
             events: Vec::new(),
         });
+    }
+    if outcome.outcome == core::TurnOutcome::Success
+        && outcome.provider_restriction.is_none()
+        && let Some(start_seq) = start_seq
+    {
+        let events =
+            clear_hold_after_route_success(tx, &route_scope, started_at, start_seq, seq, now)?;
+        if !events.is_empty() {
+            return Ok(Change {
+                value: None,
+                events,
+            });
+        }
     }
     if outcome.provider_policy_refusal() {
         // Never an outage, Hold or breaker failure: other Tasks on this route
@@ -1394,7 +1412,6 @@ impl Store {
                     request,
                     None,
                     now,
-                    false,
                     self.hierarchy_limits,
                     self.capacity_policy.as_deref(),
                 )?;
@@ -1909,14 +1926,22 @@ impl Store {
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(sql_error!())?
             };
-            let probe_harnesses = standalone_probe_harnesses();
+            let probe_scopes = standalone_probe_routes(tx)?;
             let orphaned = {
                 let mut statement = tx.prepare(
-                    "SELECT h.scope FROM provider_holds h
-                     WHERE h.state='held' AND h.task_probe_op IS NULL
-                       AND NOT EXISTS (
+                    "WITH eligible AS (
+                         SELECT h.*, (h.task_only=1 AND h.retry_after IS NULL
+                            AND h.probe_outcome_unknown=0
+                            AND h.kind IN ('rate_limit','quota','outage','breaker')
+                            AND h.scope NOT IN (SELECT key FROM json_each(?2))
+                            AND (h.next_probe_at IS NULL OR h.next_probe_at<=?1)) AS missing_target
+                         FROM provider_holds h WHERE h.state='held' AND h.task_probe_op IS NULL
+                     ) SELECT h.scope,h.missing_target FROM eligible h
+                     WHERE
+                       NOT EXISTS (
                          SELECT 1 FROM messages m WHERE m.recipient=0
                            AND m.thread='hold:' || h.scope AND m.owner_wait_closed_at IS NULL
+                           AND (NOT h.missing_target OR json_extract(m.text,'$.reason')='probe_target_unavailable')
                        )
                        AND NOT EXISTS (
                          SELECT 1 FROM tasks t JOIN task_attempts a ON a.task_id=t.id
@@ -1928,16 +1953,14 @@ impl Store {
                        )
                        AND ((h.task_only=1 AND (
                             h.kind IN ('auth','model_removed','model_mismatch')
-                            OR (h.retry_after IS NULL AND (
-                                h.next_probe_at IS NULL OR (h.next_probe_at<=?1
-                                  AND COALESCE(json_extract(h.source,'$.harness'),'')
-                                      NOT IN (SELECT value FROM json_each(?2)))))))
+                            OR (h.retry_after IS NULL AND h.next_probe_at IS NULL)
+                            OR h.missing_target))
                          OR (h.task_only=0 AND h.kind='outage' AND h.retry_after IS NULL
                                AND h.next_probe_at IS NULL))
                      ORDER BY h.held_since,h.scope LIMIT 64",
                 ).map_err(sql_error!())?;
-                statement.query_map(params![now, encode_json(&probe_harnesses)?], |row| {
-                    row.get::<_, String>(0)
+                statement.query_map(params![now, encode_json(&probe_scopes)?], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                 })
                 .map_err(sql_error!())?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -1950,12 +1973,24 @@ impl Store {
                     json!({"scope":scope,"kind":"outage","next_probe_at":next_probe_at,"reason":"retained_outage"}),
                 )?);
             }
-            for scope in orphaned {
+            for (scope, missing_target) in orphaned {
                 if let Some(hold) = get(tx, &scope)? {
-                    sync_hold_wait_tx(tx, &hold, None, now)?;
+                    if missing_target {
+                        let mut wait = hold_owner_wait(&hold);
+                        wait.reason = "probe_target_unavailable".to_owned();
+                        wait.next_step = "No qualified standalone probe targets this Hold. An eligible Task can still trial the exact route.".to_owned();
+                        wait.next_at_ms = None;
+                        super::coordination::sync_owner_wait_tx(
+                            tx, &format!("hold:{scope}"), Some(&wait), now,
+                        )?;
+                    } else {
+                        sync_hold_wait_tx(tx, &hold, None, now)?;
+                    }
                     events.push(super::insert_daemon_event(
                         tx, now, "provider.hold_recovery_needs_owner", "provider", None, None,
-                        json!({"scope":scope,"kind":hold.kind,"reason":"no_eligible_task_or_isolated_probe"}),
+                        json!({"scope":scope,"kind":hold.kind,"reason":if missing_target {
+                            "probe_target_unavailable"
+                        } else { "no_eligible_task_or_isolated_probe" }}),
                     )?);
                 }
             }
@@ -1976,7 +2011,7 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let probe_harnesses = standalone_probe_harnesses();
+        let routes_by_scope = standalone_probe_routes(&self.connection)?;
         let mut statement = self
             .connection
             .prepare(
@@ -1985,8 +2020,7 @@ impl Store {
                    AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
                    AND next_probe_at IS NOT NULL AND next_probe_at <= ?1
                    AND ((task_only=0 AND probe_profile IS NOT NULL)
-                     OR (task_only=1 AND json_extract(source,'$.harness')
-                         IN (SELECT value FROM json_each(?5))))
+                     OR (task_only=1 AND scope IN (SELECT key FROM json_each(?5))))
                    AND automatic_probes < ?3 AND probe_outcome_unknown = 0
                    AND (updated_at < next_probe_at OR updated_at <= ?4)
                  ORDER BY next_probe_at, scope LIMIT ?2",
@@ -1999,7 +2033,7 @@ impl Store {
                     limit as i64,
                     core::MAX_AUTOMATIC_PROVIDER_PROBES,
                     now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
-                    encode_json(&probe_harnesses)?,
+                    encode_json(&routes_by_scope)?,
                 ],
                 |row| {
                     Ok((
@@ -2012,31 +2046,9 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error!())?;
-        let mut routes_by_scope = BTreeMap::new();
-        if rows.iter().any(|(scope, _, _)| scope.starts_with("route:")) {
-            let accepted = self.routes_definition()?;
-            for route in accepted
-                .definition
-                .into_iter()
-                .flat_map(|routes| routes.route)
-            {
-                if !probe_harnesses.contains(&route.harness.as_str())
-                    || route.legacy_profile.is_some()
-                {
-                    continue;
-                }
-                if let Some(qualification) = self.route_qualification(&route.id)?
-                    && qualification.refusal.is_none()
-                    && qualification.binding.target.matches_route(&route)
-                    && let Some(binding) = qualification.binding.accepted_route(accepted.routes_rev)
-                {
-                    routes_by_scope.insert(binding.scope()?, binding);
-                }
-            }
-        }
         Ok(rows
             .into_iter()
-            .map(|(scope, profile, task_only)| {
+            .filter_map(|(scope, profile, task_only)| {
                 let route = routes_by_scope
                     .get(&scope)
                     .filter(|binding| {
@@ -2049,12 +2061,12 @@ impl Store {
                         .map(|binding| binding.process_profile_id.clone())
                 } else {
                     profile
-                };
-                ProviderProbeCandidate {
+                }?;
+                Some(ProviderProbeCandidate {
                     scope,
                     profile,
                     route,
-                }
+                })
             })
             .collect())
     }
@@ -2880,6 +2892,55 @@ pub(super) fn terminal_tx(
         )?);
     }
 
+    if probe_command.is_none()
+        && *state == TurnState::Completed
+        && outcome.unwrap_or_else(|| core::TurnOutcome::classify_legacy_status(status.as_deref()))
+            == core::TurnOutcome::Success
+        && restriction_value.is_none()
+        && let Some(route) = super::definitions::frozen_binding(agent)?
+    {
+        let scope = route.scope()?;
+        let turn_evidence: Option<(i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT t.started_at,e.seq,
+                    (SELECT MIN(s.seq) FROM events s WHERE s.agent=t.agent
+                      AND s.generation=t.generation AND s.kind='turn.started'
+                      AND s.seq<e.seq AND s.native_id IS NOT NULL
+                      AND json_extract(s.data,'$.turn_id')=t.turn_id)
+                  FROM turns t JOIN events e
+                  ON e.agent=t.agent AND e.generation=t.generation
+                 WHERE t.agent=?1 AND t.generation=?2 AND t.turn_id=?3
+                   AND t.effective_model=?4 AND t.started_at IS NOT NULL
+                   AND e.kind='turn.completed' AND e.native_id=?5
+                   AND json_extract(e.data,'$.turn_id')=t.turn_id
+                   AND EXISTS (SELECT 1 FROM provider_holds WHERE scope=?6 OR mapped_scope=?6)",
+                params![
+                    agent_num,
+                    generation,
+                    turn_id,
+                    route.model,
+                    native_event.native_id,
+                    scope,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some((started_at, terminal_seq, Some(start_seq))) = turn_evidence {
+            let started_at = command.as_ref().map_or(started_at, |(_, record)| {
+                started_at.min(record.command.created_at)
+            });
+            events.extend(clear_hold_after_route_success(
+                tx,
+                &scope,
+                started_at,
+                start_seq,
+                terminal_seq,
+                now,
+            )?);
+        }
+    }
+
     let Some((command_id, command)) = command else {
         return Ok(events);
     };
@@ -2986,6 +3047,71 @@ pub(super) fn terminal_tx(
                 )?);
             }
         }
+    }
+    Ok(events)
+}
+
+/// A successful turn on the same frozen route can recover a retained Hold.
+/// Use the admitted turn's start, so an older concurrent success cannot
+/// override newer restriction evidence. The explicit probe still owns its claim.
+fn clear_hold_after_route_success(
+    tx: &Transaction<'_>,
+    scope: &str,
+    started_at: i64,
+    start_seq: i64,
+    terminal_seq: i64,
+    now: i64,
+) -> Result<Vec<core::Event>> {
+    let holds = get_many(tx, &[scope.to_owned()])?;
+    let mut eligible = holds
+        .into_values()
+        .filter(|hold| {
+            hold.state == ProviderHoldState::Held
+                && hold.probe_command.is_none()
+                && !hold.probe_outcome_unknown
+                && !hold.uses_passive_quota_readback()
+                && hold.retry_after.is_none()
+                && supports_turn_probe(hold.kind)
+                && hold.updated_at < started_at
+        })
+        .peekable();
+    if eligible.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let projected: i64 = tx
+        .query_row(
+            "SELECT COALESCE((SELECT seq FROM task_provider_cursor WHERE id=1),0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    let mut events = Vec::new();
+    for hold in eligible {
+        if has_intervening_task_refusal_tx(tx, &hold, projected.min(start_seq), terminal_seq)?
+            || tx
+                .execute(
+                    "DELETE FROM provider_holds WHERE scope=?1 AND task_probe_op IS NULL",
+                    [&hold.scope],
+                )
+                .map_err(sql_error!())?
+                == 0
+        {
+            continue;
+        }
+        close_hold_wait_tx(tx, &hold.scope, now)?;
+        events.push(super::insert_daemon_event(
+            tx,
+            now,
+            "provider.hold_cleared",
+            "provider",
+            None,
+            None,
+            json!({"scope":hold.scope,"reason":"route_turn_succeeded","terminal_seq":terminal_seq}),
+        )?);
+    }
+    if !events.is_empty() {
+        tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [scope])
+            .map_err(sql_error!())?;
     }
     Ok(events)
 }
@@ -3481,6 +3607,41 @@ fn standalone_probe_harnesses() -> Vec<&'static str> {
         .iter()
         .filter_map(|(name, capabilities)| capabilities.provider_probe.then_some(*name))
         .collect()
+}
+
+fn standalone_probe_routes(
+    conn: &Connection,
+) -> Result<BTreeMap<String, core::AcceptedRouteBinding>> {
+    let mut bindings = BTreeMap::new();
+    let has_route_holds: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE state='held' AND scope GLOB 'route:*')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if !has_route_holds {
+        return Ok(bindings);
+    }
+    let harnesses = standalone_probe_harnesses();
+    let accepted = super::definitions::routes(conn)?;
+    for route in accepted
+        .definition
+        .into_iter()
+        .flat_map(|routes| routes.route)
+    {
+        if !harnesses.contains(&route.harness.as_str()) || route.legacy_profile.is_some() {
+            continue;
+        }
+        if let Some(qualification) = super::definitions::latest_qualification(conn, &route.id)?
+            && qualification.refusal.is_none()
+            && qualification.binding.target.matches_route(&route)
+            && let Some(binding) = qualification.binding.accepted_route(accepted.routes_rev)
+        {
+            bindings.insert(binding.scope()?, binding);
+        }
+    }
+    Ok(bindings)
 }
 
 fn has_intervening_same_scope_restriction_tx(

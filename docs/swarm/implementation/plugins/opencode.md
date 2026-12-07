@@ -68,9 +68,13 @@ store stayed in place after the first session was archived and the second
 session was still present. Both layouts refused a junction substituted after
 planning, preserved the private native default, and were torn down.
 
-Task turn steering, in-place Task revision and credential rotation, per-send
-effort overrides and interactive Task-native approval and form handling are
-unsupported. Ordinary chat keeps its existing native approvals and settings.
+OpenCode delivers a live Task edit as ordinary inbox input after the prior turn
+has settled. The inbox command's native turn carries the original input scope
+into the correction receipt and subsequent turn events. An unresolved inbox
+send stays Unknown under its original operation. The next edit waits for its
+receipt and terminal turn evidence. Task turn steering, per-send effort
+overrides and interactive Task-native approval and form handling are unsupported.
+Ordinary chat keeps its existing native approvals and settings.
 The ordinary OpenCode Runtime uses the shared Runtime progress-stall detector
 for Agent and Task turns, together with the default daemon-loss bound.
 

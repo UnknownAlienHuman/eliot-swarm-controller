@@ -1,8 +1,7 @@
 use super::{Principal, hierarchy, principal_name};
 use crate::{rpc_latency::StoreHandle, turn_preview::TurnPreviews};
-use eliot_core::ErrorCode;
 use eliot_core::{
-    Error, Result,
+    Result,
     api::{TurnPreviewWatchRequest, TurnPreviewWatchResponse},
 };
 use std::time::Duration;
@@ -22,13 +21,7 @@ impl TurnPreviews {
         };
         let (mut watch, mut snapshot) = {
             let store = store.lock().await;
-            hierarchy::authorize_agent_read(
-                &store,
-                principal,
-                &request.agent,
-                Some(request.generation),
-            )?;
-            if !active(&store, &request)? {
+            if !authorized_active(&store, principal, &request)? {
                 return Ok(ended());
             }
             // Reserve before releasing the Store read so a committed terminal
@@ -62,17 +55,11 @@ impl TurnPreviews {
             }
             snapshot = self.snapshot(&request);
         };
-        // Delegations and remote grants can change during a long poll.
+        // The caller's generation or scope can change during a long poll.
         // Recheck once at disclosure, independently of wake frequency.
         if waited && !matches!(principal, Principal::Owner) {
             let store = store.lock().await;
-            hierarchy::authorize_retained_work_read(
-                &store,
-                principal,
-                &request.agent,
-                request.generation,
-            )?;
-            if !active(&store, &request)? {
+            if !authorized_active(&store, principal, &request)? {
                 response = ended();
             }
         } else if *watch.updates.borrow() {
@@ -82,10 +69,17 @@ impl TurnPreviews {
     }
 }
 
-fn active(store: &eliot_store::Store, request: &TurnPreviewWatchRequest) -> Result<bool> {
-    let agent = store
-        .get_agent(&request.agent)?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "preview Agent was not found"))?;
+fn authorized_active(
+    store: &eliot_store::Store,
+    principal: &Principal,
+    request: &TurnPreviewWatchRequest,
+) -> Result<bool> {
+    let agent = hierarchy::authorize_retained_work_read(
+        store,
+        principal,
+        &request.agent,
+        request.generation,
+    )?;
     Ok(agent.generation == request.generation
         && agent.active_turn.as_deref() == Some(&request.turn_id))
 }

@@ -587,6 +587,7 @@ async fn read_runtime_start(
 
 struct TaskPluginEntry {
     endpoint: PluginEndpoint,
+    live_edits: bool,
     process: Arc<AsyncMutex<TaskPluginProcess>>,
     identity: ProcessIdentity,
     instance_dir: PathBuf,
@@ -958,18 +959,48 @@ async fn open_runtime_journal(
     eliot_plugin::peer::journal::Journal::open(path, binding, create).await
 }
 
+enum AgentSourceReplay {
+    ProducerUnsettled,
+    ProducerExited,
+    RestartSeal,
+}
+
 async fn replay_agent_source(
     host: &HostState,
     agent_id: &str,
     generation: i64,
-    producer_exited: bool,
+    replay: AgentSourceReplay,
 ) -> Result<bool> {
     use eliot_plugin::peer::journal::{Batch, Binding};
-    let start = host
-        .store
-        .lock()
-        .await
-        .generation_start_command(agent_id, generation)?;
+    let producer_exited = !matches!(replay, AgentSourceReplay::ProducerUnsettled);
+    let restart_seal = matches!(replay, AgentSourceReplay::RestartSeal);
+    let missing_journal = || {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            format!(
+                "Agent {agent_id} generation {generation} has no readable restart source journal"
+            ),
+        )
+    };
+    let start = {
+        let store = host.store.lock().await;
+        let start = store.generation_start_command(agent_id, generation)?;
+        if restart_seal
+            && start.is_none()
+            && store
+                .list_source_states(agent_id, generation)?
+                .iter()
+                .any(|row| {
+                    !matches!(
+                        row["source"].as_str(),
+                        Some("daemon" | "os" | "git" | "workspace_process")
+                    )
+                })
+        {
+            return Err(missing_journal());
+        }
+        start
+    };
     let Some(start) = start else {
         return Ok(true);
     };
@@ -982,7 +1013,11 @@ async fn replay_agent_source(
         start_rev: None,
     };
     let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await? else {
-        return Ok(true);
+        return if restart_seal {
+            Err(missing_journal())
+        } else {
+            Ok(true)
+        };
     };
     let mut retained = false;
     for (frame, digest, batch) in journal.pending().await? {
@@ -1447,8 +1482,13 @@ impl PluginHost {
                     });
                     continue;
                 }
-                let source =
-                    replay_agent_source(&self.state, &agent.id, agent.generation, false).await;
+                let source = replay_agent_source(
+                    &self.state,
+                    &agent.id,
+                    agent.generation,
+                    AgentSourceReplay::ProducerUnsettled,
+                )
+                .await;
                 #[cfg(any(windows, target_os = "linux"))]
                 if self.detached_runtime_enabled(&agent.harness)
                     && matches!(
@@ -2921,7 +2961,13 @@ impl PluginHost {
             // The attached reader has the exact source and owns its drain.
             return Ok(());
         }
-        let replay = replay_agent_source(&self.state, &key.id, key.generation, true).await;
+        let replay = replay_agent_source(
+            &self.state,
+            &key.id,
+            key.generation,
+            AgentSourceReplay::ProducerExited,
+        )
+        .await;
         if let Err(error) = &replay {
             self.report_runtime_custody(&key.execution_scope(), &identity, error)
                 .await?;
@@ -3008,6 +3054,50 @@ impl PluginHost {
             .collect::<Vec<_>>();
         generations.sort_unstable();
         generations
+    }
+
+    pub(crate) fn try_restart_startup_gate(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.state.startup_gate.try_lock().map_err(|_| {
+            Error::new(
+                ErrorCode::RestartBusy,
+                "owned Runtime startup is still running",
+            )
+        })
+    }
+
+    pub(crate) fn restart_owned_generations(&self) -> Vec<(String, i64)> {
+        let mut owned = self.live_source_generations();
+        // A reader can still be draining after the route has been removed.
+        let readers = self.state.source_readers.lock_recover();
+        owned.extend(
+            readers
+                .iter()
+                .filter(|(_, reader)| {
+                    !reader.reader.is_finished()
+                        || reader
+                            .owner
+                            .as_ref()
+                            .is_some_and(|owner| !owner.is_finished())
+                })
+                .map(|(key, _)| (key.id.clone(), key.generation)),
+        );
+        owned
+    }
+
+    pub(crate) async fn replay_exited_restart_sources(
+        &self,
+        exited: &[(String, i64)],
+    ) -> Result<()> {
+        for (agent, generation) in exited {
+            replay_agent_source(
+                &self.state,
+                agent,
+                *generation,
+                AgentSourceReplay::RestartSeal,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn controls_generation(&self, agent: &str, generation: i64) -> bool {
@@ -6213,21 +6303,28 @@ async fn settle_owned_source_exit(
     reason: &'static str,
 ) -> Result<()> {
     let (reason, reader_closed) = if let Some(task) = event_task {
-        match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
-            Ok(Ok(())) => (reason, true),
-            Ok(Err(_)) => ("owned_exit_source_failed", true),
-            Err(_) => {
-                task.abort();
-                let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
-                ("owned_exit_drain_timeout", joined)
-            }
-        }
+        drain_owned_source_reader(task, reason).await
     } else {
         // The startup caller has not armed a reader; confirmed custody exit
         // proves its pipes cannot later acquire publication authority.
         (reason, exited)
     };
     settle_drained_source_exit(state, key, reader_closed, exited, reason).await
+}
+
+async fn drain_owned_source_reader(
+    task: &mut tokio::task::JoinHandle<()>,
+    reason: &'static str,
+) -> (&'static str, bool) {
+    match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
+        Ok(Ok(())) => (reason, true),
+        Ok(Err(_)) => ("owned_exit_source_failed", true),
+        Err(_) => {
+            task.abort();
+            let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
+            ("owned_exit_drain_timeout", joined)
+        }
+    }
 }
 
 async fn settle_drained_source_exit(
@@ -6242,7 +6339,12 @@ async fn settle_drained_source_exit(
             let host = state
                 .upgrade()
                 .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-            if !replay_agent_source(&host, &key.id, key.generation, exited).await? {
+            let replay = if exited {
+                AgentSourceReplay::ProducerExited
+            } else {
+                AgentSourceReplay::ProducerUnsettled
+            };
+            if !replay_agent_source(&host, &key.id, key.generation, replay).await? {
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "native reader has frames waiting for producer exit proof",

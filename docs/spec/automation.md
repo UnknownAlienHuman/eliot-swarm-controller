@@ -156,8 +156,7 @@ and supported actions. Missing or empty allowlists deny all. `project list` and
 `project show ID` are owner-only readbacks of the canonical registration; there is no
 project-registration mutation command in this increment.
 
-A project may also declare optional `format` and `check` argv arrays plus a
-bounded `max_rounds`. The daemon debounces committed `file.changed` hints and
+A project may declare optional `format` and `policy.check.argv` arrays. The daemon debounces committed `file.changed` hints and
 dirty `git.changed` snapshots per exact Agent generation; the latter also covers
 adapters without native file hints. Each event is fenced to the Agent's owned,
 registered worktree. A post-run fingerprint suppresses follow-up hints and snapshots
@@ -169,55 +168,22 @@ is admitted. Claude, OpenCode and Antigravity receive it at their existing
 exact-turn hook point. Codex and Muse receive it through active-turn inject/steer.
 When the Agent is idle, the latest failure replaces its unclaimed project-check
 context and waits for the next input. A passing check clears unclaimed failures.
-The fast path uses the current project check. A project can set
-`policy.check.at_turn_end = true` to reserve a heavy check for its Goal. Manual Goal
-checks also run at turn end. Fast checks and Goal checks share one execution lock
-per worktree. Successful fast checks stay silent. Unknown outcomes fence further
-fast checks for the affected Agent generation. Its fence expires when that
-generation ends.
+The fast path uses the registered Project check. `policy.check.at_turn_end = true`
+reserves the check for managed work and disables the edit-debounced check.
+Successful fast checks stay silent. Unknown outcomes fence further fast checks
+for the affected Agent generation until that generation ends.
 
-A project policy applies to every admitted launch bound to that registered project,
-regardless of caller or route: Owner profile and role-routed launches from CLI or
-desktop; CLI ad-hoc harness launches; Agent child launches inheriting the project;
-project/folder assignments; and launch actions from event rules and timers. Profile
-selection, routing, assignment, rules and timers retain their existing owners.
-Project policy supplies defaults to those paths; it adds no launch or assignment
-engine.
+A launch with an inherited or explicit Goal uses Task admission. Swarm refuses
+an unsupported mapping before Agent launch, including when an older caller
+cannot accept a Task receipt. Policy checks must match an accepted Task
+workflow check. The [Task controller](../swarm/implementation/task-controller.md)
+owns execution, continuation, and publication.
 
-The Owner's explicit Goal fields replace defaults individually. Agent and
-project-rule launches can tighten policy by lowering limits or the check deadline,
-adding check-input globs, or adding a scope that intersects the project scope.
-Only the Owner can grant a project policy opt-out with a nonblank `no_policy`
-reason. This includes Owner-authorized global rule and timer actions; a project rule
-or Agent cannot grant itself an exception. A switch can carry the exact opt-out
-reason frozen on its source Agent within the same execution project. Switch
-requests have no exception selector, and Store verifies the source reason and
-project when admitting the successor. An Owner-configured rule's opted-out launch
-event retains the rule's cause; project rules do not inherit Owner authority. Exact same-ID retries
-replay the original caller-bound admission, while a queued Owner intent keeps its
-Owner principal and frozen request until arbitration. A historical queued intent
-whose principal is an Agent and whose request contains `no_policy` is refused when
-it reaches new admission; it is never promoted to Owner authority. Already-admitted
-commands keep their committed launch snapshot and are not retroactively rewritten.
-Executable check overrides and escalation require Owner authority. Opting out skips
-the policy Goal and the fast project check. A separately supplied Goal continues
-under the caller's existing authority. Store records `project.policy.opted_out`,
-and Agent and project readback show the reason.
-
-The fast path uses the Agent's resolved launch Goal check, including any Owner argv,
-working-directory and deadline overrides. Setting `policy.check.at_turn_end = true`
-directs checks to Goal rounds while the launch Goal is active. An enabled worktree review
-rule may request a check of a later author turn after that Goal completes. A later manual
-`goal.set` replaces the Goal through
-the ordinary revision. Every launch-installed Goal waits for the first turn to settle,
-so a check cannot finish the Goal before the Agent receives its work. A supplied
-cadence anchors at launch admission and still waits for that first turn.
-The idle Goal driver runs the check at turn end and
-enforces `max_rounds`. A successful final round records the frozen check and its
-result in the Goal. With publication enabled, the default project Goal's successful
-check records a [`project.check.passed` receipt](#final-project-check-publication)
-after the configured project check passes against the same worktree state. Only the
-default project Goal carries publication authority.
+An Owner may grant a Project policy opt-out with a nonblank `no_policy` reason.
+The exception skips the inherited Goal and the fast Project check. An explicit
+Goal still goes through Task admission. A same-Project switch can carry the
+source Agent's exact exception. Store records `project.policy.opted_out` and
+the reason appears in Agent and Project readback.
 
 Load project rules only from the registered canonical checkout's `.eliot/rules/*.toml`,
 never from an Agent worktree. Their principal is `project:ID`. Router authorization and
@@ -738,21 +704,8 @@ same key in the global Owner principal namespace. A matching `event.cause.rule` 
 alone grants no cleanup authority; project rules with the same name remain separate.
 The completion rule stops only that captured Agent/generation,
 releasing native live capacity after custody closes. Native `data.cause` is not a match
-authority. Assigned Agents own one brief. Without `goal` that is one-turn work,
-retired after its terminal turn. With `goal = { check = [...], max_rounds, max_turns,
-max_without_progress, check_timeout_ms }` it is Goal-owned work: the launch freezes
-the brief's Goal (text naming the brief, the check run in the Agent's workspace), and
-the admission transaction installs it bound to the generation that launch starts,
-before any native dispatch. The ordinary Goal loop then rounds on idle. When that Goal
-completes or blocks, its round commit emits `goal.changed {status, reason}` carrying
-the launch's cause, and the generated completion rule matches `goal.changed` instead
-of `turn.completed`. Store authorizes the retirement through the same launch-ancestry
-check, and refuses a `turn.completed`-caused retirement while that generation's
-assignment Goal is still open, so switching an assignment between modes never cuts a
-running Goal. Like any cadence-less Goal, an assignment Goal needs `max_turns` or
-`max_rounds`. A cleared assignment Goal retires nothing; the Owner stops that Agent. A
-handoff of an assignment Goal does not carry the launch cause to the destination, whose
-Goal is then ordinary.
+authority. For Task-backed folder work, the accepted workflow defines the checks
+and Task publication supplies the completion evidence.
 When the assignment sets `cleanup_on_retire = true` (default false), the
 applied stop also cleans that Agent's build, temp and managed-worktree
 artifacts inline in the stop worker: same authority check, same quiescence
@@ -990,25 +943,18 @@ at admission and at the dispatch effect boundary; adapters whose effective
 `context_points` lack the requested point return their typed `unsupported`, never a
 weaker send. `inject` requires an event trigger and is unsupported for timers.
 
-Swarm uses the same insertion path for notes about a confirmed edit outside the
-worktree or the frozen Goal scope, repeated command failures, and a turn with edits
-and no passing configured check covers its latest observed edit. Swarm does not queue
-`no_check_before_end` when passing check evidence covers that edit, or
-when the automatic driver's own enablement, key, probe and gates admit a round for
-that idle point (#904, #868, #881). A recorded Goal check has no `completed_at`
-upper bound: a round commits only while the Agent is idle, so its check lands after
-the turn and covers the turn's final files. A round already in flight also counts,
-because the driver runs on the newest unspent idle key when that round ends. Notes bind to the captured
-Agent and generation. Git snapshots supply scope evidence when Swarm can bind
-the observation to a running turn. A worktree note identifies the reported path
+Swarm uses the same insertion path for notes about an edit outside the worktree
+and for repeated command failures. Task verification checks changed paths against
+the accepted scope and requires the workflow's CheckRun evidence. Previously
+admitted `outside_scope` and `no_check_before_end` notes retain their delivery and
+readback. Notes bind to the captured Agent and generation. A worktree note identifies the reported path
 and asks the Agent to move an outside change into the worktree or explain why
 it belongs outside. Edit facts use workspace-relative paths when verified inside
 the worktree. Outside paths retain a bounded, redacted location and replace the
 user-profile prefix with `%USERPROFILE%` before persistence. Unavailable paths
 use the redacted basename and a hash.
 Swarm deduplicates worktree notes by captured Agent, generation, turn and path.
-Goal scope notes deduplicate each path across the generation. Up to four edit
-notes can be admitted for a turn.
+Up to four edit notes can be admitted for a turn.
 The note worker logs individual fact errors and advances its persisted cursor
 after processing each event. A task card summarizes the retained task brief, branch and Goal in
 at most 700 bytes. With no Goal set, it names the first linked input as the objective
@@ -1020,19 +966,8 @@ for the lifecycle and attention behavior of the deferred note.
 
 A completed fast project check records a daemon event in the `project` family
 with kind `project.check.finished`, its triggering edit sequence and exit code.
-If the turn start falls within pruned event history, edit and check coverage
-for the turn are unknown and Swarm skips the reminder. The turn-end reminder
-accepts a zero-exit receipt for the same generation and turn window when its
-triggering edit sequence covers the latest observed edit.
-An exact native check must start after the latest edit and retain a matching
-successful completion. A zero exit counts, and native `completed` counts when
-the adapter reports no exit code. A reported failure status or nonzero exit
-does not count. A passing Goal round that settles the current Goal revision also
-counts after the latest edit, including when it settles after turn completion.
-Older native command events without a truncation flag count when the exact
-command is short enough to rule out truncation. Fact counters use later
-confirmed check, command or Git evidence where available. Without a confirming
-fact, correction remains unverified.
+Fact counters use later confirmed check, command or Git evidence where
+available. Without a confirming fact, correction remains unverified.
 
 Successful turn-end checks create durable completion obligations before the
 event is acknowledged. The daemon claims an obligation before running its
@@ -1753,480 +1688,43 @@ Codex 0.167.1 provides the standalone `execpolicy check --rules` evaluator. Its
 app-server has no verified per-session rule attachment for `approval_policy = "never"`.
 The existing prohibition on `on.hook` and `hook.decide` applies.
 
-## Goal loop
+## Historical Agent Goals
 
-A Goal is keyed by `(agent,generation,mode,revision)`; native and Eliot modes are
-independent. `set`, definition changes, pause, clear and resume advance revision.
-An identical `set` on an active manual Goal's bound generation is a no-op.
-Replacing a default project Goal establishes a manual Goal. A fresh
-`goal set` on a blocked Goal clears its reason and resets its budget, even with
-the same definition. Generation change pauses
-the old Goal on its next round attempt, and `resume` on a drifted generation is
-refused. Native mode parses but is `unsupported`: the installed harness plugins
-expose no Goal protocol. Observe-only Agents take no Goals. Automatic `on_idle`
-driving needs a bound: `set` refuses a Goal without a cadence unless `max_turns`
-or `max_rounds` is set. Cadenced Goals round only on explicit slots and need
-none; explicit manual rounds never need one either.
+New managed work runs through the [Task controller](../swarm/implementation/task-controller.md).
+Swarm retains historical Agent Goal definitions, counters, round outcomes and
+custody markers. The original ID and payload read back an accepted Goal
+operation. Fresh Agent Goal mutations return `unsupported`.
 
-[Task handoff](coordination.md#handoff) transfers only a quiescent Eliot Goal,
-clears A and installs B paused at a new revision. Round markers and continuation
-identities never transfer. A private additive turn baseline preserves all consumed
-turns while charging B's subsequent turns immediately; resetting a definition resets
-that baseline. Explicit resume is required. Cadence re-anchors at transfer time.
-
-A confirmed Agent stop (a native session end or an applied stop)
-pauses its active Eliot Goal in the same transaction with reason `agent_stopped`
-and marks it stop-paused. The Goal follows the resumed generation and keeps its
-definition, counters and any unresolved round marker. After native readiness, it
-returns to `active` once no Goal round marker is running or unknown and no Agent
-work is unresolved. If work is unresolved at readiness, a later settlement
-rechecks the same gates.
-Setting a Goal while its Agent is stopped also marks it to continue on Agent
-resume. An explicit Owner pause clears that mark, and `goal.resume` requires
-the Agent to leave the stopped state. Startup reconciles retained active Goals
-on stopped Agents through the same stop pause.
-A failed launch or Resume pauses its active Eliot Goal with reason
-`agent_failed`, including a Goal reserved for an initial generation that
-never started. Startup repairs retained active Goals on Failed Agents.
-Setting a Goal on a Failed Agent also starts paused. A confirmed native
-Resume resumes the Goal through the same unresolved-work gates.
-
-Goal set, pause, clear and resume each take a required external mutation id
-(see Mutation ids in api.md); the DTO link in Core api/goals.rs is the only
-field catalog. The CLI supplies the global --id to all four. Each applies its
-state change and retains the original GoalView under the same id in one
-IMMEDIATE transaction: an exact retry returns the stored view without
-re-applying the transition, so the stored view survives intervening
-resume/set/clear; a different binding is id_conflict. The stored view is
-allowed MAX_FRAME_BYTES (its definition alone may reach 64 KiB); the
-persisted-event MAX_EVENT_BYTES budget never caps the stored reply, and a
-serialization over the frame bound fails before any write.
-
-Rounds name a key in one of two forms, and the form must match the Goal.
-Idle keys name the exact idle event seq the caller observed; slot keys name
-an anchored cadence slot of a cadenced Goal. Before work, the round reads
-Agent state, pending requests, source health and unknown gates, and refuses
-unless the Agent is cleanly idle at that key: idle state, no active turn, no
-pending requests, every open harness source healthy (`daemon`/`os`/`git`/
-`workspace_process` monitors stay advisory), no unknown command, no open
-command, and the key is fresh — an idle key names an idle event of that
-Agent generation and is still its latest, a slot key names a due slot. A Swarm
-note is an `inject` from a `swarm_note:*` or `project_check` principal. A note
-queued at `next_input` or `turn_safe_point` is not an open command. A queued
-`active_turn` note counts, but it exists only during its turn, which already
-refuses a round: the turn's terminal transaction moves it to `next_input` or
-cancels it. A dispatched note counts because its delivery is in flight and its
-result is not yet known; one that settles `unknown` blocks the round as an unknown
-command. No event of a note's lifecycle names an idle point or makes a key stale;
-neither does a `stale_round` abandonment event. A note's settlement re-offers the
-Goal's latest unspent idle key, so a round refused for that note still runs. Every
-other pending inject stays an open command by its principal, whatever
-its delivery outcome, so the round waits for it, and a real newer turn or command
-still wins. A
-turn budget already spent outside any round blocks without running the check. A
-budget spent solely by the Goal's own last admitted continuation is not outside
-any round: that round still runs its final check, and the postcheck budgets
-decide (success completes even on the spent budget; a failed check admits no
-further continuation and is decided under the existing postcheck ordering:
-round budget, then turn limit, then no progress).
-
-Before the check runs, the round claims a durable single-flight marker for
-`(agent,generation,mode,revision,round_key,round_key_kind)` in the same
-Immediate transaction that re-validates the probe. A second `goal round` for
-the same Goal while a marker is running is refused without running anything.
-The final conditional commit requires that exact marker. Before any external check,
-the claim transaction also reserves the request id in the existing `writes` table,
-bound to the principal, `goal.round` and canonical Agent/mode/key inputs. It checks
-both command/write namespaces and validates the age of an absent id. The reservation
-captures the generation, revision, key, holder and a distinct continuation ULID.
-The existing `<id>/send` admission requires a command parent; a round reservation
-is a write, so its continuation uses the frozen ULID through ordinary SEND admission.
-The [Goal DTOs](../../crates/eliot-core/src/api/goals.rs) bind the response to the
-round id and the optional continuation separately.
-
-Retained round replies and errors are resolved before current Goal gates: an exact
-retry never reruns the check or dispatches a continuation again, even after later
-Goal changes. A live duplicate is `busy`; a different binding is `id_conflict`.
-The final transaction consumes the marker, updates the Goal, admits any continuation
-and replaces the reservation with the full original response rendered from that
-same transaction connection. Stored round records use `MAX_FRAME_BYTES`, including
-their response; they are not subject to the smaller persisted-event budget.
-
-Settling a round publishes an event whose `kind` is `goal.round`, with the Agent and
-generation on the envelope and the round id, revision, key, outcome, optional
-reason and known direct exit code in [GoalRoundEvent](../../crates/eliot-core/src/api/goals.rs).
-The event and the retained result commit together. Event readers, watch and rules
-can observe the result. The idle driver does not schedule itself from these events.
-Setting a Goal on an idle Agent can reconcile from the retained terminal result of
-its previous Goal. A retryable spawn result can supply a fresh idle key for its immediate
-successor revision. Continued round events and `stale_round` abandonment events
-supply no idle key. A non-`stale_round` `unknown` `goal.round` event at the current
-revision never triggers automatic reconciliation or automatic driving, but can supply
-an explicit Owner `goal.round` key after a burned round key (#904, #871).
-
-The check is the frozen explicit argv from `goal set`, run through the shared
-owned-process custody outside the Store lock with a bounded timeout, a small
-round-context stdin and the daemon environment. Before admitting an Eliot Goal,
-`goal set` resolves the program using the check's working directory for relative
-paths and the daemon's PATH for bare names. It refuses a missing or non-executable
-program with `check_unrunnable`. Windows batch wrappers require an explicit
-interpreter such as `cmd.exe /d /c npm test`. The same lookup runs immediately
-before the check, so a changed or removed program can still block a round.
-Goal and project checks receive the managed worktree's frozen base commit as
-`ELIOT_TASK_BASE` when available. The integration check receives its frozen
-integration base. The variable is supplied to the check process only. Goal and fast
-project checks also receive `ELIOT_ARTIFACT_ROOT` from the exact Agent generation's
-Store-owned artifact root when present. The integration check runs in its own private
-checkout and receives no Agent artifact root.
-The build check script places Cargo output under that root and clears `RUSTC_WRAPPER`,
-so parent Cargo configuration cannot select a shared target or wrapper. With no artifact
-root (including a direct manual run), it uses the check worktree's ignored
-`target/project-check/`.
-An explicit check deadline
-of 1–600 seconds in the Goal or its project policy takes precedence. With at
-least three successful runs with the same argv and working-directory
-override in the same project, the default is five times the median of the
-newest twenty successful run durations, clamped to 60–600 seconds. With
-fewer samples the default is 60 seconds. The deadline starts
-immediately before spawning the check child, after round preparation. Timeout
-cleanup and custody settlement use their own limits. `swarm doctor` shows the
-effective deadlines and sample counts.
-
-Both check streams are
-secret-redacted into one bounded observation: labelled `[stdout]` and `[stderr]`
-sections, each label stating that stream's own completeness (stderr is the
-capture's bounded tail), and each section keeping its beginning and end around an
-explicit omission marker when it exceeds its share. The output digest covers
-both streams, because many checks report only on stderr; same output counts
-toward no-progress only when both streams were captured in full. A continuation
-presents the observation in a quoted data fence with its capture summary outside
-the fence. The Goal and check policy govern the next action. The commit then
-applies **all** results in one transaction only if generation, revision and
-round still match — the key unconsumed, no newer round-relevant event (past an idle
-key, or since the claim for a slot), sources still healthy, no open or
-unknown command, no active turn, no pending request — together with an
-optional ordinary `send` continuation admitted by the same transaction:
-completion on check exit 0, `round_budget`, `turn_limit` or `no_progress`
-block, or one continuation. A passing check completes even on a spent budget
-when the round qualifies for completion. If the last task turn was unsuccessful
-or its outcome is unknown, a passing check requires verified work against the
-immutable task base. Check-created changes alone cannot establish that work.
-With no changes, the round records `unsuccessful_turn_no_work`; an unavailable
-base or Git observation records `unsuccessful_turn_work_unverified`. The Goal
-waits for new Agent activity within its remaining budget and `swarm why` shows
-the retained reason. When verification keeps deferring, the Goal pauses at its
-round or no-progress limit, or after three deferrals if neither is configured.
-`swarm why` and the Owner inbox show `unsuccessful_turn_deferral_limit`.
-Neither outcome publishes a project-check pass.
-If the Goal's own continuation is rejected before native dispatch, that
-rejection and any resulting context rejections cannot supply a new idle key
-for the same Goal. A later eligible Agent event can still drive a round.
-An OS error that identifies a missing or invalid executable blocks the Goal as
-`check_unrunnable`. Other proved pre-spawn refusals, such as sharing violations,
-permission errors and resource failures, consume one round and release the marker.
-With budget left, the round records `retryable` with reason `check_spawn_retryable`.
-A later eligible idle event, explicit idle round or cadence slot can try the check
-again. The consumed key and mutation id retain the original result.
-The Owner can set `check_timeout_retry_safe` for a pure direct command
-whose rerun is safe. A change to its argv or working directory requires
-explicit reapproval. When a history-derived deadline expires and
-process-family closure is proven, an approved check gets one more attempt
-in the same round with the 600-second upper bound. The retry uses the existing round reservation and
-admits no Agent input. A timeout with proven closure blocks as
-`check_timeout` when the retry is unavailable or also times out. Unproven
-closure keeps the round excluded under the unknown-outcome rules below.
-A check whose output exceeded the capture limit with proven closure blocks as
-`check_output_limit`. The Goal view retains a bounded, redacted observation with
-the command and the available cause. A blocked check consumes the round reservation
-and admits no continuation.
-If the caller drops after a block or retry was decided, the finalizer commits that same
-bound decision through the Store and does not run the check again.
-
-An unknown check outcome (including unproven custody or a check with no exit code
-such as a signal kill) commits no Goal progress or continuation, and
-neither does a commit that finds the Agent left idle during the check: the marker goes `unknown`
-once custody closure is proven. Abandonment burns its key and retains the original
-sanitized error in one transaction. An explicit Owner `goal clear` releases
-markers with proven custody closure. If it arrives while a check is still running,
-the clear releases its key only after that exact reservation proves closure.
-After `goal set`, a released key can be used again if it still satisfies the ordinary
-idle or cadence gates. The cleared round's abandonment event does not advance the
-idle key for the rearmed Goal. The original mutation id continues to replay its
-retained error. A reservation from a crashed holder is durably resolved to
-`unknown` on readback, with its key still burned. Claim also
-preflights a bounded unknown recovery record. If the full error record exceeds
-the frame bound, abandonment retains and returns that unknown result atomically
-with the marker burn, rather than leaving a live running marker. Cancellation
-uses the existing owned-process cleanup before abandonment. The claimed-round guard
-owns the same check future passed to the existing process supervisor. Caller/RPC
-drop signals per-round cancellation and transfers that future to the finalizer,
-which awaits process/custody settlement before burning the marker; it never starts
-another invocation. Global cancellation is forwarded to the same per-round channel.
-While the check or its cleanup remains in flight, the running marker excludes every
-other round, including another due cadence slot. If cleanup reports unproven
-quiescence, both normal completion and the drop finalizer retain the original
-request error in `writes.result` without burning the running marker. Exact retries
-return that retained error; other rounds stay excluded even across later Goal
-changes. Request outcome and process-family closure are independent. The current
-process API provides no later closure receipt after an unproven outcome, so the
-live holder conservatively keeps exclusion; returning from the supervisor is not
-closure proof. A proven closure may burn the marker without replacing the retained
-error. Drop while awaiting the final Store lock also carries the observed custody
-fact and cannot turn an unproven outcome into a release. If runtime shutdown prevents finalization,
-a new holder resolves the reservation to `unknown`; this is not cleanup proof.
-A persistence failure faults the Store and leaves the reservation unresolved; it
-never authorizes rerun. Neither a failed check nor a missing
-terminal fact authorizes replay: a refused or unknown round admits no send.
-
-**Change scope.** A Goal may declare `scope` (globs of the paths its work may change)
-and `check_inputs` (globs of the check's own inputs). Both use the claim glob syntax,
-relative to the Agent workspace, which must be its exact Git worktree root. With
-either one, `goal set` records the starting point before the Store write: HEAD and a
-content digest of every path that already differs from it (index, worktree and
-untracked files; ignored files excluded; renames as both paths). More than 512 such
-paths are refused rather than recorded incompletely. A changed submodule refuses the
-starting point, or leaves a round's change set unverified, rather than hiding edits.
-The checker executable and identified interpreter scripts inside the workspace
-also join the check inputs. Swarm resolves bare program names with the check's
-executable lookup and tracks the resulting path when it is inside the workspace.
-Swarm skips recognized interpreter flags and their value arguments, including Python
-launcher version switches. A long option with an inline value (`--option=value`)
-does not consume the next token.
-Perl `-w` and attached include paths such as `-Ilib` are recognized, as are
-PowerShell `-nop` and `-f`. An option with unknown arity leaves the entry point
-unverified. Swarm recognizes PowerShell positional scripts and `-File`, simple
-`cmd /c` batch-file invocations, and positional scripts for common interpreters. Python `-m`
-resolves ordinary source modules and package entry points in the check directory.
-An ambiguous or unresolved interpreter entry point produces `scope_unverified`
-on a passing check. Checker options after the script, including values such as
-`--out report.json`, are excluded. Declare
-other checker dependencies with `check_inputs`. The baseline keeps each
-candidate's original lexical workspace-relative
-spelling and its resolved canonical target when available; absence and an unresolved
-target are separate baseline states. Each round re-resolves those paths as well as
-reading Git, so changing a link's target or type, or making a previously absent path
-appear, counts as a checker-input change even when Git status omits it. A path-resolution
-error leaves the change set unverified.
-The persisted identity snapshot is optional and serde-defaulted, so old baselines
-remain readable without a database migration. A version-3 identity baseline uses
-its recorded candidate selection and parser when replayed. A baseline predating
-identity recording continues to use its retained `check_files`, declared
-`check_inputs`, and Git scope. These baselines require a fresh Goal `set` to
-detect checker symlink retargeting. A fresh `set` or launch captures the latest identity
-baseline. An unrecognized identity version or an entry point that cannot be verified
-produces `scope_unverified`. The legacy `check_files` view
-keeps its existing resolved-target list and DTO shape. An exact retry reads the retained result
-before the workspace is read again. Each round, before the check, the daemon compares
-the workspace with that starting point. The Goal's work is the paths
-committed since the starting HEAD, the paths changed now, and every pre-existing change
-whose content moved; a pre-existing change left unchanged and uncommitted is not the
-Goal's work. A change outside `scope` blocks the round as `scope_violation` without
-running the check or admitting a continuation. A passing check is measured again, so
-files a check writes count too; they belong in `scope` or in Git ignore rules. The pass
-completes only when that change set is verified, stays inside `scope` and leaves every
-check input untouched. Otherwise it blocks as `scope_violation`, as `checker_changed`
-with the changed inputs listed, or as `scope_unverified` with the reason, so the Owner
-reviews it separately. The observation lists at most 20 paths. A
-failing check continues as before. Its continuation repeats the `scope` line, so the
-limit survives every round. Swarm never reverts, resets or deletes anything for a
-scope finding. Pause and resume keep the starting point. A Goal blocked by a scope
-finding, or by `check_unrunnable`, continues only through a new `set` after the Owner
-reviews it; that `set` records a new starting point. Other blocks follow
-[Goal audit and continuation](#goal-audit-and-continuation).
-`goal show` reports the starting HEAD, the number of pre-existing changes and the
-argv-named check files.
-
-A launch-installed Goal uses the same baseline after the final workspace is ready and
-launch instruction delivery has completed, before native start dispatch and the linked
-first input. This includes managed worktrees that did not exist at admission and shared
-workspaces. The Router captures it from that exact workspace, and Store commits it only
-for the captured Agent generation and Goal revision. A pre-dispatch recovery reuses an
-already committed baseline rather than replacing it.
-
-**Cost accounting.** Provider quota governs admission. A retained Agent
-Goal's `max_cost` and recorded cost baseline remain readable for historical
-receipts. A handoff or failed round needs no usable cost baseline. An Owner can
-resume a Goal blocked by former cost enforcement through the ordinary
-generation and custody fences. Native session usage stays available in the
-Agent readback.
-
-**Diagnosis and escalation.** A failed round whose fully captured check output repeats the
-previous round's counts toward `consecutive_same_failure`, whatever the workspace did.
-A new output resets it. An output captured only in part resets it too, and clears the
-compared digest, so neither this streak nor the no-progress streak spans the gap. The second identical failure in a row
-means two approaches failed the same way. That round's continuation, once per Goal
-revision, is the diagnosis step: compare the attempts, name the shared cause, run one
-observation that tells the remaining causes apart, then take one different approach.
-A Goal may carry one Owner-authorized `escalation {model?, effort?, reason}`. `set`
-refuses it unless the Agent's harness can apply that `configure`. When the same failure
-repeats after the diagnosis step, the round commit admits that one `configure` (Owner
-principal, the Goal's generation) immediately before the continuation, in the same
-transaction. The settings lane therefore dispatches the configure first, and the
-continuation names the requested change and the Owner's reason (a refused configure
-leaves the old model, and the text says the switch applies only if accepted). An
-escalation the Store cannot admit at that round blocks as `escalation_refused`. That
-round still commits, so its budgets advance. It happens at most once per revision. There is no model ladder, no change of authority fields, and nothing to
-replay: an `unknown` configure holds the lane as usual. The Router derives the stage
-from the counters bound to the claimed revision, and the commit re-derives it,
-refusing a mismatch as `stale_round`. The output digest is the stage's notion of "the
-same failure": a check that prints a changing value, such as a timestamp, never repeats.
+Startup checks the settled Store for legacy launch intents, Goal-owned work
+and unsettled custody before enabling dispatch. The Owner can see the same
+counts with `swarm goal retirement-status`. Use a release with the legacy
+driver to settle remaining work and keep the original operation IDs.
 
 ### Goal audit and continuation
 
-Owner decision, 2026-11-26 ([vision](../vision.md#owner-statement-source-of-truth)):
-a Goal that fails is audited and handed back to work. A Goal that blocks with
-`round_budget`, `turn_limit`, `no_progress` or `escalation_refused` starts one
-audit cycle instead of waiting for the Owner:
-
-1. **Audit.** Swarm admits one audit turn on a different model, chosen by the
-   `[routing]` role `audit`, in the Goal's managed worktree with read-only access.
-   Its brief carries the Goal, the check, the last bounded check observations, the
-   attempt digests, the branch and the change summary as data. The auditor's final
-   text is its diagnosis and the next approach. A model reads it; code never parses
-   a verdict out of it.
-2. **Continuation.** Swarm hands the work off ([Coordination](coordination.md#handoff))
-   to a successor that routing chooses for the Agent's role, in the same worktree.
-   The handoff brief carries the auditor's text as data. The successor gets the same
-   Goal definition at a new revision with a fresh budget, and its rounds continue as
-   usual.
-3. **Bound.** A Goal allows `policy.budget.max_audits` audit cycles
-   ([configuration](configuration.md#project-registration-and-rule-authority)). When the last cycle blocks, or with
-   `max_audits = 0`, the Goal stays blocked for the Owner as before. The Owner
-   inbox then lists the audit history with each auditor's text.
-
-Audits use read-only worktree evidence. OpenCode permits reading the worktree's
-root directory listing and denies other native tools, including arbitrary file
-reads and searches. Its session readback must match that exact policy before
-the adapter reports readiness. Scope findings
-(`scope_violation`, `check_input_changed`, `scope_unverified`) are safety stops and
-still wait for the Owner. `check_unrunnable` waits for a corrected check. An unknown
-audit or handoff outcome holds the cycle and is never replayed. The 30-second
-Goal driver tick retries a proven pre-admission refusal and retains its reason
-for the Owner. An admitted failure ends that cycle. An Owner pause or clear
-fences the cycle and requests STOP for an already-starting or running auditor.
+Task analysis and the Task handoff govern new managed work. Retained Agent
+audit and continuation evidence stays readable through the original records.
 
 ### Default Goal objective
 
-Owner decision, 2026-11-26: when an admitted launch installs no Goal (no project
-policy Goal and no explicit Goal), the first linked input becomes the Agent's Goal
-objective. It is bounded to the Goal text limit. It has no check and drives no
-automatic rounds. It is carried in the task card, shown in the chat, and replaced
-when the Owner sets a Goal by hand. A project policy Goal or an explicit Goal always
-takes precedence.
-
-`goal show` reports the exact status, counters (with a live turn count and the spent
-cost), budgets, limits and the unresolved round marker if any. `cost_status` is
-`untracked` without a budget, otherwise the spent and budgeted amounts or why the spent
-cost is unverified.
-
-A cadenced Goal carries `cadence_ms` (one minute to seven days) and rounds
-only on anchored slots. The anchor is captured when the cadence is set, stays
-stable across pause and resume, and is re-captured by a new definition. Slots
-are 1-based: slot `k` starts at `anchor + k * cadence_ms`, so the first slot
-starts one period after the set. A slot round names a due slot (its start
-passed); future slots are refused, and the last committed slot is persisted:
-any slot at or below it is refused at probe, claim and commit, and each
-burned slot stays fenced until an explicit clear and proof of custody closure.
-Slot rounds are explicit; no
-time-based driver fires them.
-
-The daemon also drives active Eliot-mode Goals automatically on idle: when a
-generation commits an idle event, the driver starts one round with the event
-seq as an idle key through the same `goal round` path — same probe, gates,
-check custody and conditional commit — under a fresh owner mutation id. A
-self-started native turn blocks the idle gate like any other running turn. The
-gate also waits for pending native follow-up work and unsettled turns in that
-generation. A confirmed background-task end with no remaining follow-up clears
-the hold. Unconfirmed follow-up holds expire five minutes after the terminal;
-the driver reoffers the retained idle key on its next expiry pass. The same
-gate is evaluated at the round's final commit, so
-a native wake invalidates a round that was already in flight (#916). The driver
-skips cadenced Goals (slot-keyed), paused or terminal Goals, drifted
-generations, and anything while automation is draining; it waits while an
-active native Goal drives. The driver starts each automatic round in its own task
-and runs up to four across Goals. Automatic and explicit rounds share the same
-per-Goal single-flight marker. Git checkpoint receipts, advisory attention and
-automatic checker custody-closure receipts leave Goal round freshness unchanged
-and supply no new idle key. Retained spent keys from older versions still fence
-their idle points. A Swarm note's admission and dispatch schedule no
-round; its settlement re-offers the latest unspent idle key. After
-`stale_round`, the driver moves to the latest unspent idle key if it is strictly
-newer and sends it through the same gates, so no idle point runs twice and each
-retry needs a new real Agent event (#904). The driver follows up on a newer event for a Goal
-when its in-flight round resolves. An explicit round that ends without a committed
-result wakes the driver, so an idle point that arrived during it still gets its
-round. An idle point past the cap waits for a free
-slot and then runs on the Goal's latest unspent key. Bus lag is logged and sweeps
-the retained idle subjects. Queued waits and stale rounds are logged. Other races
-against explicit rounds resolve through the
-single-flight marker and the burn and stay silent. Shutdown cancels every
-in-flight automatic check through its custody cancellation and waits only for
-the rounds to settle their markers.
-
-Setting or resuming an enabled idle-keyed Goal also reconciles the
-retained exact-generation idle subject: the set/resume wakes the driver,
-which sweeps every active non-cadenced Goal bound to its Agent's current
-generation and reserves a round only when the latest round-relevant event
-still names an idle event of that generation. The sweep uses the same
-reservation as a bus event — same scope, enablement and single-flight —
-without re-offering mail, and waits for a real event when the
-subject is missing (pruned, superseded or never retained), leaving the
-Goal's marker and counters untouched on the readback. A spent subject is
-skipped before taking a scheduler slot, so burned keys cannot starve
-eligible Goals past the cap; a retained subject that finds its Goal busy
-or the cap full waits in revision-bound order and is revalidated when a
-round resolves. A busy Agent or a
-drifted generation skips silently. Setting or resuming a Goal leaves Agent
-recovery to the daemon. When startup reopens a retained session, the new
-generation's idle event can drive an eligible Goal. Earlier idle events and
-unresolved rounds keep their original generation binding.
-A consumed idle subject rearms only through a new Goal revision: a
-definition change clears the committed key, so the next sweep may round
-the still-current subject again. A burned marker requires both explicit clear
-and proof of custody closure before the same subject can be used again. The
-same revision never rerounds a consumed key. Replaying a write, reading the
-Goal and restarting the daemon leave the burn in place.
-
-No-progress compares check output digests and the workspace fingerprint
-together. The initial Git status also supplies HEAD and dirty-entry presence
-for the failed-turn work check even if the content digest is unavailable.
-Scope validation still reads both sides of a rename. The fingerprint is HEAD
-plus the Git monitor's content `dirty_digest`
-over the dirty set (path, status and file content of files Git does not ignore,
-within the monitor's caps), read from the round's workspace while the Agent is
-idle. Just before each check the daemon reads it and compares it with the read
-taken right after the previous failed check, so a shell edit of an already dirty
-file counts as progress even when no edit is attributed, and files the check
-itself writes never do. A failed read, a read past the caps or a workspace that
-is not an exact Git root is incomplete; past the caps every round is incomplete
-and only the round and turn budgets stop the Goal. Without a Git binding for the
-Agent's generation the streak falls back to check output alone. An incomplete
-fingerprint never proves no progress: it resets the streak instead of extending
-it. A change by any process to a file Git does not ignore counts; the streak
-exists to stop blind repeats, not to attribute work.
-
-Checks are arbitrary explicit commands, not magically read-only. Check outcomes
-use the same frozen inputs/custody/no-blind-retry rules. Incomplete
-observations never prove no progress.
+An ordinary Agent may display its first linked input as its objective. It
+carries no check or automatic rounds.
 
 ## Durable tables
 
 The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
 `rule_state`, `timers`, `goals` and `goal_markers` schemas. They persist
-revision-bound rule traversal, scheduling and Goal round reservations.
+revision-bound rule traversal and scheduling, and retain historical Agent Goal round records.
 
-`goal_markers` holds one row per unresolved round: `running` while its check
-runs, `unknown` once the round ended without a commit. The final commit
-consumes its marker. A burned key is fenced across revisions until an explicit
-clear and positive custody closure for that marker. Existing and crash-recovered
-markers without closure proof stay fenced. The burn separates key forms, so a
-burned idle seq never blocks the same slot number. A `running` row whose holder
-is gone reads as `unknown`.
+Historical `goal_markers` record the exact generation, revision, round key,
+and retained checker custody. A closed `unknown` marker supports historical
+readback of an accepted round that ended without a result. Surviving Goal
+definitions and receipts retain the original counters, cadence and
+continuation identities under their normal retention policy.
 
-Goal definition/state retain text/check, budgets, counters, the cadence
-anchor, the last committed slot and the last workspace fingerprint alongside
-previous progress observations. Action state lives in commands. Rate accounting counts already admitted
-ordinary action child command rows once; Store-only admission parents are excluded.
+Action state lives in commands. Rate accounting counts already admitted
+ordinary action child command rows once. Store-only admission parents are
+excluded.
 
 ## Guardrails
 

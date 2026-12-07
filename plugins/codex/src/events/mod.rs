@@ -22,7 +22,7 @@ use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
     event_actor::{EventActor, StopDrain, StopRequest},
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
-    native_data::{UNCLASSIFIED_NATIVE_EVENT, unclassified},
+    native_data::{UNCLASSIFIED_NATIVE_EVENT, UnclassifiedDeduper, unclassified},
     native_transport::NativeFrameReceiver,
     protocol::MAX_COMMAND_ID_BYTES,
     session::{
@@ -444,6 +444,7 @@ struct EventProcessor {
     session_usage_turn: Option<String>,
     /// Unique native id sequence for transient retry/error notices.
     notice_seq: u64,
+    unclassified_deduper: UnclassifiedDeduper,
     warnings: warnings::Warnings,
     publish_account_quota: bool,
     last_quota: Option<eliot_core::api::harness::QuotaObservation>,
@@ -745,6 +746,7 @@ impl EventProcessor {
             session_usage: None,
             session_usage_turn: None,
             notice_seq: 0,
+            unclassified_deduper: UnclassifiedDeduper::default(),
             warnings: warnings::Warnings::default(),
             publish_account_quota: config.publish_account_quota,
             last_quota: None,
@@ -2071,21 +2073,35 @@ impl EventProcessor {
         site: &'static str,
         native_tag: &str,
     ) -> Result<()> {
-        let thread_id = self.status.thread_id.as_deref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Codex unclassified notification has no owned native thread",
-            )
-        })?;
+        let thread_id = self
+            .status
+            .thread_id
+            .as_deref()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Codex unclassified notification has no owned native thread",
+                )
+            })?
+            .to_owned();
+        if !self
+            .unclassified_deduper
+            .should_emit(&thread_id, site, native_tag)
+        {
+            return Ok(());
+        }
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let item_id = format!("unclassified-{}", self.notice_seq);
-        let native_id = event_id(thread_id, "session", &item_id, UNCLASSIFIED_NATIVE_EVENT)?;
+        let native_id = event_id(&thread_id, "session", &item_id, UNCLASSIFIED_NATIVE_EVENT)?;
         self.commit_event(
             UNCLASSIFIED_NATIVE_EVENT,
             native_id,
             unclassified(site, native_tag),
         )
-        .await
+        .await?;
+        self.unclassified_deduper
+            .note_emitted(&thread_id, site, native_tag);
+        Ok(())
     }
 
     fn is_last_terminal_turn(&self, turn_id: &str) -> bool {
@@ -2452,6 +2468,29 @@ impl EventProcessor {
                     &policy,
                 )? {
                     self.commit_warning_batch(batch).await?;
+                }
+                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
+                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
+            }
+            "turn/moderationMetadata" => {
+                if self.status.ready
+                    && params.get("threadId").and_then(Value::as_str)
+                        == self.status.thread_id.as_deref()
+                {
+                    let policy = SecretPolicy::new(self.secrets.iter().cloned());
+                    if let Some(batch) = self.warnings.observe_moderation_metadata(
+                        self.status.thread_id.as_deref(),
+                        &params,
+                        &policy,
+                    )? {
+                        self.commit_warning_batch(batch).await?;
+                    } else {
+                        self.record_unclassified_native("codex.native_rpc.notification", method)
+                            .await?;
+                    }
+                } else if self.status.ready && params.get("threadId").is_none() {
+                    self.record_unclassified_native("codex.native_rpc.notification", method)
+                        .await?;
                 }
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
@@ -3435,6 +3474,8 @@ fn is_advisory_notification(method: &str) -> bool {
     matches!(
         method,
         "thread/status/changed"
+            | "thread/readState/changed"
+            | "skills/changed"
             | "turn/diff/updated"
             | "mcpServer/startupStatus/updated"
             | "item/commandExecution/terminalInteraction"
@@ -3986,6 +4027,7 @@ fn is_tool_type(item_type: &str) -> bool {
             | "dynamicToolCall"
             | "collabAgentToolCall"
             | "webSearch"
+            | "sleep"
             | "imageGeneration"
     )
 }

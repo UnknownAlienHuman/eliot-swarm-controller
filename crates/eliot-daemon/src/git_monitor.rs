@@ -135,8 +135,6 @@ const SCOPE_STATUS_ARGS: &[&str] = &[
     "--no-ahead-behind",
     "--no-renames",
 ];
-/// Most bytes read to digest the paths one scope comparison names.
-const SCOPE_READ_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct GitProbe {
@@ -167,8 +165,7 @@ pub(crate) struct PatchRead {
     pub complete: bool,
 }
 
-/// HEAD and the paths that differ from it (index, worktree and untracked
-/// files; ignored files excluded), for a Goal's change scope.
+/// HEAD and the paths that differ from it in a Task checkout.
 pub(crate) struct ScopeState {
     pub root: PathBuf,
     pub head: Option<String>,
@@ -176,8 +173,6 @@ pub(crate) struct ScopeState {
 }
 
 pub(crate) struct WorkObservation {
-    pub(crate) head: Option<String>,
-    pub(crate) dirty: bool,
     pub(crate) fingerprint: Result<String>,
 }
 
@@ -185,6 +180,7 @@ struct Status {
     head: Option<String>,
     branch: Option<String>,
     dirty: Vec<GitPathStatus>,
+    staged_index: BTreeMap<String, Vec<String>>,
     renamed_from: BTreeSet<String>,
 }
 
@@ -395,7 +391,7 @@ impl GitProbe {
                     root,
                     base_oid,
                     status.head.as_deref(),
-                    &status.dirty,
+                    &status,
                     complete,
                     &overrides,
                     deadline,
@@ -777,11 +773,12 @@ impl GitProbe {
         root: &Path,
         base: Option<&str>,
         head: Option<&str>,
-        dirty: &[GitPathStatus],
+        status: &Status,
         complete: bool,
         overrides: &[(String, String)],
         deadline: Instant,
     ) -> Result<GitWorkProbe> {
+        let dirty = status.dirty.as_slice();
         let unavailable_work =
             |error: &str, dirty_digest: Option<String>, has_changes: bool| GitWorkProbe {
                 available: false,
@@ -797,7 +794,7 @@ impl GitProbe {
         if !complete {
             return Ok(unavailable_work("partial_status", None, !dirty.is_empty()));
         }
-        let dirty_result = dirty_worktree_digest(root, dirty);
+        let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index);
         let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
         let Some(base) = base else {
             return Ok(unavailable_work(
@@ -1152,11 +1149,7 @@ impl GitProbe {
             .await?;
         let fingerprint = dirty_result
             .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
-        Ok(WorkObservation {
-            head: status.head,
-            dirty: !status.dirty.is_empty(),
-            fingerprint,
-        })
+        Ok(WorkObservation { fingerprint })
     }
 
     async fn bounded_status_dirty(
@@ -1185,13 +1178,13 @@ impl GitProbe {
             })
             .cloned()
             .collect();
-        let dirty_digest = dirty_worktree_digest(root, &dirty)
+        let dirty_digest = dirty_worktree_digest(root, &dirty, &status.staged_index)
             .map(|(digest, _)| digest)
             .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
         Ok((status, dirty_digest))
     }
 
-    /// HEAD and the changed paths of a Goal's workspace.
+    /// HEAD and the changed paths of a Task checkout.
     pub(crate) async fn scope_state(&self, workspace: &str) -> Result<ScopeState> {
         let root = canonical_root(workspace)?;
         let deadline = Instant::now() + PROBE_TIME;
@@ -2272,6 +2265,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
     let mut seen_head = false;
     let mut seen_branch = false;
     let mut dirty = Vec::new();
+    let mut staged_index = BTreeMap::new();
     let mut renamed_from = BTreeSet::new();
     while let Some(record) = records.next() {
         if let Some(oid) = record.strip_prefix("# branch.oid ") {
@@ -2335,8 +2329,26 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
             } else {
                 None
             };
+            let path = git_path(parts[fields - 1])?;
+            // Keep the old digest for an index entry identical to HEAD. A
+            // staged mode or blob change can change a check that reads Git.
+            let index_identity = if parts[0] == "u" {
+                Some(
+                    [parts[3], parts[4], parts[5], parts[7], parts[8], parts[9]]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            } else if parts[3] != parts[4] || parts[6] != parts[7] {
+                Some(vec![parts[4].to_owned(), parts[7].to_owned()])
+            } else {
+                None
+            };
+            if let Some(identity) = index_identity {
+                staged_index.insert(path.clone(), identity);
+            }
             dirty.push(GitPathStatus {
-                path: git_path(parts[fields - 1])?,
+                path,
                 status: parts[1].to_owned(),
                 original_path,
             });
@@ -2350,6 +2362,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
         head,
         branch,
         dirty,
+        staged_index,
         renamed_from,
     })
 }
@@ -2617,6 +2630,7 @@ fn unavailable(message: &str) -> Error {
 fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
+    staged_index: &BTreeMap<String, Vec<String>>,
 ) -> std::result::Result<(String, BTreeMap<String, u64>), &'static str> {
     if dirty.len() > WORK_DIFF_MAX_FILES {
         return Err("cap_exceeded");
@@ -2627,6 +2641,12 @@ fn dirty_worktree_digest(
     let mut untracked_bytes = 0_u64;
     for entry in dirty {
         hash_dirty_entry(&mut hasher, entry);
+        if let Some(identity) = staged_index.get(&entry.path) {
+            hash_digest_part(&mut hasher, b"index");
+            for part in identity {
+                hash_digest_part(&mut hasher, part.as_bytes());
+            }
+        }
         let (max_file_bytes, max_total_bytes, total_bytes) = if entry.status == "??" {
             (
                 WORK_UNTRACKED_MAX_BYTES_PER_FILE,
@@ -2738,40 +2758,6 @@ pub(crate) fn read_path_content(
         return Ok(PathContent::File(bytes));
     }
     Err("unavailable")
-}
-
-/// Content digest of each path for a Goal's change scope: the file bytes,
-/// the link target, `other` or `missing`. Equal digests mean equal content.
-pub(crate) fn scope_digests<'a>(
-    root: &Path,
-    paths: impl IntoIterator<Item = &'a str>,
-) -> Result<BTreeMap<String, String>> {
-    let mut total_bytes = 0_u64;
-    let mut digests = BTreeMap::new();
-    for path in paths {
-        let path = git_path(path)?;
-        let digest = match read_path_content(
-            root,
-            &path,
-            SCOPE_READ_MAX_BYTES,
-            SCOPE_READ_MAX_BYTES,
-            &mut total_bytes,
-        )
-        .map_err(|reason| unavailable(&format!("scope content read failed: {reason}")))?
-        {
-            PathContent::Missing => "missing".to_owned(),
-            PathContent::Other => "other".to_owned(),
-            PathContent::Link(target) => format!(
-                "link:{}",
-                &hex_digest(&Sha256::digest(target.to_string_lossy().as_bytes()))[..32]
-            ),
-            PathContent::File(bytes) => {
-                format!("file:{}", &hex_digest(&Sha256::digest(&bytes))[..32])
-            }
-        };
-        digests.insert(path, digest);
-    }
-    Ok(digests)
 }
 
 fn count_text_lines(bytes: &[u8]) -> u64 {

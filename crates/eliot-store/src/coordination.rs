@@ -1464,21 +1464,6 @@ impl Store {
         result
     }
 
-    /// Read the bound command even after settlement cleared the open claim.
-    pub fn is_notice_cause(&self, recipient: &str, generation: i64, id: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let recipient = parse_agent_id(recipient)?;
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM commands WHERE id = ?1 AND target = ?2
-                  AND generation = ?3 AND principal = 'owner' AND verb = 'send'
-                  AND json_extract(args, '$.notice_kind') IN ('mail', 'claim'))",
-                params![id, recipient, generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
     /// Page recipients due a normal mail notice or a restart-closed parent
     /// with its exact unread child completion. An idle recipient can also
     /// be due during cooldown for a fresh, self-registered completion.
@@ -2673,31 +2658,6 @@ impl Store {
             recipients.push(agent);
         }
         Ok(recipients)
-    }
-
-    /// Validate one rule `mail.send` definition literally (no templates) and
-    /// freeze its recipient scope under the saved originating principal. Runs
-    /// inside the admission transaction so the check and the parent/child
-    /// insert commit atomically.
-    pub(super) fn validate_rule_mail_definition_tx(
-        tx: &Transaction<'_>,
-        principal: &str,
-        definition: &MailDefinitionArgs,
-    ) -> Result<()> {
-        definition.validate()?;
-        Self::load_rule_mail_recipients_tx(tx, principal, &definition.to)?;
-        Ok(())
-    }
-
-    /// Validate one rule `var.set` definition literally and freeze its scope
-    /// under the saved originating principal. Runs inside the admission
-    /// transaction.
-    pub(super) fn validate_rule_var_definition_tx(
-        principal: &str,
-        definition: &VarDefinitionArgs,
-    ) -> Result<String> {
-        definition.validate()?;
-        Self::resolve_rule_var_scope(principal, definition.scope.as_deref())
     }
 
     fn notice_claim_inner(

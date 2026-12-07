@@ -676,11 +676,9 @@ impl MusePlugin {
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
             "task.external_probe" => self.task_external_probe(&request.params).await,
             "task.start_readback"
+            | "task.input_ready"
             | "task.initial_send"
             | "task.initial_readback"
-            | "task.revision_ready"
-            | "task.revision_changed"
-            | "task.revision_readback"
             | "task.turn_control" => {
                 self.task_dispatch(&request.method, &request.params, deadline)
                     .await
@@ -804,10 +802,7 @@ impl MusePlugin {
         start.profile = Some(params.profile.clone());
         start.workspace = Some(params.workspace.clone());
         start.target_environment = Some(params.target_environment.clone());
-        self.task = Some(task::TaskSession::new(
-            task_scope.clone(),
-            workspace.to_owned(),
-        ));
+        self.task = Some(task::TaskSession::new(task_scope.clone()));
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
         let result = self
@@ -2260,13 +2255,14 @@ impl MusePlugin {
         // fresh turn this derives the turn id, and the ack authoritatively
         // confirms it. A lost reply leaves the outcome unknown; the input is
         // never written a second time under another id.
-        let (native_command_id, corrections, correction_texts) = match task_send {
+        let (native_command_id, corrections, correction_texts, input_scope) = match task_send {
             Some(send) => (
                 send.input.native_command_id.clone(),
                 send.input.corrections.clone(),
                 send.correction_texts,
+                Some(send.input.scope.clone()),
             ),
-            None => (new_command_id(), None, Vec::new()),
+            None => (new_command_id(), None, Vec::new(), None),
         };
         // A retained `configure` effort overlay rides the per-turn field
         // the installed schema accepts; without one the frozen session
@@ -2417,6 +2413,7 @@ impl MusePlugin {
                             context: params.context,
                             effort: sent_effort,
                             corrections,
+                            input_scope,
                         },
                         false,
                         params.config_revision,
@@ -2488,6 +2485,7 @@ impl MusePlugin {
                 context: params.context,
                 effort: sent_effort,
                 corrections,
+                input_scope,
             },
             started.disposition == "queued",
             params.config_revision,
@@ -4684,6 +4682,7 @@ fn muse_manifest() -> PluginManifest {
             observe: false,
             start_requires_input: false,
             native_children: false,
+            task_live_edits: true,
         },
         BTreeMap::from([(
             "controlled".to_owned(),

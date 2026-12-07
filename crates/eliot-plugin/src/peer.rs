@@ -29,6 +29,7 @@ use tokio::{
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 pub mod journal;
+pub mod task_source;
 
 const WRITE_QUEUE_CAPACITY: usize = 16;
 const MAX_PENDING_CALLS: usize = 16;

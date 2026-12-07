@@ -211,6 +211,7 @@ pub(crate) struct TurnInput {
     pub command_id: String,
     pub turn_id: String,
     pub inbox_id: String,
+    pub scope: Option<eliot_core::CommandScope>,
     joined_inputs: HashSet<String>,
 }
 
@@ -269,6 +270,7 @@ enum Control {
         command_id: String,
         inbox_id: String,
         context: Vec<ContextItem>,
+        scope: Option<eliot_core::CommandScope>,
         reply: oneshot::Sender<Result<()>>,
     },
     AbandonAssociation {
@@ -354,6 +356,7 @@ struct PendingInbox {
     command_id: String,
     context: Vec<ContextItem>,
     inbox_id: String,
+    scope: Option<eliot_core::CommandScope>,
 }
 
 struct CompactWatch {
@@ -419,6 +422,9 @@ struct EventProcessor {
     host: PeerClient,
     sink: CommitSink,
     task_source: Option<crate::host::task::TaskSource>,
+    /// Exact native turn binding retained across terminal handling so late
+    /// normalized facts keep their original revision fence.
+    turn_scopes: HashMap<String, (String, Option<eliot_core::CommandScope>)>,
     credential: String,
     agent_id: String,
     generation: i64,
@@ -565,11 +571,35 @@ impl EventHandle {
         inbox_id: String,
         context: Vec<ContextItem>,
     ) -> Result<()> {
+        self.associate_inbox_inner(command_id, inbox_id, context, None)
+            .await
+    }
+
+    pub async fn associate_task_inbox(
+        &self,
+        scope: eliot_core::CommandScope,
+        command_id: String,
+        inbox_id: String,
+        context: Vec<ContextItem>,
+    ) -> Result<()> {
+        scope.validate()?;
+        self.associate_inbox_inner(command_id, inbox_id, context, Some(scope))
+            .await
+    }
+
+    async fn associate_inbox_inner(
+        &self,
+        command_id: String,
+        inbox_id: String,
+        context: Vec<ContextItem>,
+        scope: Option<eliot_core::CommandScope>,
+    ) -> Result<()> {
         self.actor
             .call(|reply| Control::AssociateInbox {
                 command_id,
                 inbox_id,
                 context,
+                scope,
                 reply,
             })
             .await?
@@ -820,6 +850,7 @@ impl EventProcessor {
             host,
             sink,
             task_source: config.task_source,
+            turn_scopes: HashMap::new(),
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -907,9 +938,12 @@ impl EventProcessor {
                 command_id,
                 inbox_id,
                 context,
+                scope,
                 reply,
             } => {
-                let result = self.associate_inbox(command_id, inbox_id, context).await;
+                let result = self
+                    .associate_inbox(command_id, inbox_id, context, scope)
+                    .await;
                 let _ = reply.send(result);
                 true
             }
@@ -1313,6 +1347,7 @@ impl EventProcessor {
         command_id: String,
         inbox_id: String,
         context: Vec<ContextItem>,
+        scope: Option<eliot_core::CommandScope>,
     ) -> Result<()> {
         if !self.status.ready
             || self.status.session_id.is_none()
@@ -1340,6 +1375,7 @@ impl EventProcessor {
             command_id,
             context,
             inbox_id,
+            scope,
         });
         self.saw_send = true;
         self.try_open_turn().await?;
@@ -1477,12 +1513,33 @@ impl EventProcessor {
         let command_id = pending.command_id.clone();
         let context = pending.context.clone();
         let inbox_id = pending.inbox_id.clone();
+        let scope = pending.scope.clone();
         self.status.turn_input = Some(TurnInput {
             command_id: command_id.clone(),
             turn_id: turn_id.clone(),
             inbox_id: inbox_id.clone(),
+            scope,
             joined_inputs: HashSet::new(),
         });
+        self.turn_scopes.insert(
+            turn_id.clone(),
+            (
+                command_id.clone(),
+                self.status
+                    .turn_input
+                    .as_ref()
+                    .and_then(|input| input.scope.clone()),
+            ),
+        );
+        if self.turn_scopes.len() > 32
+            && let Some(oldest) = self
+                .turn_scopes
+                .keys()
+                .find(|known| *known != &turn_id)
+                .cloned()
+        {
+            self.turn_scopes.remove(&oldest);
+        }
         self.status.active_command_id = Some(command_id.clone());
         self.status.active_turn_id = Some(turn_id.clone());
         // A delivery observed before the turn opened still bound the exact
@@ -1810,7 +1867,9 @@ impl EventProcessor {
             && let Some(turn_id) = self.status.active_turn_id.as_deref()
         {
             if let Some(source) = &self.task_source {
-                source.pulse_progress(turn_id);
+                if let Some((_, Some(scope))) = self.turn_scopes.get(turn_id) {
+                    source.pulse_progress(turn_id, scope);
+                }
             } else {
                 self.progress
                     .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
@@ -2957,8 +3016,12 @@ impl EventProcessor {
             "opencode",
             "OpenCode",
         )?;
-        self.commit_event("session.usage", native_id, json!({"usage": usage}))
-            .await?;
+        self.commit_event(
+            "session.usage",
+            native_id,
+            json!({"command_id": command_id, "turn_id": turn_id, "usage": usage}),
+        )
+        .await?;
         let native_id = event_id(
             &terminal.session_id,
             turn_id,
@@ -3033,7 +3096,23 @@ impl EventProcessor {
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
         if let Some(source) = &self.task_source {
-            source.retain(kind, native_id, data).await?;
+            let scope = data
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .and_then(|turn_id| self.turn_scopes.get(turn_id))
+                .filter(|(command_id, _)| {
+                    data.get("command_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|fact_command| fact_command == command_id)
+                })
+                .and_then(|(_, scope)| scope.clone());
+            if let Some(scope) = scope {
+                source
+                    .retain_for_scope(&scope, kind, native_id, data)
+                    .await?;
+            } else {
+                source.retain(kind, native_id, data).await?;
+            }
         } else {
             self.stream_source()
                 .commit_event(kind, native_id, data)
