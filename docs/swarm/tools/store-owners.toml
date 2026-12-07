@@ -527,12 +527,7 @@ callers = ["src/router/coordination.rs"]
 [[table]]
 name = "mail_notices"
 owner = "src/coordination.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/lib.rs",
-    "src/native_events.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = ["src/router.rs", "src/router/coordination.rs"]
 
 [[table]]
