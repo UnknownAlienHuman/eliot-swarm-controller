@@ -498,7 +498,7 @@ Legacy Agent Goal writes retain their original binding in `writes`. Exact
 retries read the original response or sanitized error. A Goal round reply
 retains both its original mutation ID and any distinct continuation command
 ID. The Task controller admits new managed work. See [Goal
-readback](automation.md#goal-loop) and the
+readback](automation.md#historical-agent-goals) and the
 [Goal request and response types](../../crates/eliot-core/src/api/goals.rs).
 
 ## Methods
