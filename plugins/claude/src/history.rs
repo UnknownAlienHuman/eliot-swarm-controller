@@ -56,13 +56,39 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
     .map_err(|_| Error::new(ErrorCode::Unavailable, "Claude history reader stopped"))?
 }
 
-#[derive(Default)]
+/// Compact message link: the interrupt walk follows parent links and matches
+/// prompts, so decoded 16-byte ids plus three flags replace the owned
+/// strings. UUID comparison is case-insensitive; the harness mints lowercase.
+#[derive(Clone, Copy, Default)]
 struct Node {
-    parent: Option<String>,
-    prompt: Option<String>,
+    parent: Option<[u8; 16]>,
+    prompt: Option<[u8; 16]>,
     input: bool,
     sdk_input: bool,
     interrupt: bool,
+}
+
+fn uuid16(value: &str) -> Option<[u8; 16]> {
+    if !is_native_uuid(value) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut hex = value.bytes().filter(|byte| *byte != b'-');
+    for slot in out.iter_mut() {
+        let high = hex.next().and_then(hex_val)?;
+        let low = hex.next().and_then(hex_val)?;
+        *slot = high << 4 | low;
+    }
+    Some(out)
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
@@ -110,7 +136,7 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let mut nodes = HashMap::new();
+    let mut nodes: HashMap<[u8; 16], Node> = HashMap::new();
     read_history_records(
         &path,
         &root.join("projects"),
@@ -122,7 +148,7 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
             {
                 return Ok(());
             }
-            let Some(id) = record["uuid"].as_str().filter(|s| is_native_uuid(s)) else {
+            let Some(id) = record["uuid"].as_str().and_then(uuid16) else {
                 return Ok(());
             };
             let user = record["type"] == "user" && record["message"]["role"] == "user";
@@ -135,14 +161,8 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
                 if part["type"]=="text" && matches!(part["text"].as_str(),
                     Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]"))));
             let node = Node {
-                parent: record["parentUuid"]
-                    .as_str()
-                    .filter(|id| is_native_uuid(id))
-                    .map(str::to_owned),
-                prompt: record["promptId"]
-                    .as_str()
-                    .filter(|id| is_native_uuid(id))
-                    .map(str::to_owned),
+                parent: record["parentUuid"].as_str().and_then(uuid16),
+                prompt: record["promptId"].as_str().and_then(uuid16),
                 input: user && !tool_result && !marker,
                 sdk_input: record["turnOrigin"] == "sdk"
                     && record["turnPromptId"].as_str().is_some_and(|id| {
@@ -150,7 +170,7 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
                     }),
                 interrupt: marker,
             };
-            if nodes.insert(id.to_owned(), node).is_some() {
+            if nodes.insert(id, node).is_some() {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "Claude transcript repeats a native message identity",
@@ -159,29 +179,36 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
             Ok(())
         },
     )?;
+    let Some(turn) = uuid16(&r.turn_id) else {
+        return Ok(false);
+    };
     let Some(input) = nodes
-        .get(&r.turn_id)
+        .get(&turn)
         .filter(|node| node.input && node.sdk_input && node.prompt.is_some())
     else {
         return Ok(false);
     };
-    Ok(nodes
+    let prompt = input.prompt;
+    for marker in nodes
         .values()
-        .filter(|node| node.interrupt && node.prompt == input.prompt)
-        .any(|marker| {
-            let mut parent = marker.parent.as_deref();
-            for _ in 0..nodes.len() {
-                let Some(id) = parent else {
-                    break;
-                };
-                if id == r.turn_id {
-                    return true;
-                }
-                let Some(node) = nodes.get(id).filter(|node| !node.input) else {
-                    break;
-                };
-                parent = node.parent.as_deref();
+        .filter(|node| node.interrupt && node.prompt == prompt)
+    {
+        let mut parent = marker.parent;
+        for _ in 0..nodes.len() {
+            if Instant::now() >= deadline {
+                return Err(eliot_plugin::turn_readback::history_limit_exceeded());
             }
-            false
-        }))
+            let Some(id) = parent else {
+                break;
+            };
+            if id == turn {
+                return Ok(true);
+            }
+            let Some(node) = nodes.get(&id).filter(|node| !node.input) else {
+                break;
+            };
+            parent = node.parent;
+        }
+    }
+    Ok(false)
 }

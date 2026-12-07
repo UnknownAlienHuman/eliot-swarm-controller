@@ -10,6 +10,8 @@ use std::{
 
 const MAX_HISTORY_ENTRIES: usize = 32_768;
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+/// A line carrying `\u` may decode an id the literal needle misses.
+const ESCAPE_PREFIX: &[u8] = b"\\u";
 
 type HistoryFailure = (&'static str, &'static str);
 
@@ -40,6 +42,13 @@ const CHANGED: HistoryFailure = (
 
 fn unavailable((location, cause): HistoryFailure) -> Error {
     Error::new(ErrorCode::NativeReadback, cause).with_where(location)
+}
+
+/// Budget failure for a reader whose own evidence walk exceeds the shared
+/// deadline. Fails visibly under the same `native.history.limit` location so
+/// the reconcile loop logs and retries it like any other budget trip.
+pub fn history_limit_exceeded() -> Error {
+    unavailable(LIMIT)
 }
 
 /// Reconstruct a fixed diagnostic from the reader's failure stage. A plugin
@@ -123,9 +132,11 @@ pub fn find_exact_history(
 
 /// Stream every record of a native history file to `visit`, whatever the file
 /// size. Memory stays bounded by the per-record cap; the deadline still
-/// bounds a pathological read. Lines after the first that cannot mention the
+/// bounds a pathological read. Lines after the first that contain neither the
 /// requested subject (`needle`, the turn or session id every relevant record
-/// carries) skip JSON parsing: they cannot change the visitor's verdict, and
+/// carries) nor a `\u` escape skip JSON parsing: a decoded id either appears
+/// literally or arrives via `\u` (the only JSON escape that yields UUID
+/// characters), so skipped lines cannot change the visitor's verdict, and
 /// parsing gigabytes to ignore them is what the old whole-file size gate was
 /// for. The first record always parses so header checks keep working, and the
 /// per-line size, newline and deadline checks still cover every line.
@@ -170,7 +181,7 @@ pub fn read_history_records(
         if !bytes.ends_with(b"\n") {
             return Err(unavailable(RECORD));
         }
-        let relevant = first || contains(&bytes, needle);
+        let relevant = first || contains(&bytes, needle) || contains(&bytes, ESCAPE_PREFIX);
         first = false;
         if !relevant {
             continue;
