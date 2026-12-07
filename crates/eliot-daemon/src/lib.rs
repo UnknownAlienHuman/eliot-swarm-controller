@@ -47,7 +47,7 @@ pub use config::recovery::{read_settings_for_repair, save_settings_for_repair};
 pub use config::{CloudOriginConfig, check_cloud_access_grant, load_cloud_origin_config};
 pub use daemon::{
     StoreCompactionOutcome, StoreCompactionSpaceEstimate, compact_store_offline, run,
-    run_for_update_with_agent_mcp_url, run_with_agent_mcp_url,
+    run_with_agent_mcp,
 };
 pub use logging::log_origin_rejection;
 pub use platform::data_dir::{DataDir, persist_selected_root};
