@@ -4028,6 +4028,15 @@ why = "сроки хранения Event (30 дней) остаются"
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/agent_custody.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep the shared exact Agent custody query at the Store boundary."
+why = "Agent deletion, handoff and provider probe recovery consult the same retained custody evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/failed_custody.rs"
 fate = "rewrite"
 stage = 6

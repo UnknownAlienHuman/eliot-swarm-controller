@@ -653,7 +653,7 @@ callers = ["src/router/project_assignment.rs"]
 [[table]]
 name = "provider_holds"
 owner = "src/provider_holds.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/auth_login.rs", "src/provider_holds/admin.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router.rs", "src/router/provider_resilience.rs"]
 
 [[table]]
