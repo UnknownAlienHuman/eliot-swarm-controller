@@ -7,6 +7,7 @@ use super::args::{
     VarGetArgs, VarListArgs, VarSetArgs, WhoArgs,
 };
 use super::reads::resolve_agent_target;
+use super::render;
 use super::support::{
     Failure, command_value, mutate_and_print, mutation_id, print_value, print_value_or_human,
     read_and_print, sleep_before_deadline, validate_limit, wait_deadline,
@@ -62,11 +63,7 @@ pub(crate) async fn run_cmd(
                     "custody resolution response binding differs",
                 ));
             }
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid custody resolution receipt"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid custody resolution receipt")?;
             Ok(0)
         }
         CmdCommand::SettleStopped(CmdSettleStoppedArgs { apply, after }) => {
@@ -166,11 +163,7 @@ pub(crate) async fn run_cmd(
             {
                 return Err(Failure::new(4, "cancel response binding differs"));
             }
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid cancel response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid cancel response")?;
             Ok(0)
         }
         CmdCommand::Show(CmdShowArgs { command_id }) => {
@@ -493,9 +486,7 @@ async fn decide_inbox(
         crate::cli::support::call_typed(data_dir, "owner.decide", &request)
             .await
             .map_err(Failure::for_mutation)?;
-    let value = serde_json::to_value(response)
-        .map_err(|_| Failure::new(4, "owner.decide response is invalid"))?;
-    print_value(&value, json_output);
+    render::reply(response, json_output, "owner.decide response is invalid")?;
     Ok(0)
 }
 
@@ -883,10 +874,7 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
 
 /// Print one validated inbox page; serialization failure stays exit 4.
 fn print_inbox_page(response: &MailInboxResponse, json_output: bool) -> Result<(), Failure> {
-    let value = serde_json::to_value(response)
-        .map_err(|_| Failure::new(4, "mail.inbox response is invalid"))?;
-    print_value(&value, json_output);
-    Ok(())
+    render::reply(response, json_output, "mail.inbox response is invalid")
 }
 
 /// Deadline plan for `inbox --wait`: no `--wait` reads once and exits 0
@@ -1007,10 +995,11 @@ pub(crate) async fn run_var(
                             Ok(Err(error)) => return Err(Failure::for_read(error)),
                             Err(_) => {
                                 if let Some(read) = last {
-                                    let rendered = serde_json::to_value(read).map_err(|_| {
-                                        Failure::new(4, "var.get response is invalid")
-                                    })?;
-                                    print_value(&rendered, json_output);
+                                    render::reply(
+                                        read,
+                                        json_output,
+                                        "var.get response is invalid",
+                                    )?;
                                     return Ok(5);
                                 }
                                 return Err(Failure::new(
@@ -1033,9 +1022,7 @@ pub(crate) async fn run_var(
                     Some(end) => changed || Instant::now() >= end,
                 };
                 if done {
-                    let value = serde_json::to_value(response)
-                        .map_err(|_| Failure::new(4, "var.get response is invalid"))?;
-                    print_value(&value, json_output);
+                    render::reply(response, json_output, "var.get response is invalid")?;
                     if waited && !changed {
                         return Ok(5);
                     }
@@ -1047,9 +1034,7 @@ pub(crate) async fn run_var(
                     .is_err()
                 {
                     if let Some(read) = last {
-                        let rendered = serde_json::to_value(read)
-                            .map_err(|_| Failure::new(4, "var.get response is invalid"))?;
-                        print_value(&rendered, json_output);
+                        render::reply(read, json_output, "var.get response is invalid")?;
                     }
                     return Ok(5);
                 }
@@ -1073,9 +1058,7 @@ pub(crate) async fn run_identity(data_dir: PathBuf, json_output: bool) -> Result
         crate::cli::support::call_typed(&data_dir, "api.identity", &request)
             .await
             .map_err(Failure::for_read)?;
-    let value = serde_json::to_value(response)
-        .map_err(|_| Failure::new(4, "api.identity response is invalid"))?;
-    print_value(&value, json_output);
+    render::reply(response, json_output, "api.identity response is invalid")?;
     Ok(0)
 }
 

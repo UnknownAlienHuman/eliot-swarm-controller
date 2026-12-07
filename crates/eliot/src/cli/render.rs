@@ -174,6 +174,16 @@ pub(super) fn value(value: &Value, machine: bool) {
     stdout(value_frame(value, machine));
 }
 
+pub(super) fn reply(
+    response: impl serde::Serialize,
+    machine: bool,
+    invalid_response: &'static str,
+) -> Result<(), Failure> {
+    let response = serde_json::to_value(response).map_err(|_| Failure::new(4, invalid_response))?;
+    value(&response, machine);
+    Ok(())
+}
+
 pub(super) fn read_json(value: &impl serde::Serialize) {
     stdout(json_frame(value, MAX_RPC_FRAME_BYTES));
 }
