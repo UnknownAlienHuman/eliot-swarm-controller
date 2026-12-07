@@ -364,12 +364,13 @@ impl Store {
         status: AgentStatusProjection,
         facts: FleetPageFacts,
     ) -> Result<AgentSummary> {
-        let state = self.input_state(
-            parse_enum(&record.state, "Agent state")?,
-            &record.harness,
-            record.id,
-            record.generation,
-        )?;
+        let mut state = parse_enum(&record.state, "Agent state")?;
+        if state == AgentState::Idle
+            && facts.stream_refused
+            && core::api::HarnessCapabilities::of(&record.harness).stream_failure_closes_input
+        {
+            state = AgentState::Waiting;
+        }
         let id = format_agent_id(record.id);
         let activity = if record.origin == "native" && record.observe_only {
             Some(native_children::activity_from_facts(
@@ -501,6 +502,7 @@ impl Store {
                     terminal.resolution_source, usage.snapshot, w.repo_common_dir,
                     active.turn_id AS active_id, active.tool_calls, active.messages,
                     source.health AS git_health, source.last_store_seq,
+                    stream.agent IS NOT NULL AS stream_refused,
                     work.workspace AS git_workspace, work.base_oid, work.commits_ahead,
                     work.files_changed, work.insertions, work.deletions, work.diff_digest,
                     work.dirty_digest, work.work_available, work.work_error,
@@ -533,6 +535,9 @@ impl Store {
              LEFT JOIN source_state source ON source.agent = a.id
                  AND source.generation = a.generation AND source.source = 'git'
                  AND a.workspace IS NOT NULL
+             LEFT JOIN source_state stream ON stream.agent = a.id
+                 AND stream.generation = a.generation AND stream.source = 'stream'
+                 AND a.state = 'idle' AND stream.state = 'open' AND stream.health = 'error'
              LEFT JOIN git_work_state work ON work.workspace = a.workspace
                  AND source.health NOT IN ('error', 'stale') AND source.last_store_seq IS NOT NULL"
             ),
@@ -563,6 +568,7 @@ impl Store {
 struct FleetPageFacts {
     terminal: Option<StoredTerminalTurn>,
     native_open_turn: bool,
+    stream_refused: bool,
     session_usage: Option<String>,
     repo_common_dir: Option<String>,
     preview: Option<String>,
@@ -605,6 +611,7 @@ impl FleetPageFacts {
         Ok(Self {
             terminal,
             native_open_turn: row.get("native_open_turn")?,
+            stream_refused: row.get("stream_refused")?,
             session_usage: row.get("snapshot")?,
             repo_common_dir: row.get("repo_common_dir")?,
             preview: row.get("preview")?,
