@@ -594,13 +594,15 @@ fn submit_head_tx(
             "command id is already used by a completion digest",
         ));
     }
-    if matches!(request.verb.as_str(), "launch" | "attach")
+    if request.verb == "attach" {
+        return Err(observer::retired_attach());
+    }
+    if request.verb == "launch"
         && request
             .args
             .get("profile_snapshot")
             .is_some_and(|snapshot| snapshot.get("native_store_binding").is_some())
-        && !(request.verb == "launch"
-            && hierarchy::admission_allows_carried_parent_binding(tx, principal, &request.args)?)
+        && !hierarchy::admission_allows_carried_parent_binding(tx, principal, &request.args)?
     {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -2455,8 +2457,8 @@ fn submit_tx_mode(
     let mut events = Vec::new();
     use eliot_core::CommandVerb::*;
     let linked = match request.kind() {
-        Attach | Detach => {
-            observer::admit(tx, principal, &request, &payload_digest, now, &mut events)?;
+        Detach => {
+            observer::admit_detach(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
         }
         Run => {

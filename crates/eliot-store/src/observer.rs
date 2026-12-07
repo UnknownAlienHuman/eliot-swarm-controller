@@ -104,7 +104,7 @@ fn source_open(connection: &Connection, agent: i64, generation: i64) -> Result<b
         .is_some_and(|source| source.state == "open"))
 }
 
-pub(super) fn admit(
+pub(super) fn admit_detach(
     tx: &Transaction<'_>,
     principal: &str,
     request: &SubmitCommand,
@@ -123,9 +123,6 @@ pub(super) fn admit(
             ErrorCode::FrameTooLarge,
             "observer command exceeds frame bound",
         ));
-    }
-    if request.verb == "attach" {
-        return Err(retired_attach());
     }
     check_keys(&request.args, &["mode"])?;
     if request
@@ -180,7 +177,7 @@ pub(super) fn admit(
     Ok(())
 }
 
-fn retired_attach() -> Error {
+pub(super) fn retired_attach() -> Error {
     Error::new(
         ErrorCode::Unsupported,
         "Live Agent attachment has retired. Use external session inventory or Task adoption",
