@@ -83,8 +83,9 @@ Claude's self-started turns map to the
 `result` with `origin.kind = "task-notification"`. With no turn active, that notification
 and init prove a start with trigger `task-notification` and the init's `uuid` as its turn
 id. Claude can announce the notification before the preceding foreground result.
-That result clears the foreground turn while the next init still consumes the
-notification. A send that overlaps a notification may bind on its exact lifecycle while the
+The foreground result still commits. While the notification awaits its init,
+the native snapshot reports `waiting` and configure is refused. A send that
+overlaps a notification may bind on its exact lifecycle while the
 native turn is open, or on the result that names its UUID if that result arrives first.
 After the native terminal, a late `queued` frame for that send leaves it pending for
 its exact `started` or `cancelled` lifecycle. Once a send is bound, a result settles

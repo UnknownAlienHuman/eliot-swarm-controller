@@ -1823,6 +1823,8 @@ fn live_session_snapshot(
         "unknown"
     } else if event_status.active_turn_id.is_some() {
         "busy"
+    } else if event_status.background_continuation {
+        "waiting"
     } else if event_status.ready {
         "idle"
     } else {
@@ -1916,7 +1918,7 @@ fn exact_turn_evidence(
             && last.terminal
             && last.status.is_some()
             && status.active_turn_id.is_none()
-            && !status.background_continuation)
+            && (!status.background_continuation || (process_exited && status.native_drained)))
             .then_some(TurnEvidence::Terminal);
     }
     if status.active_turn_id.as_deref() != Some(turn_id)
