@@ -1485,40 +1485,15 @@ impl Router {
                     .await;
             }
         };
-        self.settle_task_revision(&params, outcome).await
-    }
-
-    async fn settle_task_revision(
-        &self,
-        params: &TaskRevisionChangedParams,
-        outcome: TaskRevisionOutcome<'_>,
-    ) -> Result<()> {
-        if let TaskRevisionOutcome::Acknowledged(ack) = outcome
-            && (ack.scope != params.scope || ack.task_md_digest != params.task_md_digest)
-        {
-            let error = Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task revision receipt does not match its committed operation",
-            );
-            return self
-                .defer_task_intent(
-                    &params.scope,
-                    TaskIntentWork::Readback,
-                    "task.revision_unconfirmed",
-                    &error,
-                )
-                .await;
-        }
         let change =
             self.inner
                 .store
                 .lock()
                 .await
-                .settle_task_revision(params, outcome, now_ms())?;
+                .settle_task_revision(&params, outcome, now_ms())?;
         self.publish_locked(&change.events);
         if change.value {
-            self.send_task_revision_initial_turn(&params.scope, None)
-                .await?;
+            self.send_task_revision_initial_turn(scope, None).await?;
         }
         Ok(())
     }
@@ -1588,7 +1563,7 @@ impl Router {
                 .inner
                 .plugin_host
                 .prepare_task_input_context(&store, scope, &prompt, card);
-            store.begin_task_initial_turn(scope, &turn_op_id, text, card, now_ms())?
+            store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
         let Some((turn_op_id, input)) = input else {
             return Ok(());
