@@ -1510,7 +1510,7 @@ impl Router {
         workspace: &std::path::Path,
     ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
         if matches!(principal, Principal::Owner) {
-            return Ok(crate::bootstrap::discover_project(
+            return Ok(super::project_discovery::discover_project(
                 &self.inner.data_root,
                 &self.inner.store,
                 workspace,
@@ -1520,7 +1520,8 @@ impl Router {
             .project);
         }
         let Some(project) =
-            crate::bootstrap::resolve_registered_project(&self.inner.data_root, workspace).await?
+            super::project_discovery::resolve_registered_project(&self.inner.data_root, workspace)
+                .await?
         else {
             return Ok(None);
         };

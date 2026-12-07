@@ -1,5 +1,8 @@
 //! Unified typed settings over the one bounded `config.toml` source.
 
+mod first_run;
+pub(crate) use first_run::ensure_hot_start;
+
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::SecretPolicy;

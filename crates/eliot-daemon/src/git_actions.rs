@@ -4,6 +4,7 @@
 //! prepares an isolated transport view, runs only the frozen fetch, CAS-updates
 //! the tracking ref, and returns exact readback or an explicit uncertain result.
 
+pub(crate) mod containment;
 pub(crate) mod task_publication;
 
 #[cfg(any(windows, target_os = "linux"))]

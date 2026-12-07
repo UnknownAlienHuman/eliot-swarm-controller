@@ -11,6 +11,7 @@
 use crate::harness_capabilities::{
     ProfileCapabilities, native_subagents_default, profile_snapshot, validate_executable_name,
 };
+use crate::maintenance::RetentionConfig;
 use crate::platform::data_dir::MAX_CONFIG_BYTES;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
@@ -1070,97 +1071,6 @@ struct RemoteManagerGrantSettings {
 }
 
 pub(crate) use crate::platform::data_dir::NEW_STORE_RETENTION_CONFIG;
-pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
-const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
-const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;
-const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
-
-/// Physical retention policy and SQLite space maintenance.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct RetentionConfig {
-    #[serde(default)]
-    pub(crate) events_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) events_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) processes_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) interval_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) compact_on_start: bool,
-    #[serde(default)]
-    pub(crate) commands_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) mail_days: Option<i64>,
-}
-
-impl RetentionConfig {
-    pub(crate) fn configured_event_retention_seconds(&self) -> Option<i64> {
-        self.events_seconds.or_else(|| {
-            self.events_days
-                .map(|days| days.saturating_mul(SECONDS_PER_DAY))
-        })
-    }
-
-    pub(crate) fn events_retention_seconds(&self) -> i64 {
-        self.configured_event_retention_seconds()
-            .unwrap_or(DEFAULT_EVENT_RETENTION_DAYS * SECONDS_PER_DAY)
-    }
-
-    pub(crate) fn maintenance_interval_seconds(&self) -> u64 {
-        self.interval_seconds
-            .unwrap_or(DEFAULT_RETENTION_INTERVAL_SECONDS) as u64
-    }
-
-    pub(crate) fn validate(self) -> core::Result<Self> {
-        if self.events_days.is_some() && self.events_seconds.is_some() {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: set only one of daemon.retention.events_days and events_seconds",
-            ));
-        }
-        if self.events_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.events_days must be a positive integer",
-            ));
-        }
-        if self.events_seconds.is_some_and(|seconds| seconds <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.events_seconds must be a positive integer",
-            ));
-        }
-        if self.processes_seconds.is_some_and(|seconds| seconds <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.processes_seconds must be a positive integer",
-            ));
-        }
-        if self
-            .interval_seconds
-            .is_some_and(|seconds| seconds <= 0 || seconds > MAX_RETENTION_INTERVAL_SECONDS)
-        {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.interval_seconds must be within 1..=86400",
-            ));
-        }
-        if self.commands_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.commands_days must be a positive integer",
-            ));
-        }
-        if self.mail_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.mail_days must be a positive integer",
-            ));
-        }
-        Ok(self)
-    }
-}
 
 /// Unread mailbox bounds consumed by `mail.send` admission. See
 /// docs/spec/configuration.md: mail. Unlike retention windows, these always

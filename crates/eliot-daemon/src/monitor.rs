@@ -9,7 +9,7 @@ use crate::{
     git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
     router::SecretSet,
-    workspace_git::{DiffCheckout, watch_checkout},
+    workspace_git::{DiffCheckout, ProjectReadbackEvent, watch_checkout},
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -324,6 +324,20 @@ struct GitGroup {
     inputs: Vec<GitBindingInput>,
     edited_paths: Vec<String>,
     paths_complete: bool,
+}
+
+fn report_project_readback(
+    reporter: &crate::daemon::workers::WorkerReporter,
+    event: ProjectReadbackEvent<'_>,
+) {
+    match event {
+        ProjectReadbackEvent::Failed { repository, error } => {
+            reporter.project_read_failed(repository, error);
+        }
+        ProjectReadbackEvent::RevisionSettled { repository, count } => {
+            reporter.project_revision_settled(repository, count);
+        }
+    }
 }
 
 impl Monitoring {
@@ -1538,7 +1552,7 @@ impl Monitoring {
                 single,
                 include_git_state,
                 unavailable,
-                reporter,
+                &|event| report_project_readback(reporter, event),
             )
             .await;
     }
@@ -1587,7 +1601,7 @@ impl Monitoring {
                 crate::workspace_git::WorkspaceGit::refresh_project_readbacks(
                     cache,
                     &registrations,
-                    &reporter,
+                    &|event| report_project_readback(&reporter, event),
                 )
                 .await;
                 Ok::<_, Error>(())
