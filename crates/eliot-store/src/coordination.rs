@@ -661,6 +661,34 @@ impl Store {
         result
     }
 
+    pub fn sync_project_check_cap_wait(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        parse_agent_id(agent)?;
+        if generation <= 0 {
+            return Err(Error::new(ErrorCode::Invalid, "invalid Agent generation"));
+        }
+        let subject = format!("project-check:agent:{agent}:{generation}");
+        if wait.is_none() && owner_wait_delivery_on(&self.connection, &subject)?.is_none() {
+            return Ok(());
+        }
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            sync_owner_wait_tx(&tx, &subject, wait, now)?;
+            commit_transaction(tx, &self.write_faulted)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     pub fn sync_runtime_journal_wait(
         &mut self,
         scope: &eliot_core::ExecutionScope,
