@@ -5,6 +5,7 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentResultRequest, AgentResultResponse, GenerationBoundary, GenerationReason, ResultCursor,
 };
+use std::collections::HashMap;
 
 impl Store {
     /// Read one newest-first page across retained generations, or one exact
@@ -89,11 +90,22 @@ impl Store {
             )
             .map_err(sql_error!())?
             .peekable();
+        let mut configs = HashMap::new();
         while response.turns.len() < limit {
             let Some(row) = rows.next() else { break };
             let (record, insertion_seq, reason) = row.map_err(sql_error!())?;
             let mut turn = turn_from_record(record, &agent.harness)?;
-            self.fill_turn_readback(agent, &mut turn)?;
+            if turn.config_revision != 0 {
+                let key = (turn.generation, turn.config_revision);
+                let config = match configs.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(self.turn_config_view(agent, &turn)?)
+                    }
+                };
+                turn.config = config.clone();
+            }
+            self.fill_legacy_turn_readback(agent, &mut turn)?;
             let boundary = response
                 .generation_boundaries
                 .last()

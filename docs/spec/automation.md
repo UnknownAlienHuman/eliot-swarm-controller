@@ -4,8 +4,8 @@ This document describes the retired Rule, timer, script and Run system for
 migration and historical readback. Current automation uses
 [accepted triggers](../swarm/implementation/config.md#триггеры-расписание-и-события).
 
-Rules and timers submit ordinary commands through the existing router. This contract
-does not add a second executor or a generic run/action graph.
+Rules and timers submitted ordinary commands through the existing router. This contract
+added no second executor or generic run/action graph.
 
 ## Rule files and authority
 
@@ -293,7 +293,7 @@ child set. A retained same-ID request returns its parent before current gates, a
 | interval | `every="30m"`, optional `anchor` | anchored slot + schedule revision |
 | cron | five-field `cron`, optional `tz` (UTC default) | scheduled UTC instant + schedule revision |
 | once | `at` RFC3339 timestamp | UTC instant + schedule revision |
-| manual | `timer run ID` | external mutation id |
+| manual | `triggers.folder_intake TRIGGER` | external mutation id |
 
 Ephemeral samples never trigger durable actions. Intervals use `anchor + k*period`.
 Missed ticks coalesce to `latest` or `none`, never burst. Cron evaluates in its configured
@@ -1455,7 +1455,7 @@ frozen canonical entry receipt and digest remain unchanged. Event-derived values
 available on stdin only. See [Project registration and rule authority](configuration.md#project-registration-and-rule-authority).
 
 For global event rules, `cmd[0]` is an exact key in owner-private
-`[automation.run].interpreters` ([owner approval](configuration.md#global-script-run-approval)). `cmd[1]` is a
+`[automation.run].interpreters` (retired owner approval). `cmd[1]` is a
 literal relative entry below the fixed private `<data_dir>/scripts/` root; later elements are
 literal script arguments. The entry must resolve to a canonical regular file below that
 root with no path escape, symlink/reparse point, device or alternate stream. Any eligible

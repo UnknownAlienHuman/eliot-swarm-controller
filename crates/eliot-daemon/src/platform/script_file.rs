@@ -1238,12 +1238,21 @@ fn conflict() -> Error {
 pub(crate) struct CleanupTree {
     _parent: std::sync::Arc<Directory>,
     entries: Vec<CleanupEntry>,
+    cache_snapshot: Option<CacheTreeSnapshot>,
     scanned: usize,
     cache: bool,
     access: CleanupTreeAccess,
     pub(crate) identity: String,
     pub(crate) bytes: u64,
     pub(crate) contains_daemon_lock: bool,
+}
+
+/// Names and file identities screened before Task cleanup may delete a cache.
+#[cfg(windows)]
+#[derive(PartialEq, Eq)]
+pub(crate) struct CacheTreeSnapshot {
+    root: String,
+    entries: Vec<(PathBuf, String)>,
 }
 
 #[cfg(windows)]
@@ -1280,6 +1289,27 @@ struct StandTreeScan<'a> {
 
 #[cfg(windows)]
 impl CleanupTree {
+    pub(crate) fn into_cache_snapshot(mut self) -> Result<CacheTreeSnapshot> {
+        self.cache_snapshot.take().ok_or_else(refused)
+    }
+
+    pub(crate) fn require_task_cache_snapshot(
+        &self,
+        identity: &str,
+        expected: &CacheTreeSnapshot,
+    ) -> Result<()> {
+        if self.identity != identity
+            || self.cache_snapshot.as_ref() != Some(expected)
+            || self.contains_daemon_lock
+        {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "tagged Task cache gained or changed entries after preflight",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn creation_identity(&self) -> Result<String> {
         let root = match self.entries.last() {
             Some(CleanupEntry::Plain(root, _))
@@ -1306,6 +1336,7 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             None,
+            false,
         )
     }
 
@@ -1324,6 +1355,7 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             Some(identity),
+            false,
         )
     }
 
@@ -1341,6 +1373,7 @@ impl CleanupTree {
             true,
             CleanupTreeAccess::Exclusive,
             None,
+            false,
         )
     }
 
@@ -1360,6 +1393,27 @@ impl CleanupTree {
             true,
             CleanupTreeAccess::Guarded,
             None,
+            false,
+        )
+    }
+
+    /// Pin only the entries screened for Task cleanup. A second scan must
+    /// match this snapshot before any of those pinned entries are deleted.
+    pub(crate) fn open_task_cache(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        Self::open_tree(
+            parent,
+            path,
+            deadline,
+            false,
+            None,
+            true,
+            CleanupTreeAccess::Guarded,
+            None,
+            true,
         )
     }
 
@@ -1389,6 +1443,7 @@ impl CleanupTree {
             false,
             CleanupTreeAccess::Exclusive,
             None,
+            false,
         )
     }
 
@@ -1407,6 +1462,7 @@ impl CleanupTree {
             true,
             CleanupTreeAccess::Measure,
             None,
+            false,
         )?;
         if tree.identity != expected_identity {
             return Err(Error::new(
@@ -1436,6 +1492,7 @@ impl CleanupTree {
         cache: bool,
         access: CleanupTreeAccess,
         chat_identity: Option<&str>,
+        capture_cache_snapshot: bool,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -1489,9 +1546,22 @@ impl CleanupTree {
         } else {
             None
         };
+        let cache_snapshot = if capture_cache_snapshot {
+            let (_, tag) = cache_tag.as_ref().ok_or_else(refused)?;
+            let tag_identity =
+                serde_json::to_string(&eliot_plugin::file_identity(tag).map_err(io)?)
+                    .map_err(|_| refused())?;
+            Some(CacheTreeSnapshot {
+                root: identity.clone(),
+                entries: vec![(PathBuf::from(CACHE_TAG_NAME), tag_identity)],
+            })
+        } else {
+            None
+        };
         let mut tree = Self {
             _parent: parent,
             entries: Vec::new(),
+            cache_snapshot,
             scanned: 1,
             cache,
             access,
@@ -1512,6 +1582,9 @@ impl CleanupTree {
         )?;
         if let Some(links) = links {
             links.finish()?;
+        }
+        if let Some(snapshot) = tree.cache_snapshot.as_mut() {
+            snapshot.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
         if let Some(stand) = stand {
             if stand.scratch_git.is_some()
@@ -1596,7 +1669,9 @@ impl CleanupTree {
             if text.eq_ignore_ascii_case("daemon.lock") || text.eq_ignore_ascii_case(STAND_MARKER) {
                 self.contains_daemon_lock = true;
             }
-            let child_relative = (links.is_some() || stand.is_some()).then(|| relative.join(&name));
+            let child_relative =
+                (self.cache_snapshot.is_some() || links.is_some() || stand.is_some())
+                    .then(|| relative.join(&name));
             if let Some((links, relative)) = links.as_deref_mut().zip(child_relative.as_deref())
                 && links.visited(relative)
             {
@@ -1620,6 +1695,15 @@ impl CleanupTree {
             };
             let child = open_tree_entry(directory, &name, is_dir, self.access)
                 .map_err(cleanup_open_error)?;
+            if let Some(snapshot) = self.cache_snapshot.as_mut() {
+                let identity =
+                    serde_json::to_string(&eliot_plugin::file_identity(&child).map_err(io)?)
+                        .map_err(|_| refused())?;
+                snapshot.entries.push((
+                    child_relative.as_ref().ok_or_else(refused)?.clone(),
+                    identity,
+                ));
+            }
             if let Some(stand) = stand.as_deref_mut() {
                 if child_relative.as_deref() == Some(Path::new("repo/.git"))
                     && let Some(expected) = stand.scratch_git.take()

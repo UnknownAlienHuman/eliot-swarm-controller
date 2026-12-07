@@ -83,8 +83,9 @@ Claude's self-started turns map to the
 `result` with `origin.kind = "task-notification"`. With no turn active, that notification
 and init prove a start with trigger `task-notification` and the init's `uuid` as its turn
 id. Claude can announce the notification before the preceding foreground result.
-That result clears the foreground turn while the next init still consumes the
-notification. A send that overlaps a notification may bind on its exact lifecycle while the
+The foreground result still commits. While the notification awaits its init,
+the native snapshot reports `waiting` and configure is refused. A send that
+overlaps a notification may bind on its exact lifecycle while the
 native turn is open, or on the result that names its UUID if that result arrives first.
 After the native terminal, a late `queued` frame for that send leaves it pending for
 its exact `started` or `cancelled` lifecycle. Once a send is bound, a result settles
@@ -266,7 +267,7 @@ and an exact native result can resolve the outcome.
 | Eliot verb | Mechanism / limitation |
 | --- | --- |
 | launch/send | stdin `control_request initialize` with the pre-assigned session id, then one stdin `user` record per send; the Eliot-minted `uuid` echoed in `command_lifecycle` is the exact turn association, not local pipe acceptance |
-| steer | exact captured turn via the soonest `PreToolUse`, `PostToolUse` or `PostToolUseFailure` response with `additionalContext` (`hook.event` `turn_safe_point` claim, mechanism `claude.<native hook name>.additionalContext` on the applied outcome): admitted only while the runtime is live with `turn_safe_point` support, the native stream is healthy, no stop is in flight, the text fits 512 KiB, and its `#888` Swarm-note frame fits the 1 MiB hook response. Store rechecks the dispatch gates, including rule-action order, then claims pending steers in FIFO order on the soonest `before_tool` or `after_tool` hook callback of that exact turn and applies them only after the committed `hook.before_tool` / `hook.after_tool` receipt; if the turn ends first without a safe point, unclaimed steers settle `rejected` (`captured_turn_ended`, never leaked into another turn), and an unconfirmed post-claim write settles `unknown` without replay or masking the turn's native outcome. Permission callbacks are unaffected |
+| steer | exact captured turn via the soonest `PreToolUse`, `PostToolUse` or `PostToolUseFailure` response with `additionalContext` (`hook.event` `turn_safe_point` claim, mechanism `claude.<native hook name>.additionalContext` on the applied outcome): admitted only while the runtime is live with `turn_safe_point` support, the native stream is healthy, no stop is in flight, the text fits 512 KiB, and its `#888` Swarm-note frame fits the 1 MiB hook response. Store rechecks the dispatch gates, then claims pending steers in FIFO order on the soonest `before_tool` or `after_tool` hook callback of that exact turn and applies them only after the committed `hook.before_tool` / `hook.after_tool` receipt; if the turn ends first without a safe point, unclaimed steers settle `rejected` (`captured_turn_ended`, never leaked into another turn), and an unconfirmed post-claim write settles `unknown` without replay or masking the turn's native outcome. Permission callbacks are unaffected |
 | inject | `next_input` prepended directly inside same user SEND with exact native turn association; `turn_safe_point` uses authenticated HookEvent `before_tool` / `after_tool` → `PreToolUse`/`PostToolUse`/`PostToolUseFailure` `hookSpecificOutput.additionalContext` → confirmed response write + `hook.before_tool` / `hook.after_tool` receipt, captured generation/turn, no drift/replay; `active_turn` inject unsupported for this CLI |
 | interrupt | stdin `control_request interrupt` for the bound active turn uuid, with the `still_queued` readback; the terminal follows and unknown is not repeated |
 | stop | interrupt the captured busy turn and wait for its native terminal within the core bound, then drop stdin (the CLI exits on EOF) and kill only the direct CLI child by handle; missing terminal evidence retains an unknown turn; grandchildren are reaped by the generation Job on Windows / process group on Unix, not the plugin (see Transport) |
@@ -431,9 +432,11 @@ owned stream-json reader and process waiter. The turn is running while it has no
 `result` (universal status, native `terminal_reason` as `native_status`). That
 terminal is published before its `turn.completed` write resolves, so a racing send
 sees the finished turn; it carries `write_pending` until the write commits or fails.
-It is lost when the observed exit drained stdout without a `result`. A declared gap or
-a lost stream proves none of these, so the daemon monitor settles the turn
-`unknown` after its bounded reads; the transcript is not read for this.
+If a background init is still pending, the snapshot keeps the session `waiting`
+and retains the exact foreground result for recovery.
+Recovery reports a lost turn after an observed exit drains stdout without a
+`result`. If the bounded reads prove no outcome, the daemon settles the turn
+`unknown` without reading the transcript.
 
 Transcript JSONL is later observe/recovery data with file identity/offset where valid,
 not a parallel live producer. No proven replay cursor means gap + exact current

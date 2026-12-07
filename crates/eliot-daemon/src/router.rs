@@ -271,7 +271,7 @@ struct RouterInner {
     stand_store_root: Option<PathBuf>,
     store: StoreHandle,
     autonomy_reader: Arc<tokio::sync::Semaphore>,
-    agent_list_readers: Arc<tokio::sync::Semaphore>,
+    agent_readers: Arc<tokio::sync::Semaphore>,
     projection_readers: Arc<eliot_store::ProjectionReaders>,
     fleet_observations: Mutex<Option<FleetObservationCache>>,
     confirmed_stuck: Mutex<Arc<eliot_store::StuckStates>>,
@@ -768,7 +768,7 @@ impl Router {
                 stand_store_root,
                 store,
                 autonomy_reader: Arc::new(tokio::sync::Semaphore::new(1)),
-                agent_list_readers: Arc::new(tokio::sync::Semaphore::new(4)),
+                agent_readers: Arc::new(tokio::sync::Semaphore::new(4)),
                 confirmed_stuck: Mutex::new(Arc::default()),
                 integration_cleanup: AsyncMutex::new(()),
                 bus,
@@ -4431,12 +4431,14 @@ impl Router {
         require_owner(principal)?;
         let request: ProviderHoldsRequest = params.decode()?;
         request.validate()?;
-        let response = self
-            .inner
-            .store
-            .lock()
-            .await
-            .list_provider_holds(request.after.as_deref(), request.effective_limit())?;
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let response = tokio::task::spawn_blocking(move || {
+            readers.read(|store| {
+                store.list_provider_holds(request.after.as_deref(), request.effective_limit())
+            })
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "provider hold reader failed"))??;
         RpcReply::encode(response).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -5939,7 +5941,7 @@ impl Router {
         let page = if !observations {
             let permit = self
                 .inner
-                .agent_list_readers
+                .agent_readers
                 .clone()
                 .acquire_owned()
                 .await
@@ -6054,7 +6056,7 @@ impl Router {
                 async move {
                     let permit = self
                         .inner
-                        .agent_list_readers
+                        .agent_readers
                         .clone()
                         .acquire_owned()
                         .await
@@ -6231,46 +6233,73 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentResultResponse>> {
         let request: AgentResultRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
-        let response = {
-            let store = self.inner.store.lock().await;
-            self.reauthorize_remote_on(&store, principal, "agent.result", params.as_value())?;
-            let child_generation =
-                hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
-            let agent = store.get_agent(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+        let scope =
+            matches!(principal, Principal::RemoteAccess(..)).then(|| params.as_value().clone());
+        let principal = principal.clone();
+        let router = self.clone();
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let permit = self
+            .inner
+            .agent_readers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Agent readers are closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let response = readers.read(|store| {
+                if let Some(scope) = scope.as_ref() {
+                    router.reauthorize_remote_on(store, &principal, "agent.result", scope)?;
+                }
+                router.read_agent_result(store, &principal, &request)
             })?;
-            let self_generation = match principal {
-                Principal::Agent {
-                    id: caller_id,
-                    generation,
-                } if caller_id == id => Some(*generation),
-                _ => None,
-            };
-            let generation_filter = request.generation.or(self_generation).or(child_generation);
-            let generation = generation_filter.unwrap_or(agent.generation);
-            if let Some(before) = &request.before
-                && (before.generation > generation
-                    || generation_filter.is_some_and(|filter| before.generation != filter))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "result cursor generation is outside the requested generation scope",
-                ));
-            }
-            let mut response = store.agent_result_page(&agent, generation_filter, &request)?;
-            self.mask_unknown_turns(&store, id, &mut response.turns)?;
-            response
-        };
-        request
-            .validate_response(&response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "agent.result response could not be encoded",
-            )
+            request
+                .validate_response(&response)
+                .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
+            RpcReply::encode(response).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "agent.result response could not be encoded",
+                )
+            })
         })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Agent result reader failed"))?
+    }
+
+    fn read_agent_result(
+        &self,
+        store: &eliot_store::Store,
+        principal: &Principal,
+        request: &AgentResultRequest,
+    ) -> Result<eliot_core::api::AgentResultResponse> {
+        let id = request.id.as_str();
+        let child_generation =
+            hierarchy::authorize_agent_status_read(store, principal, id, request.generation)?;
+        let agent = store
+            .get_agent(id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
+        let self_generation = match principal {
+            Principal::Agent {
+                id: caller_id,
+                generation,
+            } if caller_id == id => Some(*generation),
+            _ => None,
+        };
+        let generation_filter = request.generation.or(self_generation).or(child_generation);
+        let generation = generation_filter.unwrap_or(agent.generation);
+        if let Some(before) = &request.before
+            && (before.generation > generation
+                || generation_filter.is_some_and(|filter| before.generation != filter))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "result cursor generation is outside the requested generation scope",
+            ));
+        }
+        let mut response = store.agent_result_page(&agent, generation_filter, request)?;
+        self.mask_unknown_turns(store, id, &mut response.turns)?;
+        Ok(response)
     }
 
     async fn turn_get(
@@ -9171,6 +9200,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "auto_worktree",
         launch_queue::PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
+        eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
         "project_transfer_launch",
         "profile_choice",
         "goal_audit_source",

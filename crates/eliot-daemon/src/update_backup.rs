@@ -32,8 +32,9 @@ const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
-/// adds bound launch frames, and version 3 supports transferred Workspaces.
-pub const CONTROL_READER_VERSION: u8 = 3;
+/// adds bound launch frames, version 3 supports transferred Workspaces, and
+/// version 4 retains the bound launch's check policy on replay.
+pub const CONTROL_READER_VERSION: u8 = 4;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1622,10 +1623,20 @@ struct FrozenControlSubmission {
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
-        }),
-        1..=3 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
+                && record
+                    .payload
+                    .get("check_binding")
+                    .is_none_or(serde_json::Value::is_null)
+                && READER_ZERO_METHODS.contains(&record.method.as_str())
+        }),
+        1..=4 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+            record.version == 1
+                && (reader >= 4
+                    || record
+                        .payload
+                        .get("check_binding")
+                        .is_none_or(serde_json::Value::is_null))
                 && (record.method == "task.adopt"
                     || (reader >= 2
                         && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)

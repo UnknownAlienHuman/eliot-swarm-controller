@@ -354,7 +354,11 @@ impl Store {
     /// Retained configuration view for one turn's exact stamped generation
     /// and revision. `None` when the turn ran under the frozen snapshot.
     /// Reads only retained rows, so later revisions never rewrite it.
-    fn turn_config_view(&self, agent: &Agent, turn: &Turn) -> Result<Option<AgentConfigView>> {
+    pub(super) fn turn_config_view(
+        &self,
+        agent: &Agent,
+        turn: &Turn,
+    ) -> Result<Option<AgentConfigView>> {
         if turn.config_revision == 0 {
             return Ok(None);
         }
@@ -363,6 +367,10 @@ impl Store {
 
     pub fn fill_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
         turn.config = self.turn_config_view(agent, turn)?;
+        self.fill_legacy_turn_readback(agent, turn)
+    }
+
+    pub(super) fn fill_legacy_turn_readback(&self, agent: &Agent, turn: &mut Turn) -> Result<()> {
         let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
         if capabilities.backfill_failed_turn_readback && turn.outcome == Some(TurnOutcome::Failure)
         {
@@ -719,10 +727,7 @@ pub(super) fn apply_agent_config_tx(
             now,
         ],
     ));
-    db!(tx.execute(
-        "UPDATE commands SET config_revision = ?1 WHERE id = ?2",
-        params![revision, command_id],
-    ));
+    db!(set_command_config_revision(tx, revision, command_id));
     get_agent_config_tx(tx, agent_num, generation, revision)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new agent_config row was not visible"))
 }
