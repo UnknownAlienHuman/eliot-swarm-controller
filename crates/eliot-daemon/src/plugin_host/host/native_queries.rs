@@ -34,6 +34,10 @@ pub(super) const MAX_READERS: usize = 4;
 // read-only helpers while admitted commands wait fairly instead of refusing.
 pub(super) const MAX_LAUNCH_READERS: usize = 32;
 const READER_DEADLINE: Duration = Duration::from_secs(25);
+// A cold Codex app-server can spend more than 25 seconds before replying to
+// initialize. Cover its profile read and bounded cleanup without extending
+// interactive discovery deadlines.
+const PROFILE_STORE_DEADLINE: Duration = Duration::from_secs(70);
 /// How long a catalogue or quota read waits for an interactive reader slot.
 const DISCOVERY_SLOT_WAIT: Duration = Duration::from_secs(8);
 const MAX_CURSOR_BYTES: usize = 16 * 1024;
@@ -1447,7 +1451,7 @@ impl PluginHost {
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets =
             metadata_secret_snapshot(&params.profile, &params.target_environment, known);
-        let until = Instant::now() + READER_DEADLINE;
+        let until = Instant::now() + PROFILE_STORE_DEADLINE;
         let read = async {
             let manifest = reader.initialize(harness, until).await?;
             require_proxy_capability(&params.profile, &manifest)?;

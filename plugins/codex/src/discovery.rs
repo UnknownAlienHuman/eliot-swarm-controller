@@ -51,6 +51,7 @@ use tokio::{
 };
 
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const PROFILE_STORE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_EXIT_CONFIRMATION: Duration = Duration::from_millis(500);
 const MAX_PROFILE_BYTES: usize = 128 * 1024;
