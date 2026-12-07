@@ -663,10 +663,9 @@ impl GitProbe {
                     gap = true;
                     format!("{previous}..{head}")
                 }
-                _ => {
-                    gap = true;
-                    head.to_owned()
-                }
+                // Only exit 1 proves non-ancestry. A failed read must retry
+                // rather than permanently gapping otherwise intact history.
+                _ => return Err(unavailable("Git ancestry readback failed")),
             }
         } else {
             head.to_owned()

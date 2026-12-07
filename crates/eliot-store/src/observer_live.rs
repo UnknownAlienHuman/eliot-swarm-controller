@@ -179,26 +179,22 @@ pub(super) fn persist_turn_fact(
             },
         )?;
     } else {
-        db!(tx.execute(
-            "UPDATE turns SET state = ?1, status = ?2, outcome = COALESCE(?3, outcome),
-                              native_status = COALESCE(?4, native_status),
-                              final_text = ?5, started_at = ?6, completed_at = ?7,
-                              usage = COALESCE(?8, usage), messages = messages + ?9
-             WHERE agent = ?10 AND generation = ?11 AND turn_id = ?12",
-            params![
-                turn_state_name(turn.state),
-                turn.status,
-                turn.outcome.as_ref().map(TurnOutcome::as_str),
-                turn.native_status,
-                turn.final_text,
-                turn.started_at,
-                turn.completed_at,
-                usage,
-                i64::from(event.kind == "message.completed"),
-                id,
-                agent.generation,
-                turn_id
-            ],
+        db!(update_observer_turn_fact(
+            tx,
+            ObserverTurnFactWrite {
+                state: turn.state,
+                status: turn.status.as_deref(),
+                outcome: turn.outcome.as_ref().map(TurnOutcome::as_str),
+                native_status: turn.native_status.as_deref(),
+                final_text: turn.final_text.as_deref(),
+                started_at: turn.started_at,
+                completed_at: turn.completed_at,
+                usage: usage.as_deref(),
+                message_increment: i64::from(event.kind == "message.completed"),
+                agent: id,
+                generation: agent.generation,
+                turn_id: &turn_id,
+            },
         ));
     }
     if agent.archived

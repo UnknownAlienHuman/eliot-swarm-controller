@@ -246,11 +246,11 @@ fn restart_resume_base_eligibility() -> String {
                OR (t.state = 'unknown' AND t.turn_id IS NOT COALESCE(
                    json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id'))))
     )
+    -- A stale approval belonged to the old native turn. Only a still-pending
+    -- request fences restart Resume; command and owned-exit fences remain.
     AND NOT EXISTS (
         SELECT 1 FROM pending_requests r
-        WHERE r.agent = a.id
-          AND (r.state = 'pending'
-               OR (r.generation = a.generation AND r.state = 'stale'))
+        WHERE r.agent = a.id AND r.state = 'pending'
     )
  "#,
         interrupted_work = RESTART_INTERRUPTED_WORK,
@@ -375,35 +375,93 @@ pub(super) fn restart_resume_blocked_on(
 
 /// Check in the admission transaction, after the parent batch has settled.
 /// Filtering the page itself would skip children across cursor boundaries
-/// before their parents can leave the terminal generation.
-pub(super) fn restart_ancestor_fences_resume_tx(
+/// before their parents can leave the terminal generation. A child deferred
+/// solely by ancestors still eligible in this startup pass whose latest
+/// restart intent was definitively rejected by a Provider Hold has retryable
+/// coverage. A newer refusal or any other ancestor fence leaves the scan
+/// incomplete.
+fn restart_ancestor_fence_code_tx(
     connection: &Connection,
     agent: i64,
-) -> Result<bool> {
+    startup_through: Option<i64>,
+) -> Result<Option<ErrorCode>> {
     let query = format!(
         "WITH RECURSIVE ancestors(id, parent) AS (
              SELECT p.id, p.parent FROM agents child JOIN agents p ON p.id = child.parent
              WHERE child.id = ?1
              UNION ALL
              SELECT p.id, p.parent FROM ancestors child JOIN agents p ON p.id = child.parent
-         )
-         SELECT EXISTS (
-             SELECT 1 FROM ancestors p JOIN agents a ON a.id = p.id
+         ), eligible(id, generation) AS (
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
+             {RESTART_RESUME_EVENT}
+             WHERE {eligibility}
+               AND (?4 IS NULL OR (restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED}))
+         ), blocked(id, generation) AS (
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              {RESTART_RESUME_EVENT}
              WHERE a.state IN ('lost', 'stopped') AND a.archived = 0
                  AND (({RESTART_INTERRUPTED_WORK}) OR ({RESTART_CLEAN_IDLE_SESSION})
                       OR ({RESTART_UNDELIVERED_INPUT}))
-             UNION ALL
-             SELECT 1 FROM ancestors p JOIN agents a ON a.id = p.id
+             UNION
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              JOIN commands c ON c.target = a.id AND c.generation = a.generation
              JOIN restart_resume_intents r ON r.command_id = c.id
              WHERE a.archived = 0
                  AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown', 'failed', 'rejected')
-         )"
+         )
+         SELECT EXISTS (SELECT 1 FROM blocked),
+                NOT EXISTS (
+                    SELECT 1 FROM blocked b
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM eligible e
+                        WHERE e.id = b.id AND e.generation = b.generation
+                    )
+                    OR NOT EXISTS (
+                        SELECT 1 FROM commands c
+                        JOIN restart_resume_intents r ON r.command_id = c.id
+                        WHERE c.target = b.id AND c.generation = b.generation
+                          AND c.id = (
+                              SELECT latest.id FROM commands latest
+                              JOIN restart_resume_intents intent ON intent.command_id = latest.id
+                              WHERE latest.target = b.id AND latest.generation = b.generation
+                              ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1
+                          )
+                          AND c.verb = 'resume' AND c.principal = 'owner'
+                          AND c.state = 'rejected'
+                          AND COALESCE(json_extract(c.outcome, '$.code'),
+                                       json_extract(c.outcome, '$.reason')) IS 'provider_held'
+                          AND json_extract(c.outcome, '$.native_dispatched') IS NOT 1
+                    )
+         )",
+        eligibility = restart_resume_base_eligibility(),
     );
-    connection
-        .query_row(&query, [agent], |row| row.get(0))
-        .map_err(sql_error!())
+    let (blocked, held_only): (bool, bool) = connection
+        .query_row(
+            &query,
+            params![
+                agent,
+                Option::<i64>::None,
+                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?,
+                startup_through,
+                startup_through
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error!())?;
+    Ok(if !blocked {
+        None
+    } else if held_only {
+        Some(ErrorCode::ProviderHeld)
+    } else {
+        Some(ErrorCode::Busy)
+    })
+}
+
+pub(super) fn restart_ancestor_fences_resume_tx(
+    connection: &Connection,
+    agent: i64,
+) -> Result<bool> {
+    Ok(restart_ancestor_fence_code_tx(connection, agent, None)?.is_some())
 }
 
 pub(super) fn require_restart_resume_candidate_tx(
@@ -411,12 +469,14 @@ pub(super) fn require_restart_resume_candidate_tx(
     agent: &str,
     generation: i64,
     resume_text: Option<&str>,
+    startup_through: Option<i64>,
 ) -> Result<()> {
     let agent_num = parse_agent_id(agent)?;
     let eligibility = restart_resume_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
-         WHERE a.id = ?1 AND a.generation = ?2 AND {eligibility})"
+         WHERE a.id = ?1 AND a.generation = ?2 AND {eligibility}
+           AND (?4 IS NULL OR (restart.seq <= ?5 AND {STARTUP_RESUME_UNDECIDED})))"
     );
     let candidate: bool = connection
         .query_row(
@@ -424,7 +484,9 @@ pub(super) fn require_restart_resume_candidate_tx(
             params![
                 agent_num,
                 generation,
-                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?
+                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?,
+                startup_through,
+                startup_through
             ],
             |row| row.get(0),
         )
@@ -445,9 +507,9 @@ pub(super) fn require_restart_resume_candidate_tx(
             ),
         ));
     }
-    if restart_ancestor_fences_resume_tx(connection, agent_num)? {
+    if let Some(code) = restart_ancestor_fence_code_tx(connection, agent_num, startup_through)? {
         return Err(Error::new(
-            ErrorCode::Busy,
+            code,
             format!("restart Resume for {agent} is waiting for a restart-affected ancestor"),
         ));
     }
@@ -658,7 +720,7 @@ impl Store {
                )
                AND NOT EXISTS (
                    SELECT 1 FROM pending_requests r WHERE r.agent = a.id
-                   AND (r.state = 'pending' OR (r.generation = e.generation AND r.state = 'stale'))
+                   AND r.state = 'pending'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM goal_markers g WHERE g.agent = a.id
@@ -1159,13 +1221,11 @@ impl Store {
                 ));
             }
             let owner = format!("agent:{agent}#{generation}");
-            let processes = tx
-                .execute(
-                    "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running', 'unknown')",
-                    params![now, owner],
-                )
-                .map_err(sql_error!())?;
+            let processes = processes::close_restart_custody_processes(
+                &tx,
+                processes::OwnerProcessExit { owner: &owner, now },
+            )
+            .map_err(sql_error!())?;
             source_state::close_os(&tx, now, agent_num, generation).map_err(sql_error!())?;
             let mut events = Vec::new();
             if release_proven_generation_tx(&tx, agent_num, generation)? {

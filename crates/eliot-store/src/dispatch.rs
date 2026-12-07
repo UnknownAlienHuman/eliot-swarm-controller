@@ -493,10 +493,16 @@ fn dispatch_resume_tx(
             "model": source.model,
             "effort": source.effort,
         }))?;
-        db!(tx.execute(
-            "INSERT INTO agent_config(agent, generation, revision, requested, effective, application, provenance, command_id, created_at)
-             VALUES (?1, ?2, 1, ?3, ?4, 'next_turn', 'inherited_from', ?5, ?6)",
-            params![agent_num, next_generation, requested, effective, id, now],
+        db!(config_overlay::inherit_agent_config_tx(
+            tx,
+            config_overlay::InheritedAgentConfig {
+                agent: agent_num,
+                generation: next_generation,
+                requested_json: &requested,
+                effective_json: &effective,
+                command_id: id,
+                created_at: now,
+            },
         ));
         db!(inherit_command_config_revision(tx, id));
     }
