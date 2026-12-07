@@ -408,7 +408,7 @@ fn is_preemptible_read(method: &str) -> bool {
     matches!(method, "agent.snapshot" | "agent.models")
 }
 
-pub(crate) async fn run() -> Result<()> {
+pub async fn run_opencode() -> Result<()> {
     let (request_tx, requests) = mpsc::channel(16);
     let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
     let result = run_attached(None, requests, None).await;
@@ -532,7 +532,7 @@ pub(crate) async fn run_attached(
     }
 
     if !completed_shutdown && !native_endpoint_retired {
-        plugin.shutdown_owned().await;
+        let _ = plugin.shutdown_paths(true).await;
     }
     if native_endpoint_retired {
         native_retirement
@@ -693,7 +693,7 @@ impl OpenCodePlugin {
             | "task.initial_readback"
             | "task.initial_send"
             | "task.turn_control" => self.task_dispatch(&request.method, &request.params).await,
-            "shutdown" => self.shutdown().await,
+            "shutdown" => self.shutdown_paths(false).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "OpenCode plugin method is not implemented",
@@ -4181,14 +4181,6 @@ impl OpenCodePlugin {
         // native source while the daemon owns process custody.
         terminate_session(session, false).await?;
         Ok(json!({"state": "applied"}))
-    }
-
-    async fn shutdown(&mut self) -> Result<Value> {
-        self.shutdown_paths(false).await
-    }
-
-    async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_paths(true).await;
     }
 
     async fn shutdown_paths(&mut self, best_effort: bool) -> Result<Value> {

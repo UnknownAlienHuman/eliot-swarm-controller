@@ -704,7 +704,7 @@ fn agent_settings_match(
         && readback.model == model
         && readback.model_provider == plan.route.provider()
         && paths_equal(Path::new(&readback.cwd), &plan.workspace)
-        && readback_approval_matches(&readback.approval_policy, &plan.approval_policy)
+        && readback.approval_policy.as_str() == Some(plan.approval_policy.as_str())
         && effort.is_none_or(|expected| {
             readback
                 .reasoning_effort
@@ -1936,7 +1936,7 @@ fn toml_string(value: &str) -> Result<String> {
     })
 }
 
-pub(crate) async fn run() -> Result<()> {
+pub async fn run_codex() -> Result<()> {
     let peer = Peer::stdio();
     let client = peer.client();
     let (request_tx, requests) = mpsc::channel(16);
@@ -2139,7 +2139,7 @@ pub(crate) async fn run_attached(
             };
             native_endpoint_retired = true;
         } else {
-            plugin.shutdown_owned().await;
+            let _ = plugin.shutdown_all(None, true).await;
         }
     }
     if native_endpoint_retired {
@@ -6687,10 +6687,6 @@ impl CodexPlugin {
         self.shutdown_all(stop.as_ref(), false).await
     }
 
-    async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_all(None, true).await;
-    }
-
     async fn shutdown_all(
         &mut self,
         stop: Option<&CommandScope>,
@@ -7296,10 +7292,6 @@ fn sandbox_matches(
         }
         _ => false,
     }
-}
-
-fn readback_approval_matches(actual: &Value, requested: &str) -> bool {
-    actual.as_str() == Some(requested)
 }
 
 async fn verify_resume_preflight(
