@@ -894,12 +894,32 @@ impl Router {
                         return None;
                     }
                 };
-                let binding = match self
-                    .inner
-                    .plugin_host
-                    .profile_store(agent.profile_snapshot.clone(), workspace)
-                    .await
-                {
+                let mut committed = self.inner.bus.subscribe();
+                match self.launch_preparation_active(id, &agent.id).await {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => {
+                        if is_transient_dispatch_snapshot_error(&error) {
+                            self.abandon_unreadable_command(id, &error).await;
+                        } else {
+                            self.reject_undispatched_error(id, &error).await;
+                        }
+                        return None;
+                    }
+                }
+                let binding = match tokio::select! {
+                    binding = self.inner.plugin_host.profile_store(agent.profile_snapshot.clone(), workspace) => binding,
+                    cancelled = self.wait_for_launch_preparation_cancel(id, &agent.id, &mut committed) => {
+                        if let Err(error) = cancelled {
+                            if is_transient_dispatch_snapshot_error(&error) {
+                                self.abandon_unreadable_command(id, &error).await;
+                            } else {
+                                self.reject_undispatched_error(id, &error).await;
+                            }
+                        }
+                        return None;
+                    },
+                } {
                     Ok(binding) => binding,
                     Err(error) => {
                         self.reject_undispatched_error(id, &error).await;
@@ -927,6 +947,101 @@ impl Router {
             start_binding,
             resume_source_state,
         })
+    }
+
+    /// An Owner Stop can withdraw a workspace launch while its detached
+    /// command worker waits for Codex profile.store. Dropping that call closes
+    /// its reply receiver; the owned metadata reader then stops and retains
+    /// its launch slot until process-family cleanup is confirmed.
+    async fn launch_preparation_active(&self, id: &str, agent: &str) -> Result<bool> {
+        loop {
+            let active = {
+                let store = self.inner.store.lock().await;
+                (|| {
+                    let Some(command) = store.get_command(id)? else {
+                        return Ok(false);
+                    };
+                    if !matches!(command.state, CommandState::Accepted | CommandState::Queued) {
+                        return Ok(false);
+                    }
+                    let workspace = store.get_workspace(agent)?.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "launch workspace disappeared before dispatch",
+                        )
+                    })?;
+                    if workspace.start_command_id != id {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "launch workspace changed before dispatch",
+                        ));
+                    }
+                    Ok(workspace
+                        .outcome
+                        .as_ref()
+                        .and_then(|outcome| outcome.get("cancel_requested"))
+                        .and_then(Value::as_bool)
+                        != Some(true))
+                })()
+            };
+            match active {
+                // The Store connection already waits for a SQLite lock before
+                // reporting Busy. Yield between attempts so the Stop writer
+                // can commit; never abandon an accepted start on lock pressure.
+                Err(error) if error.code == ErrorCode::Busy => tokio::task::yield_now().await,
+                other => return other,
+            }
+        }
+    }
+
+    async fn wait_for_launch_preparation_cancel(
+        &self,
+        id: &str,
+        agent: &str,
+        committed: &mut broadcast::Receiver<Event>,
+    ) -> Result<()> {
+        loop {
+            match committed.recv().await {
+                Ok(event)
+                    if event.kind == "command.dispatched"
+                        && event.data.get("verb").and_then(Value::as_str) == Some("stop")
+                        && event
+                            .data
+                            .get("outcome")
+                            .and_then(|value| value.get("stage"))
+                            .and_then(Value::as_str)
+                            == Some("workspace_cancel")
+                        && event
+                            .data
+                            .get("outcome")
+                            .and_then(|value| value.get("start_command_id"))
+                            .and_then(Value::as_str)
+                            == Some(id) =>
+                {
+                    return Ok(());
+                }
+                Ok(event)
+                    if event.data.get("command_id").and_then(Value::as_str) == Some(id)
+                        && matches!(
+                            event.kind.as_str(),
+                            "command.cancelled"
+                                | "command.rejected"
+                                | "command.failed"
+                                | "command.unknown"
+                                | "command.dispatched"
+                        ) =>
+                {
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if !self.launch_preparation_active(id, agent).await? {
+                        return Ok(());
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            }
+        }
     }
 
     /// Commit the dispatch through the one Store writer, waiting on the bus
