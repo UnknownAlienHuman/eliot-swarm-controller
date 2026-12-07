@@ -50,7 +50,6 @@ pub(super) struct LateChildActivity {
     sequence: u64,
     producer: String,
     turn: String,
-    site: &'static str,
     activity: OwnedSubAgentActivity,
     terminal: bool,
     method: String,
@@ -61,7 +60,6 @@ pub(super) struct LateChildActivity {
 struct OwnedSubAgentActivity {
     thread: String,
     kind: String,
-    item_id: String,
 }
 
 pub(super) struct ChildState {
@@ -491,7 +489,6 @@ impl EventProcessor {
         let LateChildActivity {
             producer,
             turn,
-            site,
             activity,
             terminal,
             method,
@@ -513,22 +510,12 @@ impl EventProcessor {
                 .bind_sub_agent_activity(&producer, &activity.thread, Some(&turn), true)
                 .await;
         }
-        let activity = SubAgentActivity {
-            thread: &activity.thread,
-            kind: &activity.kind,
-            item_id: &activity.item_id,
-        };
-        let _ = self
-            .record_sub_agent_activity(&producer, &turn, site, activity)
-            .await;
     }
 
     pub(super) fn handle_late_sub_agent_activity(&mut self, method: &str, params: &Value) -> bool {
-        let site = match method {
-            "item/started" => "codex.native_rpc.late_subagent.item_started",
-            "item/completed" => "codex.native_rpc.late_subagent.item_completed",
-            _ => return false,
-        };
+        if !matches!(method, "item/started" | "item/completed") {
+            return false;
+        }
         if self.child_readbacks.len() >= MAX_CHILD_THREADS {
             return false;
         }
@@ -566,7 +553,6 @@ impl EventProcessor {
         let activity = OwnedSubAgentActivity {
             thread: activity.thread.to_owned(),
             kind: activity.kind.to_owned(),
-            item_id: activity.item_id.to_owned(),
         };
         let sequence = self.children.late_activity_sequence;
         self.children.late_activity_sequence = self.children.late_activity_sequence.wrapping_add(1);
@@ -597,7 +583,6 @@ impl EventProcessor {
                 sequence,
                 producer,
                 turn,
-                site,
                 activity,
                 terminal,
                 method,
@@ -810,7 +795,7 @@ impl EventProcessor {
     /// Other activity is advisory and leaves the child turn to its own frames.
     pub(super) async fn observe_sub_agent_activity(
         &mut self,
-        method: &str,
+        _method: &str,
         producer: &str,
         item: &Value,
         turn: Option<&str>,
@@ -835,62 +820,8 @@ impl EventProcessor {
                 self.bind_sub_agent_activity(producer, activity.thread, Some(turn), false)
                     .await?;
             }
-        } else {
-            let site = if method == "item/started" {
-                "codex.native_rpc.subagent.item_started"
-            } else {
-                "codex.native_rpc.subagent.item_completed"
-            };
-            self.record_sub_agent_activity(producer, turn, site, activity)
-                .await?;
         }
         Ok(true)
-    }
-
-    async fn record_sub_agent_activity(
-        &mut self,
-        producer: &str,
-        producer_turn: &str,
-        site: &'static str,
-        activity: SubAgentActivity<'_>,
-    ) -> Result<()> {
-        // The item carries the producer's turn. A child terminal still requires
-        // the child's own turn/completed event.
-        let native_id = event_id(activity.thread, producer_turn, activity.item_id, site)?;
-        let data = unclassified(site, activity.kind);
-        let subject = if self
-            .child_states
-            .get(activity.thread)
-            .is_some_and(|state| state.ready_committed)
-        {
-            activity.thread
-        } else {
-            producer
-        };
-        if self.child_states.contains_key(subject) {
-            let result = self
-                .child_states
-                .get_mut(subject)
-                .expect("checked")
-                .commit_event(
-                    &mut self.sink,
-                    &self.host,
-                    &self.credential,
-                    UNCLASSIFIED_NATIVE_EVENT,
-                    native_id,
-                    data,
-                )
-                .await;
-            if let Err(error) = result {
-                self.note_child_event_failure(subject, error, "native activity")
-                    .await;
-            }
-            // This is advisory child state. A child publication failure must
-            // not be reclassified as failure of the parent event stream.
-            return Ok(());
-        }
-        self.commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
-            .await
     }
 
     async fn bind_sub_agent_activity(
@@ -2049,7 +1980,6 @@ pub(super) fn started_child(item: &Value) -> Option<&str> {
 struct SubAgentActivity<'a> {
     thread: &'a str,
     kind: &'a str,
-    item_id: &'a str,
 }
 
 impl<'a> SubAgentActivity<'a> {
@@ -2060,18 +1990,14 @@ impl<'a> SubAgentActivity<'a> {
         let thread = item["agentThreadId"]
             .as_str()
             .filter(|id| !id.trim().is_empty())?;
-        let item_id = item["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        item["id"].as_str().filter(|id| !id.trim().is_empty())?;
         let kind = item["kind"].as_str().filter(|kind| {
             matches!(
                 *kind,
                 "started" | "interacted" | "interrupted" | "completed"
             )
         })?;
-        Some(Self {
-            thread,
-            kind,
-            item_id,
-        })
+        Some(Self { thread, kind })
     }
 }
 

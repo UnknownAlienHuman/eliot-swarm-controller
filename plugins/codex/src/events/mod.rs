@@ -2456,6 +2456,29 @@ impl EventProcessor {
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
             }
+            "turn/moderationMetadata" => {
+                if self.status.ready
+                    && params.get("threadId").and_then(Value::as_str)
+                        == self.status.thread_id.as_deref()
+                {
+                    let policy = SecretPolicy::new(self.secrets.iter().cloned());
+                    if let Some(batch) = self.warnings.observe_moderation_metadata(
+                        self.status.thread_id.as_deref(),
+                        &params,
+                        &policy,
+                    )? {
+                        self.commit_warning_batch(batch).await?;
+                    } else {
+                        self.record_unclassified_native("codex.native_rpc.notification", method)
+                            .await?;
+                    }
+                } else if self.status.ready && params.get("threadId").is_none() {
+                    self.record_unclassified_native("codex.native_rpc.notification", method)
+                        .await?;
+                }
+                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
+                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
+            }
             _ if is_advisory_notification(method) => {}
             _ => {
                 if self.status.ready
@@ -3435,6 +3458,8 @@ fn is_advisory_notification(method: &str) -> bool {
     matches!(
         method,
         "thread/status/changed"
+            | "thread/readState/changed"
+            | "skills/changed"
             | "turn/diff/updated"
             | "mcpServer/startupStatus/updated"
             | "item/commandExecution/terminalInteraction"
@@ -3986,6 +4011,7 @@ fn is_tool_type(item_type: &str) -> bool {
             | "dynamicToolCall"
             | "collabAgentToolCall"
             | "webSearch"
+            | "sleep"
             | "imageGeneration"
     )
 }
