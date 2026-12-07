@@ -35,8 +35,6 @@ pub(crate) struct ProjectRegistrationConfig {
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
     pub git: Option<core::api::ProjectGitView>,
-    pub interpreters: BTreeMap<String, toml::Value>,
-    pub run_env: Vec<String>,
     pub format: Vec<String>,
     pub policy: Option<ProjectPolicyConfig>,
     pub command_guards: Vec<ProjectCommandGuard>,
@@ -307,7 +305,7 @@ pub(super) fn project_registrations_in(
     for (id, spanned) in &config.projects {
         let entry = spanned.get_ref();
         let offset = spanned.span().start;
-        if entry.actions.iter().any(|action| action == "run")
+        if entry.actions.iter().any(|action| action.trim() == "run")
             || !entry.interpreters.is_empty()
             || !entry.run_env.is_empty()
         {
@@ -379,7 +377,6 @@ pub(super) fn project_registrations_in(
                             | "approve"
                             | "deny"
                             | "answer"
-                            | "run"
                             | "notify"
                             | "emit"
                             | "mail.send"
@@ -400,8 +397,6 @@ pub(super) fn project_registrations_in(
         if let Some(git) = &git {
             validate_project_git_config(git, source, offset, id)?;
         }
-        let interpreters = entry.interpreters.clone();
-        let run_env = entry.run_env.clone();
         validate_project_command_guards(id, &entry.command_guards, source, offset)?;
 
         projects.push(ProjectRegistrationConfig {
@@ -410,8 +405,6 @@ pub(super) fn project_registrations_in(
             profiles,
             actions,
             git,
-            interpreters,
-            run_env,
             format,
             policy,
             command_guards: entry.command_guards.clone(),

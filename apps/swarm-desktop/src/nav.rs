@@ -800,19 +800,6 @@ pub fn waits(
                 None => format!("Queued launch {}: waiting for its turn", intent.id),
             }),
     );
-    lines.extend(
-        queue
-            .into_iter()
-            .flat_map(|queue| &queue.assignments)
-            .filter(|wait| here(&wait.project))
-            .map(|wait| {
-                format!(
-                    "Automation {} waits: {}",
-                    wait.rule,
-                    wait_reason_words(&wait.reason)
-                )
-            }),
-    );
     lines
 }
 

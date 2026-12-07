@@ -90,9 +90,7 @@ pub use capacity::{
 };
 pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
-pub use context::{
-    ContextDispatch, SendInput, TurnInsertionEvidence, observe_context_digest_warnings,
-};
+pub use context::{ContextDispatch, SendInput, observe_context_digest_warnings};
 pub use coordination::{
     GroupedVarSet, MailSendOutcome, MailSendResult, NoticeClaim, VarSetAudit, VarSetGroupOutcome,
 };
@@ -886,7 +884,7 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: Option<String>,
+    pub profile: String,
     pub route: Option<core::AcceptedRouteBinding>,
 }
 
@@ -1590,7 +1588,6 @@ impl Store {
             submission,
             preparation,
             now,
-            false,
             hierarchy_limits,
             capacity_policy,
         )?;
@@ -6466,6 +6463,13 @@ fn write_exists(connection: &Connection, id: &str) -> Result<bool> {
 }
 
 fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<Command>> {
+    Ok(load_linked_command_record(connection, parent)?.map(|record| record.command))
+}
+
+fn load_linked_command_record(
+    connection: &Connection,
+    parent: &str,
+) -> Result<Option<CommandRecord>> {
     let child_id: Option<String> = connection
         .query_row(
             "SELECT id FROM commands
@@ -6476,7 +6480,7 @@ fn load_linked_command(connection: &Connection, parent: &str) -> Result<Option<C
         .optional()
         .map_err(sql_error!())?;
     match child_id {
-        Some(id) => load_command(connection, &id),
+        Some(id) => load_command_record(connection, &id),
         None => Ok(None),
     }
 }

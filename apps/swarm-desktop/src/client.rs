@@ -1309,12 +1309,9 @@ pub async fn launch_intent(data_dir: &Path, id: &str) -> Result<LaunchIntentView
     Ok(reply)
 }
 
-/// The whole `launch.queue`: queued interactive intents and automation
-/// assignment waits, each with its wait reason, page by page. A watched
-/// intent's reason is read even beyond the first queue page.
+/// Read interactive launch intents and their wait reasons across queue pages.
 pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
     let mut interactive = Vec::new();
-    let mut assignments = Vec::new();
     let mut after = None;
     for _ in 0..ORGANIZATION_PAGES {
         let request = LaunchQueueListRequest {
@@ -1325,13 +1322,12 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
         let reply: LaunchQueueView =
             eliot_client::client_call_typed(data_dir, "launch.queue", &request).await?;
         interactive.extend(reply.interactive);
-        assignments.extend(reply.assignments);
         match reply.next_after {
             Some(cursor) => after = Some(cursor),
             None => {
                 return Ok(LaunchQueueView {
                     interactive,
-                    assignments,
+                    assignments: Vec::new(),
                     next_after: None,
                 });
             }
@@ -1339,7 +1335,7 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
     }
     Ok(LaunchQueueView {
         interactive,
-        assignments,
+        assignments: Vec::new(),
         next_after: after,
     })
 }

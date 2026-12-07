@@ -65,6 +65,7 @@ pub(crate) async fn check_legacy_automation_cutover(
         ));
     }
 
+    store.require_legacy_timer_waits_drained()?;
     crate::config::load_automation_config(data_root)?;
 
     if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {
@@ -77,15 +78,6 @@ pub(crate) async fn check_legacy_automation_cutover(
     }
 
     for project in crate::config::load_project_registration_config(data_root)? {
-        if !project.interpreters.is_empty() || !project.run_env.is_empty() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "legacy automation cutover is blocked by Run grants for project `{}`",
-                    project.id
-                ),
-            ));
-        }
         let registration = projects::legacy_rule_registration(data_root, &project.id).await?;
         if let Some(file) = legacy_rule_file(
             &Path::new(&registration.checkout)
