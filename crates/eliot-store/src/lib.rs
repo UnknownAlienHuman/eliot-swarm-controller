@@ -4101,7 +4101,8 @@ impl Store {
         let mut events = Vec::new();
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
-        Self::recover_lost_native_children_tx(&tx, now, &mut events)?;
+        let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
+        Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;
         let mut stops = Vec::new();
         for (command_id, target, generation, verb, encoded_outcome, dispatched) in
             dispatched_commands
