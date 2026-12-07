@@ -596,6 +596,16 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
+    store.require_legacy_journal_drained()?;
+    let converted = crate::work_truth::retire_legacy_agent_journals(data_dir.path()).await?;
+    if converted != 0 {
+        logging::record(
+            &policy,
+            "daemon.legacy_agent_journals_retired",
+            &[("refs", &converted.to_string())],
+            None,
+        );
+    }
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path())?;
     crate::automation::check_project_overlays(data_dir.path()).await?;
