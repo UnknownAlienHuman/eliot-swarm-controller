@@ -111,48 +111,54 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
         return Ok(false);
     };
     let mut nodes = HashMap::new();
-    read_history_records(&path, &root.join("projects"), deadline, |record| {
-        if record["sessionId"].as_str() != Some(r.native_ref.as_str())
-            || record["isSidechain"].as_bool() != Some(false)
-        {
-            return Ok(());
-        }
-        let Some(id) = record["uuid"].as_str().filter(|s| is_native_uuid(s)) else {
-            return Ok(());
-        };
-        let user = record["type"] == "user" && record["message"]["role"] == "user";
-        let content = record["message"]["content"].as_array();
-        let tool_result = content.is_some_and(|parts| {
-            !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result")
-        });
-        let marker=user && record.get("turnOrigin").is_none() && record.get("turnPromptId").is_none()
+    read_history_records(
+        &path,
+        &root.join("projects"),
+        deadline,
+        r.native_ref.as_bytes(),
+        |record| {
+            if record["sessionId"].as_str() != Some(r.native_ref.as_str())
+                || record["isSidechain"].as_bool() != Some(false)
+            {
+                return Ok(());
+            }
+            let Some(id) = record["uuid"].as_str().filter(|s| is_native_uuid(s)) else {
+                return Ok(());
+            };
+            let user = record["type"] == "user" && record["message"]["role"] == "user";
+            let content = record["message"]["content"].as_array();
+            let tool_result = content.is_some_and(|parts| {
+                !parts.is_empty() && parts.iter().all(|part| part["type"] == "tool_result")
+            });
+            let marker=user && record.get("turnOrigin").is_none() && record.get("turnPromptId").is_none()
             && content.is_some_and(|parts| matches!(parts.as_slice(),[part]
                 if part["type"]=="text" && matches!(part["text"].as_str(),
                     Some("[Request interrupted by user]" | "[Request interrupted by user for tool use]"))));
-        let node = Node {
-            parent: record["parentUuid"]
-                .as_str()
-                .filter(|id| is_native_uuid(id))
-                .map(str::to_owned),
-            prompt: record["promptId"]
-                .as_str()
-                .filter(|id| is_native_uuid(id))
-                .map(str::to_owned),
-            input: user && !tool_result && !marker,
-            sdk_input: record["turnOrigin"] == "sdk"
-                && record["turnPromptId"].as_str().is_some_and(|id| {
-                    is_native_uuid(id) && record["promptId"].as_str() == Some(id)
-                }),
-            interrupt: marker,
-        };
-        if nodes.insert(id.to_owned(), node).is_some() {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Claude transcript repeats a native message identity",
-            ));
-        }
-        Ok(())
-    })?;
+            let node = Node {
+                parent: record["parentUuid"]
+                    .as_str()
+                    .filter(|id| is_native_uuid(id))
+                    .map(str::to_owned),
+                prompt: record["promptId"]
+                    .as_str()
+                    .filter(|id| is_native_uuid(id))
+                    .map(str::to_owned),
+                input: user && !tool_result && !marker,
+                sdk_input: record["turnOrigin"] == "sdk"
+                    && record["turnPromptId"].as_str().is_some_and(|id| {
+                        is_native_uuid(id) && record["promptId"].as_str() == Some(id)
+                    }),
+                interrupt: marker,
+            };
+            if nodes.insert(id.to_owned(), node).is_some() {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Claude transcript repeats a native message identity",
+                ));
+            }
+            Ok(())
+        },
+    )?;
     let Some(input) = nodes
         .get(&r.turn_id)
         .filter(|node| node.input && node.sdk_input && node.prompt.is_some())
