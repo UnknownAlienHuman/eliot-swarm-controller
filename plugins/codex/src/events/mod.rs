@@ -3221,6 +3221,14 @@ pub(crate) fn task_native_fact(
         Ok(Some(event))
     };
 
+    // Codex v2 Turn.startedAt/completedAt are Unix seconds. Item lifecycle
+    // notifications use the distinct *AtMs fields and need no conversion.
+    let turn_at_ms = |seconds: Option<i64>| {
+        seconds
+            .filter(|seconds| *seconds >= 0)
+            .and_then(|seconds| seconds.checked_mul(1_000))
+    };
+
     match method {
         "turn/started" => {
             let notification: NativeTurnStartedNotification =
@@ -3233,15 +3241,11 @@ pub(crate) fn task_native_fact(
                 "turn_id": notification.turn.id,
                 "native_status": turn_status(&notification.turn.status),
             });
-            if let Some(started_at) = notification.turn.started_at {
+            let started_at_ms = turn_at_ms(notification.turn.started_at);
+            if let Some(started_at) = started_at_ms {
                 data["native_at_ms"] = json!(started_at);
             }
-            event(
-                "turn.started",
-                expected_turn,
-                data,
-                notification.turn.started_at,
-            )
+            event("turn.started", expected_turn, data, started_at_ms)
         }
         "turn/completed" => {
             let notification: NativeTurnCompletedNotification =
@@ -3313,15 +3317,11 @@ pub(crate) fn task_native_fact(
                     data["provider_restriction"] = value;
                 }
             }
-            if let Some(completed_at) = notification.turn.completed_at {
+            let completed_at_ms = turn_at_ms(notification.turn.completed_at);
+            if let Some(completed_at) = completed_at_ms {
                 data["native_at_ms"] = json!(completed_at);
             }
-            event(
-                "turn.completed",
-                expected_turn,
-                data,
-                notification.turn.completed_at,
-            )
+            event("turn.completed", expected_turn, data, completed_at_ms)
         }
         "item/started" => {
             let notification: NativeItemStarted = serde_json::from_value(params.clone())
