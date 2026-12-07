@@ -4658,6 +4658,15 @@ why = "история настроек переписывается под од�
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/source_state.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Own source_state writes through typed Store operations in existing transactions."
+why = "One module owns source state persistence across recovery and observation callers."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/source_batches.rs"
 fate = "keep"
 stage = 9

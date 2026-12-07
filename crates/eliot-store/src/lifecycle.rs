@@ -299,9 +299,9 @@ impl Store {
                     "unspawned start proof does not match the current starting generation",
                 ));
             }
-            tx.execute(
-                "UPDATE source_state SET state='closed', health='error', updated_at=?1
-                WHERE agent=?2 AND generation=?3 AND source NOT IN ('git','workspace_process')",
+            source_state::execute(
+                tx,
+                source_state::SourceStateWrite::CloseUnspawnedStartSources,
                 params![now, agent_num, generation],
             )
             .map_err(sql_error!())?;
@@ -1922,9 +1922,9 @@ pub(super) fn transition_lost_tx(
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'stale', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::CloseLostSources,
         params![now, agent_num, generation],
     ));
     // The typed `where` names the process boundary; the origin is the
@@ -2088,9 +2088,9 @@ fn fail_start_tx(
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'error', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::CloseFailedSources,
         params![now, agent_num, generation],
     ));
     // The failed command's outcome is the process evidence: a recorded
@@ -2367,9 +2367,9 @@ pub(super) fn stop_agent_tx(
     ));
     super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::CloseStoppedSources,
         params![now, agent_num, generation],
     ));
     events.push(insert_daemon_event_for_command(

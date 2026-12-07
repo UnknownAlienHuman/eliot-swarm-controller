@@ -492,6 +492,7 @@ mod resolution;
 mod retention;
 mod schema;
 mod source_batches;
+mod source_state;
 pub use source_batches::{
     CLOSED_SOURCE_BATCH_LOCATION, CompletionWorktreeCapture, PreparedSourceBatch, ReadyToolBatch,
 };
@@ -4037,9 +4038,10 @@ impl Store {
         ));
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE state = 'open'
-             AND EXISTS(SELECT 1 FROM agents a WHERE a.id = source_state.agent AND a.observe_only = 1)", [now],
+        db!(source_state::execute(
+            &tx,
+            source_state::SourceStateWrite::StaleObserveOnlyAtRestart,
+            [now],
         ));
         let adopted_process_owners = encode_json(
             &adopted
@@ -4052,10 +4054,9 @@ impl Store {
              WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
             params![now, adopted_process_owners],
         ));
-        db!(tx.execute(
-            "UPDATE source_state SET health = 'stale', updated_at = ?1
-             WHERE source IN ('os', 'git', 'workspace_process') AND state = 'open'
-               AND (source <> 'os' OR agent NOT IN (SELECT value FROM json_each(?2)))",
+        db!(source_state::execute(
+            &tx,
+            source_state::SourceStateWrite::StaleNativeAtRestart,
             params![now, agent_ids],
         ));
         // Clear only commandless notice reservations (crash between claim
@@ -4578,9 +4579,9 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, 'os')",
                     params![agent_num, generation, scope.family(), scope.source()],
                 ));
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
+                db!(source_state::execute(
+                    &tx,
+                    source_state::SourceStateWrite::OpenProcessSource,
                     params![agent_num, generation, scope.source(), now],
                 ));
                 events.push(insert_daemon_event(
@@ -4686,9 +4687,9 @@ impl Store {
         };
         let mut events = Vec::new();
         if state != source.state || health != source.health {
-            db!(tx.execute(
-                "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-                 WHERE agent = ?4 AND generation = ?5 AND source = ?6",
+            db!(source_state::execute(
+                &tx,
+                source_state::SourceStateWrite::SetProcessSourceStatus,
                 params![state, health, now, agent_num, generation, scope.source()],
             ));
             events.push(insert_daemon_event(
@@ -4848,9 +4849,9 @@ impl Store {
                         params![agent_num, generation, family],
                     ));
                 }
-                db!(tx.execute(
-                    "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                     VALUES (?1, ?2, 'git', 'open', 'ok', ?3)",
+                db!(source_state::execute(
+                    &tx,
+                    source_state::SourceStateWrite::OpenGitSource,
                     params![agent_num, generation, now],
                 ));
                 events.push(insert_daemon_event(
@@ -5001,9 +5002,9 @@ fn close_drained_workspace_process_source(
     if state == source.state && health == source.health {
         return Ok(());
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-         WHERE agent = ?4 AND generation = ?5 AND source = 'workspace_process' AND state = 'open'",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::CloseWorkspaceProcessSource,
         params![state, health, now, agent, generation],
     ));
     events.push(insert_daemon_event(
@@ -7616,9 +7617,9 @@ fn install_initial_source_plan(
     // manifest plan is installed by `install_plugin_sources` after PluginHost
     // manifest validation and before `agent.start`, so launch/resume dispatch
     // must not choose families per harness here.
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::OpenInitialSource,
         params![agent, generation, INITIAL_SOURCE, now],
     ));
     Ok(())
@@ -7638,9 +7639,9 @@ fn install_stream_source_plan(
             params![agent, generation, family, INITIAL_SOURCE],
         ));
     }
-    db!(tx.execute(
-        "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-         VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::OpenStreamSource,
         params![agent, generation, INITIAL_SOURCE, now],
     ));
     Ok(())

@@ -402,9 +402,9 @@ fn dispatch_resume_tx(
             json!({"command_id": old_id, "reason": "generation_resumed"}),
         )?);
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND state = 'open' AND source NOT IN ('os', 'git', 'workspace_process')",
+    db!(source_state::execute(
+        tx,
+        source_state::SourceStateWrite::CloseNonNativeForResume,
         params![now, agent_num, agent.generation],
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;

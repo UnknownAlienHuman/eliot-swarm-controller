@@ -157,9 +157,9 @@ impl Store {
             }
         }
         if source.is_none() {
-            db!(tx.execute(
-                "INSERT INTO source_state(agent, generation, source, state, health, updated_at)
-                 VALUES (?1, ?2, ?3, 'open', 'ok', ?4)",
+            db!(source_state::execute(
+                &tx,
+                source_state::SourceStateWrite::OpenNativeInitialSource,
                 params![agent_num, generation, INITIAL_SOURCE, now],
             ));
         }

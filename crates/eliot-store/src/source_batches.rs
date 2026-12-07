@@ -1802,25 +1802,22 @@ impl Store {
             Some(gap.generation),
             gap_data,
         )?;
-        let changed = tx
-            .execute(
-                "UPDATE source_state
-                 SET gap_id = ?1, gap_digest = ?2, gap_from = ?3, gap_to = ?4,
-                     gap_seq = ?5, updated_at = ?6
-                 WHERE agent = ?7 AND generation = ?8 AND source = ?9",
-                params![
-                    gap.gap_id,
-                    gap_digest,
-                    gap.from,
-                    gap.to,
-                    event.seq,
-                    now,
-                    agent_num,
-                    gap.generation,
-                    gap.source,
-                ],
-            )
-            .map_err(sql_error!())?;
+        let changed = source_state::execute(
+            &tx,
+            source_state::SourceStateWrite::RecordSourceGap,
+            params![
+                gap.gap_id,
+                gap_digest,
+                gap.from,
+                gap.to,
+                event.seq,
+                now,
+                agent_num,
+                gap.generation,
+                gap.source,
+            ],
+        )
+        .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -2729,29 +2726,28 @@ impl Store {
         } else {
             "open"
         };
-        db!(tx.execute(
-            "UPDATE source_state
-             SET cursor = ?1, last_store_seq = COALESCE(NULLIF(?2, 0), last_store_seq), last_batch_id = ?3,
-                 last_batch_digest = ?4, last_batch_first_seq = ?5,
-                 last_batch_last_seq = ?6, state = ?7, updated_at = ?8,
-                 last_batch_dropped = ?12, last_batch_replay = ?13
-             WHERE agent = ?9 AND generation = ?10 AND source = ?11",
-            params![
-                batch.cursor,
-                last_seq,
-                batch.batch_id,
-                batch_digest,
-                first_seq,
-                last_seq,
-                source_state,
-                now,
-                agent_num,
-                batch.generation,
-                batch.source,
-                dropped_unclassified,
-                encode_json(&replay_payload)?,
-            ],
-        ), "UPDATE source_state batch receipt");
+        db!(
+            source_state::execute(
+                tx,
+                source_state::SourceStateWrite::CommitBatchReceipt,
+                params![
+                    batch.cursor,
+                    last_seq,
+                    batch.batch_id,
+                    batch_digest,
+                    first_seq,
+                    last_seq,
+                    source_state,
+                    now,
+                    agent_num,
+                    batch.generation,
+                    batch.source,
+                    dropped_unclassified,
+                    encode_json(&replay_payload)?,
+                ],
+            ),
+            "UPDATE source_state batch receipt"
+        );
         let native_wake_cancel =
             read_native_wake_cancellation(tx, agent_num, batch.generation, first_seq, last_seq)?;
         Ok(BatchCommit {

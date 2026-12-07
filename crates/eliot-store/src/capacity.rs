@@ -1161,9 +1161,9 @@ impl Store {
                     params![now, owner],
                 )
                 .map_err(sql_error!())?;
-            tx.execute(
-                "UPDATE source_state SET state = 'closed', updated_at = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND source = 'os' AND state = 'open'",
+            source_state::execute(
+                &tx,
+                source_state::SourceStateWrite::CloseOsAfterCapacityRelease,
                 params![now, agent_num, generation],
             )
             .map_err(sql_error!())?;
