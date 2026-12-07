@@ -463,7 +463,26 @@ async fn run_agent_startup(
         Some((model, effort, revision)) => (model, effort, Some(revision)),
         None => (None, None, None),
     };
-    let commit_roots = resolve_commit_roots(actor).await;
+    let commit_roots = match resolve_commit_roots(actor).await {
+        Ok(commit_roots) => commit_roots,
+        Err(error) => {
+            let origin = startup_loss_origin(&error);
+            cleanup_startup(
+                actor,
+                child
+                    .take()
+                    .expect("actor owns the starting child until cleanup"),
+                &mut *event_task,
+                stderr_capture,
+                pending_failure,
+                true,
+                origin,
+            )
+            .await;
+            let _ = started.send(Err(error));
+            return false;
+        }
+    };
     let start_params = AgentStartParams {
         agent_id: actor.agent.id.clone(),
         generation: actor.agent.generation,

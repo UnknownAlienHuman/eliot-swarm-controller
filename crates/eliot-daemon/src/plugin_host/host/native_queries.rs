@@ -590,7 +590,7 @@ impl PluginHost {
             params.effort_override = if caps.effort { overlay.effort } else { None };
             params.config_revision = Some(overlay.revision);
         }
-        params.commit_roots = super::commit_roots_for(&agent, &self.state.store).await;
+        params.commit_roots = super::commit_roots_for(&agent, &self.state.store).await?;
         let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
         let host = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
