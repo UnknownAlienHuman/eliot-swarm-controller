@@ -361,57 +361,83 @@ fn validate_control_journal(
     Ok(replay_from)
 }
 
-/// Called while holding the one Store writer guard. Repeating an interrupted
-/// append either completes the exact Store frame or settles an already synced head.
-pub(crate) fn drain_task_controls(root: &Path, store: &mut Store) -> Result<()> {
-    while let Some((seq, hash, raw)) = store.next_task_control(0)? {
-        let watermark = store.task_control_watermark()?;
-        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
-        if Some(seq) != watermark.0.checked_add(1)
-            || frame_seq != seq
-            || previous != watermark.1
-            || eliot_core::task_revision_digest(raw.as_bytes()) != hash
-        {
-            return Err(control_gap(format!(
-                "pending record {seq} is out of Store order"
-            )));
-        }
-        let head = read_control_head(root)?
-            .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
-        let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
-        let mut frame = raw.into_bytes();
-        frame.push(b'\n');
-        if head.identifies(&watermark) {
-            let written = check_control_suffix(&mut file, head.end, &frame)?;
-            file.write_all(&frame[written..]).map_err(journal_io)?;
-            file.sync_all().map_err(journal_io)?;
-            let end = file.stream_position().map_err(journal_io)?;
-            write_control_head(
-                root,
-                &ControlHead {
-                    version: 1,
-                    seq,
-                    hash: hash.clone(),
-                    end,
-                },
-            )?;
-        } else if head.seq == seq && head.hash == hash {
-            let start = head.end.checked_sub(frame.len() as u64).ok_or_else(|| {
-                control_gap(format!("invalid witnessed boundary at record {seq}"))
-            })?;
-            if check_control_suffix(&mut file, start, &frame)? != frame.len() {
-                return Err(control_gap(format!("witnessed record {seq} is incomplete")));
-            }
-            file.sync_all().map_err(journal_io)?;
-            sync_directory(root)?;
-        } else {
-            return Err(control_gap(format!(
-                "control.head and the Store disagree before record {seq}"
-            )));
-        }
-        store.acknowledge_task_control(seq, &hash)?;
+pub(crate) type PendingTaskControl = (i64, String, String);
+
+/// The append lane writes one frame and its head before advancing to the next
+/// frame. After a cancelled drain, the Store may still owe both FULL ACKs.
+pub(crate) fn witness_task_control(
+    root: &Path,
+    watermark: &(i64, String),
+    pending: &PendingTaskControl,
+    successor: Option<&PendingTaskControl>,
+) -> Result<()> {
+    let (seq, hash, _) = pending;
+    let frame = checked_control_frame((watermark.0, &watermark.1), pending)?;
+    let head = read_control_head(root)?
+        .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
+    let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
+    if head.identifies(watermark) {
+        let written = check_control_suffix(&mut file, head.end, &frame)?;
+        file.write_all(&frame[written..]).map_err(journal_io)?;
+        file.sync_all().map_err(journal_io)?;
+        return write_control_head(
+            root,
+            &ControlHead {
+                version: 1,
+                seq: *seq,
+                hash: hash.clone(),
+                end: file.stream_position().map_err(journal_io)?,
+            },
+        );
     }
-    Ok(())
+    let successor_frame = successor
+        .map(|record| checked_control_frame((*seq, hash), record))
+        .transpose()?
+        .unwrap_or_default();
+    let (witnessed, suffix) = if head.seq == *seq && head.hash == *hash {
+        ([frame.as_slice(), &[][..]], successor_frame.as_slice())
+    } else if successor.is_some_and(|(seq, hash, _)| head.seq == *seq && head.hash == *hash) {
+        ([frame.as_slice(), successor_frame.as_slice()], &[][..])
+    } else {
+        return Err(control_gap("control.head differs from the pending prefix"));
+    };
+    let start = head
+        .end
+        .checked_sub(witnessed.iter().map(|frame| frame.len() as u64).sum())
+        .ok_or_else(|| control_gap("invalid witnessed pending prefix boundary"))?;
+    file.seek(SeekFrom::Start(start)).map_err(journal_io)?;
+    let mut actual = Vec::new();
+    for frame in witnessed {
+        actual.resize(frame.len(), 0);
+        file.read_exact(&mut actual).map_err(journal_io)?;
+        if actual != frame {
+            return Err(control_gap("witnessed pending prefix differs from Store"));
+        }
+    }
+    check_control_suffix(&mut file, head.end, suffix)?;
+    // A failed head replacement may have reached the final path before
+    // reporting a directory sync failure. Re-sync before accepting it.
+    file.sync_all().map_err(journal_io)?;
+    sync_directory(root)
+}
+
+fn checked_control_frame(
+    (previous_seq, previous_hash): (i64, &str),
+    (seq, hash, raw): &PendingTaskControl,
+) -> Result<Vec<u8>> {
+    let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(raw)?;
+    if Some(*seq) != previous_seq.checked_add(1)
+        || frame_seq != *seq
+        || previous != previous_hash
+        || eliot_core::task_revision_digest(raw.as_bytes()) != *hash
+    {
+        return Err(control_gap(format!(
+            "pending record {seq} is out of Store order"
+        )));
+    }
+    let mut frame = raw.as_bytes().to_vec();
+    frame.push(b'\n');
+    Ok(frame)
 }
 
 /// Boot holds the daemon lock and has admitted no work. Validate the complete
@@ -482,7 +508,12 @@ pub(crate) fn recover_task_controls(
                 .acknowledge_task_control(seq, &eliot_core::task_revision_digest(raw.as_bytes()))?;
         }
     }
-    drain_task_controls(root, store)
+    while let Some((seq, hash, raw)) = store.next_task_control(0)? {
+        let pending = (seq, hash, raw);
+        witness_task_control(root, &store.task_control_watermark()?, &pending, None)?;
+        store.acknowledge_task_control(seq, &pending.1)?;
+    }
+    Ok(())
 }
 
 pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
