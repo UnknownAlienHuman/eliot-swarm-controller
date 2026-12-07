@@ -2811,6 +2811,19 @@ fn unavailable(message: &str) -> Error {
     Error::new(ErrorCode::Unavailable, message)
 }
 
+/// A fingerprint failure that must stay pending and retried instead of
+/// refused: the content walk ran out of time, or a status capture hit the
+/// shared observation deadline. Genuine read failures stay refused.
+pub(crate) fn is_fingerprint_deadline_exceeded(error: &Error) -> bool {
+    error.code == ErrorCode::Unavailable
+        && matches!(
+            error.message.as_str(),
+            "workspace content digest: deadline_elapsed"
+                | "Git observation deadline elapsed"
+                | "Git observation timed out"
+        )
+}
+
 fn dirty_worktree_digest(
     root: &Path,
     dirty: &[GitPathStatus],
