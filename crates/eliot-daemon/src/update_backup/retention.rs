@@ -379,6 +379,18 @@ fn restore_point_ids(root: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+// Run under the Store writer. Shutdown can publish a restore point while the
+// sweep holds operator custody, and publication itself may not change SQLite.
+fn require_same_restore_points(root: &Path, backup_ids: &[String]) -> Result<()> {
+    if restore_point_ids(root)?.as_slice() != backup_ids {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Store restore points changed during Runtime cleanup proof",
+        ));
+    }
+    Ok(())
+}
+
 fn retire_chain<'a>(
     root: &Path,
     plugins: &Path,
@@ -399,9 +411,13 @@ fn retire_chain<'a>(
     let mut budget = MAX_JOURNAL_PROOF_BYTES;
     let existing = read_receipt(plugins, name)?;
     let resuming = existing.is_some();
+    let backup_ids = {
+        let _store = retention_writer(writer)?;
+        restore_point_ids(root)?
+    };
     let (receipt, revision) = if let Some(receipt) = existing {
-        for id in restore_point_ids(root)? {
-            let point = RuntimeRestorePoint::open(root, id)?;
+        for id in &backup_ids {
+            let point = RuntimeRestorePoint::open(root, id.clone())?;
             require_receipt_coverage(&receipt, &point.id, &point.manifest)?;
         }
         (receipt, None)
@@ -410,7 +426,6 @@ fn retire_chain<'a>(
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
-        let backup_ids = restore_point_ids(root)?;
         let store_path = root.join("eliot.db");
         // Reject uncovered chains before reading full backup images. Keep the
         // live Store snapshot short so verification cannot hold back its WAL.
@@ -423,12 +438,17 @@ fn retire_chain<'a>(
             prove_retirement(plugins, name, &store, &backups, last_part, false)?;
         }
         let backups = backup_ids
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|id| RuntimeRestorePoint::open(root, id))
             .collect::<Result<Vec<_>>>()?;
         // Backup verification may take seconds. Sample a new live snapshot
         // only after it finishes and repeat the custody and receipt checks.
-        let revision = retention_writer(writer)?.usage_revision()?;
+        let revision = {
+            let store = retention_writer(writer)?;
+            require_same_restore_points(root, &backup_ids)?;
+            store.usage_revision()?
+        };
         let store = Store::open_read_only(&store_path)?;
         let Some(binding) = prove_retirement(plugins, name, &store, &backups, last_part, true)?
         else {
@@ -451,7 +471,8 @@ fn retire_chain<'a>(
     let proof = Some((&mut budget, lock.as_mut()));
     let identities = verify_parts(plugins, last_part, &receipt, resuming, proof)?;
     let store = retention_writer(writer)?;
-    // Operator custody protects the backups. The writer revision covers all live receipts.
+    require_same_restore_points(root, &backup_ids)?;
+    // The writer revision covers all live receipts.
     if revision.is_some() && revision != Some(store.usage_revision()?) {
         return Err(Error::new(
             ErrorCode::Busy,
