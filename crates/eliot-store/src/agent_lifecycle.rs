@@ -1088,10 +1088,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("workspaces", "agent"),
         ("agent_wakes", "agent"),
         ("background_process_wakes", "agent"),
-        ("turns", "agent"),
-        ("pending_requests", "agent"),
-        ("source_owners", "agent"),
     ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(delete_agent_tree_turns(tx));
+    for (table, column) in [("pending_requests", "agent"), ("source_owners", "agent")] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
