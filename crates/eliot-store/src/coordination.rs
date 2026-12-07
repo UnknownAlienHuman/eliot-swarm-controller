@@ -322,6 +322,9 @@ fn retained_digest_write_binding(
 /// `children_unattended` cohort report whose subject is the manager itself.
 /// Retained pre-fix subject copies match no bound incident event (those events
 /// carry no Agent binding) and never wake, however long they stay unread.
+/// Child incidents can outlive their evidence while a parent is busy. Recheck
+/// the child's generation at wake admission: an open turn still needs notice,
+/// while a retained successful terminal with no open turn does not.
 const ATTENTION_WAKING_THREAD_SQL: &str = "COALESCE(m.thread, '') LIKE 'attention-%'
     AND COALESCE(m.thread, '') NOT LIKE 'attention-%-advisory'
     AND NOT EXISTS (
@@ -335,6 +338,44 @@ const ATTENTION_WAKING_THREAD_SQL: &str = "COALESCE(m.thread, '') LIKE 'attentio
           AND m.thread = 'attention-' || substr(json_extract(e.data, '$.data.incident_id'), 1, 20)
           AND (e.agent != m.recipient
                OR json_extract(e.data, '$.data.reason') = 'children_unattended')
+          AND (json_extract(e.data, '$.data.reason') != 'children_unattended'
+               OR json_extract(e.data, '$.data.children.children_truncated') = 1
+               OR COALESCE(json_type(e.data, '$.data.children.children'), '') != 'array'
+               OR json_array_length(e.data, '$.data.children.children') = 0
+               OR EXISTS (
+                   SELECT 1 FROM json_each(e.data, '$.data.children.children') noticed
+                   LEFT JOIN native_child_registrations r
+                     ON r.child = CAST(substr(json_extract(noticed.value, '$[0]'), 2) AS INTEGER)
+                    AND r.producer = m.recipient
+                    AND r.producer_generation = m.recipient_generation
+                    AND r.parent = m.recipient
+                    AND r.parent_generation = m.recipient_generation
+                   WHERE r.child IS NULL OR EXISTS (
+                       SELECT 1 FROM turns unresolved
+                       WHERE unresolved.agent = r.child
+                         AND unresolved.generation = json_extract(r.ack, '$.agent.generation')
+                         AND unresolved.state IN ('running', 'unknown')
+                   ) OR EXISTS (
+                       SELECT 1 FROM turns failed
+                       WHERE failed.agent = r.child
+                         AND failed.generation = json_extract(r.ack, '$.agent.generation')
+                         AND failed.state = 'completed'
+                         AND ((failed.outcome IS NOT NULL AND failed.outcome != 'success')
+                              OR (failed.outcome IS NULL
+                                  AND COALESCE(failed.status, '') != 'completed'))
+                   ) OR NOT EXISTS (
+                       SELECT 1 FROM turns latest
+                       WHERE latest.agent = r.child
+                         AND latest.generation = json_extract(r.ack, '$.agent.generation')
+                         AND latest.insertion_seq = (
+                             SELECT MAX(t.insertion_seq) FROM turns t
+                             WHERE t.agent = latest.agent AND t.generation = latest.generation)
+                         AND latest.state = 'completed'
+                         AND latest.resolution_source IS NULL
+                         AND (latest.outcome = 'success'
+                              OR (latest.outcome IS NULL AND latest.status = 'completed'))
+                   )
+               ))
     )";
 
 /// A claimed notice: the pending count for the count-only text, the
