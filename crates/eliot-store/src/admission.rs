@@ -1469,6 +1469,7 @@ pub(super) fn require_resume_admission_tx(
         ));
     }
     handoff::require_not_handed_off(tx, agent_num)?;
+    switch::require_untransferred_handoff_lineage(tx, agent_num, agent.generation)?;
     switch::require_no_active_checkout_switch(tx, agent_num)?;
     switch::require_checkout_owner_tx(tx, agent.workspace.as_deref(), Some(agent_num))?;
     cleanup::require_no_cleanup_attempt(tx, agent)?;

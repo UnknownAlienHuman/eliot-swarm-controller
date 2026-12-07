@@ -2726,6 +2726,8 @@ fn project_resume_failures(
            AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
            AND NOT EXISTS (SELECT 1 FROM agent_successors s
                WHERE s.agent=a.id AND s.generation=a.generation)
+           AND NOT EXISTS (SELECT 1 FROM handoff_task_lineages h
+               WHERE h.agent=a.id AND h.generation=a.generation AND h.successor_agent IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
                AND stop.generation=a.generation AND stop.verb='stop' AND stop.principal='owner'
                AND stop.state='applied' AND stop.created_at > c.updated_at
