@@ -241,31 +241,73 @@ pub struct RestartCommandBlocker {
     pub workspace_stop: Option<String>,
 }
 
-fn has_restart_work_on(connection: &Connection, lossless: bool) -> Result<bool> {
+fn restart_exited_agents_on(
+    connection: &Connection,
+    owned: &[(String, i64)],
+) -> Result<Vec<(String, i64)>> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT id,generation FROM agents
+             WHERE observe_only=0 AND state IN ('busy','waiting') AND generation>0 ORDER BY id",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(sql_error!())?;
+    let mut exited = Vec::new();
+    for row in rows {
+        let (agent, generation) = row.map_err(sql_error!())?;
+        let key = (format_agent_id(agent), generation);
+        if !owned.contains(&key)
+            && capacity::has_process_custody_exit_tx(connection, agent, generation)?
+        {
+            exited.push(key);
+        }
+    }
+    Ok(exited)
+}
+
+fn has_restart_work_on(
+    connection: &Connection,
+    lossless: bool,
+    exited: &[(String, i64)],
+) -> Result<bool> {
     let needs_idle = core::api::SUPPORTED_HARNESSES
         .iter()
         .filter(|harness| core::api::HarnessCapabilities::of(harness).restart_requires_idle)
         .collect::<Vec<_>>();
+    let exited = encode_json(&exited)?;
     let active: bool = connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE observe_only=0 AND
            (state IN ('created','starting') OR
             ((active_turn IS NOT NULL OR state IN ('busy','waiting'))
-              AND (?1 OR harness IN (SELECT value FROM json_each(?2))))))",
+              AND (?1 OR harness IN (SELECT value FROM json_each(?2)))))
+           AND NOT EXISTS (SELECT 1 FROM json_each(?3)
+               WHERE json_extract(value,'$[0]')='a'||agents.id
+                 AND json_extract(value,'$[1]')=agents.generation))",
         )
         .map_err(sql_error!())?
-        .query_row(params![lossless, encode_json(&needs_idle)?], |row| {
-            row.get(0)
-        })
+        .query_row(
+            params![lossless, encode_json(&needs_idle)?, exited],
+            |row| row.get(0),
+        )
         .map_err(sql_error!())?;
     if active {
         return Ok(true);
     }
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM commands WHERE {RESTART_COMMANDS_WHERE})");
+    // The advisory gate may skip exact generations the seal will settle.
+    // The seal reruns this gate after settlement with an empty list.
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE ({RESTART_COMMANDS_WHERE})
+         AND NOT EXISTS (SELECT 1 FROM json_each(?1)
+             WHERE json_extract(value,'$[0]')='a'||commands.target
+               AND json_extract(value,'$[1]')=commands.generation))"
+    );
     connection
         .prepare_cached(&sql)
         .map_err(sql_error!())?
-        .query_row([], |row| row.get(0))
+        .query_row([exited], |row| row.get(0))
         .map_err(sql_error!())
 }
 const COMMAND_RECORD_SELECT: &str = command_record_select!();
@@ -959,7 +1001,14 @@ pub enum StoreOpenPhase {
 
 enum ReceiptWrite<'a> {
     Ordinary(&'a str),
-    SealedRestart(&'a [(String, i64)]),
+    SealedRestart(RestartSources<'a>),
+}
+
+#[derive(Default)]
+pub struct RestartSources<'a> {
+    pub live: &'a [(String, i64)],
+    /// Generations whose host read back the retained journal under the startup fence.
+    pub exited: &'a [(String, i64)],
 }
 
 impl Store {
@@ -1986,13 +2035,13 @@ impl Store {
         semantic_payload: &Value,
         result: &Value,
         now: i64,
-        native_sources: &[(String, i64)],
+        sources: RestartSources<'_>,
     ) -> Result<(WriteAdmission, Vec<Event>)> {
         self.ensure_writer_healthy()?;
         let outcome = self.record_write_inner(
             id,
             principal,
-            ReceiptWrite::SealedRestart(native_sources),
+            ReceiptWrite::SealedRestart(sources),
             semantic_payload,
             result,
             now,
@@ -2010,11 +2059,9 @@ impl Store {
         result: &Value,
         now: i64,
     ) -> Result<(WriteAdmission, Vec<Event>)> {
-        let (method, seal, native_sources) = match intent {
-            ReceiptWrite::Ordinary(method) => (method, false, &[][..]),
-            ReceiptWrite::SealedRestart(native_sources) => {
-                ("daemon.shutdown", true, native_sources)
-            }
+        let (method, seal, sources) = match intent {
+            ReceiptWrite::Ordinary(method) => (method, false, RestartSources::default()),
+            ReceiptWrite::SealedRestart(sources) => ("daemon.shutdown", true, sources),
         };
         require_nonempty(principal, "principal")?;
         require_nonempty(method, "method")?;
@@ -2090,7 +2137,24 @@ impl Store {
         if seal {
             // Recheck under the immediate transaction before gaps and receipt.
             let lossless = semantic_payload["lossless_drain"] == true;
-            if has_restart_work_on(&tx, lossless)? {
+            if lossless && !sources.exited.is_empty() {
+                let proven = restart_exited_agents_on(&tx, sources.live)?;
+                for (agent, generation) in proven
+                    .into_iter()
+                    .filter(|key| sources.exited.contains(key))
+                {
+                    lifecycle::transition_lost_tx(
+                        &tx,
+                        parse_agent_id(&agent)?,
+                        generation,
+                        now,
+                        core::DAEMON_RESTART_REASON,
+                        &AgentLossEvidence::default(),
+                        &mut restart_events,
+                    )?;
+                }
+            }
+            if has_restart_work_on(&tx, lossless, &[])? {
                 return Err(Error::new(
                     ErrorCode::RestartBusy,
                     "admitted work is still running",
@@ -2100,7 +2164,7 @@ impl Store {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
                 restart_events.push(restart_queue::seal(&tx, &prepare_id, now)?);
             }
-            for (agent, generation) in native_sources {
+            for (agent, generation) in sources.live {
                 let agent_num = parse_agent_id(agent)?;
                 let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "restart gap Agent was not found")
@@ -2851,9 +2915,15 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Cheap preflight before backing up. The seal repeats it in its own transaction.
-    pub fn has_restart_work(&self, lossless: bool) -> Result<bool> {
-        has_restart_work_on(&self.connection, lossless)
+    /// Candidates for journal readback. The seal rechecks process exit within its transaction.
+    pub fn restart_exited_agents(&self, owned: &[(String, i64)]) -> Result<Vec<(String, i64)>> {
+        self.ensure_committed_reads()?;
+        restart_exited_agents_on(&self.connection, owned)
+    }
+
+    /// Advisory gate before backing up. The seal repeats it after settling the candidates.
+    pub fn has_restart_work(&self, lossless: bool, exited: &[(String, i64)]) -> Result<bool> {
+        has_restart_work_on(&self.connection, lossless, exited)
     }
 
     pub fn restart_command_blockers(&self, limit: i64) -> Result<Vec<RestartCommandBlocker>> {

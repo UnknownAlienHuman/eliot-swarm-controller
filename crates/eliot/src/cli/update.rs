@@ -21,7 +21,7 @@ use eliot_core::api::{
     TurnGetRequest,
 };
 use eliot_core::{
-    Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
+    Agent, AgentState, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
     ADOPT_CONTROL_SCHEMA_VERSION, ControlReaderCheck, RESTART_CONTINUATION_BRIEF_SCHEMA,
@@ -166,6 +166,13 @@ fn print_update_agents(agents: &[Value]) {
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         outln!("  {id} · generation {generation} · state {state}");
+        if agent.get("source_owner").and_then(Value::as_str) == Some("unowned") {
+            if let Some(turn) = agent.get("turn").and_then(Value::as_str) {
+                outln!("    unowned active turn {turn}");
+            } else {
+                outln!("    unowned Agent");
+            }
+        }
     }
 }
 
@@ -318,7 +325,7 @@ async fn run_update(
     )
     .map_err(Failure::for_read)?;
     check_same_daemon(&data_dir, &old)?;
-    let before = agents(&data_dir).await?.into_values()
+    let mut before = agents(&data_dir).await?.into_values()
         .filter(|agent| !agent.state.is_terminal())
         .map(|agent| json!({"agent": agent.id, "generation": agent.generation, "state": agent.state}))
         .collect::<Vec<_>>();
@@ -388,7 +395,10 @@ async fn run_update(
             interrupt_on_deadline: interrupt,
             reader_gate: None,
         },
-        &mut stopped,
+        &mut DrainAgents {
+            stopped: &mut stopped,
+            before: &mut before,
+        },
     ))
     .await;
     let commit_reply_uncertain = committed.is_err();
@@ -618,6 +628,8 @@ async fn run_update(
     });
     let decision_failed = decision != "rollback_requested"
         && persist_health_decision(&startup_path, &prepare.id, &mut health_record);
+    // Keep CLI-only agent details out of the durable health decision payload.
+    health_record["agents_before"] = json!(before);
     if decision == "rollback_held" {
         print_update_value(&health_record, json_output);
         return Ok(4);
@@ -756,6 +768,11 @@ struct StoppedAgent {
     stop_id: String,
     resume_id: String,
     stop_confirmed: bool,
+}
+
+struct DrainAgents<'a> {
+    stopped: &'a mut Vec<StoppedAgent>,
+    before: &'a mut Vec<Value>,
 }
 
 struct StoreBackup<'a> {
@@ -923,6 +940,7 @@ async fn retire_failed_candidate(
     cancel.restart_id = Some(prepare.id.clone());
 
     let mut stopped = Vec::new();
+    let mut no_agent_report = Vec::new();
     if let Err(error) = Box::pin(quiesce(
         path,
         candidate,
@@ -933,7 +951,10 @@ async fn retire_failed_candidate(
             interrupt_on_deadline: false,
             reader_gate: Some(reader_gate),
         },
-        &mut stopped,
+        &mut DrainAgents {
+            stopped: &mut stopped,
+            before: &mut no_agent_report,
+        },
     ))
     .await
     {
@@ -1021,7 +1042,7 @@ async fn quiesce(
     commit: &DaemonShutdownRequest,
     wait: Duration,
     policy: DrainPolicy<'_>,
-    stopped: &mut Vec<StoppedAgent>,
+    drain_agents: &mut DrainAgents<'_>,
 ) -> Result<(), Failure> {
     let mut signal = Box::pin(wait_for_update_cancel());
     let mut preparing = Box::pin(call_shutdown(path, prepare));
@@ -1040,7 +1061,7 @@ async fn quiesce(
         prepare.id
     );
     tokio::select! {
-        result = Box::pin(drain_prepared(path, old, commit, wait, policy, stopped)) => result,
+        result = Box::pin(drain_prepared(path, old, commit, wait, policy, drain_agents)) => result,
         interrupted = &mut signal => Err(update_cancel_failure(interrupted)),
     }
 }
@@ -1071,7 +1092,7 @@ async fn drain_prepared(
     commit: &DaemonShutdownRequest,
     wait: Duration,
     policy: DrainPolicy<'_>,
-    stopped: &mut Vec<StoppedAgent>,
+    drain_agents: &mut DrainAgents<'_>,
 ) -> Result<(), Failure> {
     let mut interrupt_on_deadline = policy.interrupt_on_deadline;
     let mut deadline = Instant::now() + wait;
@@ -1108,6 +1129,8 @@ async fn drain_prepared(
         let blocker = match blocker {
             Some(message) => message,
             None => {
+                inspect_unowned_turns(path, old, drain_agents).await?;
+                check_same_daemon(path, old)?;
                 // Admission is closed and admitted work drained: no frame
                 // can land between this read and the commit.
                 if let Some(check) = policy.reader_gate {
@@ -1134,6 +1157,7 @@ async fn drain_prepared(
             return Err(Failure::new(6, blocker));
         }
         if Instant::now() >= deadline {
+            inspect_unowned_turns(path, old, drain_agents).await?;
             if !std::mem::take(&mut interrupt_on_deadline) {
                 return Err(Failure::new(
                     5,
@@ -1143,7 +1167,7 @@ async fn drain_prepared(
             deadline = Instant::now() + settle_wait;
             tokio::select! {
                 result = Box::pin(stop_active_turns(
-                    path, old, &progress_request.restart_id, deadline, stopped,
+                    path, old, &progress_request.restart_id, deadline, drain_agents,
                 )) => result?,
                 error = Box::pin(refresh_restart_lease(path, &progress_request)),
                     if supports_progress =>
@@ -1286,7 +1310,7 @@ async fn stop_active_turns(
     old: &DaemonInfo,
     restart_id: &str,
     deadline: Instant,
-    stopped: &mut Vec<StoppedAgent>,
+    drain_agents: &mut DrainAgents<'_>,
 ) -> Result<(), Failure> {
     let summaries = timeout_at(deadline, agents(path))
         .await
@@ -1296,15 +1320,26 @@ async fn stop_active_turns(
         .filter(|agent| agent.active_turn.is_some())
         .collect();
     active.sort_by_key(|agent| agent.parent.is_some());
-    let first = stopped.len();
+    let first = drain_agents.stopped.len();
     let mut failure = None;
     for summary in active {
         let target = async {
             let request = AgentGetRequest::new(&summary.id);
             let details: AgentGetResponse =
-                crate::cli::support::call_typed(path, "agent.get", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
+                match crate::cli::support::call_typed(path, "agent.get", &request).await {
+                    Ok(details) => details,
+                    Err(error) if is_unowned_agent_read(&error) => {
+                        check_same_daemon(path, old)?;
+                        record_unowned(
+                            &summary.id,
+                            summary.generation,
+                            summary.active_turn.as_deref(),
+                            drain_agents.before,
+                        );
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(Failure::for_read(error)),
+                };
             request
                 .validate_response(&details)
                 .map_err(Failure::invalid_response)?;
@@ -1355,10 +1390,10 @@ async fn stop_active_turns(
         };
         // Remember the id before the mutating call. Cancellation can drop
         // this future after the daemon commits but before the reply arrives.
-        stopped.push(candidate);
+        drain_agents.stopped.push(candidate);
         match timeout_at(deadline, submit_command(path, &request)).await {
             Ok(Err(error)) if error.code.as_deref() == Some("stale_generation") => {
-                stopped.pop();
+                drain_agents.stopped.pop();
             }
             Ok(Err(error)) if error.exit_code != 4 => {
                 failure = Some(error);
@@ -1367,7 +1402,7 @@ async fn stop_active_turns(
             _ => {}
         }
     }
-    let mut readbacks = stream::iter(&mut stopped[first..])
+    let mut readbacks = stream::iter(&mut drain_agents.stopped[first..])
         .map(|candidate| async move {
             candidate.stop_confirmed = read_update_stop(path, candidate, deadline, false).await?;
             Ok::<(), Failure>(())
@@ -1379,7 +1414,9 @@ async fn stop_active_turns(
         }
     }
     drop(readbacks);
-    stopped.sort_by_key(|candidate| candidate.agent.depth);
+    drain_agents
+        .stopped
+        .sort_by_key(|candidate| candidate.agent.depth);
     failure.map_or(Ok(()), Err)
 }
 
@@ -1455,6 +1492,63 @@ async fn read_update_stop(
         }
     }
     Ok(true)
+}
+
+fn is_unowned_agent_read(error: &eliot_core::Error) -> bool {
+    error.code == ErrorCode::Unknown
+        && error.message.as_str() == "persisted Agent state has no live source owner"
+}
+
+fn record_unowned(agent: &str, generation: i64, turn: Option<&str>, before: &mut Vec<Value>) {
+    if let Some(row) = before.iter_mut().find(|row| {
+        row["agent"].as_str() == Some(agent) && row["generation"].as_i64() == Some(generation)
+    }) {
+        row["source_owner"] = json!("unowned");
+        row["turn"] = json!(turn);
+    } else {
+        before.push(json!({
+            "agent": agent,
+            "generation": generation,
+            "state": "unknown",
+            "source_owner": "unowned",
+            "turn": turn,
+        }));
+    }
+}
+
+async fn inspect_unowned_turns(
+    path: &Path,
+    old: &DaemonInfo,
+    drain_agents: &mut DrainAgents<'_>,
+) -> Result<(), Failure> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let Ok(Ok(summaries)) = timeout_at(deadline, agents(path)).await else {
+        return Ok(());
+    };
+    for summary in summaries.into_values().filter(|agent| {
+        agent.active_turn.is_some() || matches!(agent.state, AgentState::Busy | AgentState::Waiting)
+    }) {
+        let request = AgentGetRequest::new(&summary.id);
+        if let Ok(Err(error)) = timeout_at(
+            deadline,
+            crate::cli::support::call_typed::<_, AgentGetResponse>(path, "agent.get", &request),
+        )
+        .await
+            && is_unowned_agent_read(&error)
+        {
+            check_same_daemon(path, old)?;
+            record_unowned(
+                &summary.id,
+                summary.generation,
+                summary.active_turn.as_deref(),
+                drain_agents.before,
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn validate_update_stop(candidate: &StoppedAgent, command: &Command) -> Result<(), Failure> {
