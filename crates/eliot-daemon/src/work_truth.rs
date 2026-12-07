@@ -837,6 +837,9 @@ fn exact_plain_file(directory: &Path, expected: &str) -> bool {
         if !metadata.is_file()
             || is_reparse_point(&metadata)
             || !single_link(&entry.path(), &metadata)
+            || !fs::canonicalize(entry.path())
+                .ok()
+                .is_some_and(|canonical| same_workspace_path(&canonical, &entry.path()))
         {
             return false;
         }
