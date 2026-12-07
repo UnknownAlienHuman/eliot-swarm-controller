@@ -253,8 +253,12 @@ pub(super) fn dispatch(
         now,
         events,
     )?;
-    db!(tx.execute("UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('daemon','os','git','workspace_process') AND state = 'open'",
-        params![now, id, agent.generation]));
+    db!(source_state::stale_observed_sources(
+        tx,
+        now,
+        id,
+        agent.generation
+    ));
     let generation = agent
         .generation
         .checked_add(1)

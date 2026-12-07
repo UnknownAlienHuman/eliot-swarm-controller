@@ -299,12 +299,8 @@ impl Store {
                     "unspawned start proof does not match the current starting generation",
                 ));
             }
-            tx.execute(
-                "UPDATE source_state SET state='closed', health='error', updated_at=?1
-                WHERE agent=?2 AND generation=?3 AND source NOT IN ('git','workspace_process')",
-                params![now, agent_num, generation],
-            )
-            .map_err(sql_error!())?;
+            source_state::close_unspawned_start_sources(tx, now, agent_num, generation)
+                .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
             tx.execute(
@@ -1922,10 +1918,8 @@ pub(super) fn transition_lost_tx(
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'stale', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_lost_sources(
+        tx, now, agent_num, generation
     ));
     // The typed `where` names the process boundary; the origin is the
     // producer's own classification when it recorded one, else the fallback
@@ -2088,10 +2082,8 @@ fn fail_start_tx(
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'error', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_failed_sources(
+        tx, now, agent_num, generation
     ));
     // The failed command's outcome is the process evidence: a recorded
     // harness exit (exit_code/NTSTATUS) rides from the outcome into the
@@ -2370,10 +2362,8 @@ pub(super) fn stop_agent_tx(
     ));
     super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_stopped_sources(
+        tx, now, agent_num, generation
     ));
     events.push(insert_daemon_event_for_command(
         tx,

@@ -313,12 +313,7 @@ pub(super) fn update_open_source_health(
     health: &str,
     now: i64,
 ) -> Result<Event> {
-    let changed = tx
-        .execute(
-            "UPDATE source_state SET health = ?1, updated_at = ?2
-             WHERE agent = ?3 AND generation = ?4 AND source = ?5 AND state = 'open'",
-            params![health, now, agent, generation, source],
-        )
+    let changed = source_state::update_observed_health(tx, health, now, agent, generation, source)
         .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(

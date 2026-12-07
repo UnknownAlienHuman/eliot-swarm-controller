@@ -1091,7 +1091,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("turns", "agent"),
         ("pending_requests", "agent"),
         ("source_owners", "agent"),
-        ("source_state", "agent"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(crate::source_state::delete_agent_tree_rows(tx));
+    for (table, column) in [
         ("session_usage", "agent"),
         ("goals", "agent"),
         ("goal_markers", "agent"),

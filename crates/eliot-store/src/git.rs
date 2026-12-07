@@ -84,20 +84,17 @@ pub(super) fn close_ended_git_source_tx(
         )?;
         // The final gap is retained in the event log. Only seed the source
         // projection when there is no earlier gap acknowledgement to keep.
-        db!(tx.execute(
-            "UPDATE source_state SET gap_id=?1,gap_digest=?2,gap_from=?3,gap_to=?4,gap_seq=?5
-             WHERE agent=?6 AND generation=?7 AND source='git'
-               AND gap_id IS NULL AND gap_digest IS NULL AND gap_from IS NULL
-               AND gap_to IS NULL AND gap_seq IS NULL",
-            params![
-                gap_id,
-                digest.as_slice(),
-                from,
-                to,
-                event.seq,
+        db!(source_state::record_git_restart_gap(
+            tx,
+            source_state::GitRestartGap {
+                id: &gap_id,
+                digest: digest.as_slice(),
+                from: &from,
+                to: &to,
+                seq: event.seq,
                 agent,
-                generation
-            ],
+                generation,
+            }
         ));
         events.push(event);
     }
@@ -120,10 +117,8 @@ pub(super) fn write_git_source_status_tx(
     if state == source.state && health == source.health {
         return Ok(None);
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = ?1, health = ?2, updated_at = ?3
-         WHERE agent = ?4 AND generation = ?5 AND source = 'git'",
-        params![state, health, now, agent, generation],
+    db!(source_state::set_git_source_status(
+        tx, state, health, now, agent, generation
     ));
     insert_daemon_event(
         tx,
@@ -430,10 +425,13 @@ impl Store {
         }
         // Irrelevant global events advance `through` but need no durable cursor write.
         if !scanned.events.is_empty() || !events.is_empty() || work_changed {
-            db!(tx.execute(
-                "UPDATE source_state SET cursor = ?1, last_store_seq = COALESCE(?2, last_store_seq), updated_at = ?3
-                 WHERE agent = ?4 AND generation = ?5 AND source = 'git'",
-                params![through.to_string(), events.last().map(|event| event.seq), now, agent_num, generation],
+            db!(source_state::advance_git_cursor(
+                &tx,
+                &through.to_string(),
+                events.last().map(|event| event.seq),
+                now,
+                agent_num,
+                generation
             ));
         }
         commit_transaction(tx, &self.write_faulted)?;
@@ -1567,18 +1565,17 @@ fn git_history_gap(
         "git",
         data,
     )?;
-    db!(tx.execute(
-        "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3,
-             gap_to = ?4, gap_seq = ?5 WHERE agent = ?6 AND generation = ?7 AND source = 'git'",
-        params![
-            gap_id,
-            digest,
+    db!(source_state::record_git_observation_gap(
+        tx,
+        source_state::GitObservationGap {
+            id: &gap_id,
+            digest: digest.as_slice(),
             from,
-            snapshot.head,
-            event.seq,
+            to: snapshot.head.as_deref(),
+            seq: event.seq,
             agent,
-            generation
-        ],
+            generation,
+        }
     ));
     Ok(Some(event))
 }
