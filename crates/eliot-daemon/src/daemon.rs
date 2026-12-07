@@ -1,6 +1,6 @@
 mod maintenance_worker;
 mod restart_recovery;
-pub(crate) mod workers;
+mod workers;
 
 use crate::{
     automation,
@@ -8,7 +8,7 @@ use crate::{
     common::now_ms,
     logging,
     platform::{DataDir, IpcListener, IpcStream, data_dir::DaemonLock},
-    router::Router,
+    router::{Router, WorkerReporter},
 };
 use eliot_client::{
     MAX_RPC_FRAME_BYTES,
@@ -865,8 +865,7 @@ async fn spawn_workers(
     let (monitor_stop, monitor_shutdown) = watch::channel(false);
     let mut monitor_tasks = JoinSet::new();
     let monitoring = router.monitoring();
-    let worker_reporter =
-        crate::daemon::workers::WorkerReporter::new(router.clone(), Arc::clone(&policy));
+    let worker_reporter = WorkerReporter::new(router.clone(), Arc::clone(&policy));
     let monitor_instance = monitoring.clone();
     let monitor_failure_state = monitoring.clone();
     let monitor_reporter = worker_reporter.clone();
