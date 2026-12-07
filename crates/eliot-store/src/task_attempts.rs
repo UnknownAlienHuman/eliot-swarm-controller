@@ -8,6 +8,10 @@ use super::tasks::{
 };
 use super::*;
 
+// Reader v2 cannot safely replay a Task Workspace custody transfer. Keep Start
+// retryable until the reader-v3 release is deployed.
+const TASK_WORKSPACE_TRANSFER_WRITES_ENABLED: bool = false;
+
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
@@ -4933,6 +4937,12 @@ mod workspaces {
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
             let copy_from = predecessor.as_ref().filter(|_| bound_branch.is_some());
+            if copy_from.is_some() && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Bound Workspace transfer awaits reader-v3 deployment",
+                ));
+            }
             if let Some(source) = &predecessor {
                 let matches = handoff.is_some_and(|handoff| {
                     source.scope == handoff.source
@@ -5290,9 +5300,6 @@ mod workspaces {
         let Some((generation, source_scope, has_open_effect)) = source else {
             return Ok(None);
         };
-        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
-            return Ok(None);
-        }
         let unproven = || {
             Error::new(
                 ErrorCode::ProcessCustodyUnproven,
@@ -5304,6 +5311,18 @@ mod workspaces {
             .map(parse_workspace_scope)
             .transpose()?
             .ok_or_else(unproven)?;
+        let bound_branch = super::tasks::task_launch_binding_on(conn, &scope.task)?
+            .and_then(|binding| binding.branch)
+            .is_some();
+        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
+            if bound_branch && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Restart-clean Workspace release awaits reader-v3 deployment",
+                ));
+            }
+            return Ok(None);
+        }
         if super::admission_gate::claim_authority_on(conn, scope)?
             .and_then(|authority| authority.replacement)
             .is_some_and(|replacement| {
@@ -5312,6 +5331,9 @@ mod workspaces {
         {
             // The prior custody row and account slot remain reserved. Start from
             // the new generation's base without opening the quarantined checkout.
+            if bound_branch {
+                return Err(unproven());
+            }
             return Ok(None);
         }
         let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
@@ -5344,6 +5366,12 @@ mod workspaces {
             )
         {
             return Err(unproven());
+        }
+        if bound_branch && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Bound Workspace transfer awaits reader-v3 deployment",
+            ));
         }
         Ok(Some(workspace))
     }
