@@ -158,10 +158,8 @@ version 2 while a transferred Workspace exists.
 
 Compatibility version 5 also advertises the ability to finish an active
 `restart_clean` Workspace release. Versions 3 and 4 can decode its custody but
-cannot complete its nonterminal cleanup. Version 6 is reserved for detached
-Resume without this capability; a release with both capabilities uses version 7.
-Rollback preflight therefore refuses targets other than version 5 or 7 and above
-while such a cleanup is unsettled. Once it completes,
+cannot complete its nonterminal cleanup. Rollback preflight therefore refuses
+targets below version 5 while such a cleanup is unsettled. Once it completes,
 this condition no longer blocks rollback. This rollback boundary is checked
 against the same Store snapshot as the control journal.
 

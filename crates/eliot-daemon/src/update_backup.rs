@@ -1994,10 +1994,7 @@ fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -
             ),
         ));
     }
-    // Reader 6 is reserved for detached Resume alone. A release with both
-    // capabilities advertises reader 7, so a v6 rollback cannot strand cleanup.
-    if reader != 5
-        && reader < 7
+    if reader < 5
         && let Some(task) = store.pending_nonterminal_restart_clean_cleanup_task()?
     {
         return Err(Error::new(
