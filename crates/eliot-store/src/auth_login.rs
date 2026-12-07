@@ -516,24 +516,8 @@ impl Store {
 
 fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Vec<Event>> {
     let mut events = super::provider_holds::arm_task_auth_probes_tx(tx, harness, now)?;
-    let scopes = {
-        let mut statement = tx
-            .prepare(
-                "DELETE FROM provider_holds WHERE kind='auth' AND state='held'
-                 AND task_only=0
-                 AND probe_command IS NULL AND probe_outcome_unknown=0
-                 AND json_extract(source, '$.harness')=?1
-                 AND (scope, updated_at) IN
-                     (SELECT scope, updated_at FROM harness_auth_holds WHERE harness=?1)
-             RETURNING scope",
-            )
-            .map_err(sql_error!())?;
-        statement
-            .query_map([harness], |row| row.get::<_, String>(0))
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?
-    };
+    let scopes =
+        super::provider_holds::delete_verified_auth_holds_tx(tx, harness).map_err(sql_error!())?;
     tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
         .map_err(sql_error!())?;
     for scope in scopes {

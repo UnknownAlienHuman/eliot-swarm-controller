@@ -31,6 +31,42 @@ pub(super) const HANDOFF_HOLD_KINDS: &[ProviderRestrictionKind] = &[
     ProviderRestrictionKind::Outage,
 ];
 
+pub(super) fn clear_deleted_probe_claims_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE provider_holds SET probe_command=NULL, state='held', updated_at=?1 WHERE probe_command IN (SELECT id FROM deleted_commands)",
+        [now],
+    )
+}
+
+pub(super) fn delete_verified_auth_holds_tx(
+    tx: &Transaction<'_>,
+    harness: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = tx.prepare(
+        "DELETE FROM provider_holds WHERE kind='auth' AND state='held'
+                 AND task_only=0
+                 AND probe_command IS NULL AND probe_outcome_unknown=0
+                 AND json_extract(source, '$.harness')=?1
+                 AND (scope, updated_at) IN
+                     (SELECT scope, updated_at FROM harness_auth_holds WHERE harness=?1)
+             RETURNING scope",
+    )?;
+    statement
+        .query_map([harness], |row| row.get::<_, String>(0))?
+        .collect()
+}
+
+fn delete_clearable_hold_tx(tx: &Transaction<'_>, scope: &str) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM provider_holds
+             WHERE scope = ?1 AND state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL",
+        [scope],
+    )
+}
+
 pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     let harness = hold.source.as_ref().map(|source| source.harness.as_str());
     let auth = hold.kind == ProviderRestrictionKind::Auth;
@@ -1702,8 +1738,7 @@ impl Store {
             {
                 return Err(Error::new(ErrorCode::Busy, "provider probe has not ended"));
             }
-            if let Some(blocker) =
-                super::agent_lifecycle::custody_blocker_tx(&tx, num, false, None)?
+            if let Some(blocker) = super::agent_custody::custody_blocker_tx(&tx, num, false, None)?
             {
                 let code = if blocker.unknown_artifact {
                     ErrorCode::ProviderProbeArtifactUnknown
