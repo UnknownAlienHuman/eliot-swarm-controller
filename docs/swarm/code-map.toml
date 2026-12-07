@@ -2577,6 +2577,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/command_admission.rs"
+fate = "keep"
+stage = 9
+target = "store.md"
+take = "Keep Router command submission, preparation and retained admission readback together."
+why = "The admission path prepares and commits commands before handing them to the dispatcher."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/command_verbs.rs"
 fate = "rewrite"
 stage = 2
