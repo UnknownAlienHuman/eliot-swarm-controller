@@ -954,6 +954,60 @@ fn release_switch_checkout_fences(
     Ok(())
 }
 
+struct CheckoutFence<'a> {
+    checkout_key: &'a str,
+    switch_command: &'a str,
+}
+
+struct RejectedSourceCheckout<'a> {
+    fence: CheckoutFence<'a>,
+    agent: i64,
+    generation: i64,
+    updated_at: i64,
+}
+
+fn clear_rejected_source_checkout_fence_tx(
+    tx: &Transaction<'_>,
+    source: RejectedSourceCheckout<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE switch_checkout_owners SET switch_command=NULL, updated_at=?1
+         WHERE checkout_key=?2 AND switch_command=?3 AND agent=?4 AND generation=?5",
+        params![
+            source.updated_at,
+            source.fence.checkout_key,
+            source.fence.switch_command,
+            source.agent,
+            source.generation,
+        ],
+    )
+}
+
+fn delete_unstarted_target_checkout_fence_tx(
+    tx: &Transaction<'_>,
+    fence: CheckoutFence<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_checkout_owners
+             WHERE checkout_key=?1 AND switch_command=?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM commands WHERE parent_command=?2 AND verb='launch'
+                     AND state IN ('accepted','queued','dispatched','unknown','applied')
+               )",
+        params![fence.checkout_key, fence.switch_command],
+    )
+}
+
+fn delete_switch_checkout_fences_tx(
+    tx: &Transaction<'_>,
+    switch_command: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_checkout_owners WHERE switch_command = ?1",
+        [switch_command],
+    )
+}
+
 fn require_switch_source_exit(
     tx: &Connection,
     switch_id: &str,
