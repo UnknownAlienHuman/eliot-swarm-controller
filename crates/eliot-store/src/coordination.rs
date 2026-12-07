@@ -184,8 +184,8 @@ pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) ->
     Ok(())
 }
 
-/// A settled handoff or a later standalone Owner Stop ends the Resume decision
-/// for this generation. The same evidence settles notices left open on upgrade.
+/// Archive, a settled handoff, or a later standalone Owner Stop ends the Resume
+/// decision for this generation. The same evidence settles notices on upgrade.
 pub(super) fn close_retired_workspace_resume_waits_tx(
     tx: &Transaction<'_>,
     agent: Option<i64>,
@@ -201,7 +201,8 @@ pub(super) fn close_retired_workspace_resume_waits_tx(
              WHERE a.id=CAST(substr(m.thread,length('workspace-resume:a')+1) AS INTEGER)
                AND m.thread='workspace-resume:a' || a.id
                AND (
-                 EXISTS (SELECT 1 FROM handoff_task_lineages h
+                 a.archived=1
+                 OR EXISTS (SELECT 1 FROM handoff_task_lineages h
                          WHERE h.agent=a.id AND h.generation=a.generation
                            AND h.successor_agent IS NOT NULL)
                  OR EXISTS (SELECT 1 FROM agent_successors s

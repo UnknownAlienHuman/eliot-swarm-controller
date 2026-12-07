@@ -757,6 +757,9 @@ impl Store {
                     "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
                     params![archived, now, num],
                 ));
+                if archived {
+                    coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
+                }
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
