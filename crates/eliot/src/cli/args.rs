@@ -1071,27 +1071,26 @@ pub(crate) enum TaskCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
-    /// Edit a ready, claimed, running, or held Task with a complete JSON definition.
+    /// Edit fields or replace the complete definition of a ready, claimed, running, or held Task.
     Edit {
         #[arg(long)]
         task_id: String,
+        /// Required for a complete definition. Field edits default to the revision read.
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-        expected_rev: i64,
+        expected_rev: Option<i64>,
         /// Read the JSON definition from FILE. Use - to read stdin.
         #[arg(
             long,
             value_name = "FILE",
-            conflicts_with = "definition_json",
-            required_unless_present = "definition_json"
+            conflicts_with_all = ["definition_json", "task_edit_fields"],
+            requires = "expected_rev"
         )]
         definition: Option<PathBuf>,
         /// Complete TaskDefinition JSON, bounded to the standard CLI input limit.
-        #[arg(
-            long,
-            conflicts_with = "definition",
-            required_unless_present = "definition"
-        )]
+        #[arg(long, conflicts_with = "task_edit_fields", requires = "expected_rev")]
         definition_json: Option<String>,
+        #[command(flatten)]
+        fields: TaskFieldEdits,
     },
     /// Cancel a Task at the expected revision.
     Cancel {
@@ -1196,6 +1195,24 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         offset: Option<usize>,
     },
+}
+
+#[derive(clap::Args, Debug, Default, serde::Deserialize)]
+#[group(id = "task_edit_fields", multiple = true)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TaskFieldEdits {
+    /// Replace the Goal.
+    #[arg(long)]
+    pub(crate) goal: Option<String>,
+    /// Append a criterion as `id: text`. Repeat to add several.
+    #[arg(long, value_name = "CRITERION")]
+    pub(crate) add_criterion: Vec<String>,
+    /// Replace the scope with these project-relative globs. Repeat for multiple globs.
+    #[arg(long, value_name = "GLOB")]
+    pub(crate) scope: Option<Vec<String>>,
+    /// Replace the constraints with these values. Repeat for multiple constraints.
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) constraint: Option<Vec<String>>,
 }
 
 #[derive(Subcommand)]
