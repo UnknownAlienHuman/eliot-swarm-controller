@@ -1703,6 +1703,13 @@ fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -
         .map_err(sql_error!())
 }
 
+pub(super) fn delete_agent_tree_session_usage_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM session_usage WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 /// Persist one `session.usage` snapshot as the latest for its Agent
 /// generation, in the caller's transaction. A strictly newer snapshot
 /// replaces the retained one; an older or equal-timestamp snapshot or a

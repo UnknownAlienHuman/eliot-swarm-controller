@@ -1031,8 +1031,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(native_events::delete_agent_tree_pending_requests_tx(tx));
     delete_db!(delete_agent_tree_source_owners_tx(tx));
     delete_db!(crate::source_state::delete_agent_tree_rows(tx));
+    delete_db!(native_events::delete_agent_tree_session_usage_tx(tx));
     for (table, column) in [
-        ("session_usage", "agent"),
         ("goals", "agent"),
         ("goal_markers", "agent"),
         ("claims", "agent"),

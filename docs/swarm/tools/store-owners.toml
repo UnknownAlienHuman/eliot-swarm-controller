@@ -714,7 +714,7 @@ callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.
 [[table]]
 name = "session_usage"
 owner = "src/native_events.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/plugin_host/host/source_intake.rs"]
 
 [[table]]
