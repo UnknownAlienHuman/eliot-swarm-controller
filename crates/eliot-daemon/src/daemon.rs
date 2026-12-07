@@ -1089,11 +1089,13 @@ async fn spawn_workers(
     // batches cannot add to each other's concurrency limit.
     let update_attempt = attempt.map(str::to_owned);
     capacity_recheck.spawn(async move {
-        if let Err(error) = capacity
+        let accepted = capacity
             .router
             .recover_accepted_commands(update_attempt.as_deref())
-            .await
-        {
+            .await;
+        let accepted_complete = accepted.is_ok();
+        let accepted_retry = matches!(&accepted, Ok(Some(_)));
+        if let Err(error) = accepted {
             logging::record(
                 &capacity.policy,
                 "daemon.command_recovery_failed",
@@ -1108,8 +1110,13 @@ async fn spawn_workers(
             .router
             .recover_restart_agents(capacity.on_restart)
             .await;
-        capacity.router.finish_update_boot(boot.is_ok());
-        let retry_resume = boot.is_err();
+        // A settled Provider Hold leaves one Agent waiting for retry after a
+        // complete scan. It must not make the update's rollback coverage look
+        // incomplete or hide decisions for unrelated Agents.
+        capacity
+            .router
+            .finish_update_boot(accepted_complete && boot.is_ok());
+        let retry_resume = accepted_retry || boot.as_ref().map_or(true, Option::is_some);
         if let Err(error) = boot {
             logging::record(
                 &capacity.policy,

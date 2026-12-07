@@ -718,24 +718,21 @@ fn project_supervisor_waits(
                 let generation = generation.parse::<i64>().map_err(|_| {
                     crate::Error::new(ErrorCode::Corrupt, "Handoff wait generation is invalid")
                 })?;
-                let agent = crate::parse_agent_id(agent_id)?;
-                if crate::load_agent_by_num(db, agent)?
-                    .is_none_or(|agent| agent.generation != generation || agent.archived)
-                {
+                let Some(agent) = crate::load_agent_by_num(db, crate::parse_agent_id(agent_id)?)?
+                    .filter(|agent| agent.generation == generation && !agent.archived)
+                else {
                     continue;
+                };
+                let mut actions = vec![action("inspect", "agent.get", json!({"id": agent_id}))];
+                if super::switch::handoff_resume_refusal(db, &agent)?.is_none() {
+                    actions.push(action(
+                        "resume",
+                        "command.submit",
+                        json!({"verb": "resume", "target": agent_id,
+                               "expected_generation": generation, "args": {}}),
+                    ));
                 }
-                (
-                    false,
-                    vec![
-                        action("inspect", "agent.get", json!({"id": agent_id})),
-                        action(
-                            "resume",
-                            "command.submit",
-                            json!({"verb": "resume", "target": agent_id,
-                                   "expected_generation": generation, "args": {}}),
-                        ),
-                    ],
-                )
+                (false, actions)
             }
             ["runtime-adoption", "agent", agent_id, generation] => {
                 let agent_num = crate::parse_agent_id(agent_id)?;
