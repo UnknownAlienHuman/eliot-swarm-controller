@@ -110,8 +110,16 @@ for checked work.
 Control journal compatibility version 2 accepts bound launch controls. A managed
 launch can bind the registered checkout, Git common directory, approved qualified
 executor route, resolved base commit, and requested branch. The command must
-match one required workflow check. An explicit deadline must match that check,
-and an omitted deadline uses the workflow's deadline. Claim and Start enforce
+uniquely match one required workflow check. An explicit deadline can shorten
+that check's workflow TTL; an omitted deadline uses the workflow TTL. The
+bound launch receipt freezes the check's input globs, deadline and Owner-approved
+timeout retry flag. A CheckRun key includes those globs and the complete frozen
+commit tree, so a changed input cannot reuse passing evidence. A retry-safe
+timeout of the initial CheckRun permits one replacement only after exact
+process-family exit and check cleanup; an uncertain outcome remains held.
+Control compatibility level 4 replays this frozen check policy; rollback
+preflight returns RollbackHeld for a level-3 release after such a launch is witnessed.
+Claim and Start enforce
 these bindings after restart and after an edit replaces an unsent Start.
 An explicit profile pins its qualified Executor route; an explicit role pins the
 first configured candidate with one qualified Executor route. A named

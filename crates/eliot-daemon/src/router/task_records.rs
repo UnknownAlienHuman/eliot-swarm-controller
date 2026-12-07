@@ -353,36 +353,54 @@ impl Router {
             ));
         }
         if goal.check_cwd.is_some()
-            || goal.check_timeout_retry_safe
             || goal.cadence_ms.is_some()
             || goal.max_cost.is_some()
             || goal.escalation.is_some()
-            || !goal.check_inputs.is_empty()
             || !goal.policy_scope.is_empty()
         {
             return unmapped_goal("a legacy Goal override has no exact Task mapping");
         }
-        let (policy, check) = {
+        let (policy, check, required_check) = {
             let store = self.inner.store.lock().await;
             let policy = store.current_workflow_policy()?;
             let checks = store.required_task_checks_for_workflow(policy.workflow_rev)?;
             let mut matching = checks
                 .into_iter()
                 .filter(|(_, check)| check.argv == goal.check);
-            let check = match (matching.next(), matching.next()) {
+            let (name, check) = match (matching.next(), matching.next()) {
                 (Some((name, check)), None)
                     if goal
                         .check_timeout_ms
-                        .is_none_or(|timeout| timeout == check.fixed_deadline_ms()) =>
+                        .is_none_or(|timeout| timeout <= check.fixed_deadline_ms()) =>
                 {
-                    name
+                    (name, check)
                 }
                 _ => {
                     return unmapped_goal("the Goal must match one required workflow check");
                 }
             };
-            (policy, check)
+            (policy, name, check)
         };
+        // A Task CheckRun binds the complete frozen commit tree, including all
+        // named check inputs. Its retained command carries the approved shorter
+        // deadline and timeout retry assertion into the Task check runner.
+        let check_binding = (goal.check_timeout_retry_safe
+            || !goal.check_inputs.is_empty()
+            || goal
+                .check_timeout_ms
+                .is_some_and(|deadline| deadline != required_check.fixed_deadline_ms()))
+        .then(|| eliot_store::TaskLaunchCheckBinding {
+            check_id: check.clone(),
+            command: eliot_core::api::ProjectPolicyCheck {
+                deadline_ms: Some(
+                    goal.check_timeout_ms
+                        .unwrap_or_else(|| required_check.fixed_deadline_ms()),
+                ),
+                check_timeout_retry_safe: goal.check_timeout_retry_safe,
+                ..required_check
+            },
+            check_inputs: goal.check_inputs.clone(),
+        });
         let registration = self.verify_folder_task_project(&project).await?;
         let workspace =
             LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
@@ -544,6 +562,7 @@ impl Router {
             definition,
             policy,
             binding,
+            check_binding,
             &secrets,
             now_ms(),
         )?;

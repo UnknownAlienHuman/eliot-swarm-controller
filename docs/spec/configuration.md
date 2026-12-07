@@ -1158,8 +1158,9 @@ the registered checkout as before. Any other value is invalid.
 4 KiB each); the daemon never parses it through a shell. The canonical Project policy lives in `[projects.ID.policy]`.
 `policy.check.argv` is the explicit check argv with 1–32 nonempty arguments
 and at most 4 KiB per argument. `policy.check.deadline_ms` sets the bounded
-deadline. Managed launches match the check and its deadline against the
-accepted workflow, then admit a Task. If the Task path cannot preserve a
+deadline. Managed launches uniquely match the check command against the
+accepted workflow and freeze any shorter policy deadline, check input globs,
+and approved timeout retry flag with the Task's required check. If the Task path cannot preserve a
 supplied route, checkout, or legacy Goal override, admission returns an
 explicit refusal.
 

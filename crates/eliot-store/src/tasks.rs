@@ -84,6 +84,98 @@ impl TaskLaunchBinding {
     }
 }
 
+/// Optional frozen Project-policy check admitted with a managed launch Task.
+/// Kept inside the launch payload and receipt; a previous control reader can
+/// decode the frame, but rollback preflight must reject replay without it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct TaskLaunchCheckBinding {
+    pub check_id: String,
+    pub command: eliot_core::api::ProjectPolicyCheck,
+    pub check_inputs: Vec<String>,
+}
+
+impl TaskLaunchCheckBinding {
+    pub(super) fn validate_snapshot(&self) -> Result<()> {
+        if self.check_id.trim().is_empty()
+            || self.command.argv.is_empty()
+            || self.command.argv[0].trim().is_empty()
+            || self
+                .command
+                .deadline_ms
+                .is_none_or(|deadline| deadline <= 0)
+            || self.command.at_turn_end.is_some()
+            || self.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
+            || self
+                .check_inputs
+                .iter()
+                .any(|glob| core::api::normalize_claim_glob(glob).is_err())
+        {
+            return Err(control_error("invalid Task launch check binding"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_task_launch_check_binding_tx(
+    conn: &Connection,
+    definition: &TaskDefinition,
+    workflow_rev: i64,
+    binding: &TaskLaunchCheckBinding,
+) -> Result<()> {
+    let (accepted_rev, workflow) = accepted_task_workflow(conn)?;
+    if accepted_rev != workflow_rev {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Accepted workflow changed before bound Task admission",
+        ));
+    }
+    workflow.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Accepted workflow revision is invalid",
+        )
+    })?;
+    let Some(check) = workflow.checks.get(&binding.check_id) else {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Bound Goal check is not accepted",
+        ));
+    };
+    let argv = core::split_windows_command_line(&check.run);
+    let ttl_ms = (workflow.limits.check_ttl_min * 60_000) as i64;
+    if binding.check_id.trim().is_empty()
+        || definition
+            .checks
+            .iter()
+            .filter(|name| *name == &binding.check_id)
+            .count()
+            != 1
+        || argv != binding.command.argv
+        || !matches!(check.gate.as_str(), "merge" | "accept_review")
+        || check
+            .exclusive
+            .as_deref()
+            .is_some_and(|resource| resource != "cargo")
+        || binding.command.argv.is_empty()
+        || binding.command.argv[0].trim().is_empty()
+        || binding
+            .command
+            .deadline_ms
+            .is_none_or(|deadline| deadline <= 0 || deadline > ttl_ms)
+        || binding.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
+        || binding
+            .check_inputs
+            .iter()
+            .any(|input| core::api::normalize_claim_glob(input).is_err())
+    {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Bound Goal check does not match the accepted Task check",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct LaunchTaskControl {
     id: String,
@@ -91,6 +183,8 @@ struct LaunchTaskControl {
     definition: TaskDefinition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<TaskLaunchBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_binding: Option<TaskLaunchCheckBinding>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -99,6 +193,33 @@ struct LaunchTaskReceipt {
     launch_digest: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<TaskLaunchBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_binding: Option<TaskLaunchCheckBinding>,
+}
+
+pub(super) fn task_launch_check_binding_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskLaunchCheckBinding>> {
+    let receipt: Option<String> =
+        db!(conn
+        .query_row(
+            "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?1 AND method IN (?2,?3)",
+            params![task, LAUNCH_TASK_CREATE_METHOD, BOUND_LAUNCH_TASK_CREATE_METHOD],
+            |row| row.get(0),
+        )
+        .optional());
+    receipt
+        .map(|raw| {
+            let receipt: LaunchTaskReceipt = decode(&raw)?;
+            let binding = receipt.check_binding;
+            if let Some(binding) = &binding {
+                binding.validate_snapshot()?;
+            }
+            Ok(binding)
+        })
+        .transpose()
+        .map(Option::flatten)
 }
 
 pub(super) fn task_launch_binding_on(
@@ -1569,12 +1690,17 @@ impl Store {
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Launch authority and its two optional immutable bindings are explicit inputs"
+    )]
     pub fn create_task_from_launch(
         &mut self,
         launch: &SubmitCommand,
         definition: TaskDefinition,
         policy: AcceptedWorkflowPolicy,
         binding: Option<TaskLaunchBinding>,
+        check_binding: Option<TaskLaunchCheckBinding>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -1594,6 +1720,7 @@ impl Store {
             launch_digest: canonical::digest_serializable(launch)?,
             definition,
             binding,
+            check_binding,
         };
         self.admit_launch_task(method, control, Ok(policy), secrets, now)
     }
@@ -1677,11 +1804,23 @@ impl Store {
                         }
                     }
                 }
+                if let (Some(check_binding), Some(workflow_rev)) = (
+                    &control.check_binding,
+                    policy.as_ref().ok().map(|policy| policy.workflow_rev),
+                ) {
+                    validate_task_launch_check_binding_tx(
+                        tx,
+                        &request.definition,
+                        workflow_rev,
+                        check_binding,
+                    )?;
+                }
                 let response = create_task_definition_tx(tx, &request, policy, Ok(()), now)?;
                 let receipt = LaunchTaskReceipt {
                     response: response.clone(),
                     launch_digest: control.launch_digest,
                     binding: control.binding,
+                    check_binding: control.check_binding,
                 };
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
