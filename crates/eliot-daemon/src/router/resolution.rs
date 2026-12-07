@@ -197,7 +197,7 @@ impl Router {
                             &policy.redact_bounded(error.code.as_str(), 64),
                         ),
                     ],
-                    None,
+                    Some(&error),
                 );
                 None
             }
