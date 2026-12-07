@@ -1701,10 +1701,11 @@ pub(super) fn move_context_to_next_input(
         });
     }
     // The original request digest and captured request turn still govern replay.
-    db!(tx.execute(
-        "UPDATE commands SET args = json_set(args, '$.point', 'next_input'),
-            turn_id = NULL, state = 'accepted', outcome = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, encode_json(&outcome)?, now],
+    db!(move_steer_to_next_input(
+        tx,
+        id,
+        &encode_json(&outcome)?,
+        now
     ));
     Ok(outcome)
 }
@@ -2341,10 +2342,7 @@ fn apply_context_receipt_tx(
         None,
         now,
     )?;
-    db!(tx.execute(
-        "UPDATE commands SET turn_id = ?1 WHERE id = ?2",
-        params![turn_id, record.command_id],
-    ));
+    db!(set_command_turn_id(tx, turn_id, &record.command_id));
     Ok(super::native_events::PendingCommandEvent {
         command_id: record.command_id.clone(),
         state: CommandState::Applied,

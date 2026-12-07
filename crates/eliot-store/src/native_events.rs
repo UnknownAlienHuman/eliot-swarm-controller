@@ -778,23 +778,8 @@ fn persist_turn_associated(
     // A SEND dispatched before Stop may acquire its exact turn after Stop
     // dispatch. Capture the association before any drained session terminal
     // clears the Agent's active-turn pointer.
-    db!(tx.execute(
-        "UPDATE commands SET expected_turn_id = ?1
-         WHERE target = ?2 AND generation = ?3 AND verb = 'stop' AND principal = 'owner'
-           AND state IN ('dispatched','unknown') AND expected_turn_id IS NULL
-           AND EXISTS (
-             SELECT 1 FROM events AS stop_dispatch
-             WHERE stop_dispatch.agent=?2 AND stop_dispatch.generation=?3
-               AND stop_dispatch.kind='command.dispatched'
-               AND json_extract(stop_dispatch.data,'$.command_id')=commands.id
-               AND stop_dispatch.seq > (
-                 SELECT MAX(send_dispatch.seq) FROM events AS send_dispatch
-                 WHERE send_dispatch.agent=?2 AND send_dispatch.generation=?3
-                   AND send_dispatch.kind='command.dispatched'
-                   AND json_extract(send_dispatch.data,'$.command_id')=?4
-               )
-           )",
-        params![turn_id, agent_num, generation, command_id],
+    db!(bind_owner_stop_to_send_turn(
+        tx, turn_id, agent_num, generation, command_id
     ));
     // The applied send outcome repeats what the native turn request
     // carried, so the first turn under an overlay shows its effective
@@ -836,10 +821,12 @@ fn persist_turn_associated(
             .map(Value::String)
             .unwrap_or(Value::Null);
     }
-    db!(tx.execute(
-        "UPDATE commands SET state = 'applied', turn_id = ?1, outcome = ?2,
-                             updated_at = ?3 WHERE id = ?4",
-        params![turn_id, encode_json(&outcome)?, now, command_id],
+    db!(apply_send_turn(
+        tx,
+        turn_id,
+        &encode_json(&outcome)?,
+        now,
+        command_id
     ));
     update_owner_rules_input_status(
         tx,
@@ -912,9 +899,11 @@ fn persist_turn_unqueued(
         "turn_id": turn_id,
         "reason": "native unqueued the send before launch; resend to retry",
     });
-    db!(tx.execute(
-        "UPDATE commands SET state = 'rejected', outcome = ?1, updated_at = ?2 WHERE id = ?3",
-        params![encode_json(&outcome)?, now, command_id],
+    db!(reject_unqueued_send(
+        tx,
+        &encode_json(&outcome)?,
+        now,
+        command_id
     ));
     context::settle_send_claims_tx(tx, &command, CommandState::Rejected, now, provider_events)?;
     Ok(vec![PendingCommandEvent {
