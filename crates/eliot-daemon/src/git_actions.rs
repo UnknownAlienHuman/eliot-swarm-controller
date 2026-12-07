@@ -7,8 +7,16 @@
 pub(crate) mod containment;
 pub(crate) mod task_publication;
 
+#[cfg(not(any(windows, unix)))]
+use self::{
+    unsupported_private_git_directory as create_private_directory_new,
+    unsupported_private_git_directory as ensure_private_root,
+    unsupported_private_git_directory as validate_private_root,
+};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
+#[cfg(any(windows, unix))]
+use crate::platform::data_dir::{ensure_private_file, ensure_private_root};
 use crate::{
     common::parse_positive_duration_ms,
     daemon_process::capture_bounded,
@@ -20,6 +28,8 @@ use crate::{
     project_registration::verify_project_registration,
     workspace_git::{WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
+#[cfg(any(windows, unix))]
+use eliot_client::data_dir::validate_private_root;
 use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
 use eliot_core::{
@@ -1451,39 +1461,33 @@ fn create_private_environment_root(root: &Path) -> Result<()> {
     create_private_directory_new(root)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn create_private_directory_new(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
     validate_private_root(parent)?;
+    #[cfg(windows)]
     if !crate::platform::windows::create_private_directory(path)? {
         return Err(Error::new(
             ErrorCode::BadState,
             "private Git directory already exists and will not be reused",
         ));
     }
-    validate_private_root(path)
-}
-
-#[cfg(unix)]
-fn create_private_directory_new(path: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
-    validate_private_root(parent)?;
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder
-        .create(path)
-        .map_err(|_| unavailable("private Git directory could not be created"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(path)
+            .map_err(|_| unavailable("private Git directory could not be created"))?;
+    }
     validate_private_root(path)
 }
 
 #[cfg(not(any(windows, unix)))]
-fn create_private_directory_new(path: &Path) -> Result<()> {
-    let _ = path;
+fn unsupported_private_git_directory(_: &Path) -> Result<()> {
     Err(Error::new(
         ErrorCode::Unsupported,
         "private Git directories are unsupported on this platform",
@@ -1491,13 +1495,7 @@ fn create_private_directory_new(path: &Path) -> Result<()> {
 }
 
 fn create_transport_environment(root: &Path) -> Result<TransportEnvironment> {
-    let environment = TransportEnvironment {
-        global_config: root.join(".eliot-empty-global"),
-        home: root.join(".eliot-home"),
-        xdg_config: root.join(".eliot-xdg"),
-        hooks: root.join(".eliot-hooks"),
-        template: root.join(".eliot-template"),
-    };
+    let environment = transport_environment(root);
     write_private_file_new(&environment.global_config, b"")?;
     for directory in [
         &environment.home,
@@ -2279,63 +2277,6 @@ async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
 
 fn not_allowed(message: &str) -> Error {
     Error::new(ErrorCode::NotAllowed, message)
-}
-
-fn ensure_private_root(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        crate::platform::windows::ensure_private_root(path)
-    }
-    #[cfg(unix)]
-    {
-        crate::platform::unix::ensure_private_root(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git directories are unsupported on this platform",
-        ))
-    }
-}
-
-fn validate_private_root(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        eliot_client::platform::windows::validate_private_root(path)
-    }
-    #[cfg(unix)]
-    {
-        eliot_client::platform::unix::validate_private_root(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git directories are unsupported on this platform",
-        ))
-    }
-}
-
-fn ensure_private_file(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        crate::platform::windows::ensure_private_file(path)
-    }
-    #[cfg(unix)]
-    {
-        crate::platform::unix::ensure_private_file(path)
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "private Git files are unsupported on this platform",
-        ))
-    }
 }
 
 fn unavailable(message: &str) -> Error {
