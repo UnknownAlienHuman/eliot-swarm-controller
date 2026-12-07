@@ -1,3 +1,4 @@
+use super::{coverage_row, outcomes::WindowTokens};
 use crate::usage::{RoleUsage, manager_at_sql};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
@@ -6,8 +7,6 @@ use eliot_core::api::{
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
-
-use super::outcomes::WindowTokens;
 
 const INPUT_CAP: usize = 10_000;
 const FETCH_LIMIT: i64 = INPUT_CAP as i64 + 1;
@@ -184,7 +183,7 @@ fn read_project_policy(
                 .to_owned(),
         );
     }
-    Ok(row_with_coverage(
+    Ok(coverage_row(
         "sqlite:agents.created_at+agent.created",
         reasons,
         counts,
@@ -259,7 +258,7 @@ pub(super) fn read_owner_waiting(
         oldest,
         oldest_truncated,
     };
-    Ok(row_with_coverage(
+    Ok(coverage_row(
         "sqlite:owner_inbox.project",
         Vec::new(),
         counts,
@@ -418,13 +417,5 @@ fn read_usage(
             tokens,
         ));
     }
-    Ok((row_with_coverage(source, reasons, counts), tokens))
-}
-
-fn row_with_coverage<T>(source: &str, reasons: Vec<String>, counts: T) -> AutonomyRow<T> {
-    if reasons.is_empty() {
-        AutonomyRow::complete(source, counts)
-    } else {
-        AutonomyRow::partial(source, &reasons.join(". "), counts)
-    }
+    Ok((coverage_row(source, reasons, counts), tokens))
 }
