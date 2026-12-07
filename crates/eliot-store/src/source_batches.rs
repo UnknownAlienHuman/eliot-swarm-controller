@@ -2253,11 +2253,8 @@ impl Store {
                         object.insert("count".to_owned(), json!(total));
                         object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
                     }
-                    tx.execute(
-                        "UPDATE events SET data=?1 WHERE seq=?2",
-                        params![encode_json(&stored)?, seq],
-                    )
-                    .map_err(sql_error!())?;
+                    let data = encode_json(&stored)?;
+                    update_native_warning_event_tx(tx, &data, seq).map_err(sql_error!())?;
                 }
                 return Ok(singleton_replay(seq, refused));
             }

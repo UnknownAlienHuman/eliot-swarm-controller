@@ -517,6 +517,17 @@ fn retain_check_output(
                 cargo_tests_passed,
             }
         }
+        Some(exit_code) if stdout.is_empty() && stderr.is_empty() => {
+            let executable = capture.check_executable.as_deref().unwrap_or("unavailable");
+            let requested = run.command.argv.first().map_or("missing", String::as_str);
+            TaskCheckOutcome::Error(policy.redact_bounded(
+                &format!(
+                    "Required check {} exited with status {} (code {exit_code}) without stdout or stderr; resolved executable: {executable:?}; requested program: {requested:?}. Verify the executable and environment; there are no findings for the executor to address.",
+                    run.check_id, capture.status
+                ),
+                4096,
+            ))
+        }
         Some(exit_code) => {
             let tail = |text: &str| text.ceil_char_boundary(text.len().saturating_sub(2048));
             let findings = format!(

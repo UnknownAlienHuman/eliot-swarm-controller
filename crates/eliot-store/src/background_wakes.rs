@@ -1,20 +1,19 @@
 //! Durable persistence for automatic background-process wakes (#879, #881, #883).
 
 use super::{
-    Change, Error, Result, Store, admission, agent_has_active_stop_tx, commit_transaction, context,
-    format_agent_id, load_agent_by_num, load_turn, parse_agent_id, process_record_from_row,
-    validate_limit, wakes::unique_wake_command_id,
+    Error, Result, Store, agent_has_active_stop_tx, command_binding, commit_transaction,
+    digest_id_bound, format_agent_id, load_agent_by_num, load_turn, parse_agent_id,
+    process_record_from_row, validate_limit, write_binding,
 };
 use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
 use eliot_core::{
-    BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_PRINCIPAL, InjectPoint,
-    NATIVE_WAKE_SCOPE_PROCESS_TREE, ProcessIdentity, ProcessRecord, ProcessState, SubmitCommand,
-    TurnOutcome, TurnState, api::AgentBackgroundWakeView,
+    BACKGROUND_SERVER_TOPIC, NATIVE_WAKE_SCOPE_PROCESS_TREE, ProcessIdentity, ProcessRecord,
+    ProcessState, TurnOutcome, TurnState, api::AgentBackgroundWakeView,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde_json::json;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
+use ulid::Ulid;
 
 const MAX_ACTIVE_BACKGROUND_WAKES: i64 = 1_024;
 const MAX_BACKGROUND_WAKE_PAGE: usize = 128;
@@ -757,86 +756,6 @@ impl Store {
         result.map(|changed| changed == 1)
     }
 
-    /// Admit an automatic-wake `inject` directly into an active turn (`TurnSafePoint`
-    /// or `ActiveTurn`). Refuses `bad_state` if the Agent became idle or changed turns,
-    /// so the caller falls back cleanly to `send`.
-    pub fn background_wake_admit_inject(
-        &mut self,
-        wake: &BackgroundWakeRecord,
-        active_turn: &str,
-        text: &str,
-        now: i64,
-    ) -> Result<Change<Option<String>>> {
-        self.ensure_writer_healthy()?;
-        let agent_num = parse_agent_id(&wake.agent)?;
-        let outcome = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new(ErrorCode::BadState, "wake target Agent is absent"))?;
-            if agent.generation != wake.generation
-                || agent.is_terminal()
-                || agent.observe_only
-                || !matches!(
-                    agent.state,
-                    eliot_core::AgentState::Busy | eliot_core::AgentState::Waiting
-                )
-                || agent.active_turn.as_deref() != Some(active_turn)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Agent is no longer in the active turn for mid-turn wake inject",
-                ));
-            }
-            let points = context::context_points(&agent)?;
-            if !points
-                .iter()
-                .any(|point| matches!(point, InjectPoint::TurnSafePoint | InjectPoint::ActiveTurn))
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Agent does not support mid-turn context injection",
-                ));
-            }
-            let mut request = SubmitCommand::new(wake.delivery_command_id.clone(), "inject");
-            request.target = Some(wake.agent.clone());
-            request.expected_generation = Some(wake.generation);
-            request.expected_turn_id = Some(active_turn.to_owned());
-            request.args = json!(eliot_core::InjectArgs {
-                text: text.to_owned(),
-                point: InjectPoint::Soonest,
-                expires_at_ms: None,
-            });
-            let digest = admission::command_payload_digest(&request)?;
-            let accepted =
-                context::admit_tx(&tx, BACKGROUND_WAKE_PRINCIPAL, &request, &digest, now, None)?;
-            if accepted.data["application_point"] == "next_input" {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "wake inject resolved to next_input instead of active turn",
-                ));
-            }
-            let active_turn_cmd = (accepted.data["application_point"] == "active_turn")
-                .then(|| wake.delivery_command_id.clone());
-            tx.execute(
-                "UPDATE background_process_wakes
-                 SET state = 'delivery_pending', delivery_verb = 'inject'
-                 WHERE id = ?1 AND generation = ?2 AND state IN ('delivering', 'delivery_pending')",
-                params![wake.id, wake.generation],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(Change {
-                value: active_turn_cmd,
-                events: vec![accepted],
-            })
-        })();
-        self.fault_on_persistence_error(&outcome);
-        outcome
-    }
-
     pub fn background_wake_prune(&mut self, now: i64, limit: usize) -> Result<usize> {
         validate_limit(limit)?;
         let cutoff = now.saturating_sub(BACKGROUND_WAKE_RETENTION_MS);
@@ -861,6 +780,80 @@ impl Store {
         let agent_num = parse_agent_id(agent)?;
         agent_has_active_stop_tx(&self.connection, agent_num, generation)
     }
+}
+
+pub(super) struct WaitingBackgroundWakeCancellation {
+    pub(super) agent: i64,
+    pub(super) generation: i64,
+    pub(super) settled_at: i64,
+}
+
+pub(super) fn cancel_waiting_background_wake_tx(
+    tx: &Transaction<'_>,
+    cancellation: WaitingBackgroundWakeCancellation,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE background_process_wakes
+             SET state = 'cancelled', settled_at = ?1
+             WHERE agent = ?2 AND generation = ?3 AND state = 'waiting'",
+        params![
+            cancellation.settled_at,
+            cancellation.agent,
+            cancellation.generation
+        ],
+    )
+}
+
+pub(super) fn delete_agent_tree_background_wakes_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM background_process_wakes WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+pub(super) fn mark_inject_delivery_pending_tx(
+    tx: &Transaction<'_>,
+    wake: &BackgroundWakeRecord,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE background_process_wakes
+                 SET state = 'delivery_pending', delivery_verb = 'inject'
+                 WHERE id = ?1 AND generation = ?2 AND state IN ('delivering', 'delivery_pending')",
+        params![wake.id, wake.generation],
+    )
+}
+
+pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
+    for _ in 0..8 {
+        let id = Ulid::generate().to_string();
+        let reserved_wake_id: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM agent_wakes
+                     WHERE id = ?1 OR delivery_command_id = ?1
+                 ) OR EXISTS(
+                     SELECT 1 FROM background_process_wakes
+                     WHERE id = ?1 OR delivery_command_id = ?1
+                 )",
+                [&id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if id != wake_id
+            && command_binding(tx, &id)?.is_none()
+            && write_binding(tx, &id)?.is_none()
+            && !digest_id_bound(tx, &id)?
+            && !reserved_wake_id
+        {
+            return Ok(id);
+        }
+    }
+    Err(Error::new(
+        ErrorCode::Capacity,
+        "could not reserve a unique wake delivery command id",
+    ))
 }
 
 fn has_turn_tool_tx(
