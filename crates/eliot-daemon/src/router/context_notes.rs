@@ -150,8 +150,17 @@ pub(crate) async fn run_context_notes(
             page
         };
         if !page.is_empty() {
-            for event in page {
-                if let Err(error) = router.note_committed_fact(&event).await {
+            let mut page = page.into_iter().peekable();
+            while let Some(event) = page.next() {
+                let mut seq = event.seq;
+                if !has_context_note_subject(&event) {
+                    // Facts without an Agent generation cannot produce a
+                    // note, notice, or wake. Checkpoint the whole inert run.
+                    while let Some(skipped) = page.next_if(|event| !has_context_note_subject(event))
+                    {
+                        seq = skipped.seq;
+                    }
+                } else if let Err(error) = router.note_committed_fact(&event).await {
                     crate::logging::record(
                         &router.secret_policy_snapshot(),
                         "daemon.context_note_fact_failed",
@@ -163,8 +172,8 @@ pub(crate) async fn run_context_notes(
                 if router.is_restart_requested() {
                     break 'consume;
                 }
-                store.advance_context_notes_cursor(event.seq)?;
-                cursor = event.seq;
+                store.advance_context_notes_cursor(seq)?;
+                cursor = seq;
             }
             continue;
         }
@@ -183,6 +192,10 @@ pub(crate) async fn run_context_notes(
     // finish the worker through its regular shutdown signal.
     let _ = shutdown.wait_for(|stopping| *stopping).await;
     Ok(())
+}
+
+fn has_context_note_subject(event: &Event) -> bool {
+    event.agent.is_some() && event.generation.is_some()
 }
 
 impl Router {
