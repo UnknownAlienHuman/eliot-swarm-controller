@@ -45,11 +45,6 @@ const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
 /// reader 1. Production 06efd273a is schema 195, reader 0.
 pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StoreReplacementReplay {
-    Legacy,
-    WithConfig,
-}
 const RUNTIME_RESTORE: &str = "runtime-restore";
 
 /// Every Task Runtime opens the journal for its original start before spawn.
@@ -548,22 +543,6 @@ pub fn verify_update_unpublished(
 ) -> Result<()> {
     DataDir::open_existing(root)?.check_lock(lock)?;
     require_unpublished_candidate(root, previous)
-}
-
-pub fn complete_legacy_update_backup(
-    root: &Path,
-    id: &str,
-    previous: &DaemonInfo,
-    lock: &DaemonLock,
-) -> Result<()> {
-    verify_update_unpublished(root, previous, lock)?;
-    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    let config_path = root.join(config_backup_name(id));
-    if !existing_store_file(&config_path)? {
-        write_config_backup(root, id, &point.manifest.backup_hash)?;
-    }
-    ConfigBackup::read_for_store(&config_path, &point.manifest.backup_hash)?;
-    Ok(())
 }
 
 pub fn check_update_store_copy(path: &Path) -> Result<()> {
@@ -1866,7 +1845,6 @@ pub fn restore_update_backup(
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
-    replay: StoreReplacementReplay,
     lock: &DaemonLock,
 ) -> Result<()> {
     verify_update_unpublished(root, previous, lock)?;
@@ -1877,20 +1855,12 @@ pub fn restore_update_backup(
     require_absent(&intent_path)?;
     require_absent(&root.join(RUNTIME_RESTORE))?;
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    let (config, config_hash) = ConfigBackup::read_for_store(
+    let (_, config_backup_hash) = ConfigBackup::read_for_store(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
     )?;
     let backup_hash = point.manifest.backup_hash.clone();
     drop(point);
-    let config_backup_hash = match replay {
-        StoreReplacementReplay::WithConfig => Some(config_hash),
-        StoreReplacementReplay::Legacy => {
-            // The older executable can replay the Store swap after config is durable.
-            config.restore(root)?;
-            None
-        }
-    };
     let intent = StoreReplacement {
         id: id.to_owned(),
         previous: previous.clone(),
@@ -1911,9 +1881,7 @@ struct StoreReplacement {
     previous: DaemonInfo,
     previous_release_sha256: String,
     backup_hash: String,
-    // Backups created by legacy releases retain the legacy intent shape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    config_backup_hash: Option<String>,
+    config_backup_hash: String,
 }
 
 fn read_runtime_restore_id(path: &Path) -> Result<String> {
@@ -1991,18 +1959,15 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
             "Store replacement backup no longer matches its recorded evidence",
         ));
     }
-    let config = if let Some(expected_hash) = &intent.config_backup_hash {
-        let path = root.join(config_backup_name(&intent.id));
-        let (config, hash) = ConfigBackup::read_for_store(&path, &intent.backup_hash)?;
-        if &hash != expected_hash {
-            return Err(restore_gap(
-                "config.toml backup differs from the replacement intent",
-            ));
-        }
-        Some(config)
-    } else {
-        None
-    };
+    let (config, hash) = ConfigBackup::read_for_store(
+        &root.join(config_backup_name(&intent.id)),
+        &intent.backup_hash,
+    )?;
+    if hash != intent.config_backup_hash {
+        return Err(restore_gap(
+            "config.toml backup differs from the replacement intent",
+        ));
+    }
     let live = root.join("eliot.db");
     existing_store_file(&live)?;
     let marker = root.join(RUNTIME_RESTORE);
@@ -2033,9 +1998,7 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
         if manifest != verified_backup_manifest(root, &intent.id, &backup)? {
             return Err(restore_gap("Store backup differs from its manifest"));
         }
-        if let Some(config) = config {
-            config.restore(root)?;
-        }
+        config.restore(root)?;
         for (path, aside) in &sidecars {
             if existing_store_file(path)? {
                 require_absent(aside)?;
@@ -2052,9 +2015,7 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
                 "Store replacement outcome cannot be proven from the live file",
             ));
         }
-        if let Some(config) = config {
-            config.restore(root)?;
-        }
+        config.restore(root)?;
     }
     // The source backup is gone only after the atomic replacement. A
     // current sidecar at this phase is ambiguous and must not be removed.
