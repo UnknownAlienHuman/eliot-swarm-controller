@@ -15,6 +15,15 @@ use eliot_core::api::{
     SendTransfer,
 };
 
+pub(super) fn delete_agent_tree_git_checkpoints_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM git_checkpoints WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(tx, workspace)?;
     let mut statement = tx
