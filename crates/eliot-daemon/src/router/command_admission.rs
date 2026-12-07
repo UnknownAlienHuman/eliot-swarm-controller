@@ -846,8 +846,11 @@ impl Router {
             ));
         }
         registration.validate()?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         self.reconcile_git_integrations(Some(&registration.repo_common_dir))
             .await?;
         let frozen =

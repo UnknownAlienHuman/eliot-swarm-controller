@@ -4,6 +4,7 @@ pub(crate) mod hardened;
 
 use super::*;
 use crate::git_integration::IntegrationLease;
+use crate::git_monitor::endpoint::validate_approved_endpoint;
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,

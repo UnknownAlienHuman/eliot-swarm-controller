@@ -58,7 +58,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
             if let Some(policy) = project_policy.as_ref()
                 && let Some(check) = policy.check.as_ref()
             {
-                crate::automation::verify_project_registration(
+                crate::project_registration::verify_project_registration(
                     &router.inner.data_root,
                     &registration,
                 )

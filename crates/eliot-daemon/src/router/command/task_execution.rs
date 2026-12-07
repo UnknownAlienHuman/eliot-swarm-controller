@@ -2028,7 +2028,8 @@ impl Router {
             ));
         }
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
+            .await?;
         let qualification = self.task_route_qualification(&route, false).await?;
         let binding = qualification.accepted_route(routes_rev).ok_or_else(|| {
             Error::new(

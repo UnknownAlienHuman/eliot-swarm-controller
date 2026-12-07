@@ -1,14 +1,11 @@
 pub(crate) mod assignment;
-mod projects;
 pub(crate) mod schedule;
 
-pub(crate) use projects::check_project_overlays;
-
-use crate::{bus::Bus, common::parse_positive_duration_ms, logging, router::Router};
-use eliot_core::{
-    Error, ErrorCode, Result, SecretPolicy,
-    api::{ProjectGitView, ProjectRegistrationView},
+use crate::{
+    bus::Bus, common::parse_positive_duration_ms, logging,
+    project_registration::project_registration_inputs, router::Router,
 };
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
@@ -39,78 +36,6 @@ pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
         ));
     }
     Ok(value)
-}
-
-fn project_registration_input(
-    registration: &projects::RegistrationSnapshot,
-) -> eliot_store::ProjectRegistrationInput {
-    eliot_store::ProjectRegistrationInput {
-        id: registration.id.clone(),
-        checkout: registration.checkout.clone(),
-        repo_common_dir: registration.repo_common_dir.clone(),
-        git: registration.git.clone(),
-        profiles: registration.profiles.clone(),
-        actions: registration.actions.clone(),
-    }
-}
-
-/// Load the canonical project registrations represented by `projects.*` in
-/// config.toml for a settings.save reconciliation. Keep this on the same
-/// resolver path used by daemon startup and automation reloads. It runs
-/// before anything is written, so a candidate that cannot be resolved (a
-/// missing folder, no Git) is a definite `invalid`, never `unavailable`:
-/// clients read that code as an unknown outcome.
-pub(crate) async fn project_registration_inputs(
-    configured: Vec<crate::config::ProjectRegistrationConfig>,
-) -> Result<Vec<eliot_store::ProjectRegistrationInput>> {
-    let registrations =
-        projects::resolve_registrations(configured)
-            .await
-            .map_err(|mut error| {
-                if error.code == ErrorCode::Unavailable {
-                    error.code = ErrorCode::Invalid;
-                    *error.message = format!("project checkout cannot be used: {}", error.message);
-                }
-                error
-            })?;
-    for registration in &registrations {
-        validate_project_git_endpoints(registration.git.as_ref())?;
-    }
-    Ok(registrations
-        .iter()
-        .map(project_registration_input)
-        .collect())
-}
-
-fn project_registration_snapshot(
-    registration: &ProjectRegistrationView,
-) -> projects::RegistrationSnapshot {
-    projects::RegistrationSnapshot {
-        id: registration.id.clone(),
-        checkout: registration.checkout.clone(),
-        repo_common_dir: registration.repo_common_dir.clone(),
-        git: registration.git.clone(),
-        profiles: registration.profiles.clone(),
-        actions: registration.actions.clone(),
-    }
-}
-
-pub(crate) async fn verify_project_registration(
-    data_root: &Path,
-    registration: &ProjectRegistrationView,
-) -> Result<()> {
-    registration.validate()?;
-    validate_project_git_endpoints(registration.git.as_ref())?;
-    projects::verify_registration(data_root, &project_registration_snapshot(registration)).await
-}
-
-fn validate_project_git_endpoints(git: Option<&ProjectGitView>) -> Result<()> {
-    if let Some(git) = git {
-        for endpoint in git.fetch_remotes.values() {
-            crate::git_actions::validate_approved_endpoint(endpoint)?;
-        }
-    }
-    Ok(())
 }
 
 const PROJECT_OPERATIONS_INTERVAL: Duration = Duration::from_secs(2);

@@ -465,8 +465,11 @@ impl WorkspaceManager {
                     self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
                         .await?
                 };
-                crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                    .await?;
+                crate::project_registration::verify_project_registration(
+                    &self.inner.data_root,
+                    registration,
+                )
+                .await?;
                 let handoff = match (handoff, rejected.as_ref(), explicit_base) {
                     (None, Some(rework), Some(pinned)) => {
                         require_task_seed_ancestry(
@@ -618,8 +621,11 @@ impl WorkspaceManager {
                 self.fetch_task_base(registration, frozen.base_oid, kind, shutdown.clone())
                     .await?;
             }
-            crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                .await
+            crate::project_registration::verify_project_registration(
+                &self.inner.data_root,
+                registration,
+            )
+            .await
         }
         .await;
         if *shutdown.borrow() {

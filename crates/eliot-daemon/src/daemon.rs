@@ -599,7 +599,7 @@ async fn initialize_runtime(
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path())?;
-    crate::automation::check_project_overlays(data_dir.path()).await?;
+    crate::project_registration::check_project_overlays(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;

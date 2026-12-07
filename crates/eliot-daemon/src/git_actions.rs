@@ -12,8 +12,12 @@ use crate::daemon_process::wait_family_empty;
 use crate::{
     automation,
     daemon_process::capture_bounded,
-    git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links},
+    git_monitor::{
+        GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
+        reject_links,
+    },
     platform::{OwnedChild, script_file::cleanup::remove_dir_all},
+    project_registration::verify_project_registration,
     workspace_git::{WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
 use eliot_core::ErrorCode;
@@ -55,19 +59,6 @@ pub(crate) struct GitFetchExecution {
     pub state: CommandState,
     pub outcome: Value,
     pub cleanup_view: Option<PathBuf>,
-}
-
-pub(crate) fn validate_approved_endpoint(endpoint: &str) -> Result<()> {
-    if Path::new(endpoint).is_absolute() {
-        if endpoint.chars().any(char::is_control) || endpoint.contains("::") {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "absolute local Git endpoint contains an unsupported delimiter",
-            ));
-        }
-        return Ok(());
-    }
-    endpoint_protocol(endpoint).map(|_| ())
 }
 
 struct RepositoryBinding {
@@ -187,7 +178,7 @@ pub(crate) async fn prepare_fetch(
     let advertisement_deadline = operation_deadline(timeout_ms)?;
     endpoint_protocol(&endpoint)?;
 
-    automation::verify_project_registration(data_root, registration).await?;
+    verify_project_registration(data_root, registration).await?;
     let binding = repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
     let git = GitProbe::new()?;
     verify_remote_configuration(&git, &binding, &definition.remote, &endpoint).await?;
@@ -205,7 +196,7 @@ pub(crate) async fn prepare_fetch(
         advertisement_deadline,
     )
     .await?;
-    automation::verify_project_registration(data_root, registration).await?;
+    verify_project_registration(data_root, registration).await?;
     let current_binding =
         repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
     verify_remote_configuration(&git, &current_binding, &definition.remote, &endpoint).await?;
@@ -267,7 +258,7 @@ pub(crate) async fn execute(
         Ok(view) => view,
         Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", None),
     };
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -297,7 +288,7 @@ pub(crate) async fn execute(
     {
         return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
     }
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -513,7 +504,7 @@ pub(crate) async fn execute(
             Some(view),
         );
     }
-    if automation::verify_project_registration(data_root, registration)
+    if verify_project_registration(data_root, registration)
         .await
         .is_err()
     {
@@ -602,7 +593,7 @@ pub(crate) async fn execute(
         || verify_remote_configuration(&git, &repo, &frozen.remote, &frozen.endpoint)
             .await
             .is_err()
-        || automation::verify_project_registration(data_root, registration)
+        || verify_project_registration(data_root, registration)
             .await
             .is_err()
         || verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
@@ -974,54 +965,6 @@ fn validate_refs(remote: &str, source_ref: &str, tracking_ref: &str) -> Result<(
         ));
     }
     Ok(())
-}
-
-fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
-    let path = Path::new(endpoint);
-    if path.is_absolute() {
-        reject_links(path)?;
-        let canonical = canonical_root(endpoint)?;
-        if !canonical.is_dir() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "absolute local Git endpoint must be an existing repository directory",
-            ));
-        }
-        return Ok("file");
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "git.fetch endpoint is not a supported URL",
-        )
-    })?;
-    if url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.as_str() != endpoint
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.fetch endpoint must be a canonical direct URL without credentials or query data",
-        ));
-    }
-    match url.scheme() {
-        "https" if url.host_str().is_some() => Ok("https"),
-        "http" if url.host_str().is_some() => Ok("http"),
-        "git" if url.host_str().is_some() => Ok("git"),
-        "file"
-            if url
-                .host_str()
-                .is_none_or(|host| host.is_empty() || host == "localhost") =>
-        {
-            Ok("file")
-        }
-        _ => Err(Error::new(
-            ErrorCode::Unsupported,
-            "git.fetch supports only approved HTTPS and local file endpoints",
-        )),
-    }
 }
 
 fn native_endpoint_argument(endpoint: &str) -> Result<String> {

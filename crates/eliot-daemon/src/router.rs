@@ -2635,7 +2635,8 @@ impl Router {
                 "The selected session has no reported workspace",
             )
         })?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
+            .await?;
         let mut projects = [project];
         self.project_git_readbacks(&mut projects, true, true).await;
         let [project] = projects;
