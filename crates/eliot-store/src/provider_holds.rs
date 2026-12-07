@@ -1908,6 +1908,7 @@ impl Store {
     /// its Hold at the retained deadline.
     pub fn prepare_provider_hold_recovery(&mut self, now: i64) -> Result<Vec<core::Event>> {
         self.task_write(|tx| {
+            let mut events = recover_removed_route_holds_tx(tx, now)?;
             let restored = {
                 let mut statement = tx.prepare(
                     "UPDATE provider_holds SET next_probe_at=MAX(?1,updated_at+1)
@@ -1966,7 +1967,6 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error!())?
             };
-            let mut events = Vec::new();
             for (scope, next_probe_at) in restored {
                 events.push(super::insert_daemon_event(
                     tx, now, "provider.hold_probe_scheduled", "provider", None, None,
@@ -2409,6 +2409,112 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change { value, events })
     }
+}
+
+pub(super) fn recover_removed_route_holds_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+) -> Result<Vec<core::Event>> {
+    let accepted = super::definitions::routes(tx)?;
+    match accepted.definition {
+        Some(routes) => release_removed_route_holds_tx(tx, accepted.routes_rev, &routes, now),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Use retained qualification evidence to recover the exact Hold scopes of
+/// routes absent from the accepted definition.
+pub(super) fn release_removed_route_holds_tx(
+    tx: &Transaction<'_>,
+    revision: i64,
+    routes: &core::api::RoutesDefinition,
+    now: i64,
+) -> Result<Vec<core::Event>> {
+    let has_route_holds: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_only=1
+               AND state='held' AND scope GLOB 'route:*' AND probe_outcome_unknown=0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if !has_route_holds {
+        return Ok(Vec::new());
+    }
+    let route_ids: Vec<_> = routes.route.iter().map(|route| &route.id).collect();
+    let mut statement = tx
+        .prepare_cached(
+            "SELECT DISTINCT route_id,result FROM route_qualifications
+             WHERE result IS NOT NULL AND route_id NOT IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(sql_error!())?;
+    let mut rows = statement
+        .query([encode_json(&route_ids)?])
+        .map_err(sql_error!())?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let route_id: String = row.get(0).map_err(sql_error!())?;
+        let raw: String = row.get(1).map_err(sql_error!())?;
+        let qualification: core::api::RouteQualification =
+            serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Retained route qualification is invalid",
+                )
+            })?;
+        if qualification.refusal.is_none()
+            && qualification.binding.target.route_id == route_id
+            && let Some(route) = qualification.binding.accepted_route(revision)
+        {
+            events.extend(release_unused_route_hold_tx(
+                tx,
+                &route,
+                &route.scope()?,
+                now,
+            )?);
+        }
+    }
+    Ok(events)
+}
+
+fn release_unused_route_hold_tx(
+    tx: &Transaction<'_>,
+    route: &core::AcceptedRouteBinding,
+    scope: &str,
+    now: i64,
+) -> Result<Option<core::Event>> {
+    // A Stop proof settles custody. The Attempt still retains its route binding.
+    if tx
+        .execute(
+            "DELETE FROM provider_holds WHERE scope=?1 AND task_only=1 AND mapped_scope IS NULL
+               AND kind IN ('outage','breaker','rate_limit','quota') AND state='held'
+               AND probe_command IS NULL AND task_probe_op IS NULL AND probe_outcome_unknown=0
+               AND NOT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope=?1 AND status='held')
+               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.observe_only=0
+                   AND (a.capacity_generation IS NOT NULL OR a.state NOT IN ('failed','stopped','lost'))
+                   AND json_extract(a.profile_snapshot,'$.accepted_route_binding.route_id')=?2)
+               AND NOT EXISTS (SELECT 1 FROM task_attempts
+                   WHERE json_extract(route_binding_json,'$.route_id')=?2)",
+            params![scope, route.route_id],
+        )
+        .map_err(sql_error!())?
+        == 0
+    {
+        return Ok(None);
+    }
+    close_hold_wait_tx(tx, scope, now)?;
+    tx.execute("DELETE FROM provider_route_streaks WHERE scope=?1", [scope])
+        .map_err(sql_error!())?;
+    super::insert_daemon_event(
+        tx,
+        now,
+        "provider.hold_cleared",
+        "provider",
+        None,
+        None,
+        json!({"scope":scope,"reason":"route_retired","route":route.route_id}),
+    )
+    .map(Some)
 }
 
 pub(super) fn require_unheld_tx(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
