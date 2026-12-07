@@ -31,10 +31,10 @@ pub use crate::stand_cleanup::{
 pub use crate::update_backup::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION,
     LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_rollback_readers,
-    check_update_store_copy, complete_legacy_update_backup, copy_rollback_store_for_update_check,
-    copy_store_for_update_check, discard_update_backup, lock_update_publication,
-    restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
+    STORE_REPLACEMENT_PROTOCOL, check_rollback_readers, check_update_store_copy,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use eliot_client::DaemonInfo;
 #[cfg(target_os = "linux")]

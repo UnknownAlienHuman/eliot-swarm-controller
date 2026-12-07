@@ -1,3 +1,4 @@
+mod restart_recovery;
 pub(crate) mod workers;
 
 use crate::{
@@ -6,7 +7,6 @@ use crate::{
     common::now_ms,
     logging, maintenance,
     platform::{DataDir, IpcListener, IpcStream, data_dir::DaemonLock},
-    restart_capacity,
     router::Router,
 };
 use eliot_client::{
@@ -450,7 +450,7 @@ struct DaemonRuntime {
     daemon_config: crate::config::DaemonConfig,
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
     attention_config: crate::config::AttentionConfig,
-    capacity: restart_capacity::Reconcile,
+    capacity: restart_recovery::Reconcile,
     capacity_retained: usize,
 }
 
@@ -691,7 +691,7 @@ async fn initialize_runtime(
         agent_mcp_url,
     )?;
 
-    crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
+    crate::config::settings::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
     let previous_crash = {
         let mut writer = store.lock().await;
@@ -730,14 +730,14 @@ async fn initialize_runtime(
     router.note_events(&recovered);
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
-    let capacity = restart_capacity::Reconcile {
+    let capacity = restart_recovery::Reconcile {
         store: Arc::clone(&store),
         bus: bus.clone(),
         router: router.clone(),
         policy: Arc::clone(&policy),
         on_restart: daemon_config.on_restart,
     };
-    let report = restart_capacity::reconcile_first_pass(&capacity).await?;
+    let report = restart_recovery::reconcile_first_pass(&capacity).await?;
     let switch_events = store
         .lock()
         .await
@@ -1129,7 +1129,7 @@ async fn spawn_workers(
         }
         restart_ready.send_replace(true);
         if capacity_retained > 0 || retry_resume {
-            restart_capacity::recheck(capacity, retry_resume).await;
+            restart_recovery::recheck(capacity, retry_resume).await;
         }
     });
     let operations_router = router.clone();
