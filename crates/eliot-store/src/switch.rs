@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 mod automatic;
 mod recovery;
 pub(super) use automatic::provider_response_restored_event_tx;
+pub(super) use automatic::require_untransferred_handoff_lineage;
 pub use automatic::{
     AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
     PROVIDER_CYBER_POLICY_REFUSED,
@@ -2479,6 +2480,11 @@ impl Store {
                         )?;
                     }
                     Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
+                    coordination::close_retired_workspace_resume_waits_tx(
+                        &tx,
+                        Some(source_num),
+                        now,
+                    )?;
                     let target_root = target_checkout_root.as_deref().ok_or_else(|| {
                         Error::new(
                             ErrorCode::SourceIntegrity,

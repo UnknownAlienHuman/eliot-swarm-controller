@@ -148,6 +148,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
+        let restored = wait.is_some()
+            && tx
+                .query_row(
+                    &format!("SELECT EXISTS({RESTORED_UPDATE_STOP} AND stopped.id=?1)"),
+                    [stop],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error!())?;
+        let wait = if restored { None } else { wait };
         coordination::sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -506,17 +515,19 @@ pub(super) fn settle_applied_resume_tx(
     let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
         return Ok(());
     };
-    if record.command.verb != "resume"
-        || !load_agent_by_num(tx, agent)?.is_some_and(|current| {
-            current.generation == generation
-                && !current.observe_only
-                && !current.archived
-                && matches!(
-                    current.state,
-                    AgentState::Idle | AgentState::Busy | AgentState::Waiting
-                )
-        })
-    {
+    if record.command.verb != "resume" {
+        return Ok(());
+    }
+    close_restored_update_stop_waits_tx(tx, Some(agent), now)?;
+    if !load_agent_by_num(tx, agent)?.is_some_and(|current| {
+        current.generation == generation
+            && !current.observe_only
+            && !current.archived
+            && matches!(
+                current.state,
+                AgentState::Idle | AgentState::Busy | AgentState::Waiting
+            )
+    }) {
         return Ok(());
     }
     if record
@@ -624,5 +635,45 @@ pub(super) fn settle_applied_resume_tx(
         params![agent, generation],
     )
     .map_err(sql_error!())?;
+    Ok(())
+}
+
+// A later manual Resume can recover an Agent after the automatic update
+// Resume failed. The applied receipt must advance the exact stopped Agent.
+const RESTORED_UPDATE_STOP: &str = "
+    SELECT 1 FROM commands stopped JOIN agents a ON a.id=stopped.target
+    WHERE stopped.verb='stop' AND stopped.state='applied'
+      AND json_type(stopped.args,'$.update_stop_preparation')='text'
+      AND EXISTS (
+        SELECT 1 FROM commands resumed
+        WHERE resumed.target=stopped.target
+          AND resumed.verb='resume' AND resumed.state='applied'
+          AND resumed.generation>stopped.generation
+          AND resumed.generation<=a.generation
+      )";
+
+pub(super) fn close_restored_update_stop_waits_tx(
+    tx: &Transaction<'_>,
+    agent: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    let mut statement = tx
+        .prepare_cached(&format!(
+            "SELECT thread FROM messages
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'update-stop:*'
+           AND EXISTS (
+             {RESTORED_UPDATE_STOP} AND stopped.id=substr(messages.thread,13)
+             AND (?1 IS NULL OR stopped.target=?1)
+           )"
+        ))
+        .map_err(sql_error!())?;
+    let threads = statement
+        .query_map([agent], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    for thread in threads {
+        coordination::sync_owner_wait_tx(tx, &thread, None, now)?;
+    }
     Ok(())
 }
