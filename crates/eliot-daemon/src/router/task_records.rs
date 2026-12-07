@@ -81,15 +81,16 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock_owner_gate().await?;
+        let (mut store, admission) = self.lock_after_task_controls(true).await?;
         super::owner_inbox::check_binding(&store)?;
-        self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
             super::auth::store_as(&mut store, principal, |store, name| {
                 store.decide_task_gate(name, &request, &policy, now_ms())
             })
         })?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         self.signal_launch_arbitration();
@@ -104,8 +105,7 @@ impl Router {
         let request = params.decode()?;
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
@@ -114,7 +114,9 @@ impl Router {
                 store.create_task(name, &request, workflow, scope_admission, &policy, now_ms())
             })
         })?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         task_reply(change.value)
@@ -131,8 +133,7 @@ impl Router {
         let principal = principal_name(principal);
         let policy = self.secret_policy_snapshot();
         let receipt = {
-            let mut store = self.inner.store.lock().await;
-            self.flush_task_controls(&mut store)?;
+            let (store, _admission) = self.lock_after_task_controls(false).await?;
             store.task_adoption_receipt(&principal, &request, &policy, now_ms())?
         };
         if let Some(receipt) = receipt {
@@ -148,8 +149,7 @@ impl Router {
         let (project, input) = match self.prepare_external_task_adoption(&request).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                let mut store = self.inner.store.lock().await;
-                self.flush_task_controls(&mut store)?;
+                let (store, _admission) = self.lock_after_task_controls(false).await?;
                 let receipt =
                     store.task_adoption_receipt(&principal, &request, &policy, now_ms())?;
                 return match receipt {
@@ -158,14 +158,13 @@ impl Router {
                 };
             }
         };
-        let mut store = self.inner.store.lock().await;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "Daemon is shutting down",
             ));
         }
-        self.flush_task_controls(&mut store)?;
         let change = store.adopt_external_task(
             &principal,
             &request,
@@ -175,7 +174,9 @@ impl Router {
             &policy,
             now_ms(),
         )?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         self.signal_launch_arbitration();
@@ -190,15 +191,16 @@ impl Router {
         let request = params.decode()?;
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         super::owner_inbox::check_binding(&store)?;
-        self.flush_task_controls(&mut store)?;
         let change = crate::rpc_latency::measure_admission(|| {
             super::auth::store_as(&mut store, principal, |store, name| {
                 store.edit_task(name, &request, scope_admission, &policy, now_ms())
             })
         })?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         crate::rpc_latency::record_owner_ack();
         self.publish_locked(&change.events);
         task_reply(change.value)
@@ -224,8 +226,7 @@ impl Router {
             .as_str()
             .ok_or_else(|| Error::invalid_field("goal", "Task goal text"))?;
         let mut definition = {
-            let mut store = self.inner.store.lock().await;
-            self.flush_task_controls(&mut store)?;
+            let (store, _admission) = self.lock_after_task_controls(false).await?;
             if let Some(receipt) = store.owner_task_action_receipt(id, action)? {
                 return Ok(receipt);
             }
@@ -523,12 +524,14 @@ impl Router {
         definition.validate()?;
         self.task_scope_admission(&definition).await?;
         let secrets = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
+            return Ok(Some(receipt));
+        }
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         if let Some(receipt) = store.launch_task_receipt(launch)? {
             return Ok(Some(receipt));
         }
         self.check_command_admission_mode("launch")?;
-        self.flush_task_controls(&mut store)?;
         if store.current_workflow_policy()?.workflow_rev != policy.workflow_rev
             || store
                 .get_project_registration("owner", &project)?
@@ -547,7 +550,9 @@ impl Router {
             &secrets,
             now_ms(),
         )?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         self.publish_locked(&change.events);
         Ok(Some(change.value))
     }
@@ -608,6 +613,7 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
+        let admission = self.inner.store.task_control_journal.admission.lock().await;
         let mut store = self.inner.store.lock().await;
         super::owner_inbox::check_binding(&store)?;
         // Owner cancellation must still reach Store when an earlier journal
@@ -617,7 +623,8 @@ impl Router {
                 store.cancel_task(name, &request, &policy, now_ms())
             })
         })?;
-        let durability = self.flush_task_controls(&mut store);
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
         if durability.is_ok() {
             crate::rpc_latency::record_owner_ack();
         }
@@ -727,10 +734,10 @@ impl Router {
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let policy = self.secret_policy_snapshot();
         let change = {
-            let mut store = self.inner.store.lock().await;
-            self.flush_task_controls(&mut store)?;
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             let change = admit(&mut store, &policy)?;
-            self.flush_task_controls(&mut store)?;
+            let (store, durability) = self.flush_task_controls(store).await;
+            durability?;
             store
                 .ensure_task_control_durable()
                 .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))?;
@@ -741,11 +748,18 @@ impl Router {
         // operation never made it to the Runtime or its reply was lost.
         if !change.events.is_empty()
             && change.value.receipt.state != TaskTurnControlState::Queued
-            && let Err(error) = self
-                .inner
-                .plugin_host
-                .dispatch_task_turn_control(&change.value, action)
-                .await
+            && let Err(error) = async {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .check_task_turn_dispatch(&change.value)?;
+                self.inner
+                    .plugin_host
+                    .dispatch_task_turn_control(&change.value, action)
+                    .await
+            }
+            .await
         {
             crate::logging::record(
                 &policy,
@@ -778,14 +792,16 @@ impl Router {
                 "task.turn_control.get",
                 params.as_value(),
             )?;
-            store
+            let admission = store
                 .task_turn_admission(&request.task_id, &request.op_id)?
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::NotFound,
                         "Task turn control operation was not admitted",
                     )
-                })?
+                })?;
+            store.ensure_task_control_receipt_durable(&request.op_id)?;
+            admission
         };
         task_reply(
             self.read_task_turn_control(&admission, Some((principal, params.as_value())))
@@ -824,11 +840,12 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         let change =
             store.mark_task_infra_fixed(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -866,10 +883,11 @@ impl Router {
                 "Task verdict contains a credential",
             ));
         }
-        let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        let (mut store, admission) = self.lock_after_task_controls(false).await?;
         let change = store.submit_task_verdict(scope, credential_digest, &request, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        drop(admission);
+        let (_store, durability) = self.flush_task_controls(store).await;
+        durability?;
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -892,12 +910,27 @@ impl Router {
         task_reply(page)
     }
 
-    pub(super) fn flush_task_controls(&self, store: &mut eliot_store::Store) -> Result<()> {
-        crate::store_task_controls::flush_task_controls(
-            &self.inner.data_root,
-            store,
-            &self.inner.secrets,
-        )
+    pub(super) async fn lock_after_task_controls(
+        &self,
+        owner_gate: bool,
+    ) -> Result<(
+        crate::rpc_latency::StoreGuard<'_>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        self.inner
+            .store
+            .lock_after_task_controls(&self.inner.data_root, &self.inner.secrets, owner_gate)
+            .await
+    }
+
+    pub(super) async fn flush_task_controls<'a>(
+        &'a self,
+        store: crate::rpc_latency::StoreGuard<'a>,
+    ) -> (crate::rpc_latency::StoreGuard<'a>, Result<()>) {
+        self.inner
+            .store
+            .flush_task_controls(store, &self.inner.data_root, &self.inner.secrets, None)
+            .await
     }
 
     pub(super) async fn task_get(
