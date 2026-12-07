@@ -886,7 +886,7 @@ pub struct Admission {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderProbeCandidate {
     pub scope: String,
-    pub profile: Option<String>,
+    pub profile: String,
     pub route: Option<core::AcceptedRouteBinding>,
 }
 
