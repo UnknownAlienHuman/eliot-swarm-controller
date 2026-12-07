@@ -16,7 +16,8 @@ use super::{
         DefinitionsArgs, DefinitionsCommand, RoutesArgs, RoutesCommand, TriggersArgs,
         TriggersCommand,
     },
-    support::{Failure, load_text, mutation_id, print_value},
+    render,
+    support::{Failure, load_text, mutation_id},
 };
 
 const MAX_DEFINITION_BYTES: usize = 128 * 1024;
@@ -56,11 +57,7 @@ pub(crate) async fn run_config(
         }
     };
     if json_output {
-        print_value(
-            &serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "invalid config response"))?,
-            true,
-        );
+        render::reply(response, true, "invalid config response")?;
     } else {
         let source = response
             .definition
@@ -88,11 +85,7 @@ pub(crate) async fn run_routes(
                     .await
                     .map_err(Failure::for_read)?;
             if json_output {
-                print_value(
-                    &serde_json::to_value(&response)
-                        .map_err(|_| Failure::new(4, "invalid routes response"))?,
-                    json_output,
-                );
+                render::reply(&response, json_output, "invalid routes response")?;
             } else {
                 super::render::multiline(&routes_toml_text(&response)?, false);
             }
@@ -109,11 +102,7 @@ pub(crate) async fn run_routes(
                 crate::cli::support::call_typed(data_dir.as_ref(), "routes.edit", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid routes response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid routes response")?;
         }
         RoutesCommand::Qualification => {
             let request = RoutesQualificationRequest::default();
@@ -124,11 +113,7 @@ pub(crate) async fn run_routes(
             )
             .await
             .map_err(Failure::for_read)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid qualification response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid qualification response")?;
         }
         RoutesCommand::Qualify { route_id } => {
             let request = RouteQualifyRequest {
@@ -139,11 +124,7 @@ pub(crate) async fn run_routes(
                 crate::cli::support::call_typed(data_dir.as_ref(), "routes.qualify", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid qualification response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid qualification response")?;
         }
     }
     Ok(0)
@@ -163,11 +144,7 @@ pub(crate) async fn run_workflow(
                     .await
                     .map_err(Failure::for_read)?;
             if json_output {
-                print_value(
-                    &serde_json::to_value(&response)
-                        .map_err(|_| Failure::new(4, "invalid workflow response"))?,
-                    json_output,
-                );
+                render::reply(&response, json_output, "invalid workflow response")?;
             } else {
                 super::render::multiline(&workflow_toml_text(&response)?, false);
             }
@@ -184,11 +161,7 @@ pub(crate) async fn run_workflow(
                 crate::cli::support::call_typed(data_dir.as_ref(), "workflow.edit", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid workflow response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid workflow response")?;
         }
     }
     Ok(0)
@@ -208,11 +181,7 @@ pub(crate) async fn run_triggers(
                     .await
                     .map_err(Failure::for_read)?;
             if json_output {
-                print_value(
-                    &serde_json::to_value(&response)
-                        .map_err(|_| Failure::new(4, "invalid triggers response"))?,
-                    true,
-                );
+                render::reply(&response, true, "invalid triggers response")?;
             } else {
                 let mut text = format!("# --expected-rev {}\n", response.triggers_rev);
                 if let Some(definition) = &response.definition {
@@ -279,11 +248,7 @@ pub(crate) async fn run_triggers(
                 crate::cli::support::call_typed(data_dir.as_ref(), "triggers.edit", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid triggers edit response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid triggers edit response")?;
         }
         TriggersCommand::FolderIntake {
             trigger,
@@ -307,11 +272,7 @@ pub(crate) async fn run_triggers(
             request
                 .validate_response(&response)
                 .map_err(Failure::invalid_response)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid folder intake response"))?,
-                json_output,
-            );
+            render::reply(response, json_output, "invalid folder intake response")?;
         }
     }
     Ok(0)
