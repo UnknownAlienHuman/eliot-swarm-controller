@@ -743,50 +743,65 @@ pub enum AgentOrigin {
     External,
 }
 
-/// Frozen command scope of an Agent principal, from its profile `control`.
-/// Variants are declared in ascending authority order; `Ord` is that rank.
-#[derive(
-    schemars::JsonSchema,
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentControl {
-    #[default]
-    #[serde(rename = "self")]
-    Slf,
-    Tree,
-    Project,
+// Use the same spelling for Serde, explicit readback, and persisted labels.
+macro_rules! wire_enum {
+    (
+        $(#[$type_attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $label:literal),+ $(,)?
+        }
+        parse_error: $code:ident, $message:literal $(,)?
+    ) => {
+        $(#[$type_attr])*
+        pub enum $name {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $label)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+
+            pub fn parse(value: &str) -> $crate::Result<Self> {
+                match value {
+                    $($label => Ok(Self::$variant),)+
+                    _ => Err($crate::Error::new($crate::ErrorCode::$code, $message)),
+                }
+            }
+        }
+    };
 }
+pub(crate) use wire_enum;
 
-impl AgentControl {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Slf => "self",
-            Self::Tree => "tree",
-            Self::Project => "project",
-        }
+wire_enum! {
+    /// Frozen command scope of an Agent principal, from its profile `control`.
+    /// Variants are declared in ascending authority order; `Ord` is that rank.
+    #[derive(
+        schemars::JsonSchema,
+        Clone,
+        Copy,
+        Debug,
+        Default,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Serialize,
+        Deserialize,
+    )]
+    pub enum AgentControl {
+        #[default]
+        Slf => "self",
+        Tree => "tree",
+        Project => "project",
     }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "self" => Ok(Self::Slf),
-            "tree" => Ok(Self::Tree),
-            "project" => Ok(Self::Project),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "Agent control must be self, tree, or project",
-            )),
-        }
-    }
+    parse_error: Invalid, "Agent control must be self, tree, or project",
 }
 
 impl AgentState {
