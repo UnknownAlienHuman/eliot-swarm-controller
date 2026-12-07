@@ -472,7 +472,8 @@ impl Router {
             {
                 break;
             }
-            let path = policy.redact_bounded(&candidate.cache.path.to_string_lossy(), 4096);
+            let cache_path = candidate.cache.path.clone();
+            let path = policy.redact_bounded(&cache_path.to_string_lossy(), 4096);
             let cache_id = candidate.cache.identity.clone();
             let (bytes, error) = match self
                 .reclaim_cache(
@@ -489,10 +490,15 @@ impl Router {
                 Err(error) => (0, Some(error)),
             };
             if let Some(error) = error {
+                let log_path = cache_log_path(&self.inner.data_root, &cache_path);
+                let mut ids = vec![("cache_id", cache_id.as_str())];
+                if let Some(path) = log_path.as_deref() {
+                    ids.push(("path", path));
+                }
                 crate::logging::record(
                     &policy,
                     "daemon.worktree_cache_cleanup_failed",
-                    &[("path", &path), ("cache_id", &cache_id)],
+                    &ids,
                     Some(&error),
                 );
                 if bytes == 0 {
@@ -724,6 +730,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let mut items = Vec::new();
         for cache in caches {
+            let cache_path = cache.path.clone();
             let path = cache.path.to_string_lossy().into_owned();
             let cache_id = cache.identity.clone();
             let bytes = if reclaim {
@@ -739,10 +746,15 @@ impl Router {
                     Err(error) => (0, Some(error)),
                 };
                 if let Some(error) = error {
+                    let log_path = cache_log_path(&self.inner.data_root, &cache_path);
+                    let mut ids = vec![("cache_id", cache_id.as_str())];
+                    if let Some(path) = log_path.as_deref() {
+                        ids.push(("path", path));
+                    }
                     crate::logging::record(
                         &policy,
                         "daemon.worktree_cache_cleanup_failed",
-                        &[("path", &path), ("cache_id", &cache_id)],
+                        &ids,
                         Some(&error),
                     );
                     if bytes == 0 {
@@ -838,6 +850,26 @@ impl Router {
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache removal did not settle"))?
     }
+}
+
+fn cache_log_path(data_root: &Path, cache: &Path) -> Option<String> {
+    let worktrees = data_root.join("worktrees");
+    let relative = cache
+        .strip_prefix(&worktrees)
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let canonical = std::fs::canonicalize(&worktrees).ok()?;
+            cache.strip_prefix(canonical).ok().map(Path::to_path_buf)
+        })?;
+    let parts = relative
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then(|| format!("worktrees/{}", parts.join("/")))
 }
 
 async fn advance_cache_scan(
