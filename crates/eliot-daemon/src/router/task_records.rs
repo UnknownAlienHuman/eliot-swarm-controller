@@ -442,7 +442,7 @@ impl Router {
                         false,
                     )
                     .await?;
-                selection.base.as_ref().map(|_| frozen.base_oid)
+                Some(frozen.base_oid)
             } else {
                 None
             };

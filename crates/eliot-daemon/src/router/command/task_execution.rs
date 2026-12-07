@@ -347,6 +347,9 @@ impl Router {
             return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
         }
         if admit {
+            if store.has_due_task_cleanup(task_id, now_ms())? {
+                return Ok(Some(TaskDispatch::Cleanup));
+            }
             if let Some((scope, false)) = intent {
                 return Ok(Some(TaskDispatch::Runtime(scope, false)));
             }
@@ -361,9 +364,6 @@ impl Router {
             return Ok(Some(TaskDispatch::Steer(steer)));
         }
         if admit {
-            if store.has_due_task_cleanup(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Cleanup));
-            }
             if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
                 return Ok(Some(TaskDispatch::InfraProbe));
             }
