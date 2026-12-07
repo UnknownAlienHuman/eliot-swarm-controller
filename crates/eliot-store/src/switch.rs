@@ -2597,7 +2597,7 @@ impl Store {
                 let diagnostic = format!(
                     "successor launch {} {}{}{}",
                     launch.id,
-                    command_state_name(launch.state),
+                    launch.state.as_str(),
                     code.map_or(String::new(), |code| format!(" ({code})")),
                     detail.map_or(String::new(), |message| format!(": {message}")),
                 );
@@ -2714,7 +2714,7 @@ impl Store {
             update_command_state(&tx, id, state, Some(&outcome), None, now)?;
             Store::settle_automatic_handoff_attempt_tx(&tx, id, state, now)?;
             events.push(insert_daemon_command_event(
-                &tx, now, &format!("command.{}",command_state_name(state)), None, None, id,
+                &tx, now, &format!("command.{}",state.as_str()), None, None, id,
                 json!({"launch_command":plan.launch_command,"handoff_command":plan.handoff_command,
                     "error":value.error,"reason":value.error_reason,"disposal_command":value.disposal_command}),
             )?);

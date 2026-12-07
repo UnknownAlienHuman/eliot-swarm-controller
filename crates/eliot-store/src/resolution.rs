@@ -25,9 +25,9 @@ pub(super) use evidence::settle_proven_owner_stop_tx;
 
 use super::{
     Change, CommandRecord, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
-    command_state_name, commit_transaction, decode_json, encode_json, insert_daemon_command_event,
-    insert_daemon_event, insert_write_tx, load_agent_by_num, load_command_record, load_turn,
-    resolve_owner_unknown_turn, update_command_state, validate_id_age, write_binding,
+    commit_transaction, decode_json, encode_json, insert_daemon_command_event, insert_daemon_event,
+    insert_write_tx, load_agent_by_num, load_command_record, load_turn, resolve_owner_unknown_turn,
+    update_command_state, validate_id_age, write_binding,
 };
 use eliot_core::is_start_verb;
 use eliot_core::{
@@ -646,13 +646,13 @@ impl Store {
                     format!(
                         "command {} is already {}",
                         request.command_id,
-                        command_state_name(record.state)
+                        record.state.as_str()
                     )
                 } else {
                     format!(
                         "command {} is {}; only unknown commands can be owner-resolved",
                         request.command_id,
-                        command_state_name(record.state)
+                        record.state.as_str()
                     )
                 },
             ));
@@ -1418,7 +1418,7 @@ fn resolve_command_tx(
         command_id,
         json!({
             "command_id": command_id,
-            "state": command_state_name(state),
+            "state": state.as_str(),
             "write_id": request.id,
             "resolution_source": OWNER_ASSERTION,
             "reason": request.reason,

@@ -824,7 +824,7 @@ fn refresh_disposal_parent_command(
              (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
          WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
            AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
-        params![command_id, command_state_name(state), updated_at],
+        params![command_id, state.as_str(), updated_at],
     )
 }
 /// Legacy subject copies have the daemon's thread and report or recovery
@@ -6743,7 +6743,7 @@ fn admit_command(
         tx,
         DaemonEventInput::new(
             command.created_at,
-            &format!("command.{}", command_state_name(command.state)),
+            &format!("command.{}", command.state.as_str()),
             "command",
             command.target,
             command.generation,
@@ -7169,7 +7169,7 @@ fn insert_command(
             command.request_id,
             command.verb,
             args,
-            command_state_name(command.state),
+            command.state.as_str(),
             outcome,
             command.created_at,
             command.updated_at,
@@ -7427,13 +7427,7 @@ fn write_command_state(
         "UPDATE commands
          SET state = ?1, outcome = ?2, generation = COALESCE(?3, generation), updated_at = ?4
          WHERE id = ?5",
-        params![
-            command_state_name(state),
-            encoded_outcome,
-            generation,
-            now,
-            id
-        ],
+        params![state.as_str(), encoded_outcome, generation, now, id],
     ));
     settle_owner_rules_failure_tx(tx, id, state, outcome)?;
     coordination::settle_notice_terminal_tx(tx, id, state, now)?;
@@ -9928,19 +9922,6 @@ pub(crate) fn advance_external_call_id_fence_tx(
         [cutoff.saturating_add(RETRY_CLOCK_SKEW_MS)],
     )?;
     Ok(())
-}
-
-fn command_state_name(state: CommandState) -> &'static str {
-    match state {
-        CommandState::Accepted => "accepted",
-        CommandState::Queued => "queued",
-        CommandState::Dispatched => "dispatched",
-        CommandState::Applied => "applied",
-        CommandState::Rejected => "rejected",
-        CommandState::Failed => "failed",
-        CommandState::Unknown => "unknown",
-        CommandState::Cancelled => "cancelled",
-    }
 }
 
 fn turn_state_name(state: TurnState) -> &'static str {
