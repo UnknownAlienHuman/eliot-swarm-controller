@@ -184,6 +184,43 @@ pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) ->
     Ok(())
 }
 
+/// A settled handoff or a later standalone Owner Stop ends the Resume decision
+/// for this generation. The same evidence settles notices left open on upgrade.
+pub(super) fn close_retired_workspace_resume_waits_tx(
+    tx: &Transaction<'_>,
+    agent: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages AS m SET owner_wait_closed_at=?1
+         WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
+           AND m.thread GLOB 'workspace-resume:a*'
+           AND (?2 IS NULL OR m.thread='workspace-resume:a' || ?2)
+           AND EXISTS (
+             SELECT 1 FROM agents a
+             WHERE a.id=CAST(substr(m.thread,length('workspace-resume:a')+1) AS INTEGER)
+               AND m.thread='workspace-resume:a' || a.id
+               AND (
+                 EXISTS (SELECT 1 FROM handoff_task_lineages h
+                         WHERE h.agent=a.id AND h.generation=a.generation
+                           AND h.successor_agent IS NOT NULL)
+                 OR EXISTS (SELECT 1 FROM agent_successors s
+                            WHERE s.agent=a.id AND s.generation=a.generation)
+                 OR EXISTS (SELECT 1 FROM commands stop
+                            WHERE stop.target=a.id AND stop.generation=a.generation
+                              AND stop.verb='stop' AND stop.principal='owner'
+                              AND stop.state='applied' AND stop.parent_command IS NULL
+                              AND json_type(stop.args,'$.update_stop_preparation') IS NULL
+                              AND stop.created_at > m.admitted_at
+                              AND json_extract(stop.outcome,'$.process_custody_exit_proven')=1
+                              AND json_extract(stop.outcome,'$.native_source_drain_proven')=1)
+               )
+           )",
+        params![now, agent],
+    ));
+    Ok(())
+}
+
 /// Reconcile route Envelopes left open by older analysis subject writers.
 pub(super) fn close_settled_analysis_route_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
     db!(tx.execute(
