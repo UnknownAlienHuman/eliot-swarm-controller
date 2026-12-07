@@ -425,16 +425,21 @@ impl Store {
             ));
             let mut events = Vec::new();
             if !before.orphan {
-                let first_task = before.task_id.is_none() && task_id.is_some();
+                // The create reply can name a provider Task before its session
+                // can be proved. Keep the ID for polling without settling Start.
+                if before.task_id.is_none() && task_id.is_some() && session_id.is_none() {
+                    settle_remote_start_intent_tx(tx, scope, "unknown", None, now)?;
+                }
+                let first_session = before.session_id.is_none() && session_id.is_some();
                 let input = session_id
                     .and(match state_class {
                         RemoteProviderStateClass::WaitingInput => Some(true),
                         RemoteProviderStateClass::Active if provider_state != Some("unmapped") => Some(false),
                         _ => None,
                     });
-                if first_task || input.is_some() {
+                if first_session || input.is_some() {
                     let mut state = load_task_execution_state_on(tx, &scope.task)?;
-                    if first_task && state.current_attempt.as_ref().is_some_and(|attempt| {
+                    if first_session && state.current_attempt.as_ref().is_some_and(|attempt| {
                     remote_scope_matches_attempt(scope, attempt) && attempt.status == AttemptStatus::Starting
                     }) && matches!(state.status,TaskStatus::Claimed|TaskStatus::Running) {
                         let transition = reduce_task_execution(&state, &TaskExecutionEvent::LaunchApplied {
@@ -444,7 +449,7 @@ impl Store {
                         events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
                         state = transition.state;
                     }
-                    if first_task {
+                    if first_session {
                         settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
                     }
                     if let Some(waiting) = input
@@ -870,7 +875,8 @@ fn ensure_remote_observation_identity(
             .session_id
             .as_deref()
             .is_some_and(|existing| Some(existing) != session_id)
-        || (state_class.is_terminal() && (task_id.is_none() || session_id.is_none()))
+        || (session_id.is_some() && task_id.is_none())
+        || (state_class.is_terminal() && session_id.is_none())
     {
         return Err(Error::new(
             ErrorCode::ScopeConflict,
