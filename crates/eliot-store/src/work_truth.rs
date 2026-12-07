@@ -840,6 +840,23 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    /// The checkout identity verified by workspace preparation for this start.
+    /// The original requested branch remains the cleanup identity, but a
+    /// resumed Agent may be running on an attributed successor branch.
+    pub fn worktree_ready_branch(&self, workspace: &str) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT json_extract(outcome, '$.result.branch') FROM workspaces
+                 WHERE worktree_path = ?1 AND phase = 'ready'",
+                [workspace],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+            .map(|value| value.flatten())
+    }
+
     /// Whether the Owner wrote this task directly. Text produced by a rule
     /// or other automation can quote outside input, so it never names files
     /// for the daemon to capture.

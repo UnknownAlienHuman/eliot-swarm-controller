@@ -17,6 +17,17 @@ use cli::render;
 use cli::support::Failure;
 
 fn main() -> ExitCode {
+    if let Some(status) = env::args_os().nth(1)
+        && matches!(
+            status.to_str(),
+            Some("prepared" | "preparing" | "committed" | "aborted")
+        )
+        && env::var_os("ELIOT_CHECKOUT_START").is_some()
+        && env::var_os("ELIOT_CHECKOUT_WORKTREE").is_some()
+    {
+        record_checkout_hook(status.to_str() == Some("committed"));
+        return ExitCode::SUCCESS;
+    }
     let mut arguments = env::args_os();
     if arguments
         .nth(1)
@@ -219,6 +230,135 @@ fn main() -> ExitCode {
     } else {
         run(cli)
     }
+}
+
+/// Git invokes the named reference-transaction hook with its phase as argv[1].
+/// Errors are advisory: a failed hook never turns a successful Git operation
+/// into a failure. Resume still requires this exact evidence or a native tool
+/// receipt for every changed checkout.
+#[cfg(windows)]
+fn record_checkout_hook(committed: bool) {
+    use std::io::Read;
+
+    if !committed {
+        return;
+    }
+    let Some(start) = env::var("ELIOT_CHECKOUT_START")
+        .ok()
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    else {
+        return;
+    };
+    let Some(worktree) = env::var_os("ELIOT_CHECKOUT_WORKTREE") else {
+        return;
+    };
+    let mut input = String::new();
+    if std::io::stdin()
+        .take(65_537)
+        .read_to_string(&mut input)
+        .is_err()
+        || input.len() > 65_536
+    {
+        return;
+    }
+    let Some(branch) = input.lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        let _old = fields.next()?;
+        let new = fields.next()?;
+        (fields.next() == Some("HEAD") && fields.next().is_none())
+            .then(|| new.strip_prefix("ref:refs/heads/"))
+            .flatten()
+    }) else {
+        return;
+    };
+    if branch.is_empty() || branch.contains(['\t', '\r', '\n']) {
+        return;
+    }
+    let Some(local) = git_hook_output(&["rev-parse", "--local-env-vars"], None, &[]) else {
+        return;
+    };
+    let local = local
+        .lines()
+        .filter(|name| !name.is_empty() && !name.contains('='))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let Some(dir) = git_hook_output(&["rev-parse", "--absolute-git-dir"], None, &[]) else {
+        return;
+    };
+    let Some(expected) = git_hook_output(
+        &["rev-parse", "--absolute-git-dir"],
+        Some(Path::new(&worktree)),
+        &local,
+    ) else {
+        return;
+    };
+    let (Ok(dir), Ok(expected)) = (std::fs::canonicalize(dir), std::fs::canonicalize(expected))
+    else {
+        return;
+    };
+    if dir != expected {
+        return;
+    }
+    let Some(row) = git_hook_output(
+        &[
+            "reflog",
+            "show",
+            "-1",
+            "--date=unix",
+            "--format=%gs%x09%gD%x09%H",
+            "HEAD",
+        ],
+        None,
+        &[],
+    ) else {
+        return;
+    };
+    if row.is_empty() || !row.starts_with("checkout: moving from ") {
+        return;
+    }
+    let path = dir.join(format!("swarm-checkouts-{start}"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() < 65_536 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return,
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{branch}\t{row}");
+    }
+}
+
+#[cfg(not(windows))]
+fn record_checkout_hook(_: bool) {}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The Git hook reads only the transaction's repository identity and reflog."
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "The Git hook invokes Git for bounded repository readback."
+)]
+fn git_hook_output(args: &[&str], worktree: Option<&Path>, remove: &[String]) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    if let Some(worktree) = worktree {
+        command.arg("-C").arg(worktree);
+    }
+    for name in remove {
+        command.env_remove(name);
+    }
+    let output = command.args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+        .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 #[tokio::main]

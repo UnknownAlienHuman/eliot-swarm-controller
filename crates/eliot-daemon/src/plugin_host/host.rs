@@ -4891,8 +4891,8 @@ async fn commit_roots_for(agent: &Agent, store: &crate::rpc_latency::StoreHandle
     let Some(workspace) = agent.workspace.as_deref() else {
         return Vec::new();
     };
-    let managed = store.lock().await.worktree_branch_base(workspace);
-    let Ok(Some((branch, _))) = managed else {
+    let managed = store.lock().await.worktree_ready_branch(workspace);
+    let Ok(Some(branch)) = managed else {
         return Vec::new();
     };
     crate::work_truth::commit_roots(workspace, &branch)
@@ -5648,6 +5648,7 @@ fn add_checkout_evidence_environment(
 ) {
     // Named hooks extend Git's existing hooks. Git invokes this callback only
     // inside the harness process tree and supplies the exact committed new ref.
+    #[cfg(not(windows))]
     const HOOK: &str = r#"sh -c '
 [ "$1" = committed ] || exit 0
 while read -r old new ref; do
@@ -5664,6 +5665,12 @@ while read -r old new ref; do
     printf "%s\t%s\n" "${new#ref:refs/heads/}" "$row" >> "$path"
 done
 exit 0' --"#;
+    // Git for Windows starts the shell command with sh.exe. Codex's Windows
+    // workspace sandbox refuses that process's shared-memory initialization,
+    // even though the Git checkout itself succeeds. A bare executable name is
+    // launched directly by Git and is already present on the managed PATH.
+    #[cfg(windows)]
+    const HOOK: &str = "swarm.exe";
     let count = environment
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
