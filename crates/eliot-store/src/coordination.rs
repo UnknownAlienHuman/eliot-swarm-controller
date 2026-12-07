@@ -1263,8 +1263,12 @@ impl Store {
         let delivery: Option<MailDelivery> = self
             .connection
             .query_row(
-                &format!("SELECT {DELIVERY_COLUMNS} FROM messages m WHERE m.delivery_id = ?1"),
-                params![request.delivery_id],
+                &format!(
+                    "SELECT {DELIVERY_COLUMNS} FROM messages m
+                     WHERE m.delivery_id = ?1 AND m.recipient = ?2
+                       AND (?3 IS NULL OR m.recipient_generation = ?3)"
+                ),
+                params![request.delivery_id, mailbox, mail_generation],
                 delivery_row,
             )
             .optional()

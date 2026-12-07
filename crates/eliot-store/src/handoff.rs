@@ -195,8 +195,10 @@ impl Store {
 
     /// An exact current successor may read an earlier Agent in its committed
     /// task-continuation lineage. Follow directed edges, not a shared root:
-    /// the latter would also admit a sibling continuation. A manual handoff
-    /// of selected inputs is not an inheritance of all predecessor history.
+    /// the latter would also admit a sibling continuation. Every edge must
+    /// stay within its immutable Agent Project scope; older brief-only
+    /// assignment entries may still have a retained cross-Project edge.
+    /// A manual handoff of selected inputs is not full-history inheritance.
     pub fn handoff_predecessor_generation(
         &self,
         successor: &str,
@@ -230,14 +232,22 @@ impl Store {
                      JOIN handoff_task_lineages caller
                        ON caller.agent = ?1 AND caller.generation = ?2
                       AND caller.lineage_agent = source.lineage_agent
+                     JOIN agents source_agent ON source_agent.id = source.agent
+                     JOIN agents successor_agent ON successor_agent.id = source.successor_agent
                      WHERE source.successor_agent = ?1
+                       AND COALESCE(source_agent.project_scope, source_agent.project)
+                           = COALESCE(successor_agent.project_scope, successor_agent.project)
                      UNION ALL
                      SELECT source.agent, source.generation, source.lineage_agent,
                             predecessors.depth + 1
                      FROM handoff_task_lineages source
                      JOIN predecessors ON source.successor_agent = predecessors.agent
                        AND source.lineage_agent = predecessors.lineage_agent
+                     JOIN agents source_agent ON source_agent.id = source.agent
+                     JOIN agents successor_agent ON successor_agent.id = source.successor_agent
                      WHERE predecessors.depth < ?4
+                       AND COALESCE(source_agent.project_scope, source_agent.project)
+                           = COALESCE(successor_agent.project_scope, successor_agent.project)
                  )
                  SELECT generation FROM predecessors WHERE agent = ?3
                  ORDER BY depth LIMIT 1",

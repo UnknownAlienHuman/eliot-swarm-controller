@@ -2453,6 +2453,8 @@ impl Store {
                         self.hierarchy_limits,
                         handoff::HandoffInput::Switch(brief),
                     )?;
+                    // Assignment entries carry only the Owner's brief. Full
+                    // continuations also carry Work Task and history lineage.
                     if !brief.enters_assignment {
                         super::work_truth::inherit_work_task_tx(
                             &tx,
@@ -2461,8 +2463,8 @@ impl Store {
                             &change.value.transfers,
                             now,
                         )?;
+                        Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
                     }
-                    Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
                     coordination::close_retired_workspace_resume_waits_tx(
                         &tx,
                         Some(source_num),
