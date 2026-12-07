@@ -783,10 +783,14 @@ fn persist_turn_associated(
         if let Some(resolved) = resolved_effort.as_deref()
             && config.effort.as_deref() != Some(resolved)
         {
-            db!(tx.execute(
-                "UPDATE agent_config SET effective = json_set(effective, '$.effort', ?3)
-                 WHERE agent = ?1 AND generation = ?2 AND revision = ?4",
-                params![agent_num, generation, resolved, config.revision],
+            db!(config_overlay::record_resolved_agent_effort_tx(
+                tx,
+                config_overlay::ResolvedAgentEffort {
+                    agent: agent_num,
+                    generation,
+                    revision: config.revision,
+                    effort: resolved,
+                },
             ));
             config.effort = Some(resolved.to_owned());
         }
@@ -818,10 +822,8 @@ fn persist_turn_associated(
     handoff::refresh_parent_tx(tx, command_id, now)?;
     // Native acceptance starts the wake cooldown and acknowledges only
     // the inline deliveries bound to this input.
-    db!(tx.execute(
-        "UPDATE mail_notices SET last_notice_at = ?1
-         WHERE recipient = ?2 AND open_notice_command = ?3",
-        params![now, agent_num, command_id],
+    db!(coordination::mark_notice_accepted_at_input(
+        tx, now, agent_num, command_id
     ));
     ack_inline_mail_tx(tx, agent_num, generation, command_id, now)?;
     let mut command_events = vec![PendingCommandEvent {

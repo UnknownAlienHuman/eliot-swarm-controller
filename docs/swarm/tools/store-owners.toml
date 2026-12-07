@@ -21,7 +21,7 @@ callers = ["src/router/catalog.rs"]
 [[table]]
 name = "agent_config"
 owner = "src/config_overlay.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/native_events.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host.rs",
     "src/plugin_host/host/native_queries.rs",
@@ -527,12 +527,7 @@ callers = ["src/router/coordination.rs"]
 [[table]]
 name = "mail_notices"
 owner = "src/coordination.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/lib.rs",
-    "src/native_events.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = ["src/router.rs", "src/router/coordination.rs"]
 
 [[table]]
@@ -615,14 +610,7 @@ callers = ["src/plugin_host/host/source_intake.rs"]
 [[table]]
 name = "processes"
 owner = "src/processes.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/capacity.rs",
-    "src/failed_custody.rs",
-    "src/lib.rs",
-    "src/resolution.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = ["src/monitor.rs", "src/router.rs", "src/router/status.rs"]
 
 [[table]]

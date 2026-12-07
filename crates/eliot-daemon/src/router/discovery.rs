@@ -215,8 +215,12 @@ impl Router {
             let mut row = MethodSummary {
                 method: entry.name.to_owned(),
                 summary: request.full.then(|| summary.into_owned()),
-                request_schema: request.include_schemas.then(entry.input),
-                response_schema: request.include_schemas.then(entry.output),
+                request_schema: request
+                    .include_schemas
+                    .then(|| entry.request_schema().clone()),
+                response_schema: request
+                    .include_schemas
+                    .then(|| entry.response_schema().clone()),
             };
             if request.include_schemas {
                 if matches!(principal, Principal::RemoteAccess(..)) {
@@ -403,9 +407,10 @@ impl Router {
         // for the full JSON Schemas (fields, one example, limits).
         // `full: true` restores both schemas for callers that need exact
         // shapes.
-        let fields: Vec<String> = compact_field_descriptors(&(method.input)());
+        let input = method.request_schema();
+        let fields: Vec<String> = compact_field_descriptors(input);
         let (request_schema, response_schema) = if full {
-            (Some((method.input)()), Some((method.output)()))
+            (Some(input.clone()), Some(method.response_schema().clone()))
         } else {
             (None, None)
         };
@@ -444,8 +449,7 @@ fn mutation_id_help(method: &Method) -> &'static str {
     if is_read_only(method.name) {
         "Read-only operation."
     } else if !is_mutation_id_method(method.name) {
-        let input = (method.input)();
-        let properties = &input["properties"];
+        let properties = &method.request_schema()["properties"];
         if properties.get("expected_revision").is_some() || properties.get("expected_rev").is_some()
         {
             "The expected revision guards this edit. Read back the file after an uncertain result."

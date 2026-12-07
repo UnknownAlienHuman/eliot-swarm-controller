@@ -4,6 +4,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
+use std::num::NonZeroU16;
 use std::path::{Component, Path, PathBuf};
 
 pub const OWNER_TOKEN_FILE: &str = "owner.token";
@@ -13,11 +14,18 @@ pub use crate::platform::{
 };
 
 pub const DAEMON_INFO_FILE: &str = "daemon.json";
+pub const AGENT_MCP_PORT_FILE: &str = "agent-mcp-port";
 /// Present from an Owner's `daemon.shutdown` until the next daemon start:
 /// the daemon stopped because the Owner asked, not because it failed.
 pub const OWNER_STOP_FILE: &str = "owner-stop";
 const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 pub const AGENT_ROOT_LOCATOR: &str = "swarm-data-root";
+
+/// A loopback bind hint. Invalid or unavailable records are cache misses.
+pub fn retained_agent_mcp_port(root: &Path) -> Option<NonZeroU16> {
+    let bytes = read_private_bytes(&root.join(AGENT_MCP_PORT_FILE), 5).ok()?;
+    std::str::from_utf8(&bytes).ok()?.parse().ok()
+}
 
 /// Keep filesystem spelling for opens. Drive aliases, separators and casing
 /// must compare consistently for all Windows chat-root containment checks.

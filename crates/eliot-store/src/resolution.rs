@@ -829,13 +829,12 @@ impl Store {
             )?;
             // The same daemon proof holds the workspace's quiescence gate.
             // Reconcile records whose last observation preceded a restart.
-            tx.execute(
-                "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running','unknown')",
-                params![
+            super::processes::close_resolved_launch_processes(
+                &tx,
+                super::processes::OwnerProcessExit {
+                    owner: &format!("workspace:{}#1", super::format_agent_id(agent_num)),
                     now,
-                    format!("workspace:{}#1", super::format_agent_id(agent_num))
-                ],
+                },
             )
             .map_err(sql_error!())?;
             super::close_drained_workspace_process_source(&tx, agent_num, 1, now, &mut events)?;
