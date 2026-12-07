@@ -161,6 +161,14 @@ writes only when the rollback target can finish active cleanup.
 5. Готовность сессии, приём доставки и turn_end не закрывают Task. Unknown требует сверки. Полные правила [claim и Attempt](automata.md).
 6. A refused automatic claim leaves the Task `ready` and stores the refusal in `task_admissions` with its reason and the blocking ids (dependency, overlapping writer, Hold, account, definition, route qualification); `task get` shows the latest refusal as the Task's claim blocker. When the wait begins the owner gets one Envelope with the reason, the next automatic step and the action needed, if any (auth, invalid definition, failed route qualification); it stays in the pending list while the blocker holds, and a new Envelope is sent only when the blocker changes. The claim is re-checked, each time under a fresh scheduler operation id so a retained refusal is not replayed, after a commit that can clear the blocker (dependency done, writer stopped, Hold lifted, slot released, queue pressure relieved, definition accepted, route qualified) and at the blocker's own deadline. In stage 2 the folder automation tick performs the re-check and the Envelope goes to the current owner inbox; from stage 3 the task controller owns both.
 
+A bound Workspace transfer whose writer gate still awaits reader-v3 deployment
+gets a `release:workspace_reader_v3` claim blocker before a new Attempt is made.
+An already planned Start retains its exact Attempt and suppresses claim expiry;
+the Owner wait names the release capability. A release that enables those writes
+rearms the retained Start on boot, while a ready Task returns to claim admission.
+Source: `crates/eliot-store/src/task_attempts.rs:17,4715,10329` and
+`crates/eliot-daemon/src/router/command/task_execution.rs:1106`.
+
 ReviewSubject закрепляет предмет ревью: точный Candidate для change либо неизменяемый снимок report/no_change с digest содержимого, task/rev/gen и необходимым evidence. Для no_change он создаётся после проверок из сохранённого Task.result: базовый OID, объяснение и итоговые CheckRun refs; при пустом required-наборе фиксирует этот факт и workflow revision, а не выдуманный CheckRun. Проверки до review используют subject_key результата, поэтому ссылки ReviewSubject и CheckRun не образуют цикл. Verdict ссылается на этот subject и назначенный author_attempt_id; отсутствие Git-коммита у report не мешает приёмке. Изменение артефакта создаёт новый subject и снимает старый допуск.
 
 ### Обычное планирование цели

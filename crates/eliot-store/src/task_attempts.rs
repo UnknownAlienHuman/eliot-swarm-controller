@@ -15,14 +15,10 @@ pub const TASK_WORKSPACE_READER_V3_WAIT: &str = "task.workspace_reader_v3";
 const TASK_WORKSPACE_READER_V3_BLOCKER: &str = "release:workspace_reader_v3";
 
 fn bound_workspace_transfer_wait_on(conn: &Connection, task: &str) -> Result<bool> {
-    if TASK_WORKSPACE_READER_V3_WRITES_ENABLED
-        || super::tasks::task_launch_binding_on(conn, task)?
-            .and_then(|binding| binding.branch)
-            .is_none()
-    {
+    if TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
         return Ok(false);
     }
-    Ok(db!(conn.query_row(
+    let predecessor: bool = db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.gen<=t.gen AND a.role='executor'
          JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
@@ -34,7 +30,13 @@ fn bound_workspace_transfer_wait_on(conn: &Connection, task: &str) -> Result<boo
                AND c.process_identity_json IS NULL)))",
         [task],
         |row| row.get(0),
-    )))
+    ));
+    if !predecessor {
+        return Ok(false);
+    }
+    Ok(super::tasks::task_launch_binding_on(conn, task)?
+        .and_then(|binding| binding.branch)
+        .is_some())
 }
 
 // A rollback-safe active release has no scheduler deadline until reader v3
@@ -4623,10 +4625,10 @@ pub(super) mod runtime {
                 };
                 let waiting_for_release: bool = db!(tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
-                     WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
+                     WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.op_id=?4
                        AND i.kind='start' AND i.state='planned' AND json_valid(i.reason)
                        AND json_extract(i.reason,'$.wait.release_capability')=1)",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
                     |row| row.get(0),
                 ));
                 if waiting_for_release {
@@ -10791,7 +10793,13 @@ impl Store {
                 )
             })?;
             let wait = core::api::OwnerWait {
-                reason: format!("task_claim_blocked_{}", enum_text(blocker.reason)?),
+                reason: if blocker.reason == ClaimBlockerReason::Hold
+                    && blocker.blocking_ids == [TASK_WORKSPACE_READER_V3_BLOCKER]
+                {
+                    TASK_WORKSPACE_READER_V3_WAIT.into()
+                } else {
+                    format!("task_claim_blocked_{}", enum_text(blocker.reason)?)
+                },
                 next_step: transition.next_step.clone(),
                 next_at_ms: transition.retry_at_ms,
                 owner_action: transition.owner_action.clone(),
