@@ -922,6 +922,7 @@ pub(super) struct RemoteFence {
 }
 
 const LOCAL_MANAGER_MUTATION: &str = "task.manager_mutation";
+const LOCAL_MANAGER_ATTRIBUTION: &str = "task.manager_attribution";
 
 #[derive(Clone)]
 pub(super) enum DelegatedTaskFence {
@@ -1011,18 +1012,60 @@ impl DelegatedTaskFence {
     ) -> Result<Event> {
         match self {
             Self::Remote(fence) => fence.audit_tx(tx, now, id, method, project, outcome),
-            Self::Project { actor, lease } => insert_daemon_event(
-                tx,
-                now,
-                LOCAL_MANAGER_MUTATION,
-                "task",
-                None,
-                None,
-                json!({"request_id": id, "actor": actor, "project_id": project, "method": method,
-                    "epoch": lease.epoch, "revision": lease.revision, "outcome": outcome}),
-            ),
+            Self::Project { actor, lease } => {
+                if method != "task.create" {
+                    record_project_manager_receipt_tx(tx, id, method, actor, lease)?;
+                }
+                insert_daemon_event(
+                    tx,
+                    now,
+                    LOCAL_MANAGER_MUTATION,
+                    "task",
+                    None,
+                    None,
+                    json!({"request_id": id, "actor": actor, "project_id": project, "method": method,
+                        "epoch": lease.epoch, "revision": lease.revision, "outcome": outcome}),
+                )
+            }
         }
     }
+}
+
+fn project_manager_attribution_id(id: &str) -> String {
+    format!("task-manager-attribution/{id}")
+}
+
+fn record_project_manager_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    method: &str,
+    actor: &str,
+    lease: &project_assignment::LocalTaskAssignment,
+) -> Result<()> {
+    // Rollback readers use the original Owner receipt. Keep attribution in a
+    // companion admission so it shares the receipt's retention, not the Event's.
+    let attribution = encode_json(&json!({"method": method, "project_id": lease.project,
+        "epoch": lease.epoch, "revision": lease.revision}))?;
+    let inserted = db!(tx.execute(
+        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
+         SELECT ?1,?2,?3,digest,task_id,?4,created_at FROM task_admissions
+         WHERE id=?5 AND method=?6 AND principal='owner'",
+        params![
+            project_manager_attribution_id(id),
+            actor,
+            LOCAL_MANAGER_ATTRIBUTION,
+            attribution,
+            id,
+            method
+        ],
+    ));
+    if inserted != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Delegated Task receipt is missing",
+        ));
+    }
+    Ok(())
 }
 
 fn project_manager_receipt_on(
@@ -1039,6 +1082,28 @@ fn project_manager_receipt_on(
             lease.revision,
         )
     });
+    let attributed: Option<bool> = db!(conn
+        .query_row(
+            "SELECT (?4 IS NULL OR (json_extract(receipt,'$.method')=?3
+              AND principal=?4 AND json_extract(receipt,'$.project_id')=?5
+              AND json_extract(receipt,'$.epoch')=?6 AND json_extract(receipt,'$.revision')=?7))
+         FROM task_admissions WHERE id=?1 AND method=?2",
+            params![
+                project_manager_attribution_id(id),
+                LOCAL_MANAGER_ATTRIBUTION,
+                method,
+                actor,
+                project,
+                epoch,
+                revision
+            ],
+            |row| row.get(0),
+        )
+        .optional());
+    if let Some(attributed) = attributed {
+        return Ok(attributed);
+    }
+    // Review builds recorded only the Event. Use it while that evidence exists.
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE kind=?1
          AND ts=(SELECT created_at FROM task_admissions WHERE id=?2 AND method=?3)
@@ -4024,6 +4089,9 @@ pub(super) fn owner_task_receipt(
     let Some(task) = action.args["task_id"].as_str() else {
         return Ok(None);
     };
+    if project_manager_receipt_on(conn, id, &action.method, None)? {
+        return Ok(None);
+    }
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions
