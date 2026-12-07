@@ -2114,7 +2114,7 @@ impl PluginHost {
             })
             && let Some(environment) = target_environment.as_object_mut()
         {
-            add_checkout_evidence_environment(environment, workspace, &command.id);
+            add_checkout_evidence_environment(environment, workspace, &command.id)?;
         }
         // A harness self-check Agent runs real tool turns, so unlike a
         // provider probe it keeps the ordinary MCP identity environment.
@@ -5645,7 +5645,7 @@ fn add_checkout_evidence_environment(
     environment: &mut Map<String, Value>,
     workspace: &str,
     start: &str,
-) {
+) -> Result<()> {
     // Named hooks extend Git's existing hooks. Git invokes this callback only
     // inside the harness process tree and supplies the exact committed new ref.
     #[cfg(not(windows))]
@@ -5665,19 +5665,38 @@ while read -r old new ref; do
     printf "%s\t%s\n" "${new#ref:refs/heads/}" "$row" >> "$path"
 done
 exit 0' --"#;
-    // Git for Windows starts the shell command with sh.exe. Codex's Windows
-    // workspace sandbox refuses that process's shared-memory initialization,
-    // even though the Git checkout itself succeeds. A bare executable name is
-    // launched directly by Git and is already present on the managed PATH.
+    // Git runs a simple executable path directly, but invokes sh.exe for
+    // whitespace or shell metacharacters. Codex's Windows workspace sandbox
+    // refuses sh.exe, so fail before native start when direct invocation is
+    // unavailable. Bind the exact daemon image, including staged updates.
     #[cfg(windows)]
-    const HOOK: &str = "swarm.exe";
+    let hook = {
+        let executable = std::env::current_exe().map_err(|error| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                format!("locate Eliot executable for Git checkout hook: {error}"),
+            )
+        })?;
+        let path = crate::git_monitor::git_path_argument(&executable)?;
+        if !path.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'.' | b'-' | b'_')
+        }) {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Eliot executable path cannot be invoked directly by the Git checkout hook",
+            ));
+        }
+        path
+    };
+    #[cfg(not(windows))]
+    let hook = HOOK.to_owned();
     let count = environment
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
     let index = match count {
         Some((_, value)) => match value.as_str().and_then(|count| count.parse::<u16>().ok()) {
             Some(index) if index <= u16::MAX - 2 => index,
-            _ => return,
+            _ => return Ok(()),
         },
         None => 0,
     };
@@ -5698,7 +5717,7 @@ exit 0' --"#;
             "hook.swarm-checkout-evidence.event",
             "reference-transaction",
         ),
-        (1, "hook.swarm-checkout-evidence.command", HOOK),
+        (1, "hook.swarm-checkout-evidence.command", hook.as_str()),
     ] {
         let entry = index + offset;
         insert_environment(
@@ -5712,6 +5731,7 @@ exit 0' --"#;
             value.to_owned(),
         );
     }
+    Ok(())
 }
 
 fn build_target_environment(

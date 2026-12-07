@@ -574,7 +574,11 @@ impl WorkspaceManager {
             .as_ref()
             .and_then(|outcome| outcome.get("resume_previous"))
             .and_then(|previous| previous.get("outcome"))
-            .and_then(|outcome| outcome.get("result"))
+            .and_then(|outcome| {
+                outcome
+                    .get("verified_creation")
+                    .or_else(|| outcome.get("result"))
+            })
             .and_then(|result| result.get("branch_drift"))
             .and_then(|value| serde_json::from_value(value.clone()).ok());
         git.inspect_resume_retained(

@@ -188,12 +188,14 @@ fn git_path_matches(left: &Path, right: &Path) -> bool {
 }
 
 fn prior_ready_branch(preparation: &WorkspacePreparation) -> Option<String> {
-    preparation
+    let outcome = preparation
         .outcome
         .as_ref()?
         .get("resume_previous")?
-        .get("outcome")?
-        .get("result")?
+        .get("outcome")?;
+    outcome
+        .get("verified_creation")
+        .or_else(|| outcome.get("result"))?
         .get("branch")?
         .as_str()
         .map(str::to_owned)

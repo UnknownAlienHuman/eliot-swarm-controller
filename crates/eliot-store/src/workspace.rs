@@ -1504,6 +1504,26 @@ fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut V
     }
 }
 
+fn preserve_verified_creation(previous: Option<&Value>, outcome: &mut Value) {
+    // Setup receipts replace result; retain the creation readback for later
+    // branch-scoped reads and resume verification.
+    let current = (outcome["stage"] == "creation")
+        .then(|| outcome.get("result"))
+        .flatten()
+        .filter(|result| result["state"] == "verified");
+    let prior = previous.and_then(|value| {
+        value.get("verified_creation").or_else(|| {
+            (value["stage"] == "creation")
+                .then(|| value.get("result"))
+                .flatten()
+                .filter(|result| result["state"] == "verified")
+        })
+    });
+    if let Some(verified) = current.or(prior) {
+        outcome["verified_creation"] = verified.clone();
+    }
+}
+
 pub(super) fn preserve_workspace_stop_id(previous: Option<&Value>, outcome: &mut Value) {
     if let Some(id) = previous.and_then(|value| value["stop_command_id"].as_str()) {
         outcome["stop_command_id"] = json!(id);
@@ -3224,6 +3244,7 @@ impl Store {
         };
         preserve_native_git_write_marker(old.outcome.as_ref(), &mut marker);
         preserve_worktree_creation_identity(old.outcome.as_ref(), &mut marker);
+        preserve_verified_creation(old.outcome.as_ref(), &mut marker);
         if reuse
             && matches!(
                 &action,
@@ -3407,7 +3428,11 @@ impl Store {
                                     .as_ref()
                                     .and_then(|value| value.get("resume_previous"))
                                     .and_then(|value| value.get("outcome"))
-                                    .and_then(|value| value.get("result"))
+                                    .and_then(|value| {
+                                        value
+                                            .get("verified_creation")
+                                            .or_else(|| value.get("result"))
+                                    })
                                     .and_then(|value| value.get("branch"))
                                     .and_then(Value::as_str);
                                 reuse

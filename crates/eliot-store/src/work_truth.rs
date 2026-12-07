@@ -847,7 +847,13 @@ impl Store {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
-                "SELECT json_extract(outcome, '$.result.branch') FROM workspaces
+                "SELECT COALESCE(
+                     json_extract(outcome, '$.verified_creation.branch'),
+                     CASE WHEN json_extract(outcome, '$.stage') = 'creation'
+                               AND json_extract(outcome, '$.result.state') = 'verified'
+                          THEN json_extract(outcome, '$.result.branch') END,
+                     requested_branch)
+                 FROM workspaces
                  WHERE worktree_path = ?1 AND phase = 'ready'",
                 [workspace],
                 |row| row.get(0),
