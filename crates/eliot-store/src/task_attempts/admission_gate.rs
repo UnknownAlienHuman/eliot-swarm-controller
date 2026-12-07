@@ -444,6 +444,52 @@ pub(super) fn supersede_unsent_start_tx(
 }
 
 impl Store {
+    /// Resolve an explicit launch route to one currently accepted, qualified
+    /// Task executor route. Callers must preserve the returned accepted
+    /// binding; falling back to the default route would widen launch authority.
+    pub fn select_bound_task_executor_route(
+        &self,
+        project: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Option<core::AcceptedRouteBinding>> {
+        self.ensure_committed_reads()?;
+        let Some(project) =
+            super::super::projects::project_registration_tx(&self.connection, project)?
+        else {
+            return Ok(None);
+        };
+        let accepted = definitions::routes(&self.connection)?;
+        let Some(routes) = accepted.definition else {
+            return Ok(None);
+        };
+        let mut matching = routes.route.into_iter().filter(|route| {
+            eligible_executor_route(route, &project.profiles)
+                && harness.is_none_or(|value| route.harness == value)
+                && model.is_none_or(|value| route.model == value)
+                && profile
+                    .is_none_or(|value| route.qualification_profile() == value || route.id == value)
+        });
+        let Some(route) = matching.next() else {
+            return Ok(None);
+        };
+        if matching.next().is_some() {
+            return Ok(None);
+        }
+        let Some(qualification) = definitions::latest_qualification(&self.connection, &route.id)?
+        else {
+            return Ok(None);
+        };
+        if definitions::check_task_route_qualification(&self.connection, &qualification.binding)?
+            != RouteQualificationStatus::Qualified
+            || !qualification.binding.target.matches_route(&route)
+        {
+            return Ok(None);
+        }
+        Ok(qualification.binding.accepted_route(accepted.routes_rev))
+    }
+
     pub fn executor_start_gate_current(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
         self.ensure_committed_reads()?;
         claim_sender_admitted_on(
@@ -451,15 +497,6 @@ impl Store {
             &intent.scope,
             &intent.attempt.route_binding,
         )
-    }
-
-    pub fn select_task_executor_route(
-        &self,
-        task: &str,
-        project: &str,
-    ) -> Result<Option<(i64, RouteDefinition)>> {
-        self.ensure_committed_reads()?;
-        selected_for_task_on(&self.connection, task, project)
     }
 
     pub fn select_initial_task_executor_route(

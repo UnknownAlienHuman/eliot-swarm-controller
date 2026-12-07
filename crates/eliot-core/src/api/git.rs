@@ -134,9 +134,6 @@ pub struct GitDiffFile {
 
 /// Default for the optional rule-authored fetch timeout.
 pub const DEFAULT_GIT_FETCH_TIMEOUT_MS: i64 = 10 * 60 * 1_000;
-/// Maximum first line retained as an automated commit subject.
-pub const MAX_GIT_PUBLISH_SUBJECT_BYTES: usize = 256;
-
 /// Literal rule input. The Router freezes registration and transport state before
 /// admitting a command.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,22 +422,6 @@ fn endpoint_has_userinfo(endpoint: &str) -> bool {
         .split(['/', '\\'])
         .next()
         .is_some_and(|authority| authority.contains('@'))
-}
-
-pub fn validate_git_publish_subject(value: &str) -> Result<()> {
-    if value.trim().is_empty()
-        || value.trim() != value
-        || value.len() > MAX_GIT_PUBLISH_SUBJECT_BYTES
-        || value
-            .chars()
-            .any(|character| matches!(character, '\r' | '\n'))
-        || value.chars().any(char::is_control)
-    {
-        return Err(invalid(
-            "git.publish subject is not a bounded first answer line",
-        ));
-    }
-    Ok(())
 }
 
 fn required_expected_old_oid<'de, D>(

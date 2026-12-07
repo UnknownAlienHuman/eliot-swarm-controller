@@ -70,7 +70,8 @@ pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
-    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, WorktreeScratchBinding,
+    cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;
@@ -535,7 +536,7 @@ pub use tasks::{
     read_task_control_store,
 };
 mod work_truth;
-pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
+pub use work_truth::{HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
@@ -3991,6 +3992,7 @@ impl Store {
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
         restart_queue::close_restored_update_stop_waits_tx(&tx, None, now)?;
+        coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {
@@ -4100,7 +4102,8 @@ impl Store {
         let mut events = Vec::new();
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
-        Self::recover_lost_native_children_tx(&tx, now, &mut events)?;
+        let adopted_producers = adopted.keys().copied().collect::<Vec<_>>();
+        Self::recover_lost_native_children_tx(&tx, &adopted_producers, now, &mut events)?;
         let mut stops = Vec::new();
         for (command_id, target, generation, verb, encoded_outcome, dispatched) in
             dispatched_commands
@@ -4189,6 +4192,7 @@ impl Store {
             }
             if let Some(reason) = refusals.get(&key)
                 && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
+                && !coordination::runtime_adoption_custody_released(&tx, agent_num, generation)?
             {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),

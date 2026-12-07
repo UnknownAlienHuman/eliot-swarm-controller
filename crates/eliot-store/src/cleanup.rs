@@ -28,6 +28,15 @@ const CLEANUP_SWEEP_DECISIONS: &str = "cleanup.sweep.decisions";
 // through the last file handle, including if the awaiting task is cancelled.
 pub(super) type CacheWorkspaceSlot = Arc<Mutex<Weak<String>>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeScratchBinding {
+    Creation(String),
+    Registration {
+        artifact: Box<ArtifactView>,
+        ready_at_ms: i64,
+    },
+}
+
 pub(super) fn cache_workspace_slot(connection: &Connection) -> Result<CacheWorkspaceSlot> {
     let slot: CacheWorkspaceSlot = Arc::default();
     let read_slot = Arc::clone(&slot);
@@ -338,6 +347,22 @@ impl Store {
         {
             return Ok(None);
         }
+        self.reserve_cache_workspace(path)
+    }
+
+    pub fn reserve_worktree_scratch(
+        &self,
+        workspace: &core::WorkspacePreparation,
+        expected: &WorktreeScratchBinding,
+    ) -> Result<Option<Arc<String>>> {
+        self.ensure_writer_healthy()?;
+        if self.worktree_scratch_binding(workspace)?.as_ref() != Some(expected) {
+            return Ok(None);
+        }
+        self.reserve_cache_workspace(&workspace.worktree_path)
+    }
+
+    fn reserve_cache_workspace(&self, path: &str) -> Result<Option<Arc<String>>> {
         if Arc::strong_count(&self.cleanup_attempts) > 1
             || work_truth::checkpoint_restore_overlaps(&self.connection, path)?
         {
@@ -413,6 +438,48 @@ impl Store {
         Ok(identity.filter(|identity| !identity.trim().is_empty()))
     }
 
+    /// Legacy checkout registration can authorize only frozen-profile scratch.
+    /// The daemon must prove the recorded directories against held Windows handles.
+    pub fn worktree_scratch_binding(
+        &self,
+        workspace: &core::WorkspacePreparation,
+    ) -> Result<Option<WorktreeScratchBinding>> {
+        if workspace.phase != core::WorkspacePhase::Ready
+            || !self.agent_cache_workspace_quiescent(workspace)?
+        {
+            return Ok(None);
+        }
+        let scope = core::ExecutionScope::AgentGeneration {
+            agent_id: workspace.agent.clone(),
+            generation: workspace.target_generation,
+        };
+        if let Some(identity) = self.worktree_cache_identity(&scope, &workspace.worktree_path)? {
+            return Ok(Some(WorktreeScratchBinding::Creation(identity)));
+        }
+        let Some(artifact) = self.known_artifact_path(&workspace.worktree_path)? else {
+            return Ok(None);
+        };
+        if artifact.kind != ArtifactKind::Worktree
+            || artifact.state != "registered"
+            || artifact.agent != workspace.agent
+            || artifact.generation != workspace.target_generation
+            || artifact.purpose != "Swarm managed worktree"
+            || !self.cleanup_artifact_matches_registration(&artifact)?
+            || artifact.git.as_ref().is_none_or(|git| {
+                cleanup_path(&git.worktree) != cleanup_path(&workspace.worktree_path)
+                    || cleanup_path(&git.repo) != cleanup_path(&workspace.repo_path)
+                    || cleanup_path(&git.common) != cleanup_path(&workspace.repo_common_dir)
+                    || git.branch != workspace.requested_branch
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(WorktreeScratchBinding::Registration {
+            artifact: Box::new(artifact),
+            ready_at_ms: workspace.updated_at,
+        }))
+    }
+
     /// Older Resume rows can have dropped the creation witness. Only the
     /// registered checkout and its original, verified Git creation can supply it.
     fn resumed_worktree_creation_identity(
@@ -453,61 +520,6 @@ impl Store {
                 .rsplit_once(':')
                 .is_some_and(|(file_id, _)| file_id == registered_file_id)
         }))
-    }
-
-    /// Exact managed-worktree custody gate for scratch-only reclamation. This
-    /// keeps the source worktree and applies the same process/source, borrower,
-    /// project-assignment, and generation checks as artifact retirement.
-    pub fn managed_worktree_scratch_reclaim_allowed(
-        &self,
-        preparation: &core::WorkspacePreparation,
-    ) -> Result<bool> {
-        let Some(workspace) = self.get_workspace(&preparation.agent)? else {
-            return Ok(false);
-        };
-        let Some(agent) = self.get_agent(&preparation.agent)? else {
-            return Ok(false);
-        };
-        if workspace != *preparation
-            || workspace.phase != core::WorkspacePhase::Ready
-            || workspace.target_generation != agent.generation
-            || !agent.state.is_terminal()
-            || agent.observe_only
-        {
-            return Ok(false);
-        }
-        let artifact = ArtifactView {
-            id: String::new(),
-            agent: agent.id,
-            generation: agent.generation,
-            project: agent.project,
-            tree: Vec::new(),
-            path: preparation.worktree_path.clone(),
-            kind: ArtifactKind::Worktree,
-            purpose: "managed worktree scratch reclaim".to_owned(),
-            identity: String::new(),
-            created_at: agent.created_at,
-            expires_at: None,
-            state: "registered".to_owned(),
-            reconciliation: None,
-            git: None,
-        };
-        if !self.cleanup_agent_quiescent(&artifact)? {
-            return Ok(false);
-        }
-        if self
-            .worktree_cache_identity(
-                &core::ExecutionScope::AgentGeneration {
-                    agent_id: preparation.agent.clone(),
-                    generation: preparation.target_generation,
-                },
-                &preparation.worktree_path,
-            )?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        Ok(self.cleanup_worktree_blocker(&artifact)?.is_none())
     }
 
     pub fn artifact_capacity(&self) -> Result<ArtifactCapacityView> {
