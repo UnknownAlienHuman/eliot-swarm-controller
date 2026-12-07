@@ -14,6 +14,7 @@ eliot-plugin.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time = "0.3.55"
 tokio.workspace = true
 tokio-util.workspace = true
 ulid.workspace = true
