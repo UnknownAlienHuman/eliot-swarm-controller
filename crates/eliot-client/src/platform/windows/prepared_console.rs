@@ -1,8 +1,8 @@
 //! Suspended, receipt-gated console preparation in the current Windows session.
 
 use super::{
-    filetime_ticks, interactive_session, try_acquire_global_event, wide_path, windows_command_line,
-    with_job_breakaway,
+    ProcessAttributes, ProcessHandleList, filetime_ticks, interactive_session,
+    try_acquire_global_event, wide_path, windows_command_line, with_job_breakaway,
 };
 use crate::io_error;
 use eliot_core::ErrorCode;
@@ -11,8 +11,8 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0};
+use std::ptr::null;
+use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -20,10 +20,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW,
-    STARTUPINFOW, UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes, PROCESS_INFORMATION, ResumeThread,
+    STARTUPINFOEXW, STARTUPINFOW, WaitForSingleObject,
 };
 
 /// The exact process returned when the prepared console starts.
@@ -94,63 +92,6 @@ fn set_console_guard(job: &OwnedHandle, kill_on_close: bool) -> Result<()> {
     Ok(())
 }
 
-struct ConsoleAttributes(Vec<usize>);
-
-impl ConsoleAttributes {
-    fn new(job: &HANDLE) -> Result<Self> {
-        let mut bytes = 0;
-        // SAFETY: the null list requests the buffer size for one attribute.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
-        if bytes == 0 {
-            return Err(io_error(
-                "size console attributes",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
-        let list = storage.as_mut_ptr().cast();
-        // SAFETY: storage is aligned and large enough for the returned size.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) } == 0 {
-            return Err(io_error(
-                "initialize console attributes",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let attributes = Self(storage);
-        // SAFETY: the caller retains the one-element Job handle array until
-        // after CreateProcessW has consumed the attribute list.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                (job as *const HANDLE).cast(),
-                size_of::<HANDLE>(),
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io_error(
-                "set console Job attribute",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(attributes)
-    }
-
-    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for ConsoleAttributes {
-    fn drop(&mut self) {
-        // SAFETY: this buffer contains a successfully initialized attribute list.
-        unsafe { DeleteProcThreadAttributeList(self.list()) };
-    }
-}
-
 /// Create the native command suspended and atomically in a preparation Job.
 pub fn prepare_console(
     executable: &Path,
@@ -205,7 +146,8 @@ pub fn prepare_console(
     // SAFETY: CreateJobObjectW returned a uniquely owned handle.
     let guard = unsafe { OwnedHandle::from_raw_handle(job) };
     set_console_guard(&guard, true)?;
-    let mut attributes = ConsoleAttributes::new(&job)?;
+    let mut attributes =
+        ProcessAttributes::new(std::slice::from_ref(&job), ProcessHandleList::ConsoleJob)?;
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: size_of::<STARTUPINFOEXW>() as u32,
