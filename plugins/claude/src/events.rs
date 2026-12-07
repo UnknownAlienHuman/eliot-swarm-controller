@@ -1552,10 +1552,12 @@ impl EventProcessor {
         let subtype = record.get("subtype").and_then(Value::as_str);
         if subtype == Some("task_notification") {
             self.task_notification_pending = true;
+            self.status.background_continuation = true;
             if let Some(pending) = self.pending_turn.as_mut() {
                 pending.overlaps_native = true;
             }
         } else if subtype == Some("init") {
+            self.status.background_continuation = false;
             let notified = std::mem::take(&mut self.task_notification_pending);
             let names_input = record
                 .get("user_message_uuids")
@@ -1570,7 +1572,6 @@ impl EventProcessor {
                 self.start_native_turn(record).await?;
             }
         }
-        self.status.background_continuation = self.task_notification_pending;
         Ok(())
     }
 
@@ -3557,7 +3558,8 @@ impl EventProcessor {
         if let Some(session_id) = parsed.session_id.as_deref() {
             self.check_session(session_id)?;
         }
-        self.task_notification_pending = false;
+        // A notification can announce the next turn before this result. Its
+        // init still has to prove whether Claude starts an autonomous turn.
         self.status.background_continuation = false;
         let mut named_inputs: Vec<&str> = Vec::new();
         if let Some(uuid) = parsed.user_message_uuid.as_deref() {
@@ -3627,6 +3629,7 @@ impl EventProcessor {
                 .as_ref()
                 .is_some_and(|origin| origin.kind == "task-notification")
         {
+            self.task_notification_pending = false;
             return self
                 .record_coverage_gap(
                     "Claude task-notification result had no observed native turn start",
