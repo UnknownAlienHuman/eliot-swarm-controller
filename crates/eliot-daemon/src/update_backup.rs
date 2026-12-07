@@ -23,8 +23,8 @@ use eliot_client::DaemonInfo;
 
 mod retention;
 pub(crate) use retention::{
-    RUNTIME_TEMP_VARIABLES, apply_runtime_temp_environment, prepare_runtime_temp,
-    sweep_runtime_retention,
+    RUNTIME_TEMP_VARIABLES, RuntimeRetentionObservation, apply_runtime_temp_environment,
+    prepare_runtime_temp, sweep_runtime_retention,
 };
 
 const CONTROL_LOG: &str = "control.log";
@@ -1042,6 +1042,22 @@ struct RuntimeRestorePoint {
 
 impl RuntimeRestorePoint {
     fn open(root: &Path, id: String) -> Result<Self> {
+        Self::open_with_manifest(root, id, verified_backup_manifest)
+    }
+
+    // Retirement uses this only to reject candidates cheaply. It reopens the
+    // exact restore points through open before repairing or retiring a journal.
+    fn open_unverified(root: &Path, id: String) -> Result<Self> {
+        Self::open_with_manifest(root, id, |root, id, _| {
+            BackupControlManifest::read(&root.join(backup_manifest_name(id)))
+        })
+    }
+
+    fn open_with_manifest(
+        root: &Path,
+        id: String,
+        read_manifest: impl FnOnce(&Path, &str, &Path) -> Result<BackupControlManifest>,
+    ) -> Result<Self> {
         let read_point = || -> Result<_> {
             let path = update_backup_path(root, &id)?;
             validate_private_file(&path)?;
@@ -1053,7 +1069,7 @@ impl RuntimeRestorePoint {
             if !existing_store_file(&root.join(backup_manifest_name(&id)))? {
                 return Err(restore_gap("no Runtime coverage manifest"));
             }
-            let manifest = verified_backup_manifest(root, &id, &path)?;
+            let manifest = read_manifest(root, &id, &path)?;
             if manifest.runtime_sources.is_none() {
                 return Err(restore_gap("no Runtime source watermarks"));
             }
@@ -1562,62 +1578,90 @@ fn prove_runtime_command(
         let Some(rev) = command.rev else {
             return Ok(false);
         };
-        let Some(thread_id) = store
-            .task_runtime_intent(start)?
-            .and_then(|intent| intent.native_ref)
-        else {
+        let Some(start_intent) = store.task_runtime_intent(start)? else {
             return Ok(false);
         };
-        let turn_id =
-            if let Some(admission) = store.task_turn_admission(&start.task, &command.op_id)? {
-                let Some(turn) = admission.interrupt_turn(start, rev) else {
+        let Some(thread_id) = start_intent.native_ref.as_deref() else {
+            return Ok(false);
+        };
+        let turn_id = if let Some(admission) =
+            store.task_turn_admission(&start.task, &command.op_id)?
+        {
+            let Some(turn) = admission.interrupt_turn(start, rev) else {
+                return Ok(false);
+            };
+            if terminal {
+                let receipt = store.task_turn_control_receipt(&admission, None)?;
+                if receipt.terminal_outcome.is_none()
+                    && receipt.state == eliot_core::api::TaskTurnControlState::Unknown
+                {
                     return Ok(false);
-                };
-                if terminal {
-                    let receipt = store.task_turn_control_receipt(&admission, None)?;
-                    if receipt.terminal_outcome.is_none()
-                        && receipt.state == eliot_core::api::TaskTurnControlState::Unknown
+                }
+            }
+            turn.to_owned()
+        } else if let Some((kind, fact_rev, data)) =
+            store.restore_task_source_fact(start, &command.op_id)?
+        {
+            if kind != "turn.notice" {
+                return Ok(false);
+            }
+            match data["code"].as_str() {
+                Some("task_budget_wall_exhausted" | "runtime_deadline") if rev == fact_rev => {}
+                Some("task_shutdown_interrupt") => {
+                    let scope = eliot_core::CommandScope {
+                        op_id: command.op_id.clone(),
+                        rev,
+                        ..start.clone()
+                    };
+                    if serde_json::from_value::<eliot_core::CommandScope>(data["stop"].clone())
+                        .ok()
+                        .as_ref()
+                        != Some(&scope)
+                        || !store.task_runtime_intent(&scope)?.is_some_and(|intent| {
+                            intent.intent_kind == TaskIntentKind::Stop
+                                && witnessed(intent.dispatch_state)
+                        })
                     {
                         return Ok(false);
                     }
                 }
-                turn.to_owned()
-            } else {
-                let Some((kind, fact_rev, data)) =
-                    store.restore_task_source_fact(start, &command.op_id)?
-                else {
-                    return Ok(false);
-                };
-                if kind != "turn.notice" {
-                    return Ok(false);
-                }
-                match data["code"].as_str() {
-                    Some("task_budget_wall_exhausted" | "runtime_deadline") if rev == fact_rev => {}
-                    Some("task_shutdown_interrupt") => {
-                        let scope = eliot_core::CommandScope {
-                            op_id: command.op_id.clone(),
-                            rev,
-                            ..start.clone()
-                        };
-                        if serde_json::from_value::<eliot_core::CommandScope>(data["stop"].clone())
-                            .ok()
-                            .as_ref()
-                            != Some(&scope)
-                            || !store.task_runtime_intent(&scope)?.is_some_and(|intent| {
-                                intent.intent_kind == TaskIntentKind::Stop
-                                    && witnessed(intent.dispatch_state)
-                            })
-                        {
-                            return Ok(false);
-                        }
-                    }
-                    _ => return Ok(false),
-                }
-                let Some(turn) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
-                    return Ok(false);
-                };
-                turn.to_owned()
+                _ => return Ok(false),
+            }
+            let Some(turn) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
+                return Ok(false);
             };
+            turn.to_owned()
+        } else {
+            // Early Task shutdowns journaled the native interrupt without
+            // a retained stop notice. Retire one only after the exact
+            // stopped Runtime and its bound turn have terminal evidence.
+            let scope = eliot_core::CommandScope {
+                op_id: command.op_id.clone(),
+                rev,
+                ..start.clone()
+            };
+            let Some(stop) = store.task_runtime_intent(&scope)? else {
+                return Ok(false);
+            };
+            let Some(turn) = stop.turn_id.as_deref() else {
+                return Ok(false);
+            };
+            if !terminal
+                    || stop.intent_kind != TaskIntentKind::Stop
+                    || stop.dispatch_state != TaskDispatchState::ConfirmedAbsent
+                    || stop.attempt.status != eliot_core::AttemptStatus::Stopped
+                    || stop.native_ref.as_deref() != Some(thread_id)
+                    || stop.process_identity != start_intent.process_identity
+                    || !stop.workspace.as_ref().is_some_and(|workspace| {
+                        matches!(&workspace.stop_proof, Some(eliot_store::TaskStopProof::ProcessExited { identity, .. })
+                            if stop.process_identity.as_ref() == Some(identity))
+                    })
+                    || !store.task_runtime_interrupted_turn(start, turn)?
+                {
+                    return Ok(false);
+                }
+            turn.to_owned()
+        };
         let expected = journal::digest(&serde_json::json!({
             "threadId": thread_id,
             "turnId": turn_id,

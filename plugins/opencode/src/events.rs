@@ -34,7 +34,7 @@ use eliot_plugin::{
     protocol::{HookEvent, HookResponse},
     session::{
         EVENT_DEADLINE, StreamSource, attach_final_text, attach_native_error, event_id,
-        is_blank_native_text, next_input_outcomes, with_claimed_context,
+        is_blank_native_text, next_input_outcomes, request_settlement_event, with_claimed_context,
     },
     turn_readback::{HistoryMessage, HistoryPage, TurnHistory, read_turn_history},
 };
@@ -3492,47 +3492,19 @@ impl EventProcessor {
             ));
         };
         let turn_id = pending.request.turn_id.clone();
-        if pending.reply_state == NativeReplyState::Written
-            && !pending.reply_is_cancel
-            && let Some(command_id) = pending.reply_command_id.clone()
-        {
-            let native_event = event_id(
-                &session_id,
-                &turn_id,
-                native_id,
-                "request.resolved",
-                "opencode",
-                "OpenCode",
-            )?;
-            self.commit_event(
-                "request.resolved",
-                native_event,
-                json!({
-                    "command_id": command_id,
-                    "request_id": native_id,
-                    "turn_id": turn_id,
-                }),
-            )
-            .await?;
-        } else {
-            let native_event = event_id(
-                &session_id,
-                &turn_id,
-                native_id,
-                "request.closed",
-                "opencode",
-                "OpenCode",
-            )?;
-            self.commit_event(
-                "request.closed",
-                native_event,
-                json!({
-                    "request_id": native_id,
-                    "turn_id": turn_id,
-                }),
-            )
-            .await?;
-        }
+        let command_id = pending.reply_command_id.as_deref().filter(|_| {
+            pending.reply_state == NativeReplyState::Written && !pending.reply_is_cancel
+        });
+        let (kind, data) = request_settlement_event(native_id, &turn_id, command_id);
+        let native_event = event_id(
+            &session_id,
+            &turn_id,
+            native_id,
+            kind,
+            "opencode",
+            "OpenCode",
+        )?;
+        self.commit_event(kind, native_event, data).await?;
         self.remember_resolved(native_id);
         Ok(())
     }

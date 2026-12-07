@@ -508,8 +508,9 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
     }
 
-    /// Reuse the native adapter's exact start-plan validator in a tracked
-    /// reader. This lane cannot publish Agent facts or dispatch a native start.
+    /// Reuse the native adapter's start-plan validator in a tracked reader.
+    /// This advisory lane cannot publish Agent facts or dispatch a native start.
+    /// Git roots are resolved only after the real start re-verifies its checkout.
     pub(crate) async fn validate_retained_start(
         &self,
         mut agent: eliot_core::Agent,
@@ -590,7 +591,6 @@ impl PluginHost {
             params.effort_override = if caps.effort { overlay.effort } else { None };
             params.config_revision = Some(overlay.revision);
         }
-        params.commit_roots = super::commit_roots_for(&agent, &self.state.store).await;
         let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
         let host = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
@@ -709,9 +709,9 @@ impl PluginHost {
         };
         let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
         let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
+        let (mut reply, response) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let completion = host.read_profile_store(params, stop_rx).await;
+            let completion = host.read_profile_store(params, stop_rx, &mut reply).await;
             host.finish_metadata_reader(&id, done_tx, completion.cleanup);
             let _ = reply.send(completion.result);
         });
@@ -1410,8 +1410,9 @@ impl PluginHost {
         &self,
         params: ProfileStoreParams,
         mut stop: watch::Receiver<Option<Instant>>,
+        reply: &mut tokio::sync::oneshot::Sender<Result<ProfileStoreResult>>,
     ) -> MetadataRead<ProfileStoreResult> {
-        if stop.borrow().is_some() {
+        if stop.borrow().is_some() || reply.is_closed() {
             return MetadataRead {
                 result: Err(Error::new(
                     ErrorCode::Cancelled,
@@ -1443,18 +1444,30 @@ impl PluginHost {
                 return failed_metadata_open(error, opened.cleanup_confirmed, "profile.store");
             }
         };
+        if reply.is_closed() {
+            return self
+                .close_metadata_reader(
+                    reader,
+                    &stop,
+                    Err(Error::new(
+                        ErrorCode::Cancelled,
+                        "profile.store caller was cancelled",
+                    )),
+                    "profile.store",
+                )
+                .await;
+        }
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets =
             metadata_secret_snapshot(&params.profile, &params.target_environment, known);
-        let until = Instant::now() + READER_DEADLINE;
         let read = async {
-            let manifest = reader.initialize(harness, until).await?;
+            let manifest = reader.initialize_wait(harness).await?;
             require_proxy_capability(&params.profile, &manifest)?;
             let request = serde_json::to_value(&params).map_err(|_| {
                 Error::new(ErrorCode::Internal, "cannot encode profile.store params")
             })?;
-            let value = reader.client.call("profile.store", request, until).await?;
+            let value = reader.client.call_wait("profile.store", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "profile.store")?;
             let preparation: ProfileStoreResult = serde_json::from_value(value).map_err(|_| {
                 Error::new(
@@ -1481,9 +1494,9 @@ impl PluginHost {
             Ok(preparation)
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "profile.store deadline exceeded"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "profile.store was cancelled")),
+            _ = reply.closed() => Err(Error::new(ErrorCode::Cancelled, "profile.store caller was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "profile.store")
             .await

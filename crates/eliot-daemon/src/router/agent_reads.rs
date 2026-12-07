@@ -251,87 +251,86 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::AgentGetResponse>> {
         let request: AgentGetRequest = params.decode()?;
         request.validate()?;
-        let id = request.id.as_str();
-        // Keep the Agent's Project and every Store-backed detail in one read.
-        let store = self.inner.store.lock().await;
-        self.reauthorize_remote_on(&store, principal, "agent.get", params.as_value())?;
-        let (
-            agent,
-            source_states,
-            provider_hold,
-            native_notice,
-            instruction_delivery,
-            owner_rules_delivery,
-            last_control_failure,
-            last_resume_failure,
-            first_owner_message,
-            default_goal_objective,
-        ) = {
-            hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
-            let agent = store.get_agent(id)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-            })?;
-            let last_control_failure = match store.latest_owner_control_failure(&agent)? {
-                Some(command) => {
-                    match hierarchy::authorize_command_read(&store, principal, &command) {
-                        Ok(()) => Some(eliot_core::api::AgentControlFailure::from_command(
-                            &command,
-                        )?),
-                        Err(error) if error.code == ErrorCode::NotAllowed => None,
-                        Err(error) => return Err(error),
-                    }
+        let permit = self
+            .inner
+            .agent_readers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Agent readers are closed"))?;
+        let scope =
+            matches!(principal, Principal::RemoteAccess(..)).then(|| params.as_value().clone());
+        let principal = principal.clone();
+        let router = self.clone();
+        let readers = Arc::clone(&self.inner.projection_readers);
+        let mut response = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            readers.read(|store| {
+                if let Some(scope) = scope.as_ref() {
+                    router.reauthorize_remote_on(store, &principal, "agent.get", scope)?;
                 }
-                None => None,
-            };
-            let last_resume_failure = match store.latest_owner_resume_failure(&agent)? {
-                Some(command) => {
-                    match hierarchy::authorize_command_read(&store, principal, &command) {
-                        Ok(()) => {
-                            Some(eliot_core::api::AgentResumeFailure::from_command(&command)?)
-                        }
-                        Err(error) if error.code == ErrorCode::NotAllowed => None,
-                        Err(error) => return Err(error),
-                    }
-                }
-                None => None,
-            };
-            let first_owner_message = match store.first_owner_message_command(id)? {
-                Some(command) => {
-                    match hierarchy::authorize_command_read(&store, principal, &command) {
-                        Ok(()) => {
-                            eliot_store::input_before_owner_rules(&command).map(str::to_owned)
-                        }
-                        Err(error) if error.code == ErrorCode::NotAllowed => None,
-                        Err(error) => return Err(error),
-                    }
-                }
-                None => None,
-            };
-            let (_, default_goal_objective) = task_card::goal_projection(&store, &agent)?;
-            let (provider_hold, native_notice) = store.agent_status_projection(&agent)?;
-            let instruction_delivery = store.get_agent_instruction_delivery(id)?;
-            let owner_rules_delivery = store.get_agent_owner_rules_delivery(id)?;
-            let mut source_states = store.list_source_states(id, agent.generation)?;
-            if let Some(workspace) = store.get_workspace(id)?
-                && workspace.target_generation != agent.generation
-            {
-                source_states.extend(store.list_source_states(id, workspace.target_generation)?);
-            }
-            let mut agent = agent;
-            agent.state = store.agent_input_state(&agent)?;
-            (
-                agent,
-                source_states,
-                provider_hold,
-                native_notice,
-                instruction_delivery,
-                owner_rules_delivery,
-                last_control_failure,
-                last_resume_failure,
-                first_owner_message,
-                default_goal_objective,
-            )
+                router.read_agent_get(store, &principal, &request.id)
+            })
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Internal, "Agent detail reader failed"))??;
+        display_agent_get_response(&mut response);
+        let mut value = RpcReply::encode(response)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Agent view could not be encoded"))?;
+        if let Some(message) = value.as_value_mut().get_mut("first_owner_message") {
+            self.redact_native_value(message);
+        }
+        Ok(value)
+    }
+
+    fn read_agent_get(
+        &self,
+        store: &eliot_store::Store,
+        principal: &Principal,
+        id: &str,
+    ) -> Result<AgentGetResponse> {
+        hierarchy::authorize_agent_status_read(store, principal, id, None)?;
+        let agent = store
+            .get_agent(id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
+        let last_control_failure = match store.latest_owner_control_failure(&agent)? {
+            Some(command) => match hierarchy::authorize_command_read(store, principal, &command) {
+                Ok(()) => Some(eliot_core::api::AgentControlFailure::from_command(
+                    &command,
+                )?),
+                Err(error) if error.code == ErrorCode::NotAllowed => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
         };
+        let last_resume_failure = match store.latest_owner_resume_failure(&agent)? {
+            Some(command) => match hierarchy::authorize_command_read(store, principal, &command) {
+                Ok(()) => Some(eliot_core::api::AgentResumeFailure::from_command(&command)?),
+                Err(error) if error.code == ErrorCode::NotAllowed => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let first_owner_message = match store.first_owner_message_command(id)? {
+            Some(command) => match hierarchy::authorize_command_read(store, principal, &command) {
+                Ok(()) => eliot_store::input_before_owner_rules(&command).map(str::to_owned),
+                Err(error) if error.code == ErrorCode::NotAllowed => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        let (_, default_goal_objective) = task_card::goal_projection(store, &agent)?;
+        let (provider_hold, native_notice) = store.agent_status_projection(&agent)?;
+        let instruction_delivery = store.get_agent_instruction_delivery(id)?;
+        let owner_rules_delivery = store.get_agent_owner_rules_delivery(id)?;
+        let mut source_states = store.list_source_states(id, agent.generation)?;
+        if let Some(workspace) = store.get_workspace(id)?
+            && workspace.target_generation != agent.generation
+        {
+            source_states.extend(store.list_source_states(id, workspace.target_generation)?);
+        }
+        let mut agent = agent;
+        agent.state = store.agent_input_state(&agent)?;
         if !agent.observe_only
             && matches!(
                 agent.state,
@@ -347,7 +346,16 @@ impl Router {
                 "persisted Agent state has no live source owner",
             ));
         }
-        let observation_facts = Monitoring::read_observation_facts(&store, &agent);
+        let observation = Monitoring::read_observation_facts(store, &agent)
+            .map(|facts| self.inner.monitoring.render_observation(&facts))
+            .unwrap_or_else(|error| ObservationView::unavailable(error.code.as_str().to_owned()));
+        let source_states = source_states
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value::<SourceState>(value)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let session_usage = match self
             .inner
             .monitoring
@@ -356,7 +364,7 @@ impl Router {
             Some(usage) => Some(usage),
             None => store.get_session_usage(&agent.id, agent.generation)?,
         };
-        let (heavy, work) = Self::advisory_agent_readbacks(&store, &agent);
+        let (heavy, work) = Self::advisory_agent_readbacks(store, &agent);
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -365,50 +373,34 @@ impl Router {
         // and `provenance` distinguishes a direct `configure` from a
         // `resume` generation's `inherited_from` row. Absent when no
         // overlay ever applied to this generation.
-        let (config, pending_background_wake) = {
-            let pending_background_wake =
-                store.pending_background_wake(&agent.id, agent.generation)?;
-            let overlay = store.get_agent_config_current(&agent.id, agent.generation)?;
-            let profile_inherited = agent.profile_inherited;
-            let config = overlay.map(|overlay| AgentConfigView {
-                revision: overlay.revision,
-                application: overlay.application.clone(),
-                provenance: overlay.provenance.clone(),
-                profile: agent.profile.clone(),
-                profile_inherited,
-                requested_model: overlay.requested_model.clone(),
-                requested_effort: overlay.requested_effort.clone(),
-                model: overlay.model.clone(),
-                effort: overlay.effort.clone(),
-                original_model: agent
-                    .profile_snapshot
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                original_effort: agent
-                    .profile_snapshot
-                    .get("effort")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            });
-            (config, pending_background_wake)
-        };
+        let pending_background_wake = store.pending_background_wake(&agent.id, agent.generation)?;
+        let overlay = store.get_agent_config_current(&agent.id, agent.generation)?;
+        let profile_inherited = agent.profile_inherited;
+        let config = overlay.map(|overlay| AgentConfigView {
+            revision: overlay.revision,
+            application: overlay.application.clone(),
+            provenance: overlay.provenance.clone(),
+            profile: agent.profile.clone(),
+            profile_inherited,
+            requested_model: overlay.requested_model.clone(),
+            requested_effort: overlay.requested_effort.clone(),
+            model: overlay.model.clone(),
+            effort: overlay.effort.clone(),
+            original_model: agent
+                .profile_snapshot
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            original_effort: agent
+                .profile_snapshot
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+        });
         let work_truth = store
             .agent_work_truth(&agent.id, agent.generation)
             .unwrap_or(None);
-        drop(store);
-        let observation = match observation_facts {
-            Ok(facts) => self.inner.monitoring.render_observation(&facts),
-            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
-        };
-        let source_states = source_states
-            .into_iter()
-            .map(|value| {
-                serde_json::from_value::<SourceState>(value)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut response = AgentGetResponse {
+        Ok(AgentGetResponse {
             agent,
             observation,
             source_states,
@@ -426,14 +418,7 @@ impl Router {
             work_truth,
             first_owner_message,
             default_goal_objective,
-        };
-        display_agent_get_response(&mut response);
-        let mut value = RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Agent view could not be encoded"))?;
-        if let Some(message) = value.as_value_mut().get_mut("first_owner_message") {
-            self.redact_native_value(message);
-        }
-        Ok(value)
+        })
     }
 
     async fn session_usage(&self, agent: &Agent) -> Result<Option<SessionUsage>> {

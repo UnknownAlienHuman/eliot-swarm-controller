@@ -62,10 +62,6 @@ pub struct GoalCheckDeadlineStatus {
     pub timeout_retry_safe: bool,
 }
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalMode {
@@ -140,7 +136,7 @@ pub struct GoalDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_timeout_ms: Option<i64>,
     /// Owner assertion that this check is safe to rerun after a closed timeout.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<i64>,

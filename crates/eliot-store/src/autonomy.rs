@@ -9,12 +9,20 @@ pub(super) use activity::SHELL_COVERING_INDEX;
 pub(super) use outcomes::INDEXES as OUTCOME_INDEXES;
 
 use super::{Result, Store};
-use eliot_core::api::AutonomyResponse;
+use eliot_core::api::{AutonomyResponse, AutonomyRow};
 use rusqlite::{Connection, OptionalExtension};
 
 pub(super) struct AutonomyCache {
     revision: (i64, u64),
     response: AutonomyResponse,
+}
+
+fn coverage_row<T>(source: &str, reasons: Vec<String>, counts: T) -> AutonomyRow<T> {
+    if reasons.is_empty() {
+        AutonomyRow::complete(source, counts)
+    } else {
+        AutonomyRow::partial(source, &reasons.join(". "), counts)
+    }
 }
 
 fn window_changes(

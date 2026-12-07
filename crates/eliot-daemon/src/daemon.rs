@@ -879,10 +879,9 @@ async fn spawn_workers(
         let monitoring = monitor_instance.clone();
         let reporter = monitor_reporter.clone();
         async move {
-            let result = monitoring
-                .run(shutdown.clone(), || reporter.running("monitor"))
-                .await;
-            crate::daemon::workers::from_result(result, &shutdown)
+            monitoring
+                .run(shutdown, || reporter.running("monitor"))
+                .await
         }
     };
     monitor_tasks.spawn(crate::daemon::workers::supervise_with(
@@ -903,14 +902,11 @@ async fn spawn_workers(
             let monitoring = git_monitoring.clone();
             let reporter = git_reporter.clone();
             async move {
-                let result = monitoring
-                    .run_git(
-                        shutdown.clone(),
-                        || reporter.running("git_sampler"),
-                        &|event| reporter.project_readback(event),
-                    )
-                    .await;
-                crate::daemon::workers::from_result(result, &shutdown)
+                monitoring
+                    .run_git(shutdown, || reporter.running("git_sampler"), &|event| {
+                        reporter.project_readback(event)
+                    })
+                    .await
             }
         },
         move |error| git_failure_state.mark_git_unavailable(error.code.as_str()),
@@ -925,10 +921,7 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
             let router = catalog_router.clone();
-            async move {
-                let result = router.run_catalog_refresh(shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            async move { router.run_catalog_refresh(shutdown).await }
         },
     ));
     let trigger_router = router.clone();
@@ -937,11 +930,7 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
-            let router = trigger_router.clone();
-            async move {
-                let result = crate::router::run_trigger_scheduler(router, shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            crate::router::run_trigger_scheduler(trigger_router.clone(), shutdown)
         },
     ));
     let attention_router = router.clone();
@@ -949,12 +938,7 @@ async fn spawn_workers(
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
-        async move {
-            let result =
-                crate::router::run_attention(router, attention_config, shutdown.clone(), reporter)
-                    .await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
+        async move { crate::router::run_attention(router, attention_config, shutdown, reporter).await }
     };
     workers.spawn(crate::daemon::workers::supervise(
         "attention",
@@ -968,11 +952,7 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
-            let router = context_router.clone();
-            async move {
-                let result = crate::router::run_context_notes(router, shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            crate::router::run_context_notes(context_router.clone(), shutdown)
         },
     ));
     let work_truth_router = router.clone();
@@ -981,11 +961,7 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
-            let router = work_truth_router.clone();
-            async move {
-                let result = crate::router::run_work_truth(router, shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            crate::router::run_work_truth(work_truth_router.clone(), shutdown)
         },
     ));
     let task_export_router = router.clone();
@@ -994,11 +970,7 @@ async fn spawn_workers(
         worker_reporter.clone(),
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
-            let router = task_export_router.clone();
-            async move {
-                let result = crate::router::run_task_exports(router, shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            crate::router::run_task_exports(task_export_router.clone(), shutdown)
         },
     ));
     let task_controller_router = router.clone();
@@ -1012,10 +984,9 @@ async fn spawn_workers(
             let workspaces = workspaces.clone();
             let bus = task_events.clone();
             async move {
-                let result = router
-                    .run_task_controller(&workspaces, &bus, shutdown.clone())
-                    .await;
-                crate::daemon::workers::from_result(result, &shutdown)
+                router
+                    .run_task_controller(&workspaces, &bus, shutdown)
+                    .await
             }
         },
     ));
@@ -1026,10 +997,7 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         move |shutdown: watch::Receiver<bool>| {
             let router = task_publication_router.clone();
-            async move {
-                let result = router.run_task_publication(shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
-            }
+            async move { router.run_task_publication(shutdown).await }
         },
     ));
     let mail_router = router.clone();
@@ -1037,10 +1005,7 @@ async fn spawn_workers(
     let mail_factory = move |shutdown: watch::Receiver<bool>| {
         let router = mail_router.clone();
         let reporter = mail_reporter.clone();
-        async move {
-            let result = crate::router::run_mail_reoffer(router, shutdown.clone(), reporter).await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
+        async move { crate::router::run_mail_reoffer(router, shutdown, reporter).await }
     };
     workers.spawn(crate::daemon::workers::supervise(
         "mail_reoffer",
@@ -1050,11 +1015,7 @@ async fn spawn_workers(
     ));
     let project_check_router = router.clone();
     let project_check_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = project_check_router.clone();
-        async move {
-            let result = crate::router::run_project_checks(router, shutdown.clone()).await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
+        crate::router::run_project_checks(project_check_router.clone(), shutdown)
     };
     workers.spawn(crate::daemon::workers::supervise(
         "project_checks",
@@ -1067,10 +1028,7 @@ async fn spawn_workers(
     let wake_factory = move |shutdown: watch::Receiver<bool>| {
         let router = wake_router.clone();
         let reporter = wake_reporter.clone();
-        async move {
-            let result = crate::router::run_agent_wakes(router, shutdown.clone(), reporter).await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
+        async move { crate::router::run_agent_wakes(router, shutdown, reporter).await }
     };
     workers.spawn(crate::daemon::workers::supervise(
         "agent_wake",
@@ -1086,14 +1044,7 @@ async fn spawn_workers(
         let reporter = digest_reporter.clone();
         let restart_ready = digest_restart_ready.clone();
         async move {
-            let result = crate::router::run_completion_digest(
-                router,
-                shutdown.clone(),
-                reporter,
-                restart_ready,
-            )
-            .await;
-            crate::daemon::workers::from_result(result, &shutdown)
+            crate::router::run_completion_digest(router, shutdown, reporter, restart_ready).await
         }
     };
     workers.spawn(crate::daemon::workers::supervise(
@@ -1168,10 +1119,7 @@ async fn spawn_workers(
             let data_root = operations_root.clone();
             let bus = operations_bus.clone();
             async move {
-                let result =
-                    automation::run_project_operations(router, bus, data_root, shutdown.clone())
-                        .await;
-                crate::daemon::workers::from_result(result, &shutdown)
+                automation::run_project_operations(router, bus, data_root, shutdown).await
             }
         },
     ));
@@ -1188,8 +1136,7 @@ async fn spawn_workers(
             let reporter = switch_reporter.clone();
             async move {
                 reporter.running("provider_switch");
-                let result = router.run_provider_switches(events, shutdown.clone()).await;
-                crate::daemon::workers::from_result(result, &shutdown)
+                router.run_provider_switches(events, shutdown).await
             }
         },
     ));
@@ -1211,22 +1158,10 @@ async fn spawn_workers(
         async move {
             let config = match initial.lock().await.take() {
                 Some(config) => config,
-                None => match crate::config::load_daemon_config(&data_root) {
-                    Ok(config) => config,
-                    Err(error) => return crate::daemon::workers::WorkerOutcome::Failed(error),
-                },
+                None => crate::config::load_daemon_config(&data_root)?,
             };
-            let result = maintenance_worker::run(
-                store,
-                data_root,
-                policy,
-                config,
-                router,
-                shutdown.clone(),
-                reporter,
-            )
-            .await;
-            crate::daemon::workers::from_result(result, &shutdown)
+            maintenance_worker::run(store, data_root, policy, config, router, shutdown, reporter)
+                .await
         }
     };
     workers.spawn(crate::daemon::workers::supervise(

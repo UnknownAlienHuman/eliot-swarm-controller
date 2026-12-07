@@ -8,7 +8,7 @@ use eliot_core::requests::{
     QuestionOption, QuestionRequest,
 };
 use eliot_core::{Error, PendingRequest, Result};
-use eliot_plugin::{MAX_EVENT_BYTES, protocol::MAX_COMMAND_ID_BYTES};
+use eliot_plugin::session::{decode_native_request, make_pending_request};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -52,7 +52,7 @@ fn describe_approval(
     active_turn: &str,
 ) -> Result<PendingRequest> {
     let request: NativeApprovalRequestParams =
-        decode_params(params, "approval request params are invalid")?;
+        decode_native_request(params, "approval request params are invalid")?;
     validate_session_turn(
         &request.session_id,
         &request.turn_id,
@@ -174,7 +174,7 @@ fn describe_user_input(
     active_turn: &str,
 ) -> Result<PendingRequest> {
     let request: NativeUserInputRequestParams =
-        decode_params(params, "user-input request params are invalid")?;
+        decode_native_request(params, "user-input request params are invalid")?;
     validate_session_turn(
         &request.session_id,
         &request.turn_id,
@@ -1081,31 +1081,7 @@ fn make_pending(
     details: Map<String, Value>,
 ) -> Result<PendingRequest> {
     let id = format!("muse-request:{expected_session}:{active_turn}:{native_id}");
-    if id.len() > MAX_COMMAND_ID_BYTES {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native request identity exceeds the public id limit",
-        ));
-    }
-    let details = Value::Object(details);
-    let encoded_details = serde_json::to_vec(&details).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "native request details could not be encoded",
-        )
-    })?;
-    if encoded_details.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "native request details exceed the persisted-event limit",
-        ));
-    }
-    Ok(PendingRequest {
-        id,
-        turn_id: active_turn.to_owned(),
-        kind: kind.to_owned(),
-        details,
-    })
+    make_pending_request(id, active_turn, kind, || details)
 }
 
 fn validate_request_scope(expected_session: &str, active_turn: &str) -> Result<()> {
@@ -1135,9 +1111,4 @@ fn validate_session_turn(
 
 fn require_nonempty(value: &str, what: &str) -> Result<()> {
     eliot_plugin::session::require_nonempty(value, "Muse", what)
-}
-
-fn decode_params<T: for<'de> Deserialize<'de>>(params: &Value, message: &str) -> Result<T> {
-    serde_json::from_value(params.clone())
-        .map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
 }

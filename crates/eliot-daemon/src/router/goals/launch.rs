@@ -109,7 +109,7 @@ pub(in crate::router) async fn resolve_task_launch_goal(
     }
     defaults
         .entry("text")
-        .or_insert_with(|| json!("Complete the assigned project work and satisfy the Goal check."));
+        .or_insert_with(|| json!(crate::common::MANAGED_LAUNCH_DEFAULT_GOAL));
     let mut goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
         .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
     if let Some(policy) = project_policy.as_ref() {

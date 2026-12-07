@@ -167,14 +167,16 @@ pub(super) fn write_remote_assignment(
     anchor: Option<(i64, i64)>,
 ) -> Result<()> {
     let (anchor, generation) = anchor.unzip();
-    db!(tx.execute(
-        "INSERT INTO project_assignments(project,epoch,revision,remote_manager,remote_anchor,remote_anchor_generation)
-         VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(project) DO UPDATE SET manager=NULL,manager_generation=NULL,start_command=NULL,
-            epoch=excluded.epoch,revision=excluded.revision,remote_manager=excluded.remote_manager,
-            remote_anchor=excluded.remote_anchor,remote_anchor_generation=excluded.remote_anchor_generation",
-        params![current.project, project_assignment::next_epoch(current.epoch)?,
-            project_assignment::next_epoch(current.revision)?, encode_json(&identity(grant))?, anchor, generation],
+    db!(project_assignment::write_remote_project_assignment_tx(
+        tx,
+        project_assignment::RemoteProjectAssignment {
+            project: &current.project,
+            epoch: project_assignment::next_epoch(current.epoch)?,
+            revision: project_assignment::next_epoch(current.revision)?,
+            remote_manager: encode_json(&identity(grant))?,
+            remote_anchor: anchor,
+            remote_anchor_generation: generation,
+        },
     ));
     Ok(())
 }

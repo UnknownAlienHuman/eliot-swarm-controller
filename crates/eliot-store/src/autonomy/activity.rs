@@ -1,3 +1,4 @@
+use super::coverage_row;
 use crate::usage::manager_at_sql;
 use eliot_core::api::{
     AutonomyChecks, AutonomyExecutorProfile, AutonomyExecutorSwarm, AutonomyGoalRounds,
@@ -579,14 +580,6 @@ fn add_cap_reason(reasons: &mut Vec<String>, source: &str) {
     reasons.push(format!(
         "{source} exceeded the {MAX_INPUT_ROWS}-row input cap. Counts are a lower bound"
     ));
-}
-
-fn coverage_row<T>(source: &str, reasons: Vec<String>, counts: T) -> AutonomyRow<T> {
-    if reasons.is_empty() {
-        AutonomyRow::complete(source, counts)
-    } else {
-        AutonomyRow::partial(source, &reasons.join(". "), counts)
-    }
 }
 
 fn as_count(value: i64) -> u64 {

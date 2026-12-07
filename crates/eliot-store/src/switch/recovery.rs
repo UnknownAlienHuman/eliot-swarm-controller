@@ -37,15 +37,7 @@ impl Store {
                 .map_err(sql_error!())?;
             // A rejected switch cannot dispatch again. Release its unused child IDs
             // on every boot; any materialized child still owns its ID in commands.
-            tx.execute(
-                "DELETE FROM switch_child_id_reservations
-                 WHERE EXISTS (
-                    SELECT 1 FROM commands parent WHERE parent.id=switch_command
-                      AND parent.method='swarm.switch' AND parent.state='rejected'
-                 )",
-                [],
-            )
-            .map_err(sql_error!())?;
+            delete_rejected_switch_child_reservations_tx(&tx).map_err(sql_error!())?;
             let ids = {
                 let mut statement = tx
                     .prepare(
@@ -287,11 +279,7 @@ pub(crate) fn release_rejected_switch_fence_tx(
 ) -> Result<bool> {
     // The parent is already rejected in this transaction. Delete only unused
     // claims owned by it; actual child command rows keep their IDs.
-    tx.execute(
-        "DELETE FROM switch_child_id_reservations WHERE switch_command=?1",
-        [&parent.id],
-    )
-    .map_err(sql_error!())?;
+    delete_switch_child_reservations_tx(tx, &parent.id).map_err(sql_error!())?;
     let retained = decode_switch(parent.args.clone())?;
     if let Some(stop_id) = retained.source_stop_command.as_deref()
         && let Some(stop) = component(tx, &parent.id, stop_id, 3)?

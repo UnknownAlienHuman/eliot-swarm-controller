@@ -44,32 +44,6 @@ pub(super) struct Warnings {
 }
 
 impl Warnings {
-    /// Preserve the presence of opaque experimental moderation metadata as
-    /// one counted diagnostic per thread. Its payload has no versioned client
-    /// action contract and may contain user content, so do not retain it.
-    pub(super) fn observe_moderation_metadata(
-        &mut self,
-        bound_thread: Option<&str>,
-        params: &Value,
-        policy: &SecretPolicy,
-    ) -> Result<Option<WarningBatch>> {
-        // A response's metadata may arrive after its turn terminal. Count it
-        // against the owned native thread without claiming a live turn.
-        let thread = params.get("threadId").and_then(Value::as_str);
-        let turn = params.get("turnId").and_then(Value::as_str);
-        if turn.is_none_or(|turn| turn.trim().is_empty()) || params.get("metadata").is_none() {
-            self.record_malformed_dropped();
-            return Ok(None);
-        }
-        self.observe_fields(
-            bound_thread,
-            thread,
-            "moderation_metadata_observed",
-            "Codex supplied opaque turn moderation metadata; contents were not interpreted",
-            policy,
-        )
-    }
-
     pub(super) fn observe(
         &mut self,
         bound_thread: Option<&str>,

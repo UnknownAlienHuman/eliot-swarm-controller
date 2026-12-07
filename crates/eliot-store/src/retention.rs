@@ -16,6 +16,12 @@ use eliot_core::ErrorCode;
 
 mod preview;
 
+pub(super) fn advance_rule_history_for_deleted_agents_tx(
+    tx: &Transaction<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[])
+}
+
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_DAY: i64 = 24 * 60 * 60 * MS_PER_SECOND;
 const EXTERNAL_CALL_RETENTION_MS: i64 = EXTERNAL_CALL_RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1;
@@ -608,7 +614,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        detach_first_messages_tx(&tx, &doomed).map_err(sql_error!())?;
+        // Preserve the input rows and retire the expansion before deleting its other members.
+        detach_first_message_commands(
+            &tx,
+            doomed
+                .iter()
+                .filter(|member| member.first_owner_message_ref)
+                .map(|member| member.id.as_str()),
+        )
+        .map_err(sql_error!())?;
         let deleted = delete_commands_tx(
             &tx,
             doomed
@@ -1270,20 +1284,6 @@ fn subtree_members_tx(
         ));
     }
     Ok((members, false))
-}
-
-/// Preserve the input rows and retire the expansion before deleting its other members.
-fn detach_first_messages_tx(
-    tx: &Transaction<'_>,
-    members: &[SubtreeMember],
-) -> rusqlite::Result<()> {
-    detach_first_message_commands(
-        tx,
-        members
-            .iter()
-            .filter(|member| member.first_owner_message_ref)
-            .map(|member| member.id.as_str()),
-    )
 }
 
 /// The shared leaf-first physical command cleanup for retention and explicit Agent deletion.

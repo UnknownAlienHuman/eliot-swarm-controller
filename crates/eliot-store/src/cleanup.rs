@@ -2169,7 +2169,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        if active_artifact_count(&tx)? >= ACTIVE_ARTIFACT_LIMIT {
+        if artifact_capacity(&tx)?.active >= ACTIVE_ARTIFACT_LIMIT {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "active artifact registration limit reached; see Owner artifact capacity status",
@@ -3416,10 +3416,6 @@ pub(super) fn artifact_capacity(connection: &Connection) -> Result<ArtifactCapac
             },
         )
         .map_err(sql_error!())
-}
-
-fn active_artifact_count(connection: &Connection) -> Result<i64> {
-    Ok(artifact_capacity(connection)?.active)
 }
 
 /// Bounded self-heal for a full cleanup-plan ledger, oldest first. Deletes

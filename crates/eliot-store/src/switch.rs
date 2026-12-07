@@ -68,6 +68,46 @@ pub(super) fn require_no_active_checkout_switch(connection: &Connection, agent: 
     Ok(())
 }
 
+/// Before a same-checkout switch settles, the successor link is not yet
+/// committed. Its exact dispatched launch, retained switch and checkout fence
+/// together prove the successor may start on the predecessor's managed ref.
+pub(super) fn pending_same_checkout_successor(
+    connection: &Connection,
+    workspace: &str,
+    source: i64,
+    successor: i64,
+    generation: i64,
+) -> Result<bool> {
+    let key = core::workspace_path_key(workspace);
+    connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM commands launch
+               JOIN commands parent ON parent.id = launch.parent_command
+               JOIN switch_checkout_owners fence ON fence.switch_command = parent.id
+               WHERE launch.target = ?1 AND launch.generation = ?2
+                 AND launch.verb = 'launch' AND launch.state = 'dispatched'
+                 AND launch.link_kind = 'switch' AND launch.ordinal = 0
+                 AND parent.method = 'swarm.switch' AND parent.verb = 'switch'
+                 AND parent.state = 'dispatched'
+                 AND json_extract(parent.args, '$.from') = ?3
+                 AND json_extract(parent.args, '$.from_generation') = fence.generation
+                 AND json_extract(parent.args, '$.switch_source_checkout_key') = ?4
+                 AND json_extract(parent.args, '$.switch_target_checkout_key') = ?4
+                 AND json_extract(parent.outcome, '$.launch_command') = launch.id
+                 AND fence.checkout_key = ?4 AND fence.agent = ?5)",
+            params![
+                successor,
+                generation,
+                format_agent_id(source),
+                key.as_ref(),
+                source
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
 /// Refuse a new start while another live Agent owns this checkout. `None` is a
 /// new launch; a resume supplies its existing Agent id.
 pub(super) fn require_checkout_owner_tx(
@@ -2584,13 +2624,13 @@ impl Store {
                     // An existing row (a menu write raced the handoff)
                     // moves to a new revision like any overlay write, so
                     // a menu that read it before the switch is refused.
-                    db!(tx.execute(
-                            "INSERT INTO chat_organization(agent, project_link, tags, continued_from)
-                             VALUES (?1, NULL, '[]', ?2)
-                             ON CONFLICT(agent) DO UPDATE SET continued_from = excluded.continued_from,
-                                 revision = chat_organization.revision + 1",
-                            params![created, request.from],
-                        ));
+                    db!(chat_organization::record_chat_continuation_tx(
+                        &tx,
+                        chat_organization::ChatContinuation {
+                            agent: created,
+                            continued_from: &request.from,
+                        },
+                    ));
                     // The event names B's row as this write left it, so a
                     // loaded sidebar refreshes B by id at its revision.
                     let (organization, tags, revision) =
@@ -3068,6 +3108,27 @@ pub(super) fn switch_child_id_reserved(
         |row| row.get(0),
     )
     .map_err(sql_error!())
+}
+
+fn delete_rejected_switch_child_reservations_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_child_id_reservations
+                 WHERE EXISTS (
+                    SELECT 1 FROM commands parent WHERE parent.id=switch_command
+                      AND parent.method='swarm.switch' AND parent.state='rejected'
+                 )",
+        [],
+    )
+}
+
+fn delete_switch_child_reservations_tx(
+    tx: &Transaction<'_>,
+    switch_command: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM switch_child_id_reservations WHERE switch_command=?1",
+        [switch_command],
+    )
 }
 
 fn consume_switch_child_id(

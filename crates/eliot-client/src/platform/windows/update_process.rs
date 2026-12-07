@@ -1,6 +1,9 @@
 //! Native suspended launcher used by daemon update and rollback.
 
-use super::{filetime_ticks, process_in_job, wide_path, windows_command_line, with_job_breakaway};
+use super::{
+    ProcessAttributes, ProcessHandleList, filetime_ticks, process_in_job, wide_path,
+    windows_command_line, with_job_breakaway,
+};
 use crate::io_error;
 use eliot_core::{Error, ErrorCode, Result};
 use std::ffi::OsStr;
@@ -11,7 +14,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::{
-    FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    FILETIME, GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -20,10 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 const STDERR_CHUNK_LIMIT: usize = 4096;
@@ -173,7 +174,7 @@ fn create_suspended(
         stdin.as_raw_handle(),
         stdout.as_raw_handle(),
     ];
-    let mut attributes = HandleAttributes::new(&handles)?;
+    let mut attributes = ProcessAttributes::new(&handles, ProcessHandleList::UpdateStdio)?;
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: size_of::<STARTUPINFOEXW>() as u32,
@@ -393,61 +394,5 @@ fn fold_ascii_case(unit: u16) -> u16 {
         unit - 32
     } else {
         unit
-    }
-}
-
-struct HandleAttributes(Vec<usize>);
-
-impl HandleAttributes {
-    fn new(handles: &[HANDLE]) -> Result<Self> {
-        let mut bytes = 0;
-        // SAFETY: null requests the required size for one process attribute.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
-        if bytes == 0 {
-            return Err(io_error(
-                "size update daemon process attributes",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
-        let list = storage.as_mut_ptr().cast();
-        // SAFETY: this aligned allocation has the requested attribute-list size.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) } == 0 {
-            return Err(io_error(
-                "initialize update daemon process attributes",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        let mut attributes = Self(storage);
-        // SAFETY: handles is retained by the caller through CreateProcessW.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                attributes.list(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io_error(
-                "set update daemon inherited handles",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(attributes)
-    }
-
-    fn list(&mut self) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.0.as_mut_ptr().cast()
-    }
-}
-
-impl Drop for HandleAttributes {
-    fn drop(&mut self) {
-        // SAFETY: storage contains a successfully initialized attribute list.
-        unsafe { DeleteProcThreadAttributeList(self.list()) };
     }
 }

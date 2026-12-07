@@ -189,7 +189,7 @@ impl Store {
         require_eliot_mode(mode)?;
         let agent_num = parse_agent_id(agent)?;
         load_goal_row(&self.connection, agent_num, mode)?
-            .map(|row| self.goal_view(row))
+            .map(|row| goal_view_on(&self.connection, &self.goal_holder, row))
             .transpose()
     }
 
@@ -206,15 +206,11 @@ impl Store {
                 .map(|row| row.definition),
         )
     }
-
-    /// Render one Goal row with a live turn count and its unresolved round
-    /// marker (the live in-flight round if any, else this generation's
-    /// latest unknown marker).
-    fn goal_view(&self, row: GoalRow) -> Result<GoalView> {
-        goal_view_on(&self.connection, &self.goal_holder, row)
-    }
 }
 
+/// Render one Goal row with a live turn count and its unresolved round
+/// marker (the live in-flight round if any, else this generation's
+/// latest unknown marker).
 fn goal_view_on(connection: &Connection, goal_holder: &str, row: GoalRow) -> Result<GoalView> {
     let turn_count = count_turns(connection, row.agent_num, row.generation)?;
     let mut counters = row.state.counters.clone();

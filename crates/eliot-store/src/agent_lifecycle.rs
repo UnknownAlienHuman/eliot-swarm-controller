@@ -1059,22 +1059,25 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("goals", "agent"),
         ("goal_markers", "agent"),
         ("claims", "agent"),
-        ("owned_exits", "agent"),
     ] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(tx.execute(
         "DELETE FROM attention_wakes WHERE recipient IN (SELECT id FROM deleted_agents)",
         []
     ));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
+    delete_db!(tx.execute(
+        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        []
+    ));
+    delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
     for (table, column) in [
-        ("artifacts", "agent"),
-        ("chat_organization", "agent"),
         ("git_checkpoints", "agent"),
         ("git_checkpoint_restore_points", "agent"),
         ("git_work_tasks", "agent"),
@@ -1084,10 +1087,10 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
             []
         ));
     }
-    delete_db!(tx.execute("DELETE FROM native_child_registrations WHERE producer IN (SELECT id FROM deleted_agents) OR parent IN (SELECT id FROM deleted_agents) OR child IN (SELECT id FROM deleted_agents)",[]));
+    delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(tx.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)",[]));
     // Mark a conservative history floor before removing individual retained events.
-    delete_db!(tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[]));
+    delete_db!(retention::advance_rule_history_for_deleted_agents_tx(tx));
     delete_db!(crate::event_coverage::record_event_pruning_tx(
         tx,
         "agent IN (SELECT id FROM deleted_agents)",
