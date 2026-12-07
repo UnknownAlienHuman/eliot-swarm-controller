@@ -1125,7 +1125,6 @@ pub(super) fn gate_workspace_start(
 ) -> Result<()> {
     if let Some(path) = &agent.workspace {
         require_managed_path_ready(connection, path)?;
-        work_truth::require_no_checkpoint_restore(connection, path)?;
     }
     if let Some(workspace) = load_workspace(connection, parse_agent_id(&agent.id)?)?
         && (workspace.phase != WorkspacePhase::Ready
@@ -1183,7 +1182,6 @@ pub(super) fn require_workspace_removable(
     fresh_refusal: bool,
 ) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(connection, &workspace.worktree_path)?;
-    work_truth::require_no_checkpoint_restore(connection, &workspace.worktree_path)?;
     // A worktree bound to a current project assignment is never removed,
     // borrowed or not: release the assignment first.
     if assignment_overlaps_workspace(connection, &workspace.worktree_path)? {
@@ -1723,7 +1721,7 @@ pub(crate) fn reconcile_no_write_removal_tx(
                 && agent.active_turn.is_none()
         })
         || workspace_has_borrowers(tx, Some(&proof.agent), &proof.worktree_path)?
-        || repo_git_write_blocked_tx(tx, id, &proof.repo_common_dir)?
+        || repo_git_write_conflicts_tx(tx, id, &proof.repo_common_dir)?
     {
         return Ok(None);
     }
@@ -2946,11 +2944,7 @@ impl Store {
             ));
         }
         projects::validate_project_command_dispatch_tx(&tx, &command)?;
-        if work_truth::checkpoint_restore_overlaps(&tx, &workspace.worktree_path)? {
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(WorkspaceGitReservation::Deferred);
-        }
-        if repo_git_write_blocked_tx(&tx, command_id, &workspace.repo_common_dir)? {
+        if repo_git_write_conflicts_tx(&tx, command_id, &workspace.repo_common_dir)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(WorkspaceGitReservation::Deferred);
         }

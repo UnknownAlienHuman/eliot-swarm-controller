@@ -21,6 +21,7 @@ use eliot_store::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::{path::Path, time::Duration};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -108,6 +109,7 @@ impl Router {
     ) -> Result<()> {
         let mut events = bus.subscribe();
         let mut configuration = self.launch_arbitration_receiver();
+        let mut journal = self.inner.store.task_control_journal.progress.subscribe();
         let mut deferred = HashSet::new();
         self.recover_task_starts(&mut deferred).await?;
         let mut queue = TaskQueue::default();
@@ -199,6 +201,9 @@ impl Router {
                     cursor = self.rebuild_task_queue(&mut queue).await?;
                     deferred.clear();
                 }
+                Ok(()) = journal.changed(), if !deferred.is_empty() => {
+                    queue.extend(deferred.drain());
+                }
                 () = std::future::ready(()), if !queue.order.is_empty() => {
                     let key = queue.pop().expect("a nonempty Task queue");
                     if deferred.contains(&key) {
@@ -277,10 +282,10 @@ impl Router {
     }
 
     async fn rebuild_task_queue(&self, queue: &mut TaskQueue) -> Result<i64> {
-        let mut store = self.inner.store.lock().await;
+        let store = self.inner.store.lock().await;
         // A failed RPC can leave a committed obligation without a wake.
         // Retry it on the controller's existing Store rebuild schedule.
-        let _ = self.flush_task_controls(&mut store);
+        let (store, _) = self.flush_task_controls(store).await;
         store.ensure_committed_reads()?;
         let cursor = store.high_water()?;
         queue.extend(store.task_controller_keys(now_ms(), false)?);
@@ -311,7 +316,14 @@ impl Router {
         {
             let mut store = self.inner.store.lock().await;
             if let Err(error) = store.ensure_task_control_durable() {
-                if let Some((scope, true)) = store.next_task_runtime_intent(task_id, now_ms())?
+                if self
+                    .inner
+                    .store
+                    .task_control_journal
+                    .failed
+                    .load(Ordering::Relaxed)
+                    && let Some((scope, true)) =
+                        store.next_task_runtime_intent(task_id, now_ms())?
                     && emergency_task_stop(&store, &scope)?.is_some()
                 {
                     return Ok(Some(TaskDispatch::Runtime(scope, true)));
@@ -833,10 +845,18 @@ impl Router {
                     };
                     (intent, false)
                 }
-                Err(error) => {
+                Err(error)
+                    if self
+                        .inner
+                        .store
+                        .task_control_journal
+                        .failed
+                        .load(Ordering::Relaxed) =>
+                {
                     let intent = emergency_task_stop(&store, scope)?.ok_or(error)?;
                     (intent, true)
                 }
+                Err(error) => return Err(error),
             }
         };
         if intent.attempt.route_binding.harness == cloud::HARNESS {

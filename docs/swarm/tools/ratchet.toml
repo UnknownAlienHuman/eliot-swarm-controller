@@ -11,13 +11,13 @@ allowed_violations = []
 [max_cycle]
 "crates/eliot-client/src" = 0
 "crates/eliot-core/src" = 0
-"crates/eliot-daemon/src" = 16
+"crates/eliot-daemon/src" = 14
 "crates/eliot-plugin/src" = 0
 "crates/eliot-store/src" = 2
 "plugins/claude/src" = 0
 
 [store_owners]
-max_legacy_writer_pairs = 59
+max_legacy_writer_pairs = 45
 
 # Автоматы (check.py) должны давать 0 проблем.
 [automata]
@@ -27,7 +27,7 @@ spec = "docs/swarm/implementation/automata.md"
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
 "crates/eliot-client/src" = []
 "crates/eliot-core/src" = []
-"crates/eliot-daemon/src" = [["adhoc", "automation", "bootstrap", "config", "daemon", "git_actions", "git_integration", "maintenance", "monitor", "operator", "restart_capacity", "router", "setup", "stand_cleanup", "workspace_git", "workspaces"]]
+"crates/eliot-daemon/src" = [["automation", "bootstrap", "config", "daemon", "git_actions", "git_integration", "maintenance", "monitor", "operator", "restart_capacity", "router", "stand_cleanup", "workspace_git", "workspaces"]]
 "crates/eliot-plugin/src" = []
 "crates/eliot-store/src" = [["coordination", "provider_holds"], ["owner_decisions", "owner_inbox"]]
 "plugins/claude/src" = []
