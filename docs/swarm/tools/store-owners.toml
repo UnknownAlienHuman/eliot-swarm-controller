@@ -622,7 +622,7 @@ callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 [[table]]
 name = "project_check_obligations"
 owner = "src/launch_result.rs"
-legacy_writers = ["src/source_batches.rs"]
+legacy_writers = []
 callers = ["src/router/goals/project_worker.rs"]
 
 [[table]]
