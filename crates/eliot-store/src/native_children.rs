@@ -630,6 +630,37 @@ impl Store {
         self.read_source_state(child, generation, source)
     }
 
+    /// Record coverage lost on a retained child stream after the host proves
+    /// that its producer exited. This grants no publication to that producer.
+    pub fn record_unreplayable_child_gap(
+        &mut self,
+        producer: (&str, i64),
+        batch: &core::SourceBatch,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let child = require_retained_grant(&tx, producer, batch)?;
+            let mut events = Vec::new();
+            record_child_unavailable_gap_tx(
+                &tx,
+                producer,
+                (parse_agent_id(&child.id)?, child.generation, &child.harness),
+                "native child batch could not be replayed after producer exit",
+                now,
+                &mut events,
+            )?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(events)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     /// Retire observation supplied by one exact private producer connection.
     /// The host calls this after draining on producer loss/stop, never merely
     /// because the parent's turn completed. A retained generation can clean up
@@ -999,17 +1030,22 @@ fn record_child_unavailable_gap_tx(
     })?;
     let mut families = allowed.to_vec();
     families.sort_unstable();
-    let data = json!({
+    let mut data = json!({
         "gap_id":gap_id, "agent_id":format_agent_id(child), "generation":generation,
         "source":INITIAL_SOURCE, "families":families, "reason":reason,
         "from":state.cursor, "to":null,
     });
     if encode_json(&data)?.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "native child unavailable gap exceeds 64 KiB",
-        ));
+        // An oversized cursor cannot prevent recording the loss of coverage.
+        data["from"] = Value::Null;
+        if encode_json(&data)?.len() > MAX_EVENT_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "native child unavailable gap exceeds 64 KiB",
+            ));
+        }
     }
+    let from = data["from"].as_str().map(str::to_owned);
     let digest = canonical::digest(&data)?;
     let event = insert_daemon_event(
         tx,
@@ -1027,7 +1063,7 @@ fn record_child_unavailable_gap_tx(
         params![
             gap_id,
             digest,
-            state.cursor,
+            from,
             event.seq,
             now,
             child,
@@ -1147,7 +1183,7 @@ pub(super) fn require_retained_grant(
     connection: &Connection,
     producer: (&str, i64),
     batch: &core::SourceBatch,
-) -> Result<()> {
+) -> Result<Agent> {
     let child = load_agent_by_num(connection, parse_agent_id(&batch.agent_id)?)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "retained native child was not found"))?;
     let request = registration_for_child(connection, producer, &child)?;
@@ -1163,7 +1199,7 @@ pub(super) fn require_retained_grant(
             "retained native child source identity differs",
         ));
     }
-    Ok(())
+    Ok(child)
 }
 
 fn require_child_identity(

@@ -4010,8 +4010,10 @@ impl Store {
         ));
         let mut dispatched_statement = tx
             .prepare(&format!(
-                "SELECT id, target, generation, verb, outcome FROM commands
-                 WHERE state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER})
+                "SELECT id, target, generation, verb, outcome, state = 'dispatched' FROM commands
+                 WHERE (state = 'dispatched' AND NOT ({RECOVER_DISPATCHED_USER_EVENT_FILTER}))
+                    OR (state = 'unknown' AND verb = 'stop' AND principal = 'owner'
+                        AND parent_command IS NULL)
                  ORDER BY created_at, rowid"
             ))
             .map_err(sql_error!())?;
@@ -4023,6 +4025,7 @@ impl Store {
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             })
             .map_err(sql_error!())?;
@@ -4036,7 +4039,16 @@ impl Store {
         restart_queue::recover_unsealed(&tx, now, &mut events)?;
         recover_workspaces(&tx, now, &mut events)?;
         Self::recover_lost_native_children_tx(&tx, now, &mut events)?;
-        for (command_id, target, generation, verb, encoded_outcome) in dispatched_commands {
+        let mut stops = Vec::new();
+        for (command_id, target, generation, verb, encoded_outcome, dispatched) in
+            dispatched_commands
+        {
+            if verb == "stop" {
+                stops.push(command_id.clone());
+            }
+            if !dispatched {
+                continue;
+            }
             let previous_outcome = encoded_outcome.as_deref().map(decode_json).transpose()?;
             let outcome = if verb == "switch" {
                 previous_outcome.unwrap_or_else(|| json!({}))
@@ -4062,6 +4074,11 @@ impl Store {
                 &command_id,
                 json!({"command_id": command_id, "reason": "daemon_restart"}),
             )?);
+        }
+        for command_id in stops {
+            if let Some(record) = load_command_record(&tx, &command_id)? {
+                resolution::settle_proven_owner_stop_tx(&tx, &record, now, &mut events)?;
+            }
         }
 
         // A generation-0 Created Agent still has its accepted initial launch:

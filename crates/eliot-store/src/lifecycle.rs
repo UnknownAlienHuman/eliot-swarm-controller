@@ -779,13 +779,14 @@ impl Store {
                     ),
                 ));
             }
-            let runtime_already_exited = record.command.principal == "owner"
-                && record.command.args.get("update_stop_preparation").is_none()
+            let unproven_turn = unproven_stop_turn_on(&tx, &record)?;
+            let stop_without_turn_outcome = proof.is_complete()
                 && failed_basis.is_none()
-                && proof.is_complete()
-                && outcome.get("stop_basis").and_then(Value::as_str)
-                    == Some("runtime_already_exited");
-            if !runtime_already_exited && let Some(turn) = unproven_stop_turn_on(&tx, &record)? {
+                && is_standalone_owner_stop_on(&tx, &record)?
+                && (unproven_turn.is_some()
+                    || outcome.get("stop_basis").and_then(Value::as_str)
+                        == Some("runtime_already_exited"));
+            if !stop_without_turn_outcome && let Some(turn) = unproven_turn {
                 let mut events = Vec::new();
                 defer_stop_turn_tx(
                     &tx,
@@ -899,7 +900,7 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            if runtime_already_exited {
+            if stop_without_turn_outcome {
                 stop_agent_tx(
                     &tx,
                     agent_num,
@@ -907,7 +908,7 @@ impl Store {
                     id,
                     now,
                     &mut events,
-                    StopSettlement::RuntimeAlreadyExited,
+                    StopSettlement::ProvenExit,
                 )?;
             } else {
                 apply_settle_agent_transition(
@@ -2300,12 +2301,30 @@ pub(crate) fn settle_lost_stop_after_restart_tx(
     settle_lost_stop_after_owned_exit_inner(tx, command_id, now, events, StopSettlement::Restart)
 }
 
+pub(super) fn is_standalone_owner_stop_on(
+    conn: &Connection,
+    record: &CommandRecord,
+) -> Result<bool> {
+    if record.command.verb != "stop"
+        || record.command.principal != "owner"
+        || record.command.args.get("update_stop_preparation").is_some()
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT parent_command IS NULL FROM commands WHERE id=?1",
+        [&record.command.id],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StopSettlement {
+pub(super) enum StopSettlement {
     Live,
     Historical,
     Restart,
-    RuntimeAlreadyExited,
+    ProvenExit,
 }
 
 fn settle_lost_stop_after_owned_exit_inner(
@@ -2349,7 +2368,7 @@ fn settle_lost_stop_after_owned_exit_inner(
     )
 }
 
-fn stop_agent_tx(
+pub(super) fn stop_agent_tx(
     tx: &Transaction<'_>,
     agent_num: i64,
     generation: i64,
@@ -2383,7 +2402,7 @@ fn stop_agent_tx(
         )
     })?;
     if settlement != StopSettlement::Restart
-        && settlement != StopSettlement::RuntimeAlreadyExited
+        && settlement != StopSettlement::ProvenExit
         && unproven_stop_turn_on(tx, &stop)?.is_some()
     {
         return Err(Error::new(
@@ -2393,10 +2412,10 @@ fn stop_agent_tx(
     }
     let owner_stop = matches!(
         settlement,
-        StopSettlement::Live | StopSettlement::RuntimeAlreadyExited
+        StopSettlement::Live | StopSettlement::ProvenExit
     ) && stop.command.principal == "owner";
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
-    if settlement == StopSettlement::RuntimeAlreadyExited {
+    if settlement == StopSettlement::ProvenExit {
         let active_turn = agent.active_turn.as_deref();
         let legacy_latest = if captured_turn.is_none() && active_turn.is_none() {
             unproven_stop_turn_on(tx, &stop)?
@@ -2429,7 +2448,7 @@ fn stop_agent_tx(
             tx, &agent, agent_num, turn_id, now, events,
         )?;
     }
-    if settlement != StopSettlement::RuntimeAlreadyExited
+    if settlement != StopSettlement::ProvenExit
         && let Some(turn_id) = captured_turn
     {
         settle_owner_interrupted_turn_tx(
