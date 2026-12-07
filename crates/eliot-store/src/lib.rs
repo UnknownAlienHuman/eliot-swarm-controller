@@ -70,7 +70,8 @@ pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
-    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, WorktreeScratchBinding,
+    cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;
@@ -535,7 +536,7 @@ pub use tasks::{
     read_task_control_store,
 };
 mod work_truth;
-pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
+pub use work_truth::{GIT_CHECKPOINT, HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
@@ -3990,6 +3991,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {
@@ -4188,6 +4190,7 @@ impl Store {
             }
             if let Some(reason) = refusals.get(&key)
                 && coordination::owner_wait_delivery_on(&tx, &wait_key)?.is_none()
+                && !coordination::runtime_adoption_custody_released(&tx, agent_num, generation)?
             {
                 let wait = core::api::OwnerWait {
                     reason: format!("Runtime adoption refused. {reason}."),

@@ -34,16 +34,6 @@ use eliot_client::platform::linux_process::{
     LinuxProcessStat, parse_linux_process_stat_bytes, read_linux_process_stat,
 };
 
-pub(crate) fn check_execute_access(path: &Path) -> std::io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let native = CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: native is a NUL-terminated C string valid for this call.
-    if unsafe { libc::access(native.as_ptr(), libc::X_OK) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Whether the current account may create an entry in `dir`
 /// (`access(W_OK | X_OK)`), without creating anything.
 pub(crate) fn can_create_in(dir: &Path) -> bool {
@@ -177,20 +167,6 @@ pub(crate) fn prepare_leaf_command(
             "leaf process restrictions are not verified on this Unix platform",
         ))
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn restore_writer_custody(
-    key: &str,
-) -> std::io::Result<std::os::unix::net::UnixDatagram> {
-    use std::os::{
-        linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixDatagram},
-    };
-    // This abstract socket never receives traffic. Its name stays occupied
-    // until the last copy of the inherited writer descriptor closes.
-    let name = format!("eliot-checkpoint-restore-{key}");
-    UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)
 }
 
 #[cfg(target_os = "linux")]

@@ -1454,6 +1454,8 @@ impl PluginHost {
         let mut attachments = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
         let mut readbacks = Vec::new();
+        #[cfg(any(windows, target_os = "linux"))]
+        let mut retired_exited = 0usize;
         #[cfg(not(any(windows, target_os = "linux")))]
         let readbacks = [];
         loop {
@@ -1515,16 +1517,21 @@ impl PluginHost {
                             proof
                         }
                         Err(error) => {
-                            crate::logging::record(
-                                &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
-                                "daemon.runtime_adoption_refused",
-                                &[
-                                    ("agent", &agent.id),
-                                    ("generation", &agent.generation.to_string()),
-                                ],
-                                Some(&error),
-                            );
-                            self.retire_refused_agent(&agent).await?;
+                            let retired = self.retire_refused_agent(&agent).await;
+                            if error.code == ErrorCode::ProcessGone && matches!(retired, Ok(true)) {
+                                retired_exited += 1;
+                            } else {
+                                crate::logging::record(
+                                    &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
+                                    "daemon.runtime_adoption_refused",
+                                    &[
+                                        ("agent", &agent.id),
+                                        ("generation", &agent.generation.to_string()),
+                                    ],
+                                    Some(&error),
+                                );
+                            }
+                            retired?;
                             let reason = match error.code {
                                 ErrorCode::ProcessGone => "The recorded Runtime already exited",
                                 ErrorCode::ProcessCustodyUnrecorded => {
@@ -1564,6 +1571,15 @@ impl PluginHost {
             .lock()
             .await
             .recover_on_restart(&readbacks, now_ms())?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if retired_exited > 0 {
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.runtime_adoption_exited",
+                &[("suppressed_refusals", &retired_exited.to_string())],
+                None,
+            );
+        }
         #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {

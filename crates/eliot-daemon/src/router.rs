@@ -708,7 +708,6 @@ enum DispatchTarget<'a> {
     InboxLogin,
     InboxSubmit,
     InboxTaskGoal(&'a eliot_core::api::OwnerAction),
-    InboxReleaseCheckpoint,
     InboxVerifyWorkCommit,
 }
 
@@ -1012,13 +1011,6 @@ impl Router {
             DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
             DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
             DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
-            DispatchTarget::InboxReleaseCheckpoint => {
-                require_owner(principal)?;
-                self.inner
-                    .workspaces
-                    .release_legacy_reset_fence(params)
-                    .await
-            }
             DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
         }
     }
@@ -5318,6 +5310,9 @@ impl Router {
         let request: AgentGetRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
+        // Keep the Agent's Project and every Store-backed detail in one read.
+        let store = self.inner.store.lock().await;
+        self.reauthorize_remote_on(&store, principal, "agent.get", params.as_value())?;
         let (
             agent,
             source_states,
@@ -5330,7 +5325,6 @@ impl Router {
             first_owner_message,
             default_goal_objective,
         ) = {
-            let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_status_read(&store, principal, id, None)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
@@ -5411,16 +5405,16 @@ impl Router {
                 "persisted Agent state has no live source owner",
             ));
         }
-        let observation = self.observation_view(&agent).await;
-        let source_states = source_states
-            .into_iter()
-            .map(|value| {
-                serde_json::from_value::<SourceState>(value)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let session_usage = self.session_usage(&agent).await?;
-        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
+        let observation_facts = Monitoring::read_observation_facts(&store, &agent);
+        let session_usage = match self
+            .inner
+            .monitoring
+            .live_session_usage(&agent.id, agent.generation)
+        {
+            Some(usage) => Some(usage),
+            None => store.get_session_usage(&agent.id, agent.generation)?,
+        };
+        let (heavy, work) = Self::advisory_agent_readbacks(&store, &agent);
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -5430,7 +5424,6 @@ impl Router {
         // `resume` generation's `inherited_from` row. Absent when no
         // overlay ever applied to this generation.
         let (config, pending_background_wake) = {
-            let store = self.inner.store.lock().await;
             let pending_background_wake =
                 store.pending_background_wake(&agent.id, agent.generation)?;
             let overlay = store.get_agent_config_current(&agent.id, agent.generation)?;
@@ -5458,12 +5451,21 @@ impl Router {
             });
             (config, pending_background_wake)
         };
-        let work_truth = {
-            let store = self.inner.store.lock().await;
-            store
-                .agent_work_truth(&agent.id, agent.generation)
-                .unwrap_or(None)
+        let work_truth = store
+            .agent_work_truth(&agent.id, agent.generation)
+            .unwrap_or(None);
+        drop(store);
+        let observation = match observation_facts {
+            Ok(facts) => self.inner.monitoring.render_observation(&facts),
+            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
         };
+        let source_states = source_states
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value::<SourceState>(value)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut response = AgentGetResponse {
             agent,
             observation,
@@ -5506,11 +5508,10 @@ impl Router {
 
     /// Heavy-process and work readbacks are advisory: a degraded
     /// journal yields `None` instead of failing the Agent view.
-    async fn advisory_agent_readbacks(
-        &self,
+    fn advisory_agent_readbacks(
+        store: &eliot_store::Store,
         agent: &Agent,
     ) -> (Option<HeavySummaryView>, Option<WorkSummaryView>) {
-        let store = self.inner.store.lock().await;
         (
             store
                 .heavy_rollup(&agent.id, agent.generation)
@@ -5715,7 +5716,10 @@ impl Router {
         }
         let observation = self.observation_view(&agent).await;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = {
+            let store = self.inner.store.lock().await;
+            Self::advisory_agent_readbacks(&store, &agent)
+        };
         RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
@@ -5742,9 +5746,9 @@ impl Router {
         request.validate()?;
         let response = {
             let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(&store, principal, "usage.summary", params.as_value())?;
             store.ensure_committed_reads()?;
             let (pairs, agents_included, truncated) = match principal {
-                // A remote manager's usage scope was checked before dispatch.
                 Principal::Owner | Principal::RemoteAccess(..) => {
                     let resolved = store.resolve_usage_scope(&request)?;
                     (resolved.pairs, resolved.agents_included, resolved.truncated)
@@ -6187,8 +6191,9 @@ impl Router {
         let request: AgentResultRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
-        let mut response = {
+        let response = {
             let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(&store, principal, "agent.result", params.as_value())?;
             let child_generation =
                 hierarchy::authorize_agent_status_read(&store, principal, id, request.generation)?;
             let agent = store.get_agent(id)?.ok_or_else(|| {
@@ -6212,9 +6217,10 @@ impl Router {
                     "result cursor generation is outside the requested generation scope",
                 ));
             }
-            store.agent_result_page(&agent, generation_filter, &request)?
+            let mut response = store.agent_result_page(&agent, generation_filter, &request)?;
+            self.mask_unknown_turns(&store, id, &mut response.turns)?;
+            response
         };
-        self.mask_unknown_turns(id, &mut response.turns).await?;
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
@@ -6236,7 +6242,7 @@ impl Router {
         let agent = request.agent.as_str();
         let generation = request.generation;
         let turn_id = request.turn_id.as_str();
-        let mut turn = {
+        let turn = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, agent, Some(generation))?;
             let agent_row = store.get_agent(agent)?.ok_or_else(|| {
@@ -6248,10 +6254,9 @@ impl Router {
             // Historical configuration from the turn's exact retained
             // generation and revision, never the current overlay.
             store.fill_turn_readback(&agent_row, &mut turn)?;
+            self.mask_unknown_turns(&store, agent, std::slice::from_mut(&mut turn))?;
             turn
         };
-        self.mask_unknown_turns(agent, std::slice::from_mut(&mut turn))
-            .await?;
         RpcReply::encode(turn)
             .map_err(|error| Error::new(ErrorCode::Internal, format!("encode turn: {error}")))
     }
@@ -7909,41 +7914,45 @@ impl Router {
     }
 
     pub(crate) async fn clear_terminal_unknown_cache(&self) {
-        let ids = self.inner.bus.unknown_ids();
+        let mut ids = self.inner.bus.unknown_ids();
         if ids.is_empty() {
             return;
         }
-        let terminal = {
-            let store = self.inner.store.lock().await;
-            ids.into_iter()
-                .filter(|id| {
-                    store
-                        .get_command(id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|command| command.state.is_terminal())
-                })
-                .collect::<Vec<_>>()
-        };
-        for id in terminal {
-            self.inner.bus.clear_unknown_id(&id);
-        }
+        let store = self.inner.store.lock().await;
+        self.clear_terminal_unknowns_on(&store, &mut ids);
     }
 
-    async fn mask_unknown_turns(&self, agent: &str, turns: &mut [Turn]) -> Result<()> {
-        self.clear_terminal_unknown_cache().await;
+    fn clear_terminal_unknowns_on(&self, store: &eliot_store::Store, ids: &mut Vec<String>) {
+        ids.retain(|id| {
+            let terminal = store
+                .get_command(id)
+                .ok()
+                .flatten()
+                .is_some_and(|command| command.state.is_terminal());
+            if terminal {
+                self.inner.bus.clear_unknown_id(id);
+            }
+            !terminal
+        });
+    }
+
+    fn mask_unknown_turns(
+        &self,
+        store: &eliot_store::Store,
+        agent: &str,
+        turns: &mut [Turn],
+    ) -> Result<()> {
+        let mut memory_unknown = self.inner.bus.unknown_ids();
+        self.clear_terminal_unknowns_on(store, &mut memory_unknown);
         if turns.is_empty() {
             return Ok(());
         }
-        let memory_unknown = self.inner.bus.unknown_ids();
         let turn_keys = turns
             .iter()
             .map(|turn| (turn.generation, turn.turn_id.clone()))
             .collect::<Vec<_>>();
-        let unknown_turns = {
-            let store = self.inner.store.lock().await;
-            store.turns_with_unknown_commands_for_page(agent, &turn_keys, &memory_unknown)?
-        };
+        let unknown_turns =
+            store.turns_with_unknown_commands_for_page(agent, &turn_keys, &memory_unknown)?;
         for turn in turns {
             if unknown_turns.contains(&(turn.generation, turn.turn_id.clone())) {
                 turn.state = TurnState::Unknown;
