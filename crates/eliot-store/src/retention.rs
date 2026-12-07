@@ -1307,15 +1307,14 @@ pub(super) fn delete_commands_tx<'a>(
     tx: &Transaction<'_>,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> rusqlite::Result<i64> {
-    let mut clear = tx
-        .prepare("UPDATE mail_notices SET open_notice_command=NULL WHERE open_notice_command=?1")?;
+    let mut clear = coordination::MailNoticeCommandCleanup::prepare(tx)?;
     let mut clear_messages = tx.prepare(
         "UPDATE messages SET presentation_command=NULL WHERE presentation_command=?1 AND presented_at IS NULL",
     )?;
     let mut delete = prepare_command_deleter(tx)?;
     let mut deleted = 0;
     for id in ids {
-        clear.execute([id])?;
+        clear.clear(id)?;
         clear_messages.execute([id])?;
         deleted += delete.delete(id)? as i64;
     }

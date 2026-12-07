@@ -1104,7 +1104,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("goal_markers", "agent"),
         ("claims", "agent"),
         ("owned_exits", "agent"),
-        ("mail_notices", "recipient"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(coordination::delete_agent_tree_notices(tx));
+    for (table, column) in [
         ("attention_wakes", "recipient"),
         ("completion_digests", "parent"),
         ("artifacts", "agent"),
