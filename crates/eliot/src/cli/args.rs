@@ -993,6 +993,9 @@ pub(crate) struct TaskArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskDoneArgs {
+    /// Revision of the Task definition used for this executor result.
+    #[arg(long)]
+    pub(crate) rev: Option<i64>,
     /// Declare that the task requires no code changes.
     #[arg(long)]
     pub(crate) no_change: bool,
@@ -1006,6 +1009,9 @@ pub(crate) struct TaskDoneArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskFactArgs {
+    /// Revision of the Task definition used for this executor result.
+    #[arg(long)]
+    pub(crate) rev: Option<i64>,
     /// Fact text.
     #[arg(
         value_name = "TEXT",
@@ -2192,13 +2198,13 @@ pub(crate) enum GoalCommand {
     Set(Box<GoalSetArgs>),
     /// Show the Goal definition, counters, budgets and limits.
     Show(GoalShowArgs),
-    /// Pause the Goal; a paused Goal takes no rounds.
+    /// Replay an exact retained pause receipt; fresh Agent Goal mutations are retired.
     Pause(GoalPauseArgs),
-    /// Clear a retained Agent Goal.
+    /// Replay an exact retained clear receipt; fresh Agent Goal mutations are retired.
     Clear(GoalClearArgs),
-    /// Resume a retained Goal on its bound generation, including after a legacy cost block.
+    /// Replay an exact retained resume receipt; fresh Agent Goal mutations are retired.
     Resume(GoalResumeArgs),
-    /// Run one round keyed by the exact idle event seq or cadence slot.
+    /// Replay an exact retained round receipt; fresh Agent Goal mutations are retired.
     Round(GoalRoundArgs),
 }
 
@@ -2319,7 +2325,7 @@ pub(crate) struct GoalRoundArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalRoundAction {
-    /// Attest that a burned historical round has no checker process custody.
+    /// Replay an exact retained custody-close receipt; fresh Agent Goal mutations are retired.
     Close(GoalRoundCloseArgs),
 }
 

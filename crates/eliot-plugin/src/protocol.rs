@@ -202,6 +202,8 @@ pub struct ManifestFeatures {
     pub discover: bool,
     #[serde(default)]
     pub observe: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_live_edits: bool,
 }
 
 impl PluginManifest {

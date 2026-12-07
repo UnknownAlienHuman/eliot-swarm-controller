@@ -1077,7 +1077,9 @@ impl Store {
                 && event.data["code"] == "task_correction_receipt"
                 && refused.binary_search(&index).is_err()
             {
-                task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
+                observation_events.extend(task_attempts::settle_task_input_corrections(
+                    &tx, runtime, &scope, event, now,
+                )?);
             }
             if event.kind == "turn.usage" && refused.binary_search(&index).is_err() {
                 let (turn_id, _) = late_turn_usage(event)?;
@@ -2713,30 +2715,13 @@ impl Store {
             committed_events.push(command_event.commit(tx, agent_num, batch.generation, now)?);
         }
         committed_events.extend(provider_events);
-        if !observed {
-            if projection.state == AgentState::Stopped {
-                goals::pause_for_stop_tx(
-                    tx,
-                    agent_num,
-                    batch.generation,
-                    now,
-                    &mut committed_events,
-                )?;
-            }
-            if projection.is_terminal() {
-                native_children::end_native_children_with_parent_tx(
-                    tx,
-                    Some((agent_num, batch.generation)),
-                    now,
-                    &mut committed_events,
-                )?;
-            } else if batch
-                .events
-                .iter()
-                .any(|event| matches!(event.kind.as_str(), "session.ready" | "turn.completed"))
-            {
-                goals::continue_stop_paused_goal_tx(tx, agent_num, now, &mut committed_events)?;
-            }
+        if !observed && projection.is_terminal() {
+            native_children::end_native_children_with_parent_tx(
+                tx,
+                Some((agent_num, batch.generation)),
+                now,
+                &mut committed_events,
+            )?;
         }
         committed_events.sort_by_key(|event| event.seq);
         let source_state = if projection.is_terminal() {

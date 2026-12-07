@@ -4,26 +4,23 @@ use super::*;
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
 };
-use eliot_core::{
-    CommandScope, TaskAttemptInitialSendParams, TaskInputCorrections, TaskRevisionAck,
-    TaskRevisionChangedParams, task_revision_digest,
-};
-use std::{io::Read as _, path::PathBuf};
+use eliot_core::{CommandScope, TaskAttemptInitialSendParams, TaskInputCorrections};
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(super) struct TaskSession {
     pub(super) scope: CommandScope,
-    pub(super) workspace: PathBuf,
     pub(super) native_scope: Option<String>,
     pub(super) native_ref: Option<String>,
     pub(super) initial: Option<InitialTurn>,
     continuation: Option<InitialTurn>,
+    inputs: HashMap<String, InitialTurn>,
     pub(super) control: Option<TaskTurnControlReceipt>,
-    pub(super) revision: Option<TaskRevisionAck>,
 }
 
 #[derive(Clone)]
 pub(super) struct InitialTurn {
+    pub(super) scope: CommandScope,
     pub(super) operation_id: String,
     pub(super) digest: [u8; 32],
     pub(super) turn_id: Option<String>,
@@ -38,16 +35,15 @@ pub(super) struct TaskInputSend<'a> {
 }
 
 impl TaskSession {
-    pub(super) fn new(scope: CommandScope, workspace: PathBuf) -> Self {
+    pub(super) fn new(scope: CommandScope) -> Self {
         Self {
             scope,
-            workspace,
             native_scope: None,
             native_ref: None,
             initial: None,
             continuation: None,
+            inputs: HashMap::new(),
             control: None,
-            revision: None,
         }
     }
 
@@ -76,15 +72,25 @@ impl TaskSession {
     }
 
     pub(super) fn require_attempt(&self, scope: &CommandScope) -> Result<()> {
+        self.require_attempt_identity(scope)?;
+        if scope.rev != self.scope.rev {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task command differs from its authorized Attempt revision",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_attempt_identity(&self, scope: &CommandScope) -> Result<()> {
         scope.validate()?;
         if scope.task != self.scope.task
             || scope.r#gen != self.scope.r#gen
             || scope.attempt_id != self.scope.attempt_id
-            || scope.rev != self.scope.rev
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Muse Task command differs from its authorized Attempt revision",
+                "Muse Task command differs from its authorized Attempt",
             ));
         }
         Ok(())
@@ -138,94 +144,7 @@ impl MusePlugin {
                     _ => Ok(Value::Null),
                 }
             }
-            "task.revision_ready" => {
-                let scope: CommandScope = decode(raw, "invalid Muse Task revision readiness")?;
-                task.require_scope(&scope)?;
-                let Some(session) = self.session.as_mut() else {
-                    return Err(Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse Task native session is not retained",
-                    ));
-                };
-                if session.phase != SessionPhase::Ready {
-                    return Ok(json!(false));
-                }
-                let Some(native_ref) = session.session_id.clone() else {
-                    return Ok(json!(false));
-                };
-                let status = session.events.status();
-                if status.active_turn_id.is_some()
-                    || status.source_unknown
-                    || status.batch_unknown
-                    || status.view_unavailable
-                {
-                    return Ok(json!(false));
-                }
-                Ok(json!(
-                    session_read_proves_owned_idle(&session.native_client, &native_ref, deadline,)
-                        .await
-                ))
-            }
-            "task.revision_readback" => {
-                let request: TaskRevisionChangedParams =
-                    decode(raw, "invalid Muse Task revision readback")?;
-                request.validate()?;
-                task.require_scope(&request.scope)?;
-                match &task.revision {
-                    Some(ack)
-                        if ack.scope == request.scope
-                            && ack.task_md_digest == request.task_md_digest =>
-                    {
-                        serde_json::to_value(ack).map_err(|_| {
-                            Error::new(
-                                ErrorCode::Internal,
-                                "Muse Task revision receipt encoding failed",
-                            )
-                        })
-                    }
-                    _ => Ok(Value::Null),
-                }
-            }
-            "task.revision_changed" => {
-                let request: TaskRevisionChangedParams = decode(raw, "invalid Muse Task revision")?;
-                request.validate()?;
-                task.require_scope(&request.scope)?;
-                let path = task.workspace.join(".swarm").join("task.md");
-                let digest = tokio::task::spawn_blocking(move || {
-                    let mut bytes = Vec::new();
-                    std::fs::File::open(path)?
-                        .take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                        .read_to_end(&mut bytes)?;
-                    Ok::<_, std::io::Error>(bytes)
-                })
-                .await
-                .map_err(|_| Error::new(ErrorCode::Internal, "Muse Task card read did not finish"))?
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse Task card could not be read",
-                    )
-                })?;
-                if digest.len() > eliot_core::limits::MAX_FRAME_BYTES
-                    || task_revision_digest(&digest) != request.task_md_digest
-                {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Muse Task card differs from its authorized revision",
-                    ));
-                }
-                let ack = TaskRevisionAck {
-                    scope: request.scope,
-                    task_md_digest: request.task_md_digest,
-                };
-                self.task.as_mut().expect("Task was checked").revision = Some(ack.clone());
-                serde_json::to_value(ack).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Muse Task revision receipt encoding failed",
-                    )
-                })
-            }
+            "task.input_ready" => self.task_input_ready(raw, deadline).await,
             "task.initial_send" => self.send_task_initial(raw, deadline).await,
             "task.initial_readback" => self.read_task_initial(raw, deadline).await,
             "task.turn_control" => self.control_task_turn(raw, deadline).await,
@@ -234,6 +153,52 @@ impl MusePlugin {
                 "Muse Task operation is unsupported",
             )),
         }
+    }
+
+    /// Prove that the retained native Task turn is still the exact idle
+    /// boundary before the daemon reserves a correction input.
+    async fn task_input_ready(&self, raw: &Value, deadline: Instant) -> Result<Value> {
+        let scope: CommandScope = decode(raw, "invalid Muse Task input readiness scope")?;
+        scope.validate()?;
+        let task = self.task.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Muse Task has no retained native session",
+            )
+        })?;
+        task.require_attempt_identity(&scope)?;
+        if scope.rev <= task.scope.rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Muse Task input readiness requires a newer Attempt revision",
+            ));
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(json!({"ready": false}));
+        };
+        if session.phase != SessionPhase::Ready {
+            return Ok(json!({"ready": false}));
+        }
+        let Some(session_id) = session
+            .session_id
+            .as_deref()
+            .filter(|id| task.native_ref.as_deref() == Some(*id))
+        else {
+            return Ok(json!({"ready": false}));
+        };
+        if !session_read_proves_owned_idle(&session.native_client, session_id, deadline).await {
+            return Ok(json!({"ready": false}));
+        }
+        session.events.require_task_source_settled().await?;
+        let status = session.events.status();
+        if status.active_turn_id.is_some()
+            || status.source_unknown
+            || status.batch_unknown
+            || status.view_unavailable
+        {
+            return Ok(json!({"ready": false}));
+        }
+        Ok(json!({"ready": true}))
     }
 
     async fn send_task_initial(&mut self, raw: &Value, deadline: Instant) -> Result<Value> {
@@ -245,7 +210,7 @@ impl MusePlugin {
                 "Muse Task has no retained native session",
             )
         })?;
-        task.require_scope(&request.scope)?;
+        task.require_attempt_identity(&request.scope)?;
         if request.config.effort_override.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -263,13 +228,42 @@ impl MusePlugin {
                     .as_ref()
                     .map(|input| input.operation_id.as_str())
             })
-            .unwrap_or(&request.scope.op_id);
+            .unwrap_or(&request.scope.op_id)
+            .to_owned();
+        let is_correction = request.corrections.is_some();
+        if is_correction {
+            let previous = self
+                .task
+                .as_ref()
+                .expect("Task was checked")
+                .inputs
+                .get(&operation_id)
+                .cloned();
+            if let Some(previous) = previous {
+                if previous.digest != digest || previous.scope != request.scope {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Muse Task correction ID was reused with different content",
+                    ));
+                }
+                let turn_id = self
+                    .read_retained_task_input(previous, deadline)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Muse Task correction outcome remains unresolved",
+                        )
+                    })?;
+                return Ok(json!({"turn_id": turn_id}));
+            }
+        }
         let previous = if continuing {
             &task.continuation
         } else {
             &task.initial
         };
-        if let Some(previous) = previous {
+        if !is_correction && let Some(previous) = previous {
             if previous.operation_id == operation_id {
                 if previous.digest != digest {
                     return Err(Error::new(
@@ -298,29 +292,42 @@ impl MusePlugin {
                 ));
             }
         }
+        let current_rev = self.task.as_ref().expect("Task was checked").scope.rev;
+        if request.scope.rev < current_rev || (request.scope.rev > current_rev && !is_correction) {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Muse Task input revision is older than the acknowledged revision",
+            ));
+        }
         let (agent_id, generation, events) = {
             let session = self.session.as_ref().ok_or_else(|| {
                 Error::new(
-                    ErrorCode::NativeReadback,
+                    ErrorCode::NativeNotDispatched,
                     "Muse Task session is not retained",
                 )
             })?;
+            if session.events.require_task_source_settled().await.is_err() {
+                return Err(Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Muse Task input was not dispatched because its native source is unsettled",
+                ));
+            }
             let status = session.events.status();
+            let prior_turn = session
+                .current_turn
+                .as_ref()
+                .map(|(_, turn_id)| turn_id.as_str());
             if session.phase != SessionPhase::Ready
                 || status.active_turn_id.is_some()
                 || status.source_unknown
                 || status.batch_unknown
                 || status.view_unavailable
-                || request.previous_turn_id.as_deref().is_some_and(|expected| {
-                    session
-                        .current_turn
-                        .as_ref()
-                        .is_none_or(|(_, turn_id)| turn_id != expected)
-                })
+                || request.previous_turn_id.as_deref() != prior_turn
+                || task.native_ref.as_deref() != session.session_id.as_deref()
             {
                 return Err(Error::new(
-                    ErrorCode::NativeReadback,
-                    "Muse Task session has not proved an idle native boundary",
+                    ErrorCode::NativeNotDispatched,
+                    "Muse Task input was not dispatched because the native boundary changed",
                 ));
             }
             (
@@ -342,6 +349,7 @@ impl MusePlugin {
         );
         events.start_task_turn_clock()?;
         let input = InitialTurn {
+            scope: request.scope.clone(),
             operation_id: operation_id.to_owned(),
             digest,
             turn_id: None,
@@ -349,11 +357,19 @@ impl MusePlugin {
             previous_turn_id: request.previous_turn_id,
             corrections: request.corrections,
         };
-        *self
-            .task
-            .as_mut()
-            .expect("Task was checked")
-            .input_slot(continuing) = Some(input.clone());
+        if is_correction {
+            self.task
+                .as_mut()
+                .expect("Task was checked")
+                .inputs
+                .insert(operation_id.clone(), input.clone());
+        } else {
+            *self
+                .task
+                .as_mut()
+                .expect("Task was checked")
+                .input_slot(continuing) = Some(input.clone());
+        }
         let command = AgentCommandParams {
             agent_id,
             generation,
@@ -379,6 +395,19 @@ impl MusePlugin {
             )
             .await?;
         if result["state"] == "rejected" {
+            if is_correction {
+                self.task
+                    .as_mut()
+                    .expect("Task was checked")
+                    .inputs
+                    .remove(&operation_id);
+            } else {
+                *self
+                    .task
+                    .as_mut()
+                    .expect("Task was checked")
+                    .input_slot(continuing) = None;
+            }
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Muse rejected the Task input before starting a turn",
@@ -401,13 +430,19 @@ impl MusePlugin {
                 )
             })?
             .to_owned();
-        self.task
-            .as_mut()
-            .expect("Task was checked")
-            .input_slot(continuing)
-            .as_mut()
-            .expect("initial intent was retained")
-            .turn_id = Some(turn_id.clone());
+        let task = self.task.as_mut().expect("Task was checked");
+        if is_correction {
+            task.inputs
+                .get_mut(&operation_id)
+                .expect("correction intent was retained")
+                .turn_id = Some(turn_id.clone());
+        } else {
+            task.input_slot(continuing)
+                .as_mut()
+                .expect("initial intent was retained")
+                .turn_id = Some(turn_id.clone());
+        }
+        task.scope = request.scope;
         Ok(json!({"turn_id": turn_id}))
     }
 
@@ -416,7 +451,16 @@ impl MusePlugin {
         let Some(task) = &self.task else {
             return Ok(Value::Null);
         };
-        task.require_scope(&request.scope)?;
+        request.scope.validate()?;
+        if request.scope.task != task.scope.task
+            || request.scope.r#gen != task.scope.r#gen
+            || request.scope.attempt_id != task.scope.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task readback names another Attempt",
+            ));
+        }
         eliot_core::validate_command_id(&request.op_id)?;
         if request.previous_turn_id.trim().is_empty() {
             return Err(Error::new(
@@ -425,10 +469,12 @@ impl MusePlugin {
             ));
         }
         let Some(input) = task
-            .continuation
-            .as_ref()
+            .inputs
+            .get(&request.op_id)
+            .or(task.continuation.as_ref())
             .filter(|input| {
                 input.operation_id == request.op_id
+                    && input.scope == request.scope
                     && input.previous_turn_id.as_deref() == Some(request.previous_turn_id.as_str())
             })
             .cloned()
@@ -475,6 +521,7 @@ impl MusePlugin {
         };
         if let Some(corrections) = &input.corrections {
             let next = session.events.retain_task_turn_correction(
+                &input.scope,
                 session_id,
                 &input.operation_id,
                 &turn_id,
@@ -487,13 +534,18 @@ impl MusePlugin {
                 })??;
         }
         let continuing = input.previous_turn_id.is_some();
-        self.task
-            .as_mut()
-            .expect("Task was checked")
-            .input_slot(continuing)
-            .as_mut()
-            .expect("Task input was retained")
-            .turn_id = Some(turn_id.clone());
+        let task = self.task.as_mut().expect("Task was checked");
+        if let Some(retained) = task.inputs.get_mut(&input.operation_id) {
+            retained.turn_id = Some(turn_id.clone());
+        } else {
+            task.input_slot(continuing)
+                .as_mut()
+                .expect("Task input was retained")
+                .turn_id = Some(turn_id.clone());
+        }
+        if input.scope.rev > task.scope.rev {
+            task.scope = input.scope;
+        }
         Ok(Some(turn_id))
     }
 

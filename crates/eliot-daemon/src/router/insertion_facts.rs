@@ -1,210 +1,112 @@
-use super::{Router, goal_scope::outside_scope};
+use super::Router;
 use crate::git_monitor::{canonical_root, normalize_hint, reject_links};
 use eliot_core::{ContextEditPath, Event, MAX_CONTEXT_EDIT_PATH_BYTES, Result};
 use serde_json::Value;
 use std::{collections::BTreeSet, fs, path::Path};
 
-pub(super) enum InsertionFact {
-    Edits {
-        kind: &'static str,
-        paths: Vec<ContextEditPath>,
-    },
-    NoCheckBeforeEnd,
-}
-
 impl Router {
-    pub(super) async fn insertion_facts(&self, event: &Event) -> Result<Vec<InsertionFact>> {
-        if !matches!(
-            event.kind.as_str(),
-            "hook.after_tool"
-                | "tool.file.edited"
-                | "tool.completed"
-                | "file.changed"
-                | "git.changed"
-                | "turn.completed"
-        ) || (event.kind == "tool.completed" && event_edit_paths(event).is_empty())
+    pub(super) async fn outside_worktree_edits(
+        &self,
+        event: &Event,
+    ) -> Result<Vec<ContextEditPath>> {
+        if event.source != "stream"
+            || event.native_id.is_none()
+            || !matches!(
+                event.kind.as_str(),
+                "hook.after_tool" | "tool.file.edited" | "tool.completed"
+            )
         {
             return Ok(Vec::new());
         }
-        let Some(agent_id) = event.agent.as_deref() else {
+        let paths = event_edit_paths(event);
+        if event.kind == "tool.completed" && paths.is_empty() {
             return Ok(Vec::new());
-        };
-        let Some(generation) = event.generation else {
-            return Ok(Vec::new());
-        };
-
-        let (agent, launch_goal, evidence) = {
-            let store = self.inner.store.lock().await;
-            let Some(agent) = store.get_agent(agent_id)? else {
-                return Ok(Vec::new());
-            };
-            if agent.generation != generation {
-                return Ok(Vec::new());
-            }
-            let launch_goal = store.launch_goal_definition(agent_id, generation)?;
-            let goal = store.goal_get(agent_id, "eliot")?;
-            let terminal = event.kind == "turn.completed";
-            let turn = if terminal {
-                event
-                    .data
-                    .get("turn_id")
-                    .and_then(Value::as_str)
-                    .map(|turn_id| store.get_turn(agent_id, generation, turn_id))
-                    .transpose()?
-                    .flatten()
-            } else {
-                None
-            };
-            let evidence = match (&turn, &launch_goal, &goal, agent.workspace.as_deref()) {
-                (Some(turn), Some(definition), Some(goal), Some(workspace))
-                    if !definition.check.is_empty()
-                        && goal.generation == generation
-                        && goal.definition == *definition =>
-                {
-                    store.turn_insertion_evidence(
-                        turn,
-                        event.seq,
-                        workspace,
-                        &definition.check,
-                        goal.revision,
-                    )?
-                }
-                _ => None,
-            };
-            (agent, launch_goal, evidence)
-        };
-
-        let workspace = agent.workspace.as_deref();
-        let mut outside_worktree = BTreeSet::new();
-        let mut changed_paths = BTreeSet::new();
-
-        let policy = self.secret_policy_snapshot();
-        if let Some(workspace) = workspace {
-            if event.source == "stream"
-                && event.native_id.is_some()
-                && matches!(event.kind.as_str(), "hook.after_tool" | "tool.file.edited")
-                && let Ok(ContextEditPath::OutsideOrUnverifiable {
-                    sha256,
-                    canonical_sha256: _,
-                    basename,
-                    path,
-                    path_redacted,
-                    ..
-                }) = serde_json::from_value(event.data["edit_path"].clone())
-                && valid_sha256(&sha256)
-                && !basename.contains(['/', '\\'])
-                && !basename.chars().any(char::is_control)
-            {
-                let path = path.map(|path| eliot_plugin::edit_path::display_outside(&path));
-                let path_redacted = path_redacted
-                    || path
-                        .as_deref()
-                        .is_some_and(|path| policy.redact_text(path) != path);
-                let path = path.map(|path| policy.redact_text(&path)).filter(|path| {
-                    !path.is_empty()
-                        && path.len() <= MAX_CONTEXT_EDIT_PATH_BYTES
-                        && !path.chars().any(char::is_control)
-                });
-                let canonical_sha256 = if path_redacted {
-                    None
-                } else {
-                    path.as_deref()
-                        .and_then(|path| eliot_plugin::edit_path::resolve_display(workspace, path))
-                        .and_then(|path| {
-                            verified_outside_path_key(workspace, &path.to_string_lossy())
-                        })
-                };
-                outside_worktree.insert(ContextEditPath::OutsideOrUnverifiable {
-                    sha256,
-                    canonical_sha256,
-                    basename: eliot_core::api::truncate_bytes(&policy.redact_text(&basename), 240)
-                        .0
-                        .to_owned(),
-                    path,
-                    path_redacted,
-                });
-            }
-            for raw_path in event_edit_paths(event) {
-                if raw_path.trim().is_empty() {
-                    continue;
-                }
-                if raw_path.len() <= 4096
-                    && let Ok(path) = normalize_hint(workspace, raw_path)
-                {
-                    changed_paths.insert(path);
-                } else {
-                    let path = Path::new(workspace).join(raw_path);
-                    let path_text = path.to_string_lossy();
-                    let mut edit = eliot_plugin::edit_path::outside_evidence(&path_text, &policy);
-                    if let ContextEditPath::OutsideOrUnverifiable {
-                        canonical_sha256,
-                        path_redacted,
-                        ..
-                    } = &mut edit
-                    {
-                        *canonical_sha256 = if *path_redacted {
-                            None
-                        } else {
-                            verified_outside_path_key(workspace, &path_text)
-                        };
-                    }
-                    outside_worktree.insert(edit);
-                }
-            }
-
-            for raw_path in git_event_paths(event, workspace) {
-                if let Ok(path) = normalize_hint(workspace, raw_path) {
-                    changed_paths.insert(path);
-                }
-            }
         }
+        let (Some(agent_id), Some(generation)) = (event.agent.as_deref(), event.generation) else {
+            return Ok(Vec::new());
+        };
+        let workspace = self
+            .inner
+            .store
+            .lock()
+            .await
+            .get_agent(agent_id)?
+            .filter(|agent| agent.generation == generation)
+            .and_then(|agent| agent.workspace);
+        let Some(workspace) = workspace.as_deref() else {
+            return Ok(Vec::new());
+        };
 
-        let mut facts = Vec::new();
-        if !outside_worktree.is_empty() {
-            facts.push(InsertionFact::Edits {
-                kind: "outside_worktree",
-                paths: outside_worktree.into_iter().collect(),
+        let mut outside_worktree = BTreeSet::new();
+        let policy = self.secret_policy_snapshot();
+        if matches!(event.kind.as_str(), "hook.after_tool" | "tool.file.edited")
+            && let Ok(ContextEditPath::OutsideOrUnverifiable {
+                sha256,
+                canonical_sha256: _,
+                basename,
+                path,
+                path_redacted,
+                ..
+            }) = serde_json::from_value(event.data["edit_path"].clone())
+            && valid_sha256(&sha256)
+            && !basename.contains(['/', '\\'])
+            && !basename.chars().any(char::is_control)
+        {
+            let path = path.map(|path| eliot_plugin::edit_path::display_outside(&path));
+            let path_redacted = path_redacted
+                || path
+                    .as_deref()
+                    .is_some_and(|path| policy.redact_text(path) != path);
+            let path = path.map(|path| policy.redact_text(&path)).filter(|path| {
+                !path.is_empty()
+                    && path.len() <= MAX_CONTEXT_EDIT_PATH_BYTES
+                    && !path.chars().any(char::is_control)
+            });
+            let canonical_sha256 = if path_redacted {
+                None
+            } else {
+                path.as_deref()
+                    .and_then(|path| eliot_plugin::edit_path::resolve_display(workspace, path))
+                    .and_then(|path| verified_outside_path_key(workspace, &path.to_string_lossy()))
+            };
+            outside_worktree.insert(ContextEditPath::OutsideOrUnverifiable {
+                sha256,
+                canonical_sha256,
+                basename: eliot_core::api::truncate_bytes(&policy.redact_text(&basename), 240)
+                    .0
+                    .to_owned(),
+                path,
+                path_redacted,
             });
         }
-
-        if let Some(definition) = launch_goal
-            .as_ref()
-            .filter(|goal| !goal.scope.is_empty() || !goal.policy_scope.is_empty())
-        {
-            let paths = outside_scope(definition, &changed_paths)
-                .into_iter()
-                .map(|path| ContextEditPath::Relative {
-                    path: policy.redact_text(path),
-                })
-                .collect::<Vec<_>>();
-            if !paths.is_empty() {
-                facts.push(InsertionFact::Edits {
-                    kind: "outside_scope",
-                    paths,
-                });
+        for raw_path in paths {
+            if raw_path.trim().is_empty()
+                || (raw_path.len() <= 4096 && normalize_hint(workspace, raw_path).is_ok())
+            {
+                continue;
             }
+            let path = Path::new(workspace).join(raw_path);
+            let path_text = path.to_string_lossy();
+            let mut edit = eliot_plugin::edit_path::outside_evidence(&path_text, &policy);
+            if let ContextEditPath::OutsideOrUnverifiable {
+                canonical_sha256,
+                path_redacted,
+                ..
+            } = &mut edit
+            {
+                *canonical_sha256 = if *path_redacted {
+                    None
+                } else {
+                    verified_outside_path_key(workspace, &path_text)
+                };
+            }
+            outside_worktree.insert(edit);
         }
-
-        if let (Some(evidence), Some(root)) = (evidence, workspace)
-            && !evidence.passing_check
-            && (evidence.git_edit
-                || evidence
-                    .native_paths
-                    .iter()
-                    .any(|path| normalize_hint(root, path).is_ok()))
-            && !self.goal_auto_round_will_check(agent_id, generation).await
-        {
-            facts.push(InsertionFact::NoCheckBeforeEnd);
-        }
-
-        Ok(facts)
+        Ok(outside_worktree.into_iter().collect())
     }
 }
 
 fn event_edit_paths(event: &Event) -> Vec<&str> {
-    if event.source != "stream" || event.native_id.is_none() {
-        return Vec::new();
-    }
     match event.kind.as_str() {
         "hook.after_tool" | "tool.file.edited" => {
             let path = &event.data["edit_path"];
@@ -233,43 +135,6 @@ fn event_edit_paths(event: &Event) -> Vec<&str> {
         }
         _ => Vec::new(),
     }
-}
-
-fn git_event_paths<'a>(event: &'a Event, workspace: &str) -> Vec<&'a str> {
-    if event.source != "git"
-        || !matches!(event.kind.as_str(), "file.changed" | "git.changed")
-        || event.data.get("workspace").and_then(Value::as_str) != Some(workspace)
-        || event
-            .subject
-            .as_ref()
-            .and_then(|subject| subject.workspace.as_deref())
-            .is_some_and(|subject_workspace| subject_workspace != workspace)
-    {
-        return Vec::new();
-    }
-
-    if event.kind == "file.changed" {
-        return event
-            .data
-            .get("path")
-            .and_then(Value::as_str)
-            .into_iter()
-            .collect();
-    }
-
-    event
-        .data
-        .get("dirty")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .get("path")
-                .and_then(Value::as_str)
-                .or_else(|| entry.as_str())
-        })
-        .collect()
 }
 
 fn valid_sha256(value: &str) -> bool {

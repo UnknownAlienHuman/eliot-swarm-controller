@@ -2136,10 +2136,12 @@ impl WorkspaceManager {
     }
 
     async fn pending_start(&self, preparation: &WorkspacePreparation) -> Result<bool> {
-        if !matches!(
+        if !(matches!(
             preparation.phase,
             WorkspacePhase::Ready | WorkspacePhase::SetupReady
-        ) || cancelled(preparation)
+        ) || (preparation.phase == WorkspacePhase::Creating
+            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)))
+            || cancelled(preparation)
         {
             return Ok(false);
         }
@@ -2180,6 +2182,11 @@ impl WorkspaceManager {
             // Recovery may restore directory protections recorded by the
             // removal write guard. A copied Store carries those records too.
             return Ok(None);
+        }
+        if preparation.phase == WorkspacePhase::Creating
+            && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)
+        {
+            return Ok(Some(preparation.start_command_id.clone()));
         }
         let slot = self.register_slot(preparation).await?;
         let _operation = slot.operation.lock().await;
