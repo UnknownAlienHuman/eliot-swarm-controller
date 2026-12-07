@@ -9814,6 +9814,10 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String> {
 }
 
 fn decode_json(value: &str) -> Result<Value> {
+    decode_typed_json(value)
+}
+
+fn decode_typed_json<T: DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
 
