@@ -55,7 +55,8 @@ pub use command::{
     StopCommandArgs, classify_dispatched_error, command_transition_allowed,
     handoff_brief_resolution_allowed, is_attachment_verb, is_coordination_verb,
     is_deterministic_pre_admission_rejection, is_request_reply_verb, is_start_verb,
-    is_user_event_verb, validate_command_id, workspace_preparation_transition_allowed,
+    is_user_event_verb, validate_command_id, validate_persisted_command_text_len,
+    workspace_preparation_transition_allowed,
 };
 pub use context::{
     ContextEditPath, ContextItem, ContextNoteCounters, ContextOutcome, ContextWaitRequest,

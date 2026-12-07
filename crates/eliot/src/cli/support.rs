@@ -11,6 +11,7 @@ use eliot_core::api::{
     CommandSubmitResponse, SwarmWaitRequest, SwarmWaitResponse, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
+use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
     Command as CoreCommand, CommandState, Error as CoreError, SubmitCommand, Turn as CoreTurn,
     TurnOutcome, TurnState,
@@ -28,7 +29,6 @@ use ulid::Ulid;
 
 pub(crate) const DEFAULT_WAIT_SECONDS: u64 = 30;
 pub(crate) const PAGE_SIZE: usize = 100;
-pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_ANSWERS_FILE_BYTES: usize = 512 * 1024;
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -46,10 +46,36 @@ pub(super) fn load_text(
     text: Option<String>,
     file: Option<&Path>,
 ) -> Result<Option<String>, Failure> {
+    load_bounded_text(text, file, MAX_TEXT_BYTES, |len| {
+        if len > MAX_TEXT_BYTES {
+            return Err(Failure::new(
+                2,
+                format!("input exceeds the {MAX_TEXT_BYTES} byte limit"),
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn load_persisted_command_text(
+    text: Option<String>,
+    file: Option<&Path>,
+) -> Result<Option<String>, Failure> {
+    load_bounded_text(text, file, MAX_EVENT_BYTES, |len| {
+        eliot_core::validate_persisted_command_text_len(len).map_err(Failure::for_mutation)
+    })
+}
+
+fn load_bounded_text(
+    text: Option<String>,
+    file: Option<&Path>,
+    max_bytes: usize,
+    check_len: impl FnOnce(usize) -> Result<(), Failure>,
+) -> Result<Option<String>, Failure> {
     const BOM: &[u8] = b"\xef\xbb\xbf";
-    let text = if let Some(path) = file {
+    if let Some(path) = file {
         let mut bytes = Vec::new();
-        let max_read = (MAX_TEXT_BYTES + BOM.len() + 1) as u64;
+        let max_read = (max_bytes + BOM.len() + 1) as u64;
         if path.as_os_str() == "-" {
             io::stdin().lock().take(max_read).read_to_end(&mut bytes)
         } else {
@@ -57,29 +83,17 @@ pub(super) fn load_text(
         }
         .map_err(|error| Failure::new(2, format!("cannot read --text-file input: {error}")))?;
         let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
-        check_text_size(body.len())?;
-        Some(
+        check_len(body.len())?;
+        return Ok(Some(
             std::str::from_utf8(body)
                 .map_err(|_| Failure::new(2, "--text-file input must be UTF-8"))?
                 .to_owned(),
-        )
-    } else {
-        text
-    };
-    if let Some(text) = &text {
-        check_text_size(text.len())?;
-    }
-    Ok(text)
-}
-
-fn check_text_size(len: usize) -> Result<(), Failure> {
-    if len > MAX_TEXT_BYTES {
-        return Err(Failure::new(
-            2,
-            format!("input exceeds the {MAX_TEXT_BYTES} byte limit"),
         ));
     }
-    Ok(())
+    if let Some(text) = &text {
+        check_len(text.len())?;
+    }
+    Ok(text)
 }
 
 pub(super) fn required_text(text: Option<String>) -> Result<String, Failure> {

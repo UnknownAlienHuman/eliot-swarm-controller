@@ -1265,16 +1265,9 @@ impl Router {
             ));
         }
         if matches!(request.verb.as_str(), "launch" | "resume" | "send")
-            && request
-                .args
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.len() > MAX_EVENT_BYTES)
+            && let Some(text) = request.args.get("text").and_then(Value::as_str)
         {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                "command text exceeds the 64 KiB persisted-text limit",
-            ));
+            eliot_core::validate_persisted_command_text_len(text.len())?;
         }
 
         self.refresh_model_hold_for_submission(&request, principal)
