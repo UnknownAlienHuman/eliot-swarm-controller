@@ -185,10 +185,12 @@ fn dispatch_launch_tx(
         })
         .transpose()?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(execute_agent_write(
+    let changed = db!(start_first_generation(
         tx,
-        AgentWrite::StartFirstGeneration,
-        params![token, now, snapshot, agent_num],
+        &token,
+        now,
+        snapshot.as_deref(),
+        agent_num
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -407,20 +409,20 @@ fn dispatch_resume_tx(
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(execute_agent_write(
+    let refreshed_snapshot = refreshed_profile_snapshot.map(encode_json).transpose()?;
+    let changed = db!(resume_generation(
         tx,
-        AgentWrite::ResumeGeneration,
-        params![
-            next_generation,
-            token,
-            now,
-            agent_num,
-            agent.generation,
+        ResumeGenerationArgs {
+            generation: next_generation,
+            token: &token,
+            updated_at: now,
+            id: agent_num,
+            previous_generation: agent.generation,
             native_scope,
             native_ref,
-            restart_fresh_native,
-            refreshed_profile_snapshot.map(encode_json).transpose()?
-        ],
+            clear_native: restart_fresh_native,
+            profile_snapshot: refreshed_snapshot.as_deref(),
+        },
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -1251,10 +1253,10 @@ fn dispatch_control_tx(
     if command.command.verb == "interrupt"
         && native_events::explicit_input_principal(&command.command.principal)
     {
-        db!(execute_agent_write(
+        db!(record_native_wake_interruption(
             tx,
-            AgentWrite::RecordNativeWakeInterruption,
-            params![agent.generation, agent_num],
+            agent.generation,
+            agent_num
         ));
     }
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;

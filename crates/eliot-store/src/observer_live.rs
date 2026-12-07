@@ -205,11 +205,7 @@ pub(super) fn persist_turn_fact(
         && agent.origin == core::AgentOrigin::Native
         && turn.state != TurnState::Completed
     {
-        db!(execute_agent_write(
-            tx,
-            AgentWrite::UnarchiveObserver,
-            params![now, id, agent.generation],
-        ));
+        db!(unarchive_observer(tx, now, id, agent.generation));
     }
     Ok(())
 }

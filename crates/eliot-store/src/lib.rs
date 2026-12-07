@@ -172,63 +172,168 @@ use std::{
 use ulid::Ulid;
 use workspace::recover_workspaces;
 
-enum AgentWrite {
-    AssignWorktreePath,
-    SetInitialWorkspaceState,
-    MoveAgentTreeNode,
-    UnarchiveObserver,
-    AdvanceObserverGeneration,
-    MarkObserverUnknown,
-    ClearNativeWakeInterruption,
-    InsertObservedChild,
-    StopObservedChild,
-    ClearCustodyNamespace,
-    StopIdleNative,
-    MarkLost,
-    MarkFailed,
-    MarkStopped,
-    StartFirstGeneration,
-    ResumeGeneration,
-    RecordNativeWakeInterruption,
-    SetLegacyRoutingAccount,
-    SetAcceptedRoutingAccount,
-    ReserveCapacityGeneration,
-    ReleaseCapacityGeneration,
-    SetArchived,
-    ClearDeletedAgentLinks,
-    DeleteSelectedAgents,
-    CreateAgent,
-    InheritChat,
-    SetPrivateChatWorkspace,
-    SetProfileChoice,
-    SetRoot,
+struct InsertObservedChildArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    parent: i64,
+    root: i64,
+    depth: i64,
+    created_at: i64,
+    chat: bool,
+    project_scope: Option<&'a str>,
+}
+struct ResumeGenerationArgs<'a> {
+    generation: i64,
+    token: &'a str,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+    native_scope: &'a str,
+    native_ref: &'a str,
+    clear_native: bool,
+    profile_snapshot: Option<&'a str>,
+}
+struct CreateAgentArgs<'a> {
+    project: &'a str,
+    harness: &'a str,
+    profile: &'a str,
+    profile_snapshot: &'a str,
+    workspace: &'a str,
+    parent: Option<i64>,
+    depth: i64,
+    control: &'a str,
+    profile_inherited: i64,
+    created_at: i64,
+    project_scope: Option<&'a str>,
+    policy_applied: bool,
+    policy_opt_out_reason: Option<&'a str>,
 }
 
-fn execute_agent_write<P: rusqlite::Params>(
-    connection: &Connection,
-    write: AgentWrite,
-    params: P,
+fn assign_worktree_path(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET workspace = ?1 WHERE id = ?2",
+        params![workspace, id],
+    )
+}
+fn set_initial_workspace_state(
+    c: &Connection,
+    state: &str,
+    updated_at: i64,
+    id: i64,
 ) -> rusqlite::Result<usize> {
-    let sql = match write {
-        AgentWrite::AssignWorktreePath => "UPDATE agents SET workspace = ?1 WHERE id = ?2",
-        AgentWrite::SetInitialWorkspaceState => "UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'",
-        AgentWrite::MoveAgentTreeNode => "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
-        AgentWrite::UnarchiveObserver => "UPDATE agents SET archived = 0, updated_at = ?1
+    c.execute("UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'", params![state, updated_at, id])
+}
+fn move_agent_tree_node(
+    c: &Connection,
+    id: i64,
+    parent: Option<i64>,
+    root: i64,
+    depth: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
+        params![id, parent, root, depth],
+    )
+}
+fn unarchive_observer(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived = 0, updated_at = ?1
              WHERE id = ?2 AND generation = ?3 AND archived = 1",
-        AgentWrite::AdvanceObserverGeneration => "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
+        params![updated_at, id, generation],
+    )
+}
+fn advance_observer_generation(
+    c: &Connection,
+    generation: i64,
+    updated_at: i64,
+    id: i64,
+    previous_generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
         WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
-        AgentWrite::MarkObserverUnknown => "UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1",
-        AgentWrite::ClearNativeWakeInterruption => "UPDATE agents SET native_wake_interrupted_generation = NULL
+        params![generation, updated_at, id, previous_generation],
+    )
+}
+fn mark_observer_unknown(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1", params![updated_at, id, generation])
+}
+fn clear_native_wake_interruption(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = NULL
              WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
-        AgentWrite::InsertObservedChild => "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
+        params![id, generation],
+    )
+}
+fn insert_observed_child(
+    c: &Connection,
+    a: InsertObservedChildArgs<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
                  native_scope, native_ref, state, origin, observe_only, token,
                  parent, root, depth, control, created_at, updated_at, chat, project_scope)
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
                  ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
-        AgentWrite::StopObservedChild => "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
+        params![
+            a.project,
+            a.harness,
+            a.profile,
+            a.profile_snapshot,
+            a.native_scope,
+            a.native_ref,
+            a.parent,
+            a.root,
+            a.depth,
+            a.created_at,
+            a.chat,
+            a.project_scope
+        ],
+    )
+}
+fn stop_observed_child(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
              WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
-        AgentWrite::ClearCustodyNamespace => "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
-        AgentWrite::StopIdleNative => "UPDATE agents AS a SET state = 'stopped', updated_at = ?1
+        params![updated_at, id, generation],
+    )
+}
+fn clear_custody_namespace(c: &Connection, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
+        params![id, generation],
+    )
+}
+fn stop_idle_native(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents AS a SET state = 'stopped', updated_at = ?1
          WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
            AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
            AND a.active_turn IS NULL AND a.pending = '[]'
@@ -238,22 +343,58 @@ fn execute_agent_write<P: rusqlite::Params>(
                AND r.generation = a.generation AND r.state = 'pending')
            AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
              AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
-               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))",
-        AgentWrite::MarkLost => "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
+               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))", params![updated_at, id, generation])
+}
+fn mark_lost(c: &Connection, updated_at: i64, id: i64, generation: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
                            token = NULL, updated_at = ?1
          WHERE id = ?2 AND generation = ?3",
-        AgentWrite::MarkFailed => "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
+        params![updated_at, id, generation],
+    )
+}
+fn mark_failed(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
                            token = NULL, updated_at = ?1
          WHERE id = ?2 AND generation = ?3",
-        AgentWrite::MarkStopped => "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
+        params![updated_at, id, generation],
+    )
+}
+fn mark_stopped(
+    c: &Connection,
+    updated_at: i64,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
                            token = NULL, updated_at = ?1
          WHERE id = ?2 AND generation = ?3",
-        AgentWrite::StartFirstGeneration => "UPDATE agents SET generation = 1, state = 'starting', token = ?1,
+        params![updated_at, id, generation],
+    )
+}
+fn start_first_generation(
+    c: &Connection,
+    token: &str,
+    updated_at: i64,
+    profile_snapshot: Option<&str>,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET generation = 1, state = 'starting', token = ?1,
                                  updated_at = ?2,
                                  custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
                                  profile_snapshot = COALESCE(?3, profile_snapshot)
-             WHERE id = ?4 AND generation = 0 AND state = 'created'",
-        AgentWrite::ResumeGeneration => "UPDATE agents
+             WHERE id = ?4 AND generation = 0 AND state = 'created'", params![token, updated_at, profile_snapshot, id])
+}
+fn resume_generation(c: &Connection, a: ResumeGenerationArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents
          SET generation = ?1, state = 'starting', active_turn = NULL,
              pending = '[]', token = ?2, updated_at = ?3,
              native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
@@ -263,29 +404,121 @@ fn execute_agent_write<P: rusqlite::Params>(
          WHERE id = ?4 AND generation = ?5
            AND state IN ('stopped', 'failed', 'lost')
            AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
-        AgentWrite::RecordNativeWakeInterruption => "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
-        AgentWrite::SetLegacyRoutingAccount => "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
-        AgentWrite::SetAcceptedRoutingAccount => "UPDATE agents SET routing_account = ?1,
+        params![
+            a.generation,
+            a.token,
+            a.updated_at,
+            a.id,
+            a.previous_generation,
+            a.native_scope,
+            a.native_ref,
+            a.clear_native,
+            a.profile_snapshot
+        ],
+    )
+}
+fn record_native_wake_interruption(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
+        params![generation, id],
+    )
+}
+fn set_legacy_routing_account(c: &Connection, account: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+        params![account, id],
+    )
+}
+fn set_accepted_routing_account(
+    c: &Connection,
+    account: &str,
+    binding: &str,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET routing_account = ?1,
              profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
          WHERE id = ?3",
-        AgentWrite::ReserveCapacityGeneration => "UPDATE agents SET capacity_generation = ?1
+        params![account, binding, id],
+    )
+}
+fn reserve_capacity_generation(
+    c: &Connection,
+    generation: i64,
+    id: i64,
+    expected: Option<i64>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = ?1
              WHERE id = ?2 AND capacity_generation IS ?3",
-        AgentWrite::ReleaseCapacityGeneration => "UPDATE agents SET capacity_generation = NULL
+        params![generation, id, expected],
+    )
+}
+fn release_capacity_generation(
+    c: &Connection,
+    id: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET capacity_generation = NULL
          WHERE id = ?1 AND capacity_generation = ?2",
-        AgentWrite::SetArchived => "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
-        AgentWrite::ClearDeletedAgentLinks => "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
-        AgentWrite::DeleteSelectedAgents => "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
-        AgentWrite::CreateAgent => "INSERT INTO agents(generation, project, harness, profile,
+        params![id, generation],
+    )
+}
+fn set_archived(
+    c: &Connection,
+    archived: bool,
+    updated_at: i64,
+    id: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
+        params![archived, updated_at, id],
+    )
+}
+fn clear_deleted_agent_links(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn delete_selected_agents(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+fn create_agent(c: &Connection, a: CreateAgentArgs<'_>) -> rusqlite::Result<usize> {
+    c.execute("INSERT INTO agents(generation, project, harness, profile,
                                 profile_snapshot, workspace, state,
                                 parent, depth, control, profile_inherited,
                                 created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
-        AgentWrite::InheritChat => "UPDATE agents SET chat=1 WHERE id=?1",
-        AgentWrite::SetPrivateChatWorkspace => "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
-        AgentWrite::SetProfileChoice => "UPDATE agents SET profile_choice=?1 WHERE id=?2",
-        AgentWrite::SetRoot => "UPDATE agents SET root = ?1 WHERE id = ?2",
-    };
-    connection.execute(sql, params)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)", params![a.project, a.harness, a.profile, a.profile_snapshot, a.workspace, a.parent, a.depth, a.control, a.profile_inherited, a.created_at, a.project_scope, a.policy_applied, a.policy_opt_out_reason])
+}
+fn inherit_chat(c: &Connection, id: i64) -> rusqlite::Result<usize> {
+    c.execute("UPDATE agents SET chat=1 WHERE id=?1", params![id])
+}
+fn set_private_chat_workspace(c: &Connection, workspace: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
+        params![workspace, id],
+    )
+}
+fn set_profile_choice(c: &Connection, choice: &str, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET profile_choice=?1 WHERE id=?2",
+        params![choice, id],
+    )
+}
+fn set_root(c: &Connection, root: i64, id: i64) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET root = ?1 WHERE id = ?2",
+        params![root, id],
+    )
 }
 
 const MAX_PAGE_ENTRIES: usize = 1_000;

@@ -303,12 +303,7 @@ impl Store {
                 .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
-            execute_agent_write(
-                tx,
-                AgentWrite::ClearCustodyNamespace,
-                params![agent_num, generation],
-            )
-            .map_err(sql_error!())?;
+            clear_custody_namespace(tx, agent_num, generation).map_err(sql_error!())?;
             capacity::release_unstarted_tx(tx, agent_num, generation, id)?;
         }
         if state == CommandState::Applied
@@ -1743,11 +1738,7 @@ pub(super) fn stop_exited_idle_on_restart_tx(
     }
     // Snapshot mail eligibility so arrivals after restart cannot reopen this idle Agent.
     let undelivered_input = super::coordination::notice_pending_count_tx(tx, agent)?.is_some();
-    let stopped = db!(execute_agent_write(
-        tx,
-        AgentWrite::StopIdleNative,
-        params![now, agent, generation],
-    ));
+    let stopped = db!(stop_idle_native(tx, now, agent, generation));
     if stopped == 0 {
         return Ok(false);
     }
@@ -1903,11 +1894,7 @@ pub(super) fn transition_lost_tx(
         tx, &agent, agent_num, generation, now, reason, failure, events,
     )?;
 
-    db!(execute_agent_write(
-        tx,
-        AgentWrite::MarkLost,
-        params![now, agent_num, generation],
-    ));
+    db!(mark_lost(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
     db!(source_state::close_lost_sources(
         tx, now, agent_num, generation
@@ -2066,11 +2053,7 @@ fn fail_start_tx(
     for pending_id in pending_command_ids(tx, agent_num, generation)? {
         cancel_pending_command_tx(tx, agent_num, generation, &pending_id, reason, now, events)?;
     }
-    db!(execute_agent_write(
-        tx,
-        AgentWrite::MarkFailed,
-        params![now, agent_num, generation],
-    ));
+    db!(mark_failed(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
     db!(source_state::close_failed_sources(
         tx, now, agent_num, generation
@@ -2341,11 +2324,7 @@ pub(super) fn stop_agent_tx(
             events,
         )?;
     }
-    db!(execute_agent_write(
-        tx,
-        AgentWrite::MarkStopped,
-        params![now, agent_num, generation],
-    ));
+    db!(mark_stopped(tx, now, agent_num, generation));
     super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
     stale_generation_requests(tx, agent_num, generation)?;
     db!(source_state::close_stopped_sources(

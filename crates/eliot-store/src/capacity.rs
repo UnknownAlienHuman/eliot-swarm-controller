@@ -1504,13 +1504,10 @@ pub(super) fn migrate_account_bindings_tx(
             Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
             Err(error) if error.code == ErrorCode::ProfileError => {
                 if let Some(account) = agent.profile_snapshot["account"].as_str() {
-                    execute_agent_write(
+                    set_legacy_routing_account(
                         tx,
-                        AgentWrite::SetLegacyRoutingAccount,
-                        params![
-                            definitions::legacy_account(routes, &agent.harness, account),
-                            id
-                        ],
+                        &definitions::legacy_account(routes, &agent.harness, account),
+                        id,
                     )
                     .map_err(sql_error!())?;
                 }
@@ -1527,12 +1524,7 @@ fn bind_agent_account_tx(
     binding: &AcceptedRouteBinding,
 ) -> Result<()> {
     let encoded = encode_json(binding)?;
-    execute_agent_write(
-        tx,
-        AgentWrite::SetAcceptedRoutingAccount,
-        params![binding.account_id, encoded, id],
-    )
-    .map_err(sql_error!())?;
+    set_accepted_routing_account(tx, &binding.account_id, &encoded, id).map_err(sql_error!())?;
     Ok(())
 }
 
@@ -2277,12 +2269,8 @@ fn set_reservation_generation_tx(
     expected: Option<i64>,
     generation: i64,
 ) -> Result<()> {
-    let changed = execute_agent_write(
-        tx,
-        AgentWrite::ReserveCapacityGeneration,
-        params![generation, agent, expected],
-    )
-    .map_err(sql_error!())?;
+    let changed =
+        reserve_capacity_generation(tx, generation, agent, expected).map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::CapacityUnavailable,
@@ -2293,11 +2281,6 @@ fn set_reservation_generation_tx(
 }
 
 fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    execute_agent_write(
-        tx,
-        AgentWrite::ReleaseCapacityGeneration,
-        params![agent, generation],
-    )
-    .map_err(sql_error!())?;
+    release_capacity_generation(tx, agent, generation).map_err(sql_error!())?;
     Ok(())
 }

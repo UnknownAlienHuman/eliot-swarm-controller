@@ -773,11 +773,7 @@ fn persist_turn_associated(
         )?;
     }
     if explicit_input_principal(&command.command.principal) {
-        db!(execute_agent_write(
-            tx,
-            AgentWrite::ClearNativeWakeInterruption,
-            params![agent_num, generation],
-        ));
+        db!(clear_native_wake_interruption(tx, agent_num, generation));
     }
     // A SEND dispatched before Stop may acquire its exact turn after Stop
     // dispatch. Capture the association before any drained session terminal

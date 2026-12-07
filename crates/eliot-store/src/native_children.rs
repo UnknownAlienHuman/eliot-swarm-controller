@@ -532,23 +532,22 @@ impl Store {
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "native child depth overflowed"))?;
         // Existing native work is recorded without controller launch/fanout or
         // capacity admission. Shared process custody stays with the producer.
-        db!(execute_agent_write(
+        db!(insert_observed_child(
             &tx,
-            AgentWrite::InsertObservedChild,
-            params![
-                parent.project,
-                parent.harness,
-                parent.profile,
-                encode_json(&parent.profile_snapshot)?,
-                request.native_scope,
-                request.native_ref,
-                parent_num,
-                root_num,
+            InsertObservedChildArgs {
+                project: &parent.project,
+                harness: &parent.harness,
+                profile: &parent.profile,
+                profile_snapshot: &encode_json(&parent.profile_snapshot)?,
+                native_scope: &request.native_scope,
+                native_ref: &request.native_ref,
+                parent: parent_num,
+                root: root_num,
                 depth,
-                now,
-                parent.chat,
-                parent.project_scope,
-            ],
+                created_at: now,
+                chat: parent.chat,
+                project_scope: parent.project_scope.as_deref(),
+            },
         ));
         let child_num = tx.last_insert_rowid();
         install_stream_source_plan(&tx, child_num, 1, families, now)?;
@@ -887,11 +886,7 @@ pub(crate) fn end_native_children_with_parent_tx(
                 json!({"turn_id": turn_id, "reason": ENDED_WITH_PARENT}),
             )?);
         }
-        let changed = db!(execute_agent_write(
-            tx,
-            AgentWrite::StopObservedChild,
-            params![now, child, generation],
-        ));
+        let changed = db!(stop_observed_child(tx, now, child, generation));
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

@@ -1032,32 +1032,27 @@ fn admit_launch_tx(
             "project policy requires a registered project",
         ));
     }
-    db!(execute_agent_write(
+    db!(create_agent(
         tx,
-        AgentWrite::CreateAgent,
-        params![
-            project,
-            harness,
-            profile,
-            encoded_profile_snapshot,
-            workspace,
-            parent_num,
+        CreateAgentArgs {
+            project: &project,
+            harness: &harness,
+            profile: &profile,
+            profile_snapshot: &encoded_profile_snapshot,
+            workspace: &workspace,
+            parent: parent_num,
             depth,
-            control,
-            i64::from(profile_inherited),
-            now,
-            project_scope,
+            control: &control,
+            profile_inherited: i64::from(profile_inherited),
+            created_at: now,
+            project_scope: project_scope.map(String::as_str),
             policy_applied,
             policy_opt_out_reason,
-        ],
+        },
     ));
     let agent_num = tx.last_insert_rowid();
     if inherited_chat {
-        db!(execute_agent_write(
-            tx,
-            AgentWrite::InheritChat,
-            [agent_num]
-        ));
+        db!(inherit_chat(tx, agent_num));
     }
     if chat {
         if principal != "owner" || parent_link.is_some() || preparation.is_some() {
@@ -1075,10 +1070,10 @@ fn admit_launch_tx(
             format_agent_id(agent_num),
             request.id.to_ascii_lowercase()
         ));
-        db!(execute_agent_write(
+        db!(set_private_chat_workspace(
             tx,
-            AgentWrite::SetPrivateChatWorkspace,
-            params![path.to_string_lossy(), agent_num]
+            &path.to_string_lossy(),
+            agent_num
         ));
     }
     if let Some(choice) = &launch.profile_choice {
@@ -1088,20 +1083,12 @@ fn admit_launch_tx(
                 "routing decision differs from launch profile",
             ));
         }
-        db!(execute_agent_write(
-            tx,
-            AgentWrite::SetProfileChoice,
-            params![encode_json(choice)?, agent_num]
-        ));
+        db!(set_profile_choice(tx, &encode_json(choice)?, agent_num));
     }
     let root_num = parent_link
         .as_ref()
         .map_or(agent_num, |parent| parent.root_num);
-    db!(execute_agent_write(
-        tx,
-        AgentWrite::SetRoot,
-        params![root_num, agent_num],
-    ));
+    db!(set_root(tx, root_num, agent_num));
     let agent_id = format_agent_id(agent_num);
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new launch Agent disappeared"))?;

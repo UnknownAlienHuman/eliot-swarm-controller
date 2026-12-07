@@ -263,10 +263,12 @@ pub(super) fn dispatch(
         .generation
         .checked_add(1)
         .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
-    db!(execute_agent_write(
+    db!(advance_observer_generation(
         tx,
-        AgentWrite::AdvanceObserverGeneration,
-        params![generation, now, id, agent.generation]
+        generation,
+        now,
+        id,
+        agent.generation
     ));
     super::result_page::record_generation_reason_tx(
         tx,
@@ -556,11 +558,7 @@ impl Store {
                     &tx, id, generation, true, now,
                 )?);
             }
-            db!(execute_agent_write(
-                &tx,
-                AgentWrite::MarkObserverUnknown,
-                params![now, id, agent.generation]
-            ));
+            db!(mark_observer_unknown(&tx, now, id, agent.generation));
             update_command_state(
                 &tx,
                 command_id,

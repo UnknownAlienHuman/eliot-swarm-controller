@@ -753,11 +753,7 @@ impl Store {
                         now,
                     )?);
                 }
-                db!(execute_agent_write(
-                    &tx,
-                    AgentWrite::SetArchived,
-                    params![archived, now, num],
-                ));
+                db!(set_archived(&tx, archived, now, *num));
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
@@ -1144,16 +1140,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         tx,
         ids.iter().map(String::as_str)
     ));
-    delete_db!(execute_agent_write(
-        tx,
-        AgentWrite::ClearDeletedAgentLinks,
-        []
-    ));
-    delete_db!(execute_agent_write(
-        tx,
-        AgentWrite::DeleteSelectedAgents,
-        []
-    ));
+    delete_db!(clear_deleted_agent_links(tx));
+    delete_db!(delete_selected_agents(tx));
     delete_db!(tx.execute_batch("DELETE FROM deleted_commands; DELETE FROM deleted_agents;"));
     Ok(())
 }

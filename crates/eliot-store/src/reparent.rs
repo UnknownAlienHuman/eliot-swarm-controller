@@ -214,15 +214,12 @@ pub(super) fn reparent_tx(
     }
     // Check the final topology in this transaction; every error rolls it back.
     for (num, moved) in &moves {
-        execute_agent_write(
+        move_agent_tree_node(
             tx,
-            AgentWrite::MoveAgentTreeNode,
-            params![
-                num,
-                moved.parent.as_deref().map(parse_agent_id).transpose()?,
-                parse_agent_id(&moved.root)?,
-                moved.depth
-            ],
+            *num,
+            moved.parent.as_deref().map(parse_agent_id).transpose()?,
+            parse_agent_id(&moved.root)?,
+            moved.depth,
         )
         .map_err(sql_error!())?;
     }
