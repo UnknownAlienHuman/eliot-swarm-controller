@@ -15,13 +15,7 @@
 //! frame proves a local listener only, never public tunnel/auth readiness.
 //! Diagnostics go to stderr.
 
-use std::{
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{net::SocketAddr, num::NonZeroU16, path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -43,9 +37,6 @@ use super::{AgentHttpIdentity, EliotMcpHandler};
 /// onto it. Single route by design: no arbitrary routes. Also the required
 /// path used by the public MCP endpoint.
 const MCP_HTTP_PATH: &str = "/mcp";
-/// Native Codex sessions retain this URL across daemon updates and pass it to
-/// subagents. Rebind the same port after restart so their MCP tool survives.
-const AGENT_MCP_PORT_FILE: &str = "agent-mcp-port";
 /// Port implied by an `https` public URL without an explicit port.
 const HTTPS_DEFAULT_PORT: u16 = 443;
 
@@ -148,75 +139,50 @@ pub async fn run_http(data_dir: PathBuf, port: u16, managed_child: bool) -> Resu
 pub struct AgentMcpBridge {
     listener: tokio::net::TcpListener,
     data_dir: PathBuf,
-    address: String,
+    port: NonZeroU16,
 }
 
 impl AgentMcpBridge {
     pub async fn bind(data_dir: PathBuf) -> Result<Self, String> {
-        let port_file = data_dir.join(AGENT_MCP_PORT_FILE);
-        let retained_port = retained_agent_mcp_port(&port_file)?;
-        let listener = match tokio::net::TcpListener::bind(SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            retained_port.unwrap_or(0),
-        )))
-        .await
-        {
-            Ok(listener) => listener,
-            Err(error) if retained_port.is_some() && error.kind() == ErrorKind::AddrInUse => {
-                // A different process claimed the old port while this daemon
-                // was down. Keep the daemon available for new Agents; native
-                // sessions holding the old URL need a new MCP binding.
-                let listener = tokio::net::TcpListener::bind(SocketAddr::from((
-                    std::net::Ipv4Addr::LOCALHOST,
-                    0,
-                )))
-                .await
-                .map_err(|fallback| {
-                    format!("Agent MCP bridge fallback bind failed after {error}: {fallback}")
-                })?;
-                let new_port = listener
-                    .local_addr()
-                    .map_err(|error| format!("Agent MCP bridge address unavailable: {error}"))?
-                    .port();
-                replace_agent_mcp_port(&port_file, new_port)?;
-                eprintln!(
-                    "warning: Agent MCP bridge port {} was occupied; rebound to {new_port}",
-                    retained_port.expect("retained port was checked")
-                );
-                listener
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Agent MCP bridge bind of 127.0.0.1:{} failed: {error}",
-                    retained_port.unwrap_or(0)
-                ));
-            }
+        let retained_port = eliot_client::data_dir::retained_agent_mcp_port(&data_dir);
+        let bind = |port| {
+            tokio::net::TcpListener::bind(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)))
         };
-        if retained_port.is_none() {
-            persist_agent_mcp_port(
-                &port_file,
-                listener
-                    .local_addr()
-                    .map_err(|error| format!("Agent MCP bridge address unavailable: {error}"))?
-                    .port(),
-            )?;
-        }
-        let address = listener
+        let listener = match bind(retained_port.map_or(0, NonZeroU16::get)).await {
+            Ok(listener) => listener,
+            Err(error) if let Some(port) = retained_port => {
+                // An occupied port may be reported as access denied on Windows.
+                eprintln!(
+                    "warning: Agent MCP bridge port {port} could not be reused ({error}). Selecting a new loopback port."
+                );
+                bind(0).await.map_err(|fallback| {
+                    format!("Agent MCP bridge fallback bind failed after {error}: {fallback}")
+                })?
+            }
+            Err(error) => return Err(format!("Agent MCP bridge bind failed: {error}")),
+        };
+        let port = listener
             .local_addr()
             .map_err(|error| format!("Agent MCP bridge address unavailable: {error}"))?
-            .to_string();
+            .port();
         Ok(Self {
             listener,
             data_dir,
-            address,
+            port: NonZeroU16::new(port).ok_or("Agent MCP bridge has no bound port")?,
         })
     }
 
+    pub fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn url(&self) -> String {
-        format!("http://{}/mcp", self.address)
+        format!("http://127.0.0.1:{}/mcp", self.port)
     }
 
     pub async fn serve(self) -> Result<(), String> {
+        let address = format!("127.0.0.1:{}", self.port);
         let sessions = Arc::new(NeverSessionManager::default());
         let cancel = CancellationToken::new();
         let factory_data = self.data_dir.clone();
@@ -237,8 +203,8 @@ impl AgentMcpBridge {
                 .with_max_request_body_bytes(eliot_client::MAX_RPC_FRAME_BYTES)
                 .with_legacy_session_mode(false)
                 .with_stateless_protocol_metadata_required(false)
-                .with_allowed_hosts(vec![self.address.clone()])
-                .with_allowed_origins(vec![format!("http://{}", self.address)])
+                .with_allowed_hosts(vec![address.clone()])
+                .with_allowed_origins(vec![format!("http://{address}")])
                 .with_cancellation_token(cancel),
         );
         let state = AgentHttpState {
@@ -252,60 +218,6 @@ impl AgentMcpBridge {
             .await
             .map_err(|error| format!("Agent MCP bridge stopped: {error}"))
     }
-}
-
-fn retained_agent_mcp_port(path: &Path) -> Result<Option<u16>, String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("inspect Agent MCP bridge port: {error}")),
-    };
-    if !metadata.file_type().is_file() || !(1..=5).contains(&metadata.len()) {
-        return Err("Agent MCP bridge port record is not a bounded regular file".to_owned());
-    }
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("read Agent MCP bridge port: {error}"))?;
-    text.parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .map(Some)
-        .ok_or_else(|| "Agent MCP bridge port record is invalid".to_owned())
-}
-
-fn persist_agent_mcp_port(path: &Path, port: u16) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("create Agent MCP bridge port: {error}"))?;
-    let result = file
-        .write_all(port.to_string().as_bytes())
-        .and_then(|()| file.sync_all());
-    if let Err(error) = result {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(format!("persist Agent MCP bridge port: {error}"));
-    }
-    Ok(())
-}
-
-fn replace_agent_mcp_port(path: &Path, port: u16) -> Result<(), String> {
-    let temporary = path.with_file_name(format!(".agent-mcp-port-{}.tmp", ulid::Ulid::generate()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(port.to_string().as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("replace Agent MCP bridge port: {error}"));
-    }
-    Ok(())
 }
 
 #[derive(Clone)]

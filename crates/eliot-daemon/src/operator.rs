@@ -10,7 +10,7 @@ use eliot_store::{AgentListFilter, Store};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use crate::daemon::{require_local_store_owner, run_for_update_with_agent_mcp_url};
+pub use crate::daemon::require_local_store_owner;
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
