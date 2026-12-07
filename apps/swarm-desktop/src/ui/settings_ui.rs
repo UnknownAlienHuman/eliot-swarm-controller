@@ -940,6 +940,7 @@ impl DesktopApp {
                         scope: eliot_core::api::CleanupScope::All,
                         project: None,
                         older_than: None,
+                        stopped_worktree_holds: false,
                         retire_native_store: None,
                         worktree_cache_boot: None,
                         continuation,

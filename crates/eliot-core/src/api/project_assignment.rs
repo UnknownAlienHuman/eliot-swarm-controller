@@ -3,6 +3,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const PROJECT_ASSIGNMENT_CLAIM_ACTION: &str = "project.assignment.claim";
+pub const PROJECT_MANAGER_TASK_METHODS: &[&str] = &["task.create", "task.list", "task.get"];
+pub const PROJECT_MANAGER_TASK_AUTHORITY_ARG: &str = "project_manager_task_authority";
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -37,6 +39,9 @@ pub struct ProjectAssignment {
     pub workspace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_command_id: Option<String>,
+    /// Task methods currently delegated to the exact local manager.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_methods: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -82,6 +87,9 @@ pub struct ProjectAssignmentLaunchRequest {
     pub id: String,
     pub project: String,
     pub profile: String,
+    /// Delegate Task creation and readback within this Project to this launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_authority: bool,
     /// Explicitly adopt an existing checkout of the project repository as the
     /// manager workspace instead of preparing a fresh managed worktree.
     /// Absent means a new opaque worktree; the daemon never adopts automatically.

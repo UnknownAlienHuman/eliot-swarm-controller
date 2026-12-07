@@ -15,6 +15,32 @@ struct TaskRemovalPreflight {
 }
 
 impl WorkspaceManager {
+    async fn matches_retained_task_card(&self, scope: &CommandScope, bytes: &[u8]) -> Result<bool> {
+        // Use the card's revision only as a lookup key. The exact Attempt's
+        // retained definition must reproduce all of the bytes before removal.
+        let revision = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.strip_prefix("+++\n"))
+            .and_then(|text| text.split_once("\n+++\n"))
+            .and_then(|(header, _)| toml::from_str::<toml::Table>(header).ok())
+            .and_then(|header| header.get("rev").and_then(toml::Value::as_integer));
+        let Some(revision) = revision else {
+            return Ok(false);
+        };
+        let definition = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cleanup_card_definition(scope, revision)?;
+        let Some(definition) = definition else {
+            return Ok(false);
+        };
+        let expected =
+            crate::work_truth::render_task_definition(&scope.task, revision, &definition)?;
+        Ok(bytes == expected.as_bytes())
+    }
+
     pub(crate) async fn cleanup_task_workspace(
         &self,
         task: &str,
@@ -87,7 +113,7 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         if step.reconciling {
-            return git.reconcile(step).await.map(Some);
+            return git.reconcile(self, step).await.map(Some);
         }
 
         let deadline = Instant::now() + GIT_TIME;
@@ -152,7 +178,10 @@ impl WorkspaceManager {
                 &self.inner.data_root,
                 Path::new(&git.preparation.worktree_path),
             )?;
-            Some(git.preflight_removal(step, branch_tip, deadline).await?)
+            Some(
+                git.preflight_removal(self, step, branch_tip, deadline)
+                    .await?,
+            )
         } else {
             None
         };
@@ -327,7 +356,7 @@ impl WorkspaceManager {
         }
 
         let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
-        git.reconcile(&sent).await.map(Some)
+        git.reconcile(self, &sent).await.map(Some)
     }
 
     #[expect(
@@ -670,6 +699,7 @@ impl TaskCleanupGit {
 
     async fn preflight_removal(
         &self,
+        manager: &WorkspaceManager,
         step: &TaskCleanupStep,
         tip: &str,
         deadline: Instant,
@@ -732,14 +762,16 @@ impl TaskCleanupGit {
             .as_ref()
             .ok_or_else(identity_changed)?;
         let scope = &step.workspace.scope;
-        let bytes = crate::work_truth::render_task_definition(
+        let authorized_card = crate::work_truth::render_task_definition(
             &scope.task,
             step.workspace.attempt.authorized_rev,
             definition,
-        )?
-        .into_bytes();
+        )?;
         let parent = Directory::open(&parent)?;
-        if crate::platform::script_file::read(&mut parent.file("task.md")?)? != bytes {
+        let bytes = crate::platform::script_file::read(&mut parent.file("task.md")?)?;
+        if bytes != authorized_card.as_bytes()
+            && !manager.matches_retained_task_card(scope, &bytes).await?
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "Task card contains uncommitted edits",
@@ -752,7 +784,7 @@ impl TaskCleanupGit {
         })
     }
 
-    async fn reconcile(&self, step: &TaskCleanupStep) -> Result<bool> {
+    async fn reconcile(&self, manager: &WorkspaceManager, step: &TaskCleanupStep) -> Result<bool> {
         let tip = step
             .tip
             .as_deref()
@@ -796,7 +828,7 @@ impl TaskCleanupGit {
                 }
                 // An intact, clean checkout proves Git did not remove it. A
                 // partial deletion or an unreadable checkout stays unknown.
-                self.preflight_removal(step, branch_tip, deadline)
+                self.preflight_removal(manager, step, branch_tip, deadline)
                     .await
                     .map_err(|_| unknown_effect())?;
                 Ok(false)
