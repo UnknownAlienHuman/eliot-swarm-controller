@@ -56,9 +56,11 @@ use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CreateEventW, CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    GetProcessTimes, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread,
+    STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 /// Check that a process belongs to an active Windows desktop session.
@@ -374,6 +376,79 @@ fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
     }
     // SAFETY: DuplicateHandle returned a uniquely owned handle on success.
     Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
+}
+
+enum ProcessHandleList {
+    ConsoleJob,
+    UpdateStdio,
+}
+
+struct ProcessAttributes<'a> {
+    storage: Vec<usize>,
+    _handles: &'a [HANDLE],
+}
+
+impl<'a> ProcessAttributes<'a> {
+    fn new(handles: &'a [HANDLE], kind: ProcessHandleList) -> Result<Self> {
+        let (attribute, size_error, init_error, set_error) = match kind {
+            ProcessHandleList::ConsoleJob => (
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                "size console attributes",
+                "initialize console attributes",
+                "set console Job attribute",
+            ),
+            ProcessHandleList::UpdateStdio => (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                "size update daemon process attributes",
+                "initialize update daemon process attributes",
+                "set update daemon inherited handles",
+            ),
+        };
+        let mut bytes = 0;
+        // SAFETY: a null list requests the required size for one attribute.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io_error(size_error, std::io::Error::last_os_error()));
+        }
+        let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        // SAFETY: the buffer is aligned and has at least the requested size.
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) } == 0 {
+            return Err(io_error(init_error, std::io::Error::last_os_error()));
+        }
+        let attributes = Self {
+            storage,
+            _handles: handles,
+        };
+        // SAFETY: both attributes take HANDLE arrays. The borrow keeps the
+        // array live while CreateProcessW uses the attribute list.
+        if unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                attribute as usize,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(io_error(set_error, std::io::Error::last_os_error()));
+        }
+        Ok(attributes)
+    }
+
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for ProcessAttributes<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this buffer contains a successfully initialized attribute list.
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
 }
 
 pub fn with_job_breakaway<T>(
