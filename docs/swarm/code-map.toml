@@ -1280,6 +1280,7 @@ take = "Reuse the pure wait-reason classification pattern and current owner-inbo
 why = "The Store owner inbox calls mover for legacy Agent and queue waits. The Task detector uses committed Task counters and verified F/K; retain the existing diagnostic readback."
 src = "checked"
 edits = [
+  { stage = 7, what = "Remove the Agent Goal liveness classifier after its final projection caller retires. Retain the ordinary Agent classifications and historical Inbox kind decoding.", symbols = ["LivenessObject::Goal"] },
   { stage = 3, what = "Use mover as a diagnostic donor only. Project Task waits from committed reasons and keep ordinary inbox classifications.", refs = ["crates/eliot-core/src/liveness.rs:5", "crates/eliot-core/src/liveness.rs:110", "crates/eliot-core/src/liveness.rs:454"], symbols = ["mover"] },
   { stage = 7, what = "Classify Task liveness from committed Stop, Hold and Gate reasons. Keep ordinary Agent attention signals outside Task admission.", refs = ["crates/eliot-core/src/liveness.rs:135", "crates/eliot-core/src/liveness.rs:147", "crates/eliot-core/src/liveness.rs:169", "crates/eliot-core/src/liveness.rs:181", "crates/eliot-core/src/liveness.rs:202", "crates/eliot-core/src/liveness.rs:224", "crates/eliot-core/src/liveness.rs:238", "crates/eliot-core/src/liveness.rs:250", "crates/eliot-core/src/liveness.rs:277", "crates/eliot-core/src/liveness.rs:289", "crates/eliot-core/src/liveness.rs:319", "crates/eliot-core/src/liveness.rs:329", "crates/eliot-core/src/liveness.rs:335", "crates/eliot-core/src/liveness.rs:365", "crates/eliot-core/src/liveness.rs:377", "crates/eliot-core/src/liveness.rs:396", "crates/eliot-core/src/liveness.rs:428", "crates/eliot-core/src/liveness.rs:440"], symbols = ["crate::api::OwnerInboxKind::Agent", "crate::api::OwnerInboxKind::BlockedGoal", "crate::api::OwnerInboxKind::HarnessRequest", "crate::api::OwnerInboxKind::Hold", "crate::api::OwnerInboxKind::LaunchQueue", "crate::api::OwnerInboxKind::UnknownCommand", "crate::api::OwnerInboxKind::UnknownTurn"] },
 ]
@@ -5992,6 +5993,7 @@ why = "реестр генерирует диспетчер, роли и MCP, н
 src = "reuse-map"
 edits = [
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits.", refs = ["crates/eliot/src/cli/support.rs:3", "crates/eliot/src/cli/support.rs:5", "crates/eliot/src/cli/support.rs:574", "crates/eliot/src/cli/support.rs:589", "crates/eliot/src/cli/support.rs:675", "crates/eliot/src/cli/support.rs:696"], symbols = ["super::waits::WaitClient", "super::waits::WaitClient::Caller", "super::waits::pause", "super::waits::retryable_wait_read", "super::waits::wait_read"] },
+  { stage = 12, what = "Remove CLI retry branches for retired Rule catch-up and timer run methods. Keep historical command readback through command.get.", symbols = ["call_mutation", "read_mutation"] },
 ]
 
 [[entry]]
