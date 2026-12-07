@@ -1385,17 +1385,36 @@ impl WorkspaceGit {
             }
         };
 
-        let proof = if matches!(prior, eliot_core::WorkspaceHeadIdentity::Detached { head } if head == target_head)
+        let proof = if let (eliot_core::WorkspaceHeadIdentity::Detached { head }, Some(proof)) =
+            (prior, prior_proof)
         {
-            let proof = prior_proof.filter(|proof| proof.reflog_to == *target_head);
-            let proof = proof.ok_or_else(|| {
-                problem(
-                    ErrorCode::WorkspaceBranchUnattributed,
-                    "unchanged detached HEAD lacks its prior checkout proof",
+            self.verify_detached_checkout_reflog(
+                &subject.target,
+                proof,
+                &proof.reflog_to,
+                deadline,
+            )
+            .await?;
+            if head != target_head {
+                let start = preparation
+                    .outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str())
+                    .ok_or_else(|| {
+                        problem(
+                            ErrorCode::WorkspaceBranchUnattributed,
+                            "prior detached generation has no start-bound commit evidence",
+                        )
+                    })?;
+                self.verify_detached_commit_chain(
+                    &subject.target,
+                    start,
+                    head,
+                    target_head,
+                    deadline,
                 )
-            })?;
-            self.verify_detached_checkout_reflog(&subject.target, proof, target_head, deadline)
                 .await?;
+            }
             proof.clone()
         } else {
             let checkouts = self.checkout_reflog(&subject.target, deadline).await?;
@@ -1581,6 +1600,98 @@ impl WorkspaceGit {
                 ErrorCode::WorkspaceBranchUnattributed,
                 "latest detached checkout reflog no longer matches the retained proof",
             ));
+        }
+        Ok(())
+    }
+
+    /// A commit advances detached HEAD without a checkout transition. Each
+    /// ordinary single-parent commit needs a receipt from the exact prior
+    /// Runtime's Git hook; reset, rebase, and checkout records hold.
+    async fn verify_detached_commit_chain(
+        &self,
+        worktree: &Repository,
+        start: &str,
+        prior: &str,
+        head: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        const MAX_HEAD_REFLOG_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_COMMITS: usize = 32;
+        let invalid = || {
+            problem(
+                ErrorCode::WorkspaceBranchUnattributed,
+                "detached HEAD did not advance solely through retained commits",
+            )
+        };
+        let path = worktree.git_dir.join("logs").join("HEAD");
+        reject_links(&path).map_err(|_| invalid())?;
+        let mut raw = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_HEAD_REFLOG_BYTES + 1).read_to_end(&mut raw))
+            .map_err(|_| invalid())?;
+        if raw.len() as u64 > MAX_HEAD_REFLOG_BYTES || !raw.ends_with(b"\n") {
+            return Err(invalid());
+        }
+        let owned = read_checkout_evidence(worktree, start)?;
+        let mut chain = Vec::new();
+        let mut expected = head;
+        for line in raw[..raw.len() - 1].rsplit(|byte| *byte == b'\n') {
+            if expected == prior {
+                break;
+            }
+            if chain.len() == MAX_COMMITS {
+                return Err(invalid());
+            }
+            let separator = line
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .ok_or_else(invalid)?;
+            let (metadata, subject_with_tab) = line.split_at(separator);
+            let subject = &subject_with_tab[1..];
+            let subject = std::str::from_utf8(subject).map_err(|_| invalid())?;
+            if !subject.starts_with("commit: ") || subject.contains(['\t', '\r', '\n']) {
+                return Err(invalid());
+            }
+            let metadata = std::str::from_utf8(metadata).map_err(|_| invalid())?;
+            let fields = metadata.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 5 {
+                return Err(invalid());
+            }
+            let (old, new) = (fields[0], fields[1]);
+            if !is_git_oid(old) || !is_git_oid(new) || new != expected {
+                return Err(invalid());
+            }
+            let at = fields[fields.len() - 2]
+                .parse::<i64>()
+                .map_err(|_| invalid())?;
+            let receipt = format!("commit:{old}:{new}\t{subject}\tHEAD@{{{at}}}\t{new}");
+            if owned.lines().filter(|line| *line == receipt).count() != 1 {
+                return Err(invalid());
+            }
+            chain.push((new.to_owned(), old.to_owned()));
+            expected = old;
+        }
+        if expected != prior || chain.is_empty() {
+            return Err(invalid());
+        }
+        let mut args = vec!["rev-list", "--parents", "--no-walk=unsorted"];
+        args.extend(chain.iter().map(|(oid, _)| oid.as_str()));
+        let parents = self.read(&worktree.root, &args, deadline).await?;
+        let parents = std::str::from_utf8(&parents).map_err(|_| invalid())?;
+        let mut seen = BTreeSet::new();
+        for line in parents.lines() {
+            let mut fields = line.split_whitespace();
+            let oid = fields.next().ok_or_else(invalid)?;
+            let parent = fields.next().ok_or_else(invalid)?;
+            if fields.next().is_some()
+                || !chain.iter().any(|(new, old)| new == oid && old == parent)
+                || !seen.insert(oid)
+            {
+                return Err(invalid());
+            }
+        }
+        if seen.len() != chain.len() {
+            return Err(invalid());
         }
         Ok(())
     }

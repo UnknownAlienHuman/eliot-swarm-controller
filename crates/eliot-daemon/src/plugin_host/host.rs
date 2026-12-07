@@ -5477,13 +5477,23 @@ while read -r old new ref; do
     commit=${tail#*$(printf '\t')}
     [ "$commit" != "$tail" ] || exit 0
     case "$commit" in *$(printf '\t')*) exit 0 ;; esac
-    case "$subject" in "checkout: moving from "*) ;; *) exit 0 ;; esac
-    if [ -z "$destination" ]; then
-        case "$subject" in *" to "*) destination=${subject##* to } ;; *) exit 0 ;; esac
-        [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
-        case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
-        [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
-    fi
+    case "$subject" in
+        "checkout: moving from "*)
+            if [ -z "$destination" ]; then
+                case "$subject" in *" to "*) destination=${subject##* to } ;; *) exit 0 ;; esac
+                [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
+                case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
+                [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
+            fi
+            ;;
+        "commit: "*)
+            [ "$detached" = 1 ] && [ "${#old}" = "${#new}" ] || exit 0
+            case "$old" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
+            [ "$commit" = "$new" ] || exit 0
+            destination="commit:$old:$new"
+            ;;
+        *) exit 0 ;;
+    esac
     path="$dir/swarm-checkouts-$ELIOT_CHECKOUT_START"
     [ ! -L "$path" ] || exit 0
     if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge 65536 ]; then exit 0; fi

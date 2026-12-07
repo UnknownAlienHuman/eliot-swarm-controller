@@ -494,15 +494,13 @@ fn valid_branch_switch_evidence(
     )
 }
 
-fn prior_workspace_head_identity(
-    workspace: &WorkspacePreparation,
-) -> Option<core::WorkspaceHeadIdentity> {
+fn prior_workspace_ready_result(workspace: &WorkspacePreparation) -> Option<&Value> {
     let outcome = workspace
         .outcome
         .as_ref()?
         .get("resume_previous")?
         .get("outcome")?;
-    let result = (outcome["stage"] == "creation")
+    (outcome["stage"] == "creation")
         .then(|| outcome.get("result"))
         .flatten()
         .filter(|result| {
@@ -511,7 +509,13 @@ fn prior_workspace_head_identity(
                 Some("verified" | "verified_detached")
             )
         })
-        .or_else(|| outcome.get("verified_creation"))?;
+        .or_else(|| outcome.get("verified_creation"))
+}
+
+fn prior_workspace_head_identity(
+    workspace: &WorkspacePreparation,
+) -> Option<core::WorkspaceHeadIdentity> {
+    let result = prior_workspace_ready_result(workspace)?;
     let head = result.get("head")?.as_str()?.to_owned();
     match result.get("state")?.as_str()? {
         "verified" => Some(core::WorkspaceHeadIdentity::Symbolic {
@@ -521,6 +525,38 @@ fn prior_workspace_head_identity(
         "verified_detached" => Some(core::WorkspaceHeadIdentity::Detached { head }),
         _ => None,
     }
+}
+
+fn prior_workspace_detached_drift(
+    workspace: &WorkspacePreparation,
+) -> Option<core::WorkspaceDetachedDrift> {
+    let result = prior_workspace_ready_result(workspace)?;
+    (result["state"] == "verified_detached")
+        .then(|| result.get("checkout_drift"))
+        .flatten()
+        .and_then(|drift| serde_json::from_value(drift.clone()).ok())
+}
+
+fn prior_detached_start_applied(
+    tx: &Transaction<'_>,
+    agent: i64,
+    workspace: &WorkspacePreparation,
+) -> Result<bool> {
+    let Some(start) = workspace
+        .outcome
+        .as_ref()
+        .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str())
+    else {
+        return Ok(false);
+    };
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands
+         WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
+           AND verb IN ('launch','resume'))",
+        params![start, agent, workspace.target_generation.saturating_sub(1)],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
 }
 
 pub(super) fn load_workspace(
@@ -3743,6 +3779,7 @@ impl Store {
                     } => {
                         validate_git_oid(&head)?;
                         let prior = prior_workspace_head_identity(&workspace);
+                        let prior_detached_proof = prior_workspace_detached_drift(&workspace);
                         let owner = load_agent_by_num(&tx, agent_num)?;
                         let owner_ready = owner.is_some_and(|agent| {
                             command.command.generation == Some(agent.generation)
@@ -3754,20 +3791,43 @@ impl Store {
                         let identity_valid = match checkout_drift {
                             Some(drift) => {
                                 let reflog_target = drift.reflog_to.as_bytes();
+                                let inherited = matches!(
+                                    prior,
+                                    Some(core::WorkspaceHeadIdentity::Detached { .. })
+                                ) && prior_detached_proof.as_ref() == Some(&drift);
+                                let head_valid = if inherited {
+                                    match prior.as_ref() {
+                                        Some(core::WorkspaceHeadIdentity::Detached {
+                                            head: prior_head,
+                                        }) => {
+                                            head == *prior_head
+                                                || prior_detached_start_applied(
+                                                    &tx, agent_num, &workspace,
+                                                )?
+                                        }
+                                        _ => false,
+                                    }
+                                } else {
+                                    prior.as_ref() == Some(&drift.prior)
+                                        && head.get(..drift.reflog_to.len()).is_some_and(|prefix| {
+                                            prefix.eq_ignore_ascii_case(&drift.reflog_to)
+                                        })
+                                        && drift
+                                            .git_checkout
+                                            .as_ref()
+                                            .is_none_or(|proof| proof.head == head)
+                                        && drift.native_generation == command.command.generation
+                                };
                                 drift.original_branch == workspace.requested_branch
-                                    && prior.as_ref() == Some(&drift.prior)
                                     && !drift.reflog_from.is_empty()
                                     && drift.reflog_from != drift.reflog_to
                                     && (7..=64).contains(&reflog_target.len())
                                     && reflog_target.iter().all(u8::is_ascii_hexdigit)
-                                    && head.get(..drift.reflog_to.len()).is_some_and(|prefix| {
-                                        prefix.eq_ignore_ascii_case(&drift.reflog_to)
-                                    })
-                                    && drift
-                                        .git_checkout
-                                        .as_ref()
-                                        .is_none_or(|proof| proof.head == head)
-                                    && drift.native_generation == command.command.generation
+                                    && head_valid
+                                    && (!inherited
+                                        || drift.native_generation.is_some_and(|generation| {
+                                            generation < workspace.target_generation
+                                        }))
                                     && valid_checkout_evidence(
                                         &tx,
                                         agent_num,

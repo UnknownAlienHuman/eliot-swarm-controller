@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         && env::var_os("ELIOT_CHECKOUT_START").is_some()
         && env::var_os("ELIOT_CHECKOUT_WORKTREE").is_some()
     {
-        record_checkout_hook(status.to_str() == Some("committed"));
+        record_git_head_hook(status.to_str() == Some("committed"));
         return ExitCode::SUCCESS;
     }
     let mut arguments = env::args_os();
@@ -235,10 +235,10 @@ fn main() -> ExitCode {
 
 /// Git invokes the named reference-transaction hook with its phase as argv[1].
 /// Errors are advisory: a failed hook never turns a successful Git operation
-/// into a failure. Resume still requires this exact evidence or a native tool
-/// receipt for every changed checkout.
+/// into a failure. Resume requires exact checkout evidence and each detached
+/// commit's old and new OIDs bound to its reflog row.
 #[cfg(windows)]
-fn record_checkout_hook(committed: bool) {
+fn record_git_head_hook(committed: bool) {
     use std::io::Read;
 
     if !committed {
@@ -262,9 +262,9 @@ fn record_checkout_hook(committed: bool) {
     {
         return;
     }
-    let Some((new, receipt)) = input.lines().find_map(|line| {
+    let Some((old, new, receipt)) = input.lines().find_map(|line| {
         let mut fields = line.split(' ');
-        let _old = fields.next()?;
+        let old = fields.next()?;
         let new = fields.next()?;
         if fields.next() != Some("HEAD") || fields.next().is_some() {
             return None;
@@ -279,7 +279,7 @@ fn record_checkout_hook(committed: bool) {
         } else {
             return None;
         };
-        Some((new, receipt))
+        Some((old, new, receipt))
     }) else {
         return;
     };
@@ -328,23 +328,32 @@ fn record_checkout_hook(committed: bool) {
     }) else {
         return;
     };
-    if !subject.starts_with("checkout: moving from ") {
-        return;
-    }
-    let branch = if !receipt.is_empty() {
-        receipt
-    } else {
-        let Some(destination) = subject.rsplit_once(" to ").map(|(_, token)| token) else {
-            return;
-        };
-        if !(7..=64).contains(&destination.len())
-            || !destination.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !new.starts_with(destination)
-            || commit != new
-        {
-            return;
+    let receipt = if subject.starts_with("checkout: moving from ") {
+        if !receipt.is_empty() {
+            receipt
+        } else {
+            let Some(destination) = subject.rsplit_once(" to ").map(|(_, token)| token) else {
+                return;
+            };
+            if !(7..=64).contains(&destination.len())
+                || !destination.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !new.starts_with(destination)
+                || commit != new
+            {
+                return;
+            }
+            destination.to_owned()
         }
-        destination.to_owned()
+    } else if subject.starts_with("commit: ")
+        && receipt.is_empty()
+        && old.len() == new.len()
+        && matches!(new.len(), 40 | 64)
+        && old.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && commit == new
+    {
+        format!("commit:{old}:{new}")
+    } else {
+        return;
     };
     let path = dir.join(format!("swarm-checkouts-{start}"));
     match std::fs::symlink_metadata(&path) {
@@ -358,12 +367,12 @@ fn record_checkout_hook(committed: bool) {
         .open(path)
     {
         use std::io::Write;
-        let _ = writeln!(file, "{branch}\t{row}");
+        let _ = writeln!(file, "{receipt}\t{row}");
     }
 }
 
 #[cfg(not(windows))]
-fn record_checkout_hook(_: bool) {}
+fn record_git_head_hook(_: bool) {}
 
 #[cfg(windows)]
 #[expect(
