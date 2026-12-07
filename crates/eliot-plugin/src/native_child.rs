@@ -97,14 +97,6 @@ impl ChildLifecycle {
         self.terminal = status.map(str::to_owned);
     }
 
-    /// Observation ended while the child was still open. Preserve any
-    /// committed terminal and let callers record a gap for the lost source.
-    pub fn observation_lost(&mut self) -> bool {
-        let open = !self.unknown && self.terminal.is_none();
-        self.unknown |= open;
-        open
-    }
-
     pub fn plan(&self, registered: bool, fact: ChildFact) -> ChildAction {
         if self.unknown {
             return ChildAction::Ignore;
