@@ -148,58 +148,7 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn assignment_generation_drained(
-    connection: &Connection,
-    agent: i64,
-    generation: i64,
-) -> Result<bool> {
-    if capacity::has_owned_exit_and_reader_drain_tx(connection, agent, generation)? {
-        return Ok(true);
-    }
-    // Exited PID rows can be pruned after release. Keep the release effective
-    // once the durable owned-exit and closed OS-source facts prove it.
-    let owner = format!("agent:{}#{generation}", format_agent_id(agent));
-    connection
-        .query_row(
-            "SELECT EXISTS (
-            SELECT 1 FROM agents a
-            JOIN owned_exits e ON e.agent=a.id AND e.generation=?2
-            JOIN source_state os ON os.agent=a.id AND os.generation=e.generation
-                                AND os.source='os' AND os.state='closed'
-            WHERE a.id=?1 AND a.capacity_generation IS NOT ?2
-              AND NOT EXISTS (SELECT 1 FROM processes p WHERE p.owner=?3 AND p.state!='exited')
-         )",
-            params![agent, generation, owner],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())
-}
-
 impl Store {
-    pub fn require_legacy_folder_intents_drained(&self) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let pending: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT id FROM launch_intents
-                 WHERE json_type(request,'$.args.assignment') IS NOT NULL
-                 ORDER BY id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(id) = pending {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!(
-                    "legacy folder launch intent {id} is still queued. Settle it under its original id on a compatible previous daemon before retrying startup"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         validate_key(key)?;
