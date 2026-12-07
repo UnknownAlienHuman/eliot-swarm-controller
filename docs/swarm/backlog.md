@@ -311,7 +311,28 @@ Open alongside earlier stages.
 **Что появляется.** A measured baseline for the current writer, followed by a targeted change if a latency limit is missed.
 
 - [ ] **Measure the shipped writer.** Run 600 seconds after warm-up for each of 1, 4 and 16 senders over real daemon IPC, with command admission, source batches and owner controls. Run a separate 600-second workload with 10 real managed Agents carrying Tasks through the Stage 8 flow. Measure p50/p99 from writer request to acquisition and from daemon RPC ingress to successful COMMIT by operation class. Record owner durable ACK separately and report offered load, committed throughput, refusals and unknown outcomes. Collect checkpoint and backup timing when these operations coincide with the tail. Extend the existing IPC probe only as needed to cover these boundaries.
-  Windows Stage 8 run on `9fe4a857a` with observation-only timing at `ef70faf8c`, 2026-12-07 01:12 UTC. Ten closed-loop managed Codex 0.174.0 Task lanes used a private loopback Responses fixture. All ten Attempts ran at the warm-up gate, with a median of two in the active-turn phase during the 600-second window. The run completed 333 reports and recorded 2,242 successful RPC commits (3.74/s), 54 stale-generation Stop callback refusals, and no unknown controller or fact outcomes. All 333 retained correction markers reached Codex. Writer acquisition p99 ranged from 43.4 to 121.1 ms and RPC-to-COMMIT p99 from 191.6 to 434.8 ms across the six measured classes. Both limits were exceeded. Per-class p50/p99 and separate durable Owner ACK samples are retained in `a1270-5/s9-stage8-9fe4a857/20261207T011124Z/summary.json`. The two retention checkpoints recorded frame counts and timestamps. Their elapsed times were not captured, and the run log contains no backup record.
+  Windows Stage 8 run on `9fe4a857a` with observation-only timing at `ef70faf8c`, 2026-12-07 01:12 UTC. Ten closed-loop managed Codex 0.174.0 Task lanes used a private loopback Responses fixture. All ten Attempts ran at the warm-up gate, with a median of two in the active-turn phase during the 600-second window. The run completed 333 reports and recorded 2,242 successful RPC commits (3.74/s), 54 stale-generation Stop callback refusals, and no unknown controller or fact outcomes. All 333 retained correction markers reached Codex. Writer acquisition p99 ranged from 43.4 to 121.1 ms and RPC-to-COMMIT p99 from 191.6 to 434.8 ms across the six measured classes. Both limits were exceeded. Per-class p50/p99 and separate durable Owner ACK samples are retained in `a1270-5/s9-stage8-9fe4a857/20261207T011124Z/summary.json`. The two retention checkpoints recorded frame counts and timestamps. Closure still needs checkpoint elapsed time for this workload. The busy checkpoint's timestamp falls within the estimated ingress-to-COMMIT interval of a 285.3 ms Stop callback, above its class's 242.4 ms p95. The run log contains no backup record.
+
+  Windows IPC sender baseline on `9fe4a857a`, 2026-12-07, Windows 11 build 26300 on Samsung 990 PRO with bundled SQLite 3.54.1 in WAL/FULL mode. Each fresh stand ran a 30-second warm-up and 600 measured seconds with 1, 4, or 16 driver senders at 25 Hz per sender. One fixed Codex 0.174.0 producer used loopback Responses and the authenticated native `events.put` path throughout each leg. The private dev build adds source timing only. Exact build identity, patch, per-class counts, outcome readbacks, and checkpoint timestamps are retained in `a1081-7/s9-ipc-9fe4a857`.
+
+  | Senders | Offered IPC slots | Missed slots | Successful IPC replies / s | Fresh native batches |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 1 | 15,000 | 430 | 14,570 / 24.28 | 796 |
+  | 4 | 59,998 | 12,336 | 47,662 / 79.44 | 800 |
+  | 16 | 239,994 | 143,081 | 96,913 / 161.52 | 796 |
+
+  Latencies are writer request to acquisition and RPC ingress to successful COMMIT, both p50/p99 in milliseconds.
+
+  | Operation | 1 writer | 1 COMMIT | 4 writer | 4 COMMIT | 16 writer | 16 COMMIT |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `command.submit` | 3.5/18.5 | 16.3/78.2 | 8.5/61.8 | 51/190 | 29.1/160 | 135/380 |
+  | `var.set` | 2.9/38.7 | 8/58 | 15.6/65.8 | 21.5/83.8 | 22.2/120 | 30/135 |
+  | `task.stop` | 0.1/15.6 | 11.6/75.2 | 15.4/70.3 | 41.3/160 | 45.1/170 | 105/305 |
+  | `task.resume` | 2.1/13.1 | 25.1/73.4 | 15.5/65.6 | 59/155 | 45.8/185 | 120/335 |
+  | `events.put` | 8.2/37.4 | 17.0/52.5 | 18.5/132.1 | 30.2/143.5 | 43.4/159.2 | 59.1/227.8 |
+
+  Durable Owner ACK p50/p99 in sender order was 32.9/220, 61.4/305, and 130/340 ms for `task.stop` and 46.8/165, 78/240, and 145/395 ms for `task.resume`. Each leg completed 199 timed native inputs. Driver and source RPCs recorded zero refusals and unknowns. The Store matched the control journal in each stand, and each applied benchmark emit had one Event. The two in-window checkpoint durations were 14.9/57.9 ms at one sender, 32.3/17.5 ms at four, and 45.7/30.1 ms at sixteen. Both passes at one and sixteen reported busy. No backup was observed. Median host CPU was 46.9%, 69.0%, and 37.7%, respectively. Every measured class exceeded both p99 limits at each sender count.
+
   Needs: the Stage 8 end-to-end Task path and its retained workload measurements.
 - [ ] **Fix the measured writer bottleneck.** Close as `no_change` if the baseline meets the latency limits and preserves the required outcomes. Otherwise change the single boundary that accounts for the miss. Move a blocking read to an existing committed snapshot if that wait drives the tail. If commit cost drives it, group only already-ready operations using the existing transaction path, the Store's batch cap and a savepoint per operation. Retain each known refusal before the outer COMMIT. After an unknown COMMIT, fence dispatch and resolve each original ID and digest before retry.
   Needs: item 1 and a measured cause. `no_change` needs the baseline evidence only.
