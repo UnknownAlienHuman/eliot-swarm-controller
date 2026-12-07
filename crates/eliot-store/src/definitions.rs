@@ -9,7 +9,7 @@ use eliot_core::api::{
     RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetResponse, TriggerDefinition,
     TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetResponse,
     WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
-    default_legacy_profile_account_id,
+    default_legacy_profile_account_id, seeded_profile_route_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -330,6 +330,14 @@ impl Store {
             now,
             |tx, revision, definition| {
                 definition.validate()?;
+                if definition
+                    .route
+                    .iter()
+                    .any(|route| route.legacy_profile.is_some())
+                {
+                    let previous = routes(tx)?.definition;
+                    definition.require_retained_profile_routes(previous.as_ref())?;
+                }
                 if revision == 1 {
                     capacity::migrate_account_bindings_tx(tx, definition)?;
                     provider_holds::migrate_route_holds_tx(tx, revision, definition)?;
@@ -480,6 +488,7 @@ impl Store {
                     seed_retained_profiles(&tx, &mut routes)?;
                 }
                 routes.validate()?;
+                routes.require_retained_profile_routes(None)?;
                 capacity::migrate_account_bindings_tx(&tx, &routes)?;
                 provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
                 insert_definition(&tx, ROUTES, 1, &routes)?;
@@ -753,7 +762,7 @@ fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -
                 .find(|bound| bound["scope"].as_str() == Some(scope.as_str()))
                 .and_then(|bound| bound["max_live"].as_u64())
         });
-        routes.seed_legacy_profile(
+        routes.seed_profile_route(
             &profile,
             &harness,
             profile_model(&snapshot),
@@ -1180,7 +1189,6 @@ pub(super) fn resolve_route(
     let route_matches = |route: &&core::api::RouteDefinition| {
         route.harness == agent.harness
             && route.legacy_profile.is_none()
-            && model.is_none_or(|model| route.model == model)
             && legacy
                 .as_ref()
                 .is_none_or(|account| route.account == *account)
@@ -1190,17 +1198,42 @@ pub(super) fn resolve_route(
             && route.harness == agent.harness
             && route.account == legacy_profile_account
     });
-    let named = routes
-        .route
-        .iter()
-        .filter(route_matches)
-        .find(|route| route.id == agent.profile);
-    let route = named
+    let find = |id: &str, model: &str| {
+        routes
+            .route
+            .iter()
+            .filter(route_matches)
+            .find(|route| route.id == id && route.model == model)
+    };
+    let scoped_route = |model| {
+        let id = seeded_profile_route_id(
+            &agent.harness,
+            &agent.profile,
+            &legacy_profile_account,
+            model,
+        );
+        find(&id, model)
+    };
+    let route = model
+        .and_then(|model| find(&agent.profile, model))
         .or(seeded)
+        .or_else(|| model.and_then(scoped_route))
         .or_else(|| {
-            let mut matching = routes.route.iter().filter(route_matches);
+            let model = model?;
+            let mut matching = routes.route.iter().filter(route_matches).filter(|route| {
+                route.model == model && !core::api::is_scoped_profile_route_id(&route.id)
+            });
             let first = matching.next()?;
             matching.next().is_none().then_some(first)
+        })
+        .or_else(|| {
+            agent.profile_snapshot["model"]
+                .as_str()
+                .is_none()
+                .then(|| {
+                    find(&agent.profile, NATIVE_DEFAULT_ROUTE_MODEL)
+                        .or_else(|| scoped_route(NATIVE_DEFAULT_ROUTE_MODEL))
+                })?
         })
         .ok_or_else(|| {
             Error::new(
@@ -1211,11 +1244,5 @@ pub(super) fn resolve_route(
                 ),
             )
         })?;
-    if model.is_none() && route.legacy_profile.is_none() {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "accepted route requires an explicit matching profile model",
-        ));
-    }
     Ok(bind(route))
 }

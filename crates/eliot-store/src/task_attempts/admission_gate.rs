@@ -978,7 +978,7 @@ fn provider_fallback_routes_on(
 }
 
 fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
-    route.legacy_profile.is_none()
+    route.has_task_model()
         && HarnessCapabilities::of(&route.harness)
             .task_route_minimum
             .is_some()

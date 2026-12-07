@@ -9725,7 +9725,7 @@ impl Store {
                 if routes_rev != binding.routes_rev
                     || route.id != binding.route_id
                     || route.qualification_profile() != binding.process_profile_id
-                    || route.legacy_profile.is_some()
+                    || !route.has_task_model()
                 {
                     return Err(Error::new(
                         ErrorCode::StaleRevision,

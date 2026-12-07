@@ -933,9 +933,13 @@ fn plan_profile_routes(
     if changed.is_empty() {
         return Ok(None);
     }
+    let before = definition.route.len();
     changed.sort_unstable_by_key(|(name, _)| name.as_str());
     for (name, profile) in changed {
-        seed_configured_profile(&mut definition, &config, name, profile.get_ref(), true);
+        seed_configured_profile(&mut definition, &config, name, profile.get_ref());
+    }
+    if definition.route.len() == before {
+        return Ok(None);
     }
     definition.validate()?;
     require_definition_safe(&definition, policy)?;

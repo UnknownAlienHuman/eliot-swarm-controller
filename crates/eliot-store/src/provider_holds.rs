@@ -3732,7 +3732,7 @@ fn standalone_probe_routes(
         .into_iter()
         .flat_map(|routes| routes.route)
     {
-        if !harnesses.contains(&route.harness.as_str()) || route.legacy_profile.is_some() {
+        if !harnesses.contains(&route.harness.as_str()) || !route.has_task_model() {
             continue;
         }
         if let Some(qualification) = super::definitions::latest_qualification(conn, &route.id)?
