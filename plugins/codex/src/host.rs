@@ -4625,8 +4625,9 @@ impl CodexPlugin {
                 "owned app-server cleanup is unconfirmed; no thread/resume or input was sent",
             );
         }
-        // rust-v0.167.1 Config::multi_agent_version_override requires agents.enabled=false
-        // and multi_agent_v2=false: model metadata can bypass multi_agent=false alone.
+        // Deny via agents.enabled=false and multi_agent_v2=false: the deprecated
+        // features.multi_agent key is ignored by the version override and only
+        // logs a deprecation warning per session.
         // Apply the documented dotted config overrides to every start and resume,
         // including profiles that preserve the native reasoning-effort default.
         let thread_config = NativeThreadConfigOverrides::from_profile(

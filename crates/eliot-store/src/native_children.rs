@@ -452,13 +452,13 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         if let Some((retained_request, retained_ack)) = retained {
-            if decode_child_registration(&retained_request)? != request {
+            if decode_typed_json::<ChildRegistration>(&retained_request)? != request {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "child registration id changed its binding",
                 ));
             }
-            let ack: ChildRegistrationAck = decode_child_registration_ack(&retained_ack)?;
+            let ack: ChildRegistrationAck = decode_typed_json(&retained_ack)?;
             let child =
                 load_agent_by_num(&tx, parse_agent_id(&ack.agent.id)?)?.ok_or_else(|| {
                     Error::new(ErrorCode::SourceIntegrity, "registered child disappeared")
@@ -836,7 +836,7 @@ pub(crate) fn end_native_children_with_parent_tx(
         state,
     ) in rows
     {
-        let ack = decode_child_registration_ack(&ack_json)?;
+        let ack: ChildRegistrationAck = decode_typed_json(&ack_json)?;
         let registered_child = parse_agent_id(&ack.agent.id)?;
         if registered_child != child || ack.agent.generation <= 0 {
             return Err(Error::new(
@@ -923,7 +923,7 @@ fn mark_one_native_child_unavailable_tx(
 ) -> Result<()> {
     let (producer, producer_generation) = producer;
     let (child_num, ack_json) = registration;
-    let ack: ChildRegistrationAck = decode_child_registration_ack(ack_json)?;
+    let ack: ChildRegistrationAck = decode_typed_json(ack_json)?;
     let child = load_agent_by_num(tx, child_num)?.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -1172,7 +1172,7 @@ fn registration_for_child(
             "child is not bound to this producer generation",
         )
     })?;
-    decode_child_registration(&request)
+    decode_typed_json(&request)
 }
 
 /// Backup receipts can outlive the producer's live grant and open source.
@@ -1312,12 +1312,4 @@ pub(super) fn require_families(families: &[String]) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn decode_child_registration(value: &str) -> Result<ChildRegistration> {
-    serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
-}
-
-fn decode_child_registration_ack(value: &str) -> Result<ChildRegistrationAck> {
-    serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
