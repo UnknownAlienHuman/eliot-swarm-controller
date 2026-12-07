@@ -995,8 +995,10 @@ macro_rules! agent_record_columns {
 const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
 const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
     concat!("SELECT ", agent_record_columns!(), " FROM agents");
-// A rebound SEND was admitted before its generation's applied Resume. A
-// later SEND can have a sealed marker from a separate drain of that generation.
+// Startup scans after Runtime adoption and loss reconciliation. A live Agent
+// can recover a planned-update SEND for its exact native binding even when
+// adoption kept its generation. A process-loss SEND still needs an applied
+// Resume admitted after it.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
     "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
        (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
@@ -1019,10 +1021,12 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
                JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
                  AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
                  AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               JOIN commands resumed ON resumed.target=a.id AND resumed.generation=a.generation
-                 AND resumed.verb='resume' AND resumed.state='applied'
-                 AND resumed.rowid>commands.rowid
-               WHERE d.command_id=commands.id AND d.sealed=1)))";
+               WHERE d.command_id=commands.id AND d.sealed=1
+                 AND (d.restart_id NOT GLOB 'process-loss:*' OR EXISTS (
+                     SELECT 1 FROM commands resumed
+                     WHERE resumed.target=a.id AND resumed.generation=a.generation
+                       AND resumed.verb='resume' AND resumed.state='applied'
+                       AND resumed.rowid>commands.rowid)))))";
 
 // The local event and Applied receipt commit together. A targetless user
 // event still in Dispatched has no committed effect and can finish at startup.
@@ -2515,6 +2519,7 @@ impl Store {
             &tx,
             request,
             continuation_brief,
+            self.startup_recovery.map(|startup| startup.through),
             now,
             self.hierarchy_limits,
             self.capacity_policy.as_deref(),
@@ -2571,7 +2576,7 @@ fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
 }
 
 fn has_pending_resume_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: i64,
     generation: i64,
     except_id: &str,
@@ -2590,7 +2595,7 @@ fn has_pending_resume_tx(
 }
 
 /// Whether a `dispatched` and whether an `unknown` stop target this generation.
-fn open_stops_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<(bool, bool)> {
+fn open_stops_tx(tx: &Connection, agent: i64, generation: i64) -> Result<(bool, bool)> {
     tx.query_row(
         "SELECT
              EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
@@ -2613,7 +2618,7 @@ fn has_in_flight_stop_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> R
 /// stopped generation's owned exit and reader drain are proven. After that
 /// proof the old session can no longer act; the stop itself stays unknown and
 /// is never reissued.
-fn stop_fences_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
+fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
     let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
     Ok(dispatched
         || (unknown && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?))
@@ -4752,17 +4757,11 @@ impl Store {
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
         db!(source_state::stale_observe_only_at_restart(&tx, now));
-        let adopted_process_owners = encode_json(
-            &adopted
-                .keys()
-                .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
-                .collect::<Vec<_>>(),
-        )?;
-        db!(tx.execute(
-            "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
-             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
-            params![now, adopted_process_owners],
-        ));
+        let adopted_process_owners = adopted
+            .keys()
+            .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
+            .collect::<Vec<_>>();
+        processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.

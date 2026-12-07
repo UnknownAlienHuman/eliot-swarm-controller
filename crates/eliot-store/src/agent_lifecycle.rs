@@ -1041,7 +1041,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         // Delete prunes the tree's history in this transaction.
         withdraw_swarm_notes_tx(tx, *agent, "agent_deleted", now, None)?;
     }
-    delete_db!(tx.execute("DELETE FROM processes WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE processes.owner GLOB 'agent:a'||d.id||'#*' OR processes.owner GLOB 'workspace:a'||d.id||'#*')",[]));
+    delete_db!(processes::delete_tree_processes(tx));
     delete_db!(tx.execute("DELETE FROM child_process_counts WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE child_process_counts.owner GLOB 'agent:a'||d.id||'#*' OR child_process_counts.owner GLOB 'workspace:a'||d.id||'#*')",[]));
     // Preserve existing mutation receipts. Create retry tombstones only
     // for commands whose identities would otherwise disappear.
@@ -1082,8 +1082,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
              OR successor IN (SELECT id FROM deleted_agents)",
         []
     ));
+    delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     for (table, column) in [
-        ("agent_config", "agent"),
         ("agent_edits", "agent"),
         ("workspaces", "agent"),
         ("agent_wakes", "agent"),

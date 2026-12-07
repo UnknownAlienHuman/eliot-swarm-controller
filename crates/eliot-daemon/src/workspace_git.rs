@@ -30,8 +30,8 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 pub(crate) mod containment;
 mod readback;
-pub(crate) use readback::ProjectReadCache;
 pub(crate) use readback::{CheckoutReadStamp, DiffCheckout};
+pub(crate) use readback::{ProjectReadCache, watch_checkout};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use readback::{checkout_git_dirs, linked_watch_admin};
 
