@@ -347,6 +347,9 @@ impl Router {
             return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
         }
         if admit {
+            if store.has_due_task_cleanup(task_id, now_ms())? {
+                return Ok(Some(TaskDispatch::Cleanup));
+            }
             if let Some((scope, false)) = intent {
                 return Ok(Some(TaskDispatch::Runtime(scope, false)));
             }
@@ -360,13 +363,8 @@ impl Router {
         if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
             return Ok(Some(TaskDispatch::Steer(steer)));
         }
-        if admit {
-            if store.has_due_task_cleanup(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Cleanup));
-            }
-            if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
-                return Ok(Some(TaskDispatch::InfraProbe));
-            }
+        if admit && store.due_task_infra_probe(task_id, now_ms())?.is_some() {
+            return Ok(Some(TaskDispatch::InfraProbe));
         }
         Ok(None)
     }
@@ -1087,6 +1085,16 @@ impl Router {
         {
             Ok(workspace) => workspace,
             Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::Dispatch,
+                        "task.workspace_custody_unproven",
+                        &error,
+                    )
+                    .await;
+            }
             Err(error)
                 if error.failure_where.as_deref()
                     == Some(crate::git_actions::task_publication::WORKSPACE_BASE_FAILURE) =>
@@ -1844,8 +1852,8 @@ impl Router {
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
-                 This Workspace started at its verified committed tip {}. Continue the remaining work \
-                 from that commit using the current task card. The previous comparison base was {}.",
+                 The verified handoff tip is {}. Inspect the retained Workspace and continue the remaining work \
+                 using the current task card. The previous comparison base was {}.",
                 handoff.source.attempt_id,
                 handoff.source.r#gen,
                 handoff.source_revision,

@@ -2336,14 +2336,20 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
             branch = (name != "(detached)").then(|| name.to_owned());
         } else if record.starts_with("# ") {
             continue;
-        } else if let Some(path) = record.strip_prefix("? ") {
-            dirty.push(GitPathStatus {
-                path: git_path(path)?,
-                status: "??".to_owned(),
-                original_path: None,
-            });
-        } else if let Some(path) = record.strip_prefix("! ") {
-            git_path(path)?;
+        } else if let Some((kind, path)) = record
+            .split_once(' ')
+            .filter(|(kind, _)| matches!(*kind, "?" | "!"))
+        {
+            // Git can report a directory as one opaque untracked or ignored
+            // entry. The trailing slash marks its type in porcelain output.
+            let path = git_path(path.strip_suffix('/').unwrap_or(path))?;
+            if kind == "?" {
+                dirty.push(GitPathStatus {
+                    path,
+                    status: "??".to_owned(),
+                    original_path: None,
+                });
+            }
         } else {
             let fields = match record.as_bytes().first() {
                 Some(b'1') => 9,

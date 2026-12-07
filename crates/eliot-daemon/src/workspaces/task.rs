@@ -181,8 +181,7 @@ impl WorkspaceManager {
             let Some(wip) = wip::prepare_task_wip(
                 &workspace.scope,
                 input,
-                &self
-                    .task_workspace_branch(&workspace.scope, workspace.attempt.role)
+                self.task_workspace_branch(&workspace.scope, workspace.attempt.role)
                     .await?,
                 workspace
                     .comparison_base()
@@ -228,13 +227,15 @@ impl WorkspaceManager {
     ) -> Result<TaskWorkspaceResult> {
         use crate::git_monitor::GitProbe;
 
-        let branch = scope.workspace_branch(role);
-        let expected = self.inner.data_root.join("worktrees").join(&branch);
-        if input.requested_branch != self.task_workspace_branch(scope, role).await?
-            || expected.to_str().is_none_or(|path| {
-                eliot_core::workspace_path_key(path)
-                    != eliot_core::workspace_path_key(&input.worktree_path)
-            })
+        let (branch, bound) = self.task_workspace_branch(scope, role).await?;
+        if input.requested_branch != branch
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                scope,
+                role,
+                &input.worktree_path,
+                bound,
+            )
         {
             return Err(problem(
                 ErrorCode::IdentityChanged,
@@ -410,7 +411,7 @@ impl WorkspaceManager {
                 .lock()
                 .await
                 .task_workspace_predecessor(scope, now_ms())?;
-            let handoff = if let Some(predecessor) = predecessor {
+            let handoff = if let Some(predecessor) = predecessor.as_ref() {
                 Some(
                     self.read_task_workspace_handoff(&git, registration, predecessor)
                         .await?,
@@ -429,47 +430,68 @@ impl WorkspaceManager {
             } else {
                 None
             };
-            let seed = handoff
-                .as_ref()
-                .map(|handoff| handoff.tip.as_str())
-                .or_else(|| {
-                    rejected
-                        .as_ref()
-                        .map(|rework| rework.rejected_commit.as_str())
-                });
-            let explicit_base = launch
-                .as_ref()
-                .and_then(|launch| launch.base_oid.as_deref());
-            let explicit_branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
-            let frozen = self
-                .freeze_task_workspace(
-                    &git,
-                    scope,
-                    role,
-                    registration,
-                    seed.or(explicit_base),
-                    explicit_branch,
-                )
-                .await?;
-            let base_oid = if seed.is_some() || explicit_base.is_some() {
-                frozen.base_oid
+            let bound_branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
+            let reused = predecessor
+                .filter(|_| bound_branch.is_some())
+                .and_then(|predecessor| predecessor.preparation);
+            let (input, handoff) = if let Some(input) = reused {
+                (input, handoff)
             } else {
-                let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
-                self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
-                    .await?
-            };
-            crate::automation::verify_project_registration(&self.inner.data_root, registration)
-                .await?;
-            let input = WorkspacePreparationInput {
-                project: registration.id.clone(),
-                repo_path: frozen.repo_path,
-                repo_common_dir: frozen.repo_common_dir,
-                requested_branch: frozen.requested_branch,
-                base_ref: None,
-                base_oid,
-                worktree_path: frozen.worktree_path,
-                frozen_setup: Vec::new(),
-                generated: None,
+                let seed = handoff
+                    .as_ref()
+                    .map(|handoff| handoff.tip.as_str())
+                    .or_else(|| {
+                        rejected
+                            .as_ref()
+                            .map(|rework| rework.rejected_commit.as_str())
+                    });
+                let explicit_base = launch
+                    .as_ref()
+                    .and_then(|launch| launch.base_oid.as_deref());
+                let frozen = self
+                    .freeze_task_workspace(
+                        &git,
+                        scope,
+                        role,
+                        registration,
+                        seed.or(explicit_base),
+                        bound_branch,
+                    )
+                    .await?;
+                let base_oid = if seed.is_some() || explicit_base.is_some() {
+                    frozen.base_oid
+                } else {
+                    let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
+                    self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
+                        .await?
+                };
+                crate::automation::verify_project_registration(&self.inner.data_root, registration)
+                    .await?;
+                let handoff = match (handoff, rejected.as_ref(), explicit_base) {
+                    (None, Some(rework), Some(pinned)) => {
+                        require_task_seed_ancestry(
+                            &frozen.repo_path,
+                            &frozen.repo_common_dir,
+                            pinned,
+                            &base_oid,
+                        )
+                        .await?;
+                        Some(rework.bound_handoff(pinned))
+                    }
+                    (handoff, _, _) => handoff,
+                };
+                let input = WorkspacePreparationInput {
+                    project: registration.id.clone(),
+                    repo_path: frozen.repo_path,
+                    repo_common_dir: frozen.repo_common_dir,
+                    requested_branch: frozen.requested_branch,
+                    base_ref: None,
+                    base_oid,
+                    worktree_path: frozen.worktree_path,
+                    frozen_setup: Vec::new(),
+                    generated: None,
+                };
+                (input, handoff)
             };
             let mut store = self.inner.store.lock().await;
             if store
@@ -482,7 +504,7 @@ impl WorkspaceManager {
                 ));
             }
             let saved = store.reserve_task_workspace(scope, &input, handoff.as_ref(), now_ms())?;
-            (input, saved.scope, false, None, handoff)
+            (input, saved.scope, saved.ready, None, handoff)
         };
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
@@ -528,7 +550,22 @@ impl WorkspaceManager {
                 now_ms(),
             )?;
         } else {
-            require_task_git_verified(git.inspect_retained(&preparation).await)?;
+            let retained = git.inspect_retained(&preparation).await;
+            if let (Some(base), WorkspaceCreationOutcome::Verified { head, .. }) = (
+                launch
+                    .as_ref()
+                    .and_then(|binding| binding.base_oid.as_deref()),
+                &retained,
+            ) {
+                require_task_seed_ancestry(
+                    &preparation.repo_path,
+                    &preparation.repo_common_dir,
+                    base,
+                    head,
+                )
+                .await?;
+            }
+            require_task_git_verified(retained)?;
         }
         let path = PathBuf::from(&preparation.worktree_path);
         let copy_path = path.clone();
@@ -640,7 +677,7 @@ impl WorkspaceManager {
         &self,
         scope: &CommandScope,
         role: eliot_core::AttemptRole,
-    ) -> Result<String> {
+    ) -> Result<(String, bool)> {
         if role == eliot_core::AttemptRole::Executor
             && let Some(branch) = self
                 .inner
@@ -650,9 +687,9 @@ impl WorkspaceManager {
                 .task_launch_binding(&scope.task)?
                 .and_then(|binding| binding.branch)
         {
-            return Ok(branch);
+            return Ok((branch, true));
         }
-        Ok(scope.workspace_branch(role))
+        Ok((scope.workspace_branch(role), false))
     }
 
     async fn fetch_task_base(
@@ -685,7 +722,7 @@ impl WorkspaceManager {
         &self,
         git: &WorkspaceGit,
         registration: &ProjectRegistrationView,
-        source: TaskWorkspaceCustody,
+        source: &TaskWorkspaceCustody,
     ) -> Result<TaskWorkspaceHandoff> {
         let comparison_base = source
             .comparison_base()
@@ -696,25 +733,26 @@ impl WorkspaceManager {
                 )
             })?
             .to_owned();
-        let input = source.preparation.ok_or_else(|| {
+        let input = source.preparation.clone().ok_or_else(|| {
             problem(
                 ErrorCode::SourceIntegrity,
                 "Previous Task Workspace preparation is missing",
             )
         })?;
-        let branch = source.scope.workspace_branch(source.attempt.role);
-        let path = self.inner.data_root.join("worktrees").join(&branch);
+        let (branch, bound) = self
+            .task_workspace_branch(&source.scope, source.attempt.role)
+            .await?;
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
                 != eliot_core::workspace_path_key(&registration.repo_common_dir)
-            || input.requested_branch
-                != self
-                    .task_workspace_branch(&source.scope, source.attempt.role)
-                    .await?
-            || path.to_str().is_none_or(|path| {
-                eliot_core::workspace_path_key(path)
-                    != eliot_core::workspace_path_key(&input.worktree_path)
-            })
+            || input.requested_branch != branch
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                &source.scope,
+                source.attempt.role,
+                &input.worktree_path,
+                bound,
+            )
             || !eliot_core::api::is_git_oid(&comparison_base)
         {
             return Err(problem(
@@ -738,26 +776,15 @@ impl WorkspaceManager {
         } else {
             head
         };
-        let common = Path::new(&preparation.repo_common_dir);
-        let ancestry = GitProbe::new()?
-            .workspace_command_bound(
-                Path::new(&preparation.repo_path),
-                &["merge-base", "--is-ancestor", &comparison_base, &tip],
-                GitBinding {
-                    git_dir: common,
-                    common_dir: common,
-                },
-                Instant::now() + CLEANUP_TIME,
-            )
-            .await?;
-        if ancestry.code != 0 {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "Previous Task Workspace tip is not proven to descend from its comparison base",
-            ));
-        }
+        require_task_seed_ancestry(
+            &preparation.repo_path,
+            &preparation.repo_common_dir,
+            &comparison_base,
+            &tip,
+        )
+        .await?;
         Ok(TaskWorkspaceHandoff {
-            source: source.scope,
+            source: source.scope.clone(),
             source_revision: source.attempt.authorized_rev,
             tip,
             comparison_base,
@@ -1036,6 +1063,67 @@ async fn task_wip_git(
             Instant::now() + GIT_TIME,
         )
         .await
+}
+
+fn task_workspace_path_matches(
+    data_root: &Path,
+    scope: &CommandScope,
+    role: eliot_core::AttemptRole,
+    path: &str,
+    bound: bool,
+) -> bool {
+    let own = scope.workspace_branch(role);
+    let worktrees = data_root.join("worktrees");
+    let matches_path = |relative: &str| {
+        worktrees.join(relative).to_str().is_some_and(|expected| {
+            eliot_core::workspace_path_key(expected) == eliot_core::workspace_path_key(path)
+        })
+    };
+    if matches_path(&own) {
+        return true;
+    }
+    if role != eliot_core::AttemptRole::Executor || !bound {
+        return false;
+    }
+    // Store transfers the exact stopped Workspace. Its directory stays in the
+    // predecessor generation's slot while the bound branch and custody move.
+    let generation = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once("-g"))
+        .and_then(|(_, generation)| generation.parse::<i64>().ok());
+    generation.is_some_and(|generation| {
+        generation > 0
+            && generation < scope.r#gen
+            && matches_path(&format!("swarm/{}-g{generation}", scope.task))
+    })
+}
+
+async fn require_task_seed_ancestry(
+    checkout: &str,
+    common_dir: &str,
+    comparison_base: &str,
+    tip: &str,
+) -> Result<()> {
+    let common = Path::new(common_dir);
+    let ancestry = GitProbe::new()?
+        .workspace_command_bound(
+            Path::new(checkout),
+            &["merge-base", "--is-ancestor", comparison_base, tip],
+            GitBinding {
+                git_dir: common,
+                common_dir: common,
+            },
+            Instant::now() + CLEANUP_TIME,
+        )
+        .await?;
+    if ancestry.code != 0 {
+        return Err(problem(
+            ErrorCode::IdentityChanged,
+            "Task Workspace seed is not proven to descend from its comparison base",
+        ));
+    }
+    Ok(())
 }
 
 fn task_git_preparation(

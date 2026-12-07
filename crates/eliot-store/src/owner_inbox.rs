@@ -228,6 +228,7 @@ pub(crate) fn project_item(
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
+            || subject.starts_with("project-check:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -696,6 +697,7 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'handoff:agent:*'
+                OR thread GLOB 'project-check:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*')
