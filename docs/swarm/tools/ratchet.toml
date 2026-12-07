@@ -16,6 +16,9 @@ allowed_violations = []
 "crates/eliot-store/src" = 2
 "plugins/claude/src" = 0
 
+[store_owners]
+max_legacy_writer_pairs = 82
+
 # Автоматы (check.py) должны давать 0 проблем.
 [automata]
 spec = "docs/swarm/implementation/automata.md"

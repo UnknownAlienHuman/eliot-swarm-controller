@@ -153,10 +153,16 @@ pub enum TaskCheckOutcome {
 
 pub(super) const CHECK_INTERRUPTED: &str =
     "The check process family stopped without a complete result receipt.";
+pub(super) const CHECK_TIMEOUT_RETRY_SAFE_MARKER: &str =
+    "The approved check timed out after its process family stopped; one retry is allowed.";
 
 impl TaskCheckOutcome {
     pub fn interrupted_without_receipt() -> Self {
         Self::Error(CHECK_INTERRUPTED.to_owned())
+    }
+
+    pub fn retryable_timeout() -> Self {
+        Self::Error(CHECK_TIMEOUT_RETRY_SAFE_MARKER.to_owned())
     }
 }
 
@@ -875,7 +881,9 @@ impl Store {
                     return Ok(Vec::new());
                 }
                 if status == "error"
-                    && reason.as_deref() == Some(CHECK_INTERRUPTED)
+                    && (reason.as_deref() == Some(CHECK_INTERRUPTED)
+                        || (run.command.check_timeout_retry_safe
+                            && reason.as_deref() == Some(CHECK_TIMEOUT_RETRY_SAFE_MARKER)))
                     && state.status == TaskStatus::Checking
                     && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result, run)?
                 {
@@ -926,12 +934,6 @@ impl Store {
             Ok(events)
         })
     }
-    /// Read a passing receipt for the exact range and scanner inputs.
-    pub fn clean_secret_scan_receipt(&self, key: &SecretScanKey) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        clean_secret_scan_receipt_on(&self.connection, key)
-    }
-
     /// Admit the analyst and read its scan receipt under the same write fence.
     pub fn admit_task_analyst(
         &mut self,
@@ -1352,7 +1354,28 @@ fn required_result_checks(
     task: &str,
     rev: i64,
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
-    let current = required_task_checks(conn, rev)?;
+    let mut current = required_task_checks(conn, rev)?;
+    let launch_check = super::tasks::task_launch_check_binding_on(conn, task)?;
+    if let Some(binding) = &launch_check {
+        let Some((_, current_command)) = current
+            .iter()
+            .find(|(id, command)| id == &binding.check_id && command.argv == binding.command.argv)
+        else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Restore the bound Goal check name and argv before accepting this Task result.",
+            ));
+        };
+        if binding.command.fixed_deadline_ms() > current_command.fixed_deadline_ms() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Restore the accepted check deadline before accepting this Task result.",
+            ));
+        }
+        if let Some((_, command)) = current.iter_mut().find(|(id, _)| id == &binding.check_id) {
+            *command = binding.command.clone();
+        }
+    }
     let intake_check: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
@@ -1373,10 +1396,16 @@ fn required_result_checks(
         .map_err(sql_error!())?;
     if let Some((original_revision, check)) = intake_check {
         let required = required_task_checks(conn, original_revision)?;
-        if !required
-            .iter()
-            .any(|entry| check.as_ref() == Some(&entry.0) && current.contains(entry))
-        {
+        if !required.iter().any(|entry| {
+            check.as_ref() == Some(&entry.0)
+                && current.iter().any(|(id, command)| {
+                    id == &entry.0
+                        && (command == &entry.1
+                            || launch_check.as_ref().is_some_and(|binding| {
+                                id == &binding.check_id && command.argv == entry.1.argv
+                            }))
+                })
+        }) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 "Restore the original required Goal check command and deadline before accepting this Task result.",
@@ -1398,7 +1427,7 @@ pub(crate) fn publication_check_receipts_on(
             "Publication requires every exact frozen CheckRun to pass",
         )
     };
-    let required = required_task_checks(conn, workflow_rev)?;
+    let required = required_result_checks(conn, &scope.task, workflow_rev)?;
     if required.len() != ids.len() {
         return Err(refuse());
     }
@@ -1561,7 +1590,7 @@ pub(super) fn enqueue_integration_checks(
     subject: &serde_json::Value,
     workflow_rev: i64,
 ) -> Result<Vec<String>> {
-    required_task_checks(tx, workflow_rev)?
+    required_result_checks(tx, &scope.task, workflow_rev)?
         .into_iter()
         .map(|(check_id, command)| {
             insert_check_run(tx, scope, subject, &check_id, &command, "integration")
@@ -1600,9 +1629,14 @@ fn rearm_interrupted_initial_check_tx(
     let Some(receipt) = run.local_receipt.as_deref() else {
         return Ok(None);
     };
-    if receipt.cleanup_pending
-        || !matches!(receipt.completed, Some(TaskCheckOutcome::Error(ref reason)) if reason == CHECK_INTERRUPTED)
-    {
+    let retryable_completion = matches!(
+        receipt.completed,
+        Some(TaskCheckOutcome::Error(ref reason))
+            if reason == CHECK_INTERRUPTED
+                || (run.command.check_timeout_retry_safe
+                    && reason == CHECK_TIMEOUT_RETRY_SAFE_MARKER)
+    );
+    if receipt.cleanup_pending || !retryable_completion {
         return Ok(None);
     }
     validate_ulid(&receipt.job_id)?;
@@ -1858,9 +1892,16 @@ fn insert_check_run(
     detector_fingerprint: &str,
 ) -> Result<String> {
     let id = format!("{}-{check_id}", scope.op_id);
-    let subject_key = core::task_revision_digest(
-        encode_json(&json!({"subject":subject,"check_id":check_id,"command":command}))?.as_bytes(),
-    );
+    let key_payload = match super::tasks::task_launch_check_binding_on(tx, &scope.task)?
+        .filter(|binding| binding.check_id == check_id)
+    {
+        Some(binding) => json!({
+            "subject":subject,"check_id":check_id,"command":command,
+            "check_inputs":binding.check_inputs,
+        }),
+        None => json!({"subject":subject,"check_id":check_id,"command":command}),
+    };
+    let subject_key = core::task_revision_digest(encode_json(&key_payload)?.as_bytes());
     db!(tx.execute(
         "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,detector_fingerprint)
          SELECT ?1,?2,?3,?4,?5,?6,?7,COALESCE(MAX(attempt_n),0)+1,'queued',?8,?9

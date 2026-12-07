@@ -753,10 +753,10 @@ impl Store {
                         now,
                     )?);
                 }
-                db!(tx.execute(
-                    "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
-                    params![archived, now, num],
-                ));
+                db!(set_archived(&tx, archived, now, *num));
+                if archived {
+                    coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
+                }
             }
             let result = AgentTreeResponse {
                 agent: agent.to_owned(),
@@ -1091,7 +1091,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("turns", "agent"),
         ("pending_requests", "agent"),
         ("source_owners", "agent"),
-        ("source_state", "agent"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(crate::source_state::delete_agent_tree_rows(tx));
+    for (table, column) in [
         ("session_usage", "agent"),
         ("goals", "agent"),
         ("goal_markers", "agent"),
@@ -1136,27 +1143,11 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         tx,
         ids.iter().map(String::as_str)
     ));
-    delete_db!(tx.execute(
-        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
-    delete_db!(tx.execute(
-        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(clear_deleted_agent_links(tx));
+    delete_db!(delete_selected_agents(tx));
     delete_db!(tx.execute_batch("DELETE FROM deleted_commands; DELETE FROM deleted_agents;"));
     Ok(())
 }
-
-/// Bounded sparse quota update range. `truncated` means the final page was
-/// full, so more rows may follow the returned observations.
-pub struct QuotaObservationRange {
-    pub observations: Vec<core::api::harness::QuotaObservation>,
-    pub truncated: bool,
-}
-
-/// Maximum sparse quota pages per read; more rows mark the range truncated.
-const MAX_QUOTA_PAGES: usize = 16;
 
 impl Store {
     pub fn latest_quota_observation(
@@ -1166,53 +1157,9 @@ impl Store {
         snapshot: &Value,
         now: i64,
     ) -> Result<Option<core::api::harness::QuotaObservation>> {
-        Ok(self
-            .quota_observations(harness, route_identity, snapshot, now, None)?
-            .observations
-            .pop())
-    }
-
-    /// Read the bounded sparse update sequence since a confirmed read, oldest
-    /// first. At most [`MAX_QUOTA_PAGES`] pages are read; `truncated` tells
-    /// the caller to mark the affected windows unknown instead of applying
-    /// a partial range.
-    pub fn quota_observations_after(
-        &self,
-        harness: &str,
-        route_identity: &str,
-        snapshot: &Value,
-        now: i64,
-        login_changed_at: i64,
-        fetched_at: i64,
-    ) -> Result<QuotaObservationRange> {
-        self.quota_observations(
-            harness,
-            route_identity,
-            snapshot,
-            now,
-            Some((login_changed_at, fetched_at)),
-        )
-    }
-
-    fn quota_observations(
-        &self,
-        harness: &str,
-        route_identity: &str,
-        snapshot: &Value,
-        now: i64,
-        read_bound: Option<(i64, i64)>,
-    ) -> Result<QuotaObservationRange> {
         self.ensure_committed_reads()?;
-        const MAX_QUOTA_ROWS_PER_PAGE: i64 = 64;
-        let complete = |observations| {
-            Ok(QuotaObservationRange {
-                observations,
-                truncated: false,
-            })
-        };
-        let Some((login_changed_at, observed_after)) = read_bound else {
-            let mut query = self.connection.prepare_cached(
-                "SELECT e.data FROM events e JOIN agents a ON a.id=e.agent
+        let mut query = self.connection.prepare_cached(
+            "SELECT e.data FROM events e JOIN agents a ON a.id=e.agent
              WHERE e.kind='quota.observed' AND a.harness=?1 AND a.generation=e.generation
                AND json_extract(a.profile_snapshot,'$.native_route_identity')=?2
                AND json_extract(a.profile_snapshot,'$.account') IS json_extract(?3,'$.account')
@@ -1222,85 +1169,15 @@ impl Store {
                AND json_extract(a.profile_snapshot,'$.route_binding') IS json_extract(?3,'$.route_binding')
                AND json_extract(e.data,'$.observation.observedAtMs') <= ?4
              ORDER BY json_extract(e.data,'$.observation.observedAtMs') DESC,e.seq DESC LIMIT 1",
-            ).map_err(sql_error!())?;
-            let rows = query
-                .query_map(
-                    params![harness, route_identity, encode_json(snapshot)?, now,],
-                    |row| row.get::<_, String>(0),
-                )
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            return complete(
-                rows.into_iter()
-                    .rev()
-                    .map(decode_quota_observation)
-                    .collect::<Result<_>>()?,
-            );
-        };
-        // Page ascending from the read bound so every sparse update applies in
-        // order, up to MAX_QUOTA_PAGES. The cursor is the last returned
-        // (observedAtMs, seq) pair; seq is globally unique, so pages neither
-        // overlap nor skip. Starting past every sequence at the bound
-        // timestamp keeps the read bound strict on the first page. A full
-        // final page means more rows may follow: stop and report the range
-        // truncated so the caller marks the affected windows unknown instead
-        // of applying a partial range.
-        let mut observations = Vec::new();
-        let mut cursor_ms = observed_after;
-        let mut cursor_seq = i64::MAX;
-        for _ in 0..MAX_QUOTA_PAGES {
-            let mut query = self.connection.prepare_cached(
-                "SELECT e.data, e.seq FROM events e JOIN agents a ON a.id=e.agent
-             WHERE e.kind='quota.observed' AND a.harness=?1 AND a.generation=e.generation
-               AND json_extract(a.profile_snapshot,'$.native_route_identity')=?2
-               AND json_extract(a.profile_snapshot,'$.account') IS json_extract(?3,'$.account')
-               AND json_extract(a.profile_snapshot,'$.pass_env') IS json_extract(?3,'$.pass_env')
-               AND json_extract(a.profile_snapshot,'$.api_key_env') IS json_extract(?3,'$.api_key_env')
-               AND json_extract(a.profile_snapshot,'$.literal_env') IS json_extract(?3,'$.literal_env')
-               AND json_extract(a.profile_snapshot,'$.route_binding') IS json_extract(?3,'$.route_binding')
-               AND json_extract(e.data,'$.observation.observedAtMs') <= ?4
-               AND (json_extract(e.data,'$.observation.observedAtMs')>?6
-                    OR (json_extract(e.data,'$.observation.observedAtMs')=?6 AND e.seq>?7))
-               AND (?5 IS NULL OR EXISTS (
-                 SELECT 1 FROM events ready INDEXED BY events_agent
-                  WHERE ready.agent=e.agent AND ready.generation=e.generation
-                    AND ready.kind='session.ready' AND ready.source='stream'
-                    AND ready.seq<e.seq AND ready.ts>?5))
-             ORDER BY json_extract(e.data,'$.observation.observedAtMs') ASC,e.seq ASC LIMIT ?8",
-            ).map_err(sql_error!())?;
-            let rows = query
-                .query_map(
-                    params![
-                        harness,
-                        route_identity,
-                        encode_json(snapshot)?,
-                        now,
-                        login_changed_at,
-                        cursor_ms,
-                        cursor_seq,
-                        MAX_QUOTA_ROWS_PER_PAGE
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                )
-                .map_err(sql_error!())?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error!())?;
-            let page_full = rows.len() >= MAX_QUOTA_ROWS_PER_PAGE as usize;
-            for (data, seq) in rows {
-                let observation = decode_quota_observation(data)?;
-                cursor_ms = observation.observed_at_ms;
-                cursor_seq = seq;
-                observations.push(observation);
-            }
-            if !page_full {
-                return complete(observations);
-            }
-        }
-        Ok(QuotaObservationRange {
-            observations,
-            truncated: true,
-        })
+        ).map_err(sql_error!())?;
+        let row = query
+            .query_row(
+                params![harness, route_identity, encode_json(snapshot)?, now],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        row.map(decode_quota_observation).transpose()
     }
 }
 

@@ -1,15 +1,16 @@
 use super::{
-    args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
+    args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs, TaskFieldEdits},
     reads::print_task_usage,
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
-    TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
-    TaskResumeRequest, TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest,
-    TaskTurnControlReceipt, TaskTurnControlState,
+    MAX_TASK_DEFINITION_BYTES, REDACTION_MARKER, TaskAdoptRequest, TaskCancelRequest,
+    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest, TaskResumeRequest,
+    TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest, TaskTurnControlReceipt,
+    TaskTurnControlState, inference::sha256_hex,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -265,6 +266,98 @@ async fn edit_definition(
     decode_definition(value)
 }
 
+pub(crate) async fn prepare_task_field_edit(
+    data_dir: &Path,
+    id: String,
+    task_id: String,
+    expected_rev: Option<i64>,
+    fields: TaskFieldEdits,
+) -> eliot_core::Result<TaskEditRequest> {
+    use eliot_client::{CheckedCallError, CheckedReplyShape, client_call_checked};
+    use eliot_core::Error;
+
+    if fields.goal.is_none()
+        && fields.add_criterion.is_empty()
+        && fields.scope.is_none()
+        && fields.constraint.is_none()
+    {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Specify at least one field to edit",
+        ));
+    }
+    let mut read = TaskGetRequest {
+        task_id: task_id.clone(),
+        section: "definition".to_owned(),
+        rev: expected_rev,
+        content_digest: None,
+        offset: None,
+    };
+    let mut text = String::new();
+    let (rev, project_id) = loop {
+        let page = client_call_checked(data_dir, &read, CheckedReplyShape::ObjectOrNull)
+            .await
+            .map_err(|error| match error {
+                CheckedCallError::Call(error) | CheckedCallError::Reply(error) => error,
+                _ => eliot_client::unreadable_daemon_result(TaskGetRequest::METHOD),
+            })?;
+        if text.len() + page.text.len() > MAX_TASK_DEFINITION_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task definition exceeds the byte limit",
+            ));
+        }
+        text.push_str(&page.text);
+        let Some(next) = page.next_offset else {
+            if sha256_hex(text.as_bytes()) != page.content_digest {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task definition digest does not match",
+                ));
+            }
+            break (page.task.rev, page.task.project_id);
+        };
+        read.rev = Some(page.task.rev);
+        read.content_digest = Some(page.content_digest);
+        read.offset = Some(next);
+    };
+    // The definition view redacts credentials. Never resubmit that view as an edit.
+    if text.contains(REDACTION_MARKER) || text.contains("[REDACTED:") {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "The definition view contains redacted text. Supply a complete definition and its revision to edit this Task.",
+        ));
+    }
+    let mut definition: TaskDefinition = serde_json::from_str(&text)
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Task definition is invalid"))?;
+    if definition.project_id.is_empty() {
+        definition.project_id = project_id;
+    } else if definition.project_id != project_id {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task definition Project does not match",
+        ));
+    }
+    if let Some(goal) = fields.goal {
+        definition.goal = goal;
+    }
+    definition.criteria.extend(fields.add_criterion);
+    if let Some(scope) = fields.scope {
+        definition.scope = scope;
+    }
+    if let Some(constraints) = fields.constraint {
+        definition.constraints = constraints;
+    }
+    let request = TaskEditRequest {
+        id,
+        task_id,
+        expected_rev: rev,
+        definition,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
 pub(crate) async fn run(
     args: TaskArgs,
     data_dir: PathBuf,
@@ -373,13 +466,22 @@ async fn run_command(
             expected_rev,
             definition: path,
             definition_json,
+            fields,
         } => {
-            let definition = edit_definition(path, definition_json, &data_dir, &task_id).await?;
-            let request = TaskEditRequest {
-                id: mutation_id(supplied_id)?,
-                task_id,
-                expected_rev,
-                definition,
+            let id = mutation_id(supplied_id)?;
+            let request = if path.is_some() || definition_json.is_some() {
+                TaskEditRequest {
+                    id,
+                    expected_rev: expected_rev.ok_or_else(|| {
+                        Failure::new(2, "A complete definition requires --expected-rev")
+                    })?,
+                    definition: edit_definition(path, definition_json, &data_dir, &task_id).await?,
+                    task_id,
+                }
+            } else {
+                prepare_task_field_edit(&data_dir, id, task_id, expected_rev, fields)
+                    .await
+                    .map_err(Failure::for_read)?
             };
             mutate_and_print!(&data_dir, json_output, request)
         }

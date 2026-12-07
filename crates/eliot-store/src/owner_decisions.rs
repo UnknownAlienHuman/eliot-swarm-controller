@@ -230,6 +230,7 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         // Committed incidents, handoff waits and disk holds establish the wait.
         || ((super::coordination::is_daemon_incident_subject(&item.subject)
             || item.subject.starts_with("handoff:agent:")
+            || item.subject.starts_with("project-check:agent:")
             || item.subject.starts_with("disk-reserve:"))
             && item.envelope.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {

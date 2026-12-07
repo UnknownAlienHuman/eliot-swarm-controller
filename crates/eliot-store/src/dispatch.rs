@@ -185,13 +185,12 @@ fn dispatch_launch_tx(
         })
         .transpose()?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(tx.execute(
-        "UPDATE agents SET generation = 1, state = 'starting', token = ?1,
-                                 updated_at = ?2,
-                                 custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
-                                 profile_snapshot = COALESCE(?3, profile_snapshot)
-             WHERE id = ?4 AND generation = 0 AND state = 'created'",
-        params![token, now, snapshot, agent_num],
+    let changed = db!(start_first_generation(
+        tx,
+        &token,
+        now,
+        snapshot.as_deref(),
+        agent_num
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -402,35 +401,28 @@ fn dispatch_resume_tx(
             json!({"command_id": old_id, "reason": "generation_resumed"}),
         )?);
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND state = 'open' AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, agent.generation],
+    db!(source_state::close_non_native_for_resume(
+        tx,
+        now,
+        agent_num,
+        agent.generation
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(tx.execute(
-        "UPDATE agents
-         SET generation = ?1, state = 'starting', active_turn = NULL,
-             pending = '[]', token = ?2, updated_at = ?3,
-             native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
-             native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
-             profile_snapshot = COALESCE(?9, profile_snapshot),
-             custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
-         WHERE id = ?4 AND generation = ?5
-           AND state IN ('stopped', 'failed', 'lost')
-           AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
-        params![
-            next_generation,
-            token,
-            now,
-            agent_num,
-            agent.generation,
+    let refreshed_snapshot = refreshed_profile_snapshot.map(encode_json).transpose()?;
+    let changed = db!(resume_generation(
+        tx,
+        ResumeGenerationArgs {
+            generation: next_generation,
+            token: &token,
+            updated_at: now,
+            id: agent_num,
+            previous_generation: agent.generation,
             native_scope,
             native_ref,
-            restart_fresh_native,
-            refreshed_profile_snapshot.map(encode_json).transpose()?
-        ],
+            clear_native: restart_fresh_native,
+            profile_snapshot: refreshed_snapshot.as_deref(),
+        },
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -1261,9 +1253,10 @@ fn dispatch_control_tx(
     if command.command.verb == "interrupt"
         && native_events::explicit_input_principal(&command.command.principal)
     {
-        db!(tx.execute(
-            "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
-            params![agent.generation, agent_num],
+        db!(record_native_wake_interruption(
+            tx,
+            agent.generation,
+            agent_num
         ));
     }
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;

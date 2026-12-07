@@ -299,19 +299,11 @@ impl Store {
                     "unspawned start proof does not match the current starting generation",
                 ));
             }
-            tx.execute(
-                "UPDATE source_state SET state='closed', health='error', updated_at=?1
-                WHERE agent=?2 AND generation=?3 AND source NOT IN ('git','workspace_process')",
-                params![now, agent_num, generation],
-            )
-            .map_err(sql_error!())?;
+            source_state::close_unspawned_start_sources(tx, now, agent_num, generation)
+                .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
-            tx.execute(
-                "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
-                params![agent_num, generation],
-            )
-            .map_err(sql_error!())?;
+            clear_custody_namespace(tx, agent_num, generation).map_err(sql_error!())?;
             capacity::release_unstarted_tx(tx, agent_num, generation, id)?;
         }
         if state == CommandState::Applied
@@ -1746,20 +1738,7 @@ pub(super) fn stop_exited_idle_on_restart_tx(
     }
     // Snapshot mail eligibility so arrivals after restart cannot reopen this idle Agent.
     let undelivered_input = super::coordination::notice_pending_count_tx(tx, agent)?.is_some();
-    let stopped = db!(tx.execute(
-        "UPDATE agents AS a SET state = 'stopped', updated_at = ?1
-         WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
-           AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
-           AND a.active_turn IS NULL AND a.pending = '[]'
-           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
-               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
-           AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
-               AND r.generation = a.generation AND r.state = 'pending')
-           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
-             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
-               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))",
-        params![now, agent, generation],
-    ));
+    let stopped = db!(stop_idle_native(tx, now, agent, generation));
     if stopped == 0 {
         return Ok(false);
     }
@@ -1915,17 +1894,10 @@ pub(super) fn transition_lost_tx(
         tx, &agent, agent_num, generation, now, reason, failure, events,
     )?;
 
-    db!(tx.execute(
-        "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
-        params![now, agent_num, generation],
-    ));
+    db!(mark_lost(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'stale', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_lost_sources(
+        tx, now, agent_num, generation
     ));
     // The typed `where` names the process boundary; the origin is the
     // producer's own classification when it recorded one, else the fallback
@@ -2081,17 +2053,10 @@ fn fail_start_tx(
     for pending_id in pending_command_ids(tx, agent_num, generation)? {
         cancel_pending_command_tx(tx, agent_num, generation, &pending_id, reason, now, events)?;
     }
-    db!(tx.execute(
-        "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
-        params![now, agent_num, generation],
-    ));
+    db!(mark_failed(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', health = 'error', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_failed_sources(
+        tx, now, agent_num, generation
     ));
     // The failed command's outcome is the process evidence: a recorded
     // harness exit (exit_code/NTSTATUS) rides from the outcome into the
@@ -2262,6 +2227,9 @@ pub(super) fn stop_agent_tx(
         settlement,
         StopSettlement::Live | StopSettlement::ProvenExit
     ) && stop.command.principal == "owner";
+    if owner_stop {
+        super::coordination::close_retired_workspace_resume_waits_tx(tx, Some(agent_num), now)?;
+    }
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if settlement == StopSettlement::ProvenExit {
         let active_turn = agent.active_turn.as_deref();
@@ -2359,18 +2327,11 @@ pub(super) fn stop_agent_tx(
             events,
         )?;
     }
-    db!(tx.execute(
-        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
-        params![now, agent_num, generation],
-    ));
+    db!(mark_stopped(tx, now, agent_num, generation));
     super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, generation],
+    db!(source_state::close_stopped_sources(
+        tx, now, agent_num, generation
     ));
     events.push(insert_daemon_event_for_command(
         tx,
