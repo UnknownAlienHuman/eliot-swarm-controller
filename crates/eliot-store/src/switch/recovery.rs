@@ -317,29 +317,28 @@ pub(crate) fn release_rejected_switch_fence_tx(
     if owner != Some((source_num, retained.request.from_generation)) {
         return Ok(false);
     }
-    tx.execute(
-        "UPDATE switch_checkout_owners SET switch_command=NULL, updated_at=?1
-         WHERE checkout_key=?2 AND switch_command=?3 AND agent=?4 AND generation=?5",
-        params![
-            now,
-            source_key,
-            parent.id,
-            source_num,
-            retained.request.from_generation
-        ],
+    clear_rejected_source_checkout_fence_tx(
+        tx,
+        RejectedSourceCheckout {
+            fence: CheckoutFence {
+                checkout_key: source_key,
+                switch_command: &parent.id,
+            },
+            agent: source_num,
+            generation: retained.request.from_generation,
+            updated_at: now,
+        },
     )
     .map_err(sql_error!())?;
     if let Some(target_key) = retained.target_checkout_key.as_deref()
         && target_key != source_key
     {
-        tx.execute(
-            "DELETE FROM switch_checkout_owners
-             WHERE checkout_key=?1 AND switch_command=?2
-               AND NOT EXISTS (
-                   SELECT 1 FROM commands WHERE parent_command=?2 AND verb='launch'
-                     AND state IN ('accepted','queued','dispatched','unknown','applied')
-               )",
-            params![target_key, parent.id],
+        delete_unstarted_target_checkout_fence_tx(
+            tx,
+            CheckoutFence {
+                checkout_key: target_key,
+                switch_command: &parent.id,
+            },
         )
         .map_err(sql_error!())?;
     }
@@ -514,11 +513,7 @@ fn release_tx(
     } else {
         value.state = parent.state;
     }
-    tx.execute(
-        "DELETE FROM switch_checkout_owners WHERE switch_command = ?1",
-        [&parent.id],
-    )
-    .map_err(sql_error!())?;
+    delete_switch_checkout_fences_tx(tx, &parent.id).map_err(sql_error!())?;
     events.push(insert_daemon_command_event(
         tx,
         now,
