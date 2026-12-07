@@ -540,7 +540,21 @@ pub struct Method {
     pub input: fn() -> Value,
     pub output: fn() -> Value,
     pub example: fn() -> Value,
+    request_schema: std::sync::OnceLock<Value>,
+    response_schema: std::sync::OnceLock<Value>,
     carries_id: std::sync::OnceLock<bool>,
+}
+
+impl Method {
+    /// The schema describes this binary's DTO. Caller-specific filtering
+    /// must work on a copy.
+    pub fn request_schema(&self) -> &Value {
+        self.request_schema.get_or_init(self.input)
+    }
+
+    pub fn response_schema(&self) -> &Value {
+        self.response_schema.get_or_init(self.output)
+    }
 }
 
 /// A shared RPC request with pure request and request-relative reply checks.
@@ -1119,6 +1133,8 @@ macro_rules! define_methods {
                 input: request_schema::<$request>,
                 output: response_schema::<$response>,
                 example: || json!($example),
+                request_schema: std::sync::OnceLock::new(),
+                response_schema: std::sync::OnceLock::new(),
                 carries_id: std::sync::OnceLock::new(),
             },)*
         ];
@@ -1145,7 +1161,8 @@ pub fn is_mutation_id_method(name: &str) -> bool {
     method(name).is_some_and(|method| {
         method.mutates
             && *method.carries_id.get_or_init(|| {
-                (method.input)()
+                method
+                    .request_schema()
                     .get("properties")
                     .and_then(|properties| properties.get("id"))
                     .is_some()
