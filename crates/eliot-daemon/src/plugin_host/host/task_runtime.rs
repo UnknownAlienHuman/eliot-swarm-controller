@@ -855,23 +855,6 @@ impl PluginHost {
                 &mut supplied,
                 runtime_temp.as_deref(),
             );
-            // Cargo creates target/ in the current Task Workspace by default.
-            // Keep rebuildable outputs with this Attempt's owned Runtime temp
-            // unless its approved profile selected an explicit target.
-            if let Some(temp) = runtime_temp.as_deref()
-                && !supplied
-                    .keys()
-                    .any(|name| name.eq_ignore_ascii_case("CARGO_TARGET_DIR"))
-            {
-                let target = PathBuf::from(temp).join("cargo-target");
-                let target = target.to_str().ok_or_else(|| {
-                    Error::new(ErrorCode::Invalid, "Task Cargo target path is not Unicode")
-                })?;
-                supplied.insert(
-                    "CARGO_TARGET_DIR".to_owned(),
-                    Value::String(target.to_owned()),
-                );
-            }
             request.target_environment = Value::Object(supplied);
             self.start_task_process(&request, &mut receipt, runtime_temp.as_deref())
                 .await
