@@ -2660,31 +2660,6 @@ impl Store {
         Ok(recipients)
     }
 
-    /// Validate one rule `mail.send` definition literally (no templates) and
-    /// freeze its recipient scope under the saved originating principal. Runs
-    /// inside the admission transaction so the check and the parent/child
-    /// insert commit atomically.
-    pub(super) fn validate_rule_mail_definition_tx(
-        tx: &Transaction<'_>,
-        principal: &str,
-        definition: &MailDefinitionArgs,
-    ) -> Result<()> {
-        definition.validate()?;
-        Self::load_rule_mail_recipients_tx(tx, principal, &definition.to)?;
-        Ok(())
-    }
-
-    /// Validate one rule `var.set` definition literally and freeze its scope
-    /// under the saved originating principal. Runs inside the admission
-    /// transaction.
-    pub(super) fn validate_rule_var_definition_tx(
-        principal: &str,
-        definition: &VarDefinitionArgs,
-    ) -> Result<String> {
-        definition.validate()?;
-        Self::resolve_rule_var_scope(principal, definition.scope.as_deref())
-    }
-
     fn notice_claim_inner(
         &mut self,
         recipient: &str,
