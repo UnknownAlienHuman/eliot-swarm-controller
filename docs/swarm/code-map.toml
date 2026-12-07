@@ -1697,6 +1697,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/daemon/maintenance_worker.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep periodic maintenance scheduling, config reload and shutdown-aware worker loops with daemon supervision."
+why = "Daemon supervision schedules worker operations; the shared retention entry points own the bounded Store passes."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/daemon/restart_recovery.rs"
 fate = "keep"
 stage = 6

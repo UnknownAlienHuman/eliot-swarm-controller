@@ -3811,11 +3811,14 @@ impl Router {
                 Some(&error),
             );
         }
+        let now = now_ms();
+        let retention = crate::config::load_daemon_config(&self.inner.data_root)?.retention;
         let report = crate::maintenance::run_now(
             &self.inner.store,
             &self.inner.data_root,
+            &retention,
             &policy,
-            now_ms(),
+            now,
         )
         .await?;
         let response = MaintenanceRunResponse {
