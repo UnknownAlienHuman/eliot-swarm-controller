@@ -1705,7 +1705,7 @@ a child inherits its manager's previously frozen native route.
 
 The reserve applies to new Agent children, automated assignments, and rule and
 timer launches, including explicit profile choices. Owner-initiated launches and
-messages, in-flight turns, and Goal continuations of existing Agents are exempt.
+messages and in-flight turns are exempt.
 Provider holds and real provider limits retain their existing force.
 An automatic role with an explicitly configured positive reserve or
 `quota_unknown = "hold"` ranks eligible candidates by lowest observed weekly
@@ -1760,8 +1760,8 @@ The daemon evaluates this every five seconds for root and child Agents outside c
   exception for the lineage for 30 minutes. The source turn and its effects
   stay in the original session, and uncertain input is excluded from transfer.
   Setting `auto_handoff = false` disables this automatic continuation.
-- a quota or rate-limit hold on an idle Agent that still owes work: its held turn did
-  not finish, input is waiting or was refused by the hold, or a Goal is active;
+- a quota or rate-limit hold on an idle Agent whose held turn did not finish
+  or whose input is waiting or was refused by the hold;
 - a lost or failed session of this daemon's lifetime with the same kinds of owed work,
   20 seconds after the loss so native process-loss recovery can reopen it first.
 - an adapter-classified broken native session. The exact generation is fenced
@@ -1963,7 +1963,7 @@ secrets then reach the process. It is not default. Route/account selectors still
 explicit. Credential rotation may change authentication success but must not silently
 select another account/provider.
 
-Goal checks and Run scripts use one explicit platform base environment, built after
+Run scripts use one explicit platform base environment, built after
 clearing the daemon environment. It includes `PATH`, temporary-directory variables and
 the platform home/profile variables; Windows also carries `SystemRoot`, `SystemDrive`,
 `WINDIR`, `PATHEXT` and `COMSPEC`, while Unix carries the user and locale variables.
@@ -1971,7 +1971,7 @@ Windows still requires `SystemRoot` and `PATHEXT` before spawn. The base does no
 arbitrary daemon or Agent variables, profile secrets, or route/account credentials and
 selectors. Project script `run.env` is separate from profile `env` and `pass_env`: only
 Run scripts add literal values for owner-approved `run_env` names and their Run identity.
-Goal checks receive no action-specific environment. `run_env` cannot name
+`run_env` cannot name
 Eliot/Agent/Run identity, credential, route/account, native-store selector, Git identity,
 `PATH` or other reserved environment names; names compare case-insensitively on Windows.
 Project values cannot override the role-specific Run variables.
@@ -2225,20 +2225,8 @@ same bounded Git and Store evidence as a switch and retains the original task
 binding. The generated linked SEND is identified by its restart intent and
 cannot become a replacement task. No uncertain input is replayed.
 Resume uses the Agent's frozen profile and any inherited effective
-configuration from the retained generation. Goals and project assignments
-follow the Agent to its new generation. An unknown Goal round from an older
-generation does not block a clean idle session from reopening when checker
-closure is recorded for that exact round, including proof that the checker
-never spawned. Without exact checker evidence, the fence remains and
-`swarm why` names the blocking round. After verifying that the checker and
-its descendants have exited or never started, the Owner can record
-`swarm goal round close A --round KEY`. Add `--generation` and `--revision`
-when more than one historical marker matches. Swarm refuses an assertion
-while retained process custody for that generation is running or uncertain.
-The receipt records an Owner assertion, distinct from observed checker
-closure. Repeating the same bound assertion returns its original receipt.
-The round key remains burned and the Goal remains
-paused until its unresolved work is settled. Hold leaves those sessions for
+configuration from the retained generation. Project assignments follow the
+Agent to its new generation. Hold leaves those sessions for
 explicit resume. Previously admitted commands still follow durable command
 recovery. Interrupted turns and uncertain effects stay `unknown` under either
 policy: they are named, never replayed.
