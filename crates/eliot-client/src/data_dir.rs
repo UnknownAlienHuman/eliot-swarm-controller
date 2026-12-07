@@ -526,14 +526,11 @@ pub fn unavailable(message: &str) -> Error {
 }
 /// Resolve the durable root selection, if the user has made one.
 fn resolve_selected_root() -> Result<Option<PathBuf>> {
-    resolve_selected_root_at(&selected_root_pointer_dir()?)
-}
-
-fn resolve_selected_root_at(pointer_dir: &Path) -> Result<Option<PathBuf>> {
-    match fs::symlink_metadata(pointer_dir) {
+    let pointer_dir = selected_root_pointer_dir()?;
+    match fs::symlink_metadata(&pointer_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error("inspect selected-root directory", error)),
-        Ok(_) => validate_private_root(pointer_dir)?,
+        Ok(_) => validate_private_root(&pointer_dir)?,
     }
     let pointer = pointer_dir.join("selected-data-dir");
     match fs::symlink_metadata(&pointer) {
@@ -574,18 +571,16 @@ fn resolve_selected_root_at(pointer_dir: &Path) -> Result<Option<PathBuf>> {
 /// and `ELIOT_HOME` take precedence over the durable user selection and default.
 pub fn resolve_data_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     let env_home = std::env::var_os("ELIOT_HOME").filter(|value| !value.is_empty());
-    if explicit.is_none()
-        && env_home.is_none()
-        && let Some(scope) = std::env::var_os(crate::AGENT_DATA_SCOPE_ENV)
-    {
+    if let Some(path) = explicit.or_else(|| env_home.as_deref().map(Path::new)) {
+        return absolute_path(path);
+    }
+    if let Some(scope) = std::env::var_os(crate::AGENT_DATA_SCOPE_ENV) {
         return resolve_agent_data_dir(&scope);
     }
-    resolve_data_dir_with(
-        explicit,
-        env_home.as_deref(),
-        resolve_selected_root,
-        default_data_dir,
-    )
+    if let Some(path) = resolve_selected_root()? {
+        return absolute_path(&path);
+    }
+    default_data_dir()
 }
 
 fn resolve_agent_data_dir(scope: &std::ffi::OsStr) -> Result<PathBuf> {
@@ -609,24 +604,6 @@ fn resolve_agent_data_dir(scope: &std::ffi::OsStr) -> Result<PathBuf> {
         return Err(invalid());
     }
     Ok(path)
-}
-
-fn resolve_data_dir_with(
-    explicit: Option<&Path>,
-    env_home: Option<&std::ffi::OsStr>,
-    selected: impl FnOnce() -> Result<Option<PathBuf>>,
-    default: impl FnOnce() -> Result<PathBuf>,
-) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return absolute_path(path);
-    }
-    if let Some(path) = env_home {
-        return absolute_path(Path::new(path));
-    }
-    if let Some(path) = selected()? {
-        return absolute_path(&path);
-    }
-    default()
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
