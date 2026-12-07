@@ -472,7 +472,7 @@ enum SubmissionScope {
 }
 
 use eliot_core::api::discovery::{
-    Method, MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
+    MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
 };
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
@@ -707,6 +707,15 @@ macro_rules! dispatch_rpc {
             },)*
         }
     }};
+}
+
+enum DispatchTarget<'a> {
+    Registered(MethodHandler),
+    InboxLogin,
+    InboxSubmit,
+    InboxTaskGoal(&'a eliot_core::api::OwnerAction),
+    InboxReleaseCheckpoint,
+    InboxVerifyWorkCommit,
 }
 
 impl Router {
@@ -995,15 +1004,31 @@ impl Router {
         RpcReply::from_stored(result?)
     }
 
-    async fn dispatch_registered(
+    async fn dispatch(
         &self,
-        operation: &Method,
+        target: DispatchTarget<'_>,
         params: &Value,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        let binding = operation.handler;
-        eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+        // Bound choices can have narrower inputs or authority than a public RPC.
+        // Only the Inbox can select these entry points.
+        match target {
+            DispatchTarget::Registered(binding) => {
+                eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+            }
+            DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
+            DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
+            DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
+            DispatchTarget::InboxReleaseCheckpoint => {
+                require_owner(principal)?;
+                self.inner
+                    .workspaces
+                    .release_legacy_reset_fence(params)
+                    .await
+            }
+            DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
+        }
     }
 
     async fn task_fact(
@@ -1248,9 +1273,8 @@ impl Router {
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let result = self
-            .dispatch_registered(operation, &params, &principal, context)
-            .await;
+        let target = DispatchTarget::Registered(operation.handler);
+        let result = self.dispatch(target, &params, &principal, context).await;
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && method == "agent.get" {
                 let id = match &principal {
