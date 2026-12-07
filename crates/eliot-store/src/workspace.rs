@@ -1608,9 +1608,9 @@ fn apply_removed_workspace(
         ));
     }
     workspace.phase = WorkspacePhase::Removed;
-    db!(tx.execute(
-        "DELETE FROM agent_edits WHERE workspace = ?1",
-        [&workspace.worktree_path]
+    db!(agent_edits::delete_workspace_edits_tx(
+        tx,
+        &workspace.worktree_path
     ));
     Ok(())
 }

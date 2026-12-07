@@ -3739,6 +3739,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/agent_edits.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep edit-attribution writes inside the caller's existing transaction."
+why = "Own retained Git edit attribution writes used by observation, Workspace removal and Agent-tree deletion."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/agent_lifecycle.rs"
 fate = "rewrite"
 stage = 7

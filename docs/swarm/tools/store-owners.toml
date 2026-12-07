@@ -32,8 +32,8 @@ callers = [
 
 [[table]]
 name = "agent_edits"
-owner = "src/git.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/workspace.rs"]
+owner = "src/agent_edits.rs"
+legacy_writers = []
 callers = [
     "src/monitor.rs",
     "src/router.rs",
