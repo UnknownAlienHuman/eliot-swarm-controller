@@ -205,9 +205,9 @@ pub(super) fn persist_turn_fact(
         && agent.origin == core::AgentOrigin::Native
         && turn.state != TurnState::Completed
     {
-        db!(tx.execute(
-            "UPDATE agents SET archived = 0, updated_at = ?1
-             WHERE id = ?2 AND generation = ?3 AND archived = 1",
+        db!(execute_agent_write(
+            tx,
+            AgentWrite::UnarchiveObserver,
             params![now, id, agent.generation],
         ));
     }

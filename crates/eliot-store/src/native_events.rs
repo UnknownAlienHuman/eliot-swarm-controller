@@ -773,9 +773,9 @@ fn persist_turn_associated(
         )?;
     }
     if explicit_input_principal(&command.command.principal) {
-        db!(tx.execute(
-            "UPDATE agents SET native_wake_interrupted_generation = NULL
-             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
+        db!(execute_agent_write(
+            tx,
+            AgentWrite::ClearNativeWakeInterruption,
             params![agent_num, generation],
         ));
     }

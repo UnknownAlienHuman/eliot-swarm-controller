@@ -172,6 +172,122 @@ use std::{
 use ulid::Ulid;
 use workspace::recover_workspaces;
 
+enum AgentWrite {
+    AssignWorktreePath,
+    SetInitialWorkspaceState,
+    MoveAgentTreeNode,
+    UnarchiveObserver,
+    AdvanceObserverGeneration,
+    MarkObserverUnknown,
+    ClearNativeWakeInterruption,
+    InsertObservedChild,
+    StopObservedChild,
+    ClearCustodyNamespace,
+    StopIdleNative,
+    MarkLost,
+    MarkFailed,
+    MarkStopped,
+    StartFirstGeneration,
+    ResumeGeneration,
+    RecordNativeWakeInterruption,
+    SetLegacyRoutingAccount,
+    SetAcceptedRoutingAccount,
+    ReserveCapacityGeneration,
+    ReleaseCapacityGeneration,
+    SetArchived,
+    ClearDeletedAgentLinks,
+    DeleteSelectedAgents,
+    CreateAgent,
+    InheritChat,
+    SetPrivateChatWorkspace,
+    SetProfileChoice,
+    SetRoot,
+}
+
+fn execute_agent_write<P: rusqlite::Params>(
+    connection: &Connection,
+    write: AgentWrite,
+    params: P,
+) -> rusqlite::Result<usize> {
+    let sql = match write {
+        AgentWrite::AssignWorktreePath => "UPDATE agents SET workspace = ?1 WHERE id = ?2",
+        AgentWrite::SetInitialWorkspaceState => "UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'",
+        AgentWrite::MoveAgentTreeNode => "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
+        AgentWrite::UnarchiveObserver => "UPDATE agents SET archived = 0, updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND archived = 1",
+        AgentWrite::AdvanceObserverGeneration => "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
+        WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
+        AgentWrite::MarkObserverUnknown => "UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1",
+        AgentWrite::ClearNativeWakeInterruption => "UPDATE agents SET native_wake_interrupted_generation = NULL
+             WHERE id = ?1 AND native_wake_interrupted_generation = ?2",
+        AgentWrite::InsertObservedChild => "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
+                 native_scope, native_ref, state, origin, observe_only, token,
+                 parent, root, depth, control, created_at, updated_at, chat, project_scope)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
+                 ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
+        AgentWrite::StopObservedChild => "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
+             WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
+        AgentWrite::ClearCustodyNamespace => "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
+        AgentWrite::StopIdleNative => "UPDATE agents AS a SET state = 'stopped', updated_at = ?1
+         WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
+           AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
+           AND a.active_turn IS NULL AND a.pending = '[]'
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
+               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
+           AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
+               AND r.generation = a.generation AND r.state = 'pending')
+           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
+             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
+               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))",
+        AgentWrite::MarkLost => "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        AgentWrite::MarkFailed => "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        AgentWrite::MarkStopped => "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
+                           token = NULL, updated_at = ?1
+         WHERE id = ?2 AND generation = ?3",
+        AgentWrite::StartFirstGeneration => "UPDATE agents SET generation = 1, state = 'starting', token = ?1,
+                                 updated_at = ?2,
+                                 custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
+                                 profile_snapshot = COALESCE(?3, profile_snapshot)
+             WHERE id = ?4 AND generation = 0 AND state = 'created'",
+        AgentWrite::ResumeGeneration => "UPDATE agents
+         SET generation = ?1, state = 'starting', active_turn = NULL,
+             pending = '[]', token = ?2, updated_at = ?3,
+             native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
+             native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
+             profile_snapshot = COALESCE(?9, profile_snapshot),
+             custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
+         WHERE id = ?4 AND generation = ?5
+           AND state IN ('stopped', 'failed', 'lost')
+           AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
+        AgentWrite::RecordNativeWakeInterruption => "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
+        AgentWrite::SetLegacyRoutingAccount => "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+        AgentWrite::SetAcceptedRoutingAccount => "UPDATE agents SET routing_account = ?1,
+             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
+         WHERE id = ?3",
+        AgentWrite::ReserveCapacityGeneration => "UPDATE agents SET capacity_generation = ?1
+             WHERE id = ?2 AND capacity_generation IS ?3",
+        AgentWrite::ReleaseCapacityGeneration => "UPDATE agents SET capacity_generation = NULL
+         WHERE id = ?1 AND capacity_generation = ?2",
+        AgentWrite::SetArchived => "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
+        AgentWrite::ClearDeletedAgentLinks => "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
+        AgentWrite::DeleteSelectedAgents => "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
+        AgentWrite::CreateAgent => "INSERT INTO agents(generation, project, harness, profile,
+                                profile_snapshot, workspace, state,
+                                parent, depth, control, profile_inherited,
+                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
+        AgentWrite::InheritChat => "UPDATE agents SET chat=1 WHERE id=?1",
+        AgentWrite::SetPrivateChatWorkspace => "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
+        AgentWrite::SetProfileChoice => "UPDATE agents SET profile_choice=?1 WHERE id=?2",
+        AgentWrite::SetRoot => "UPDATE agents SET root = ?1 WHERE id = ?2",
+    };
+    connection.execute(sql, params)
+}
+
 const MAX_PAGE_ENTRIES: usize = 1_000;
 /// Legacy subject copies have the daemon's thread and report or recovery
 /// envelope for this recipient. A matching thread alone can be ordinary mail.
@@ -417,6 +533,49 @@ macro_rules! db {
     ($expression:expr, $statement:literal) => {
         $expression.map_err(sql_error!(@ $statement))?
     };
+}
+
+/// Candidate `c` is an admitted launch or user SEND, including an explicit
+/// Resume's linked input and a handoff brief: the brief is the successor's
+/// first Owner task text when its launch carries none. Use the same predicate
+/// for admission and backfill. The trim set is Unicode White_Space, matching
+/// Rust's command validation.
+pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
+    c.principal = 'owner'
+    AND c.state <> 'rejected'
+    AND json_extract(c.cause, '$.rule') IS NULL
+    AND c.verb IN ('launch', 'send')
+    AND json_type(c.args, '$.text') = 'text'
+    AND trim(json_extract(c.args, '$.text'),
+             char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
+                  8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''
+    AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
+         OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
+         AND (c.parent_command IS NULL OR c.link_kind = 'selector'
+              OR c.link_kind = 'handoff' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'handoff')
+              OR c.link_kind = 'send' AND EXISTS (
+                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
+                    AND p.verb = 'resume'
+                    AND json_type(p.args, '$.continue_from_stop') IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
+                                    WHERE r.command_id = p.id))))
+";
+
+/// Pin the first Owner input once its command and links have been admitted.
+pub(crate) fn pin_first_owner_message_tx(tx: &Transaction<'_>, command: &str) -> Result<()> {
+    db!(tx.execute(
+        &format!(
+            "UPDATE agents SET first_owner_command = ?1
+             WHERE id = (SELECT target FROM commands WHERE id = ?1)
+               AND first_owner_command IS NULL AND (parent IS NULL OR chat = 1)
+               AND EXISTS (SELECT 1 FROM commands c WHERE c.id = ?1
+                           AND {FIRST_OWNER_MESSAGE_PREDICATE})"
+        ),
+        [command],
+    ));
+    Ok(())
 }
 
 mod admission;

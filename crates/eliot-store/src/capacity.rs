@@ -1504,8 +1504,9 @@ pub(super) fn migrate_account_bindings_tx(
             Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
             Err(error) if error.code == ErrorCode::ProfileError => {
                 if let Some(account) = agent.profile_snapshot["account"].as_str() {
-                    tx.execute(
-                        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+                    execute_agent_write(
+                        tx,
+                        AgentWrite::SetLegacyRoutingAccount,
                         params![
                             definitions::legacy_account(routes, &agent.harness, account),
                             id
@@ -1526,10 +1527,9 @@ fn bind_agent_account_tx(
     binding: &AcceptedRouteBinding,
 ) -> Result<()> {
     let encoded = encode_json(binding)?;
-    tx.execute(
-        "UPDATE agents SET routing_account = ?1,
-             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
-         WHERE id = ?3",
+    execute_agent_write(
+        tx,
+        AgentWrite::SetAcceptedRoutingAccount,
         params![binding.account_id, encoded, id],
     )
     .map_err(sql_error!())?;
@@ -2277,13 +2277,12 @@ fn set_reservation_generation_tx(
     expected: Option<i64>,
     generation: i64,
 ) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE agents SET capacity_generation = ?1
-             WHERE id = ?2 AND capacity_generation IS ?3",
-            params![generation, agent, expected],
-        )
-        .map_err(sql_error!())?;
+    let changed = execute_agent_write(
+        tx,
+        AgentWrite::ReserveCapacityGeneration,
+        params![generation, agent, expected],
+    )
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::CapacityUnavailable,
@@ -2294,9 +2293,9 @@ fn set_reservation_generation_tx(
 }
 
 fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE agents SET capacity_generation = NULL
-         WHERE id = ?1 AND capacity_generation = ?2",
+    execute_agent_write(
+        tx,
+        AgentWrite::ReleaseCapacityGeneration,
         params![agent, generation],
     )
     .map_err(sql_error!())?;

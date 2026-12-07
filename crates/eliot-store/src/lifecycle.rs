@@ -303,8 +303,9 @@ impl Store {
                 .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
-            tx.execute(
-                "UPDATE agents SET custody_namespace=NULL WHERE id=?1 AND generation=?2",
+            execute_agent_write(
+                tx,
+                AgentWrite::ClearCustodyNamespace,
                 params![agent_num, generation],
             )
             .map_err(sql_error!())?;
@@ -1742,18 +1743,9 @@ pub(super) fn stop_exited_idle_on_restart_tx(
     }
     // Snapshot mail eligibility so arrivals after restart cannot reopen this idle Agent.
     let undelivered_input = super::coordination::notice_pending_count_tx(tx, agent)?.is_some();
-    let stopped = db!(tx.execute(
-        "UPDATE agents AS a SET state = 'stopped', updated_at = ?1
-         WHERE a.id = ?2 AND a.generation = ?3 AND a.state = 'idle' AND a.observe_only = 0
-           AND TRIM(a.native_scope) <> '' AND TRIM(a.native_ref) <> ''
-           AND a.active_turn IS NULL AND a.pending = '[]'
-           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id
-               AND t.generation = a.generation AND t.state IN ('running', 'unknown'))
-           AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.agent = a.id
-               AND r.generation = a.generation AND r.state = 'pending')
-           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.target=a.id AND c.generation=a.generation
-             AND (c.state IN ('dispatched','unknown') OR (c.state IN ('accepted','queued')
-               AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))))",
+    let stopped = db!(execute_agent_write(
+        tx,
+        AgentWrite::StopIdleNative,
         params![now, agent, generation],
     ));
     if stopped == 0 {
@@ -1911,10 +1903,9 @@ pub(super) fn transition_lost_tx(
         tx, &agent, agent_num, generation, now, reason, failure, events,
     )?;
 
-    db!(tx.execute(
-        "UPDATE agents SET state = 'lost', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::MarkLost,
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
@@ -2075,10 +2066,9 @@ fn fail_start_tx(
     for pending_id in pending_command_ids(tx, agent_num, generation)? {
         cancel_pending_command_tx(tx, agent_num, generation, &pending_id, reason, now, events)?;
     }
-    db!(tx.execute(
-        "UPDATE agents SET state = 'failed', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::MarkFailed,
         params![now, agent_num, generation],
     ));
     stale_generation_requests(tx, agent_num, generation)?;
@@ -2351,10 +2341,9 @@ pub(super) fn stop_agent_tx(
             events,
         )?;
     }
-    db!(tx.execute(
-        "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]',
-                           token = NULL, updated_at = ?1
-         WHERE id = ?2 AND generation = ?3",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::MarkStopped,
         params![now, agent_num, generation],
     ));
     super::child_cleanup::record_manager_stop_tx(tx, agent_num, &stop, now)?;

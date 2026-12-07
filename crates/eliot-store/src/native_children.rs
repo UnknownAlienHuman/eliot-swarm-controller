@@ -532,12 +532,9 @@ impl Store {
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "native child depth overflowed"))?;
         // Existing native work is recorded without controller launch/fanout or
         // capacity admission. Shared process custody stays with the producer.
-        db!(tx.execute(
-            "INSERT INTO agents(generation, project, harness, profile, profile_snapshot,
-                 native_scope, native_ref, state, origin, observe_only, token,
-                 parent, root, depth, control, created_at, updated_at, chat, project_scope)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, 'unknown', 'native', 1, NULL,
-                 ?7, ?8, ?9, 'self', ?10, ?10, ?11, ?12)",
+        db!(execute_agent_write(
+            &tx,
+            AgentWrite::InsertObservedChild,
             params![
                 parent.project,
                 parent.harness,
@@ -890,9 +887,9 @@ pub(crate) fn end_native_children_with_parent_tx(
                 json!({"turn_id": turn_id, "reason": ENDED_WITH_PARENT}),
             )?);
         }
-        let changed = db!(tx.execute(
-            "UPDATE agents SET state = 'stopped', active_turn = NULL, pending = '[]', updated_at = ?1
-             WHERE id = ?2 AND generation = ?3 AND state = 'unknown'",
+        let changed = db!(execute_agent_write(
+            tx,
+            AgentWrite::StopObservedChild,
             params![now, child, generation],
         ));
         if changed != 1 {

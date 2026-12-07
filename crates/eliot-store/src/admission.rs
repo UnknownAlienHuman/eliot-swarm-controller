@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use super::{FIRST_OWNER_MESSAGE_PREDICATE, pin_first_owner_message_tx};
 use eliot_core::ErrorCode;
 use eliot_core::{is_attachment_verb, is_request_reply_verb, is_start_verb};
 
@@ -1031,12 +1032,9 @@ fn admit_launch_tx(
             "project policy requires a registered project",
         ));
     }
-    db!(tx.execute(
-        "INSERT INTO agents(generation, project, harness, profile,
-                                profile_snapshot, workspace, state,
-                                parent, depth, control, profile_inherited,
-                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::CreateAgent,
         params![
             project,
             harness,
@@ -1055,7 +1053,11 @@ fn admit_launch_tx(
     ));
     let agent_num = tx.last_insert_rowid();
     if inherited_chat {
-        db!(tx.execute("UPDATE agents SET chat=1 WHERE id=?1", [agent_num]));
+        db!(execute_agent_write(
+            tx,
+            AgentWrite::InheritChat,
+            [agent_num]
+        ));
     }
     if chat {
         if principal != "owner" || parent_link.is_some() || preparation.is_some() {
@@ -1073,8 +1075,9 @@ fn admit_launch_tx(
             format_agent_id(agent_num),
             request.id.to_ascii_lowercase()
         ));
-        db!(tx.execute(
-            "UPDATE agents SET chat=1,workspace=?1 WHERE id=?2",
+        db!(execute_agent_write(
+            tx,
+            AgentWrite::SetPrivateChatWorkspace,
             params![path.to_string_lossy(), agent_num]
         ));
     }
@@ -1085,16 +1088,18 @@ fn admit_launch_tx(
                 "routing decision differs from launch profile",
             ));
         }
-        db!(tx.execute(
-            "UPDATE agents SET profile_choice=?1 WHERE id=?2",
+        db!(execute_agent_write(
+            tx,
+            AgentWrite::SetProfileChoice,
             params![encode_json(choice)?, agent_num]
         ));
     }
     let root_num = parent_link
         .as_ref()
         .map_or(agent_num, |parent| parent.root_num);
-    db!(tx.execute(
-        "UPDATE agents SET root = ?1 WHERE id = ?2",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::SetRoot,
         params![root_num, agent_num],
     ));
     let agent_id = format_agent_id(agent_num);
@@ -2568,49 +2573,6 @@ fn submit_tx_mode(
         events,
         is_new: true,
     })
-}
-
-/// Candidate `c` is an admitted launch or user SEND, including an explicit
-/// Resume's linked input and a handoff brief: the brief is the successor's
-/// first Owner task text when its launch carries none. Use the same predicate
-/// for admission and backfill. The trim set is Unicode White_Space, matching
-/// Rust's command validation.
-pub(super) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
-    c.principal = 'owner'
-    AND c.state <> 'rejected'
-    AND json_extract(c.cause, '$.rule') IS NULL
-    AND c.verb IN ('launch', 'send')
-    AND json_type(c.args, '$.text') = 'text'
-    AND trim(json_extract(c.args, '$.text'),
-             char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
-                  8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''
-    AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
-         OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
-         AND (c.parent_command IS NULL OR c.link_kind = 'selector'
-              OR c.link_kind = 'handoff' AND EXISTS (
-                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
-                    AND p.verb = 'handoff')
-              OR c.link_kind = 'send' AND EXISTS (
-                  SELECT 1 FROM commands p WHERE p.id = c.parent_command
-                    AND p.verb = 'resume'
-                    AND json_type(p.args, '$.continue_from_stop') IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM restart_resume_intents r
-                                    WHERE r.command_id = p.id))))
-";
-
-/// Pin the first Owner input once its command and links have been admitted.
-pub(super) fn pin_first_owner_message_tx(tx: &Transaction<'_>, command: &str) -> Result<()> {
-    db!(tx.execute(
-        &format!(
-            "UPDATE agents SET first_owner_command = ?1
-             WHERE id = (SELECT target FROM commands WHERE id = ?1)
-               AND first_owner_command IS NULL AND (parent IS NULL OR chat = 1)
-               AND EXISTS (SELECT 1 FROM commands c WHERE c.id = ?1
-                           AND {FIRST_OWNER_MESSAGE_PREDICATE})"
-        ),
-        [command],
-    ));
-    Ok(())
 }
 
 /// Admit the derived removal once Store has verified the manager's exact

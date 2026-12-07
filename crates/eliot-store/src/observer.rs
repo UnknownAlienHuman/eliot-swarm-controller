@@ -263,9 +263,9 @@ pub(super) fn dispatch(
         .generation
         .checked_add(1)
         .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
-    db!(tx.execute(
-        "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
-        WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
+    db!(execute_agent_write(
+        tx,
+        AgentWrite::AdvanceObserverGeneration,
         params![generation, now, id, agent.generation]
     ));
     super::result_page::record_generation_reason_tx(
@@ -556,8 +556,11 @@ impl Store {
                     &tx, id, generation, true, now,
                 )?);
             }
-            db!(tx.execute("UPDATE agents SET state = 'unknown', updated_at = ?1 WHERE id = ?2 AND generation = ?3 AND observe_only = 1",
-                params![now, id, agent.generation]));
+            db!(execute_agent_write(
+                &tx,
+                AgentWrite::MarkObserverUnknown,
+                params![now, id, agent.generation]
+            ));
             update_command_state(
                 &tx,
                 command_id,
