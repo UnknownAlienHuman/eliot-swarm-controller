@@ -1,9 +1,9 @@
 //! Durable provider restriction holds and exact SEND probe claims.
 
 use super::{
-    Change, Error, ProviderProbeCandidate, Result, Store, canonical, clear_turn_effective_model,
-    command_binding, commit_transaction, decode_json, encode_json, insert_write_tx,
-    load_agent_by_num, require_nonempty, validate_id_age, write_binding,
+    Change, Error, NoticeClaim, ProviderProbeCandidate, Result, Store, canonical,
+    clear_turn_effective_model, command_binding, commit_transaction, decode_json, encode_json,
+    insert_write_tx, load_agent_by_num, require_nonempty, validate_id_age, write_binding,
 };
 use eliot_core::ErrorCode;
 mod admin;
@@ -1043,6 +1043,26 @@ pub(super) fn activate_task_route_hold_wait_tx(
 }
 
 impl Store {
+    /// Atomically claim a notice if mail is pending and all gates allow a wake.
+    /// A qualifying reply or completion skips only the presentation cooldown.
+    pub fn notice_claim(
+        &mut self,
+        recipient: &str,
+        notice_command: &str,
+        now: i64,
+    ) -> Result<Option<NoticeClaim>> {
+        self.ensure_writer_healthy()?;
+        let result = self.notice_claim_inner(recipient, notice_command, now, |tx, agent| {
+            match require_unheld_tx(tx, agent) {
+                Ok(()) => Ok(false),
+                Err(error) if error.code == ErrorCode::ProviderHeld => Ok(true),
+                Err(error) => Err(error),
+            }
+        });
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     pub fn activate_task_manager_provider_wait(&mut self, task: &str, now: i64) -> Result<bool> {
         self.task_write(|tx| activate_task_manager_provider_wait_tx(tx, task, now))
     }

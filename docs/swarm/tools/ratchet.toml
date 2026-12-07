@@ -29,5 +29,5 @@ spec = "docs/swarm/implementation/automata.md"
 "crates/eliot-core/src" = []
 "crates/eliot-daemon/src" = [["automation", "router", "workspaces"]]
 "crates/eliot-plugin/src" = []
-"crates/eliot-store/src" = [["coordination", "provider_holds"], ["owner_decisions", "owner_inbox"]]
+"crates/eliot-store/src" = [["owner_decisions", "owner_inbox"]]
 "plugins/claude/src" = []
