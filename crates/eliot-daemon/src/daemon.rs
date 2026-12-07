@@ -1,3 +1,4 @@
+mod maintenance_worker;
 mod restart_recovery;
 pub(crate) mod workers;
 
@@ -5,7 +6,7 @@ use crate::{
     automation,
     bus::Bus,
     common::now_ms,
-    logging, maintenance,
+    logging,
     platform::{DataDir, IpcListener, IpcStream, data_dir::DaemonLock},
     router::Router,
 };
@@ -1192,7 +1193,7 @@ async fn spawn_workers(
                     Err(error) => return crate::daemon::workers::WorkerOutcome::Failed(error),
                 },
             };
-            let result = maintenance::run(
+            let result = maintenance_worker::run(
                 store,
                 data_root,
                 policy,
