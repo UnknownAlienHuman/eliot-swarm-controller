@@ -192,6 +192,7 @@ pub(crate) struct ProcessCapture {
     pub(crate) status: ExitStatus,
     pub(crate) custody: CustodyGuarantee,
     pub(crate) check_stderr: Option<Vec<u8>>,
+    pub(crate) check_executable: Option<String>,
 }
 
 impl ProcessCapture {
@@ -429,6 +430,7 @@ struct InterruptedProcess<'a> {
     custody: CustodyGuarantee,
     status: Option<ExitStatus>,
     root_exit_observed: bool,
+    check_executable: Option<String>,
 }
 
 /// Run one already-resolved command. Output is exposed only after the direct
@@ -634,6 +636,13 @@ async fn run_owned_process_inner(
             };
         }
     };
+    // Read the spawned image while its process handle is still owned and unreaped.
+    #[cfg(windows)]
+    let check_executable = matches!(lease.as_ref(), Some(ProcessLease::Check(_)))
+        .then(|| child.resolved_executable_path())
+        .flatten();
+    #[cfg(not(windows))]
+    let check_executable: Option<String> = None;
     let custody = child.guarantee();
     #[cfg(unix)]
     let observer = child.observer().ok();
@@ -762,6 +771,7 @@ async fn run_owned_process_inner(
         custody,
         status,
         root_exit_observed,
+        check_executable: check_executable.clone(),
     };
     if let Some(stop) = stop {
         return settle_interrupted(interrupted, stop, io).await;
@@ -890,6 +900,7 @@ async fn run_owned_process_inner(
             stdout: Some(stdout),
             stderr,
             custody,
+            check_executable: check_executable.clone(),
         });
     }
     classify_quiescent_capture(ProcessCapture {
@@ -899,6 +910,7 @@ async fn run_owned_process_inner(
         status,
         custody,
         check_stderr: stdout.check_stderr,
+        check_executable,
     })
 }
 
@@ -988,6 +1000,7 @@ struct SettledProcess {
     stdout: Option<CapturedOutput>,
     stderr: StderrSnapshot,
     custody: CustodyGuarantee,
+    check_executable: Option<String>,
 }
 
 /// Classify after stdin/stdout completion and custody quiescence are known.
@@ -1025,6 +1038,7 @@ async fn settle_interrupted(
         custody,
         mut status,
         root_exit_observed,
+        check_executable,
     } = interrupted;
     let ProcessIo {
         mut stdin_task,
@@ -1105,6 +1119,7 @@ async fn settle_interrupted(
         stdout: clean_stdout,
         stderr,
         custody,
+        check_executable,
     })
 }
 
@@ -1118,6 +1133,7 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
         stdout,
         stderr,
         custody,
+        check_executable,
     } = settled;
     if !quiescent {
         return ProcessOutcome::Unknown {
@@ -1133,6 +1149,7 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             status,
             custody,
             check_stderr: stdout.check_stderr,
+            check_executable,
         });
         return ProcessOutcome::Failed {
             reason: ProcessFailure::Exit,
@@ -1184,6 +1201,7 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
                 status,
                 custody,
                 check_stderr: stdout.check_stderr,
+                check_executable,
             }),
         };
     }
@@ -1203,6 +1221,7 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             status,
             custody,
             check_stderr: stdout.check_stderr,
+            check_executable,
         }),
     }
 }

@@ -395,6 +395,16 @@ impl OwnedChild {
         self.child.id()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn resolved_executable_path(&self) -> Option<String> {
+        match &self.windows {
+            WindowsChild::Owned { child, .. } => child
+                .raw_handle()
+                .and_then(super::windows::process_image_path),
+            WindowsChild::Runtime { .. } => None,
+        }
+    }
+
     /// Read the exact root process birth identity while the child handle and
     /// its platform custody remain owned by this daemon.
     pub(crate) fn root_process_identity(&self) -> Result<eliot_core::ProcessIdentity> {
