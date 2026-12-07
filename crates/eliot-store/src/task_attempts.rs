@@ -2712,7 +2712,9 @@ pub(super) mod runtime {
             })
         }
 
-        pub fn record_task_runtime_process(
+        /// Commit the spawned process identity and source ownership together.
+        /// If source admission fails, keep the identity durable for recovery.
+        pub fn record_task_runtime_process_and_open_source(
             &mut self,
             scope: &CommandScope,
             identity: &ProcessIdentity,
@@ -2720,7 +2722,7 @@ pub(super) mod runtime {
         ) -> Result<()> {
             scope.validate()?;
             validate_process_identity(identity)?;
-            self.task_write(|tx| {
+            let source_result = self.task_write(|tx| {
                 require_start_receipt_state(tx, scope, &["sending", "unknown"])?;
                 let existing: Option<String> = tx
                     .query_row(
@@ -2740,22 +2742,26 @@ pub(super) mod runtime {
                             "Task Attempt already has another recorded process identity",
                         ));
                     }
-                    return Ok(());
+                } else {
+                    tx.execute(
+                        "UPDATE task_attempt_custody SET process_identity_json=?4,updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND process_identity_json IS NULL",
+                        params![
+                            scope.task,
+                            scope.r#gen,
+                            scope.attempt_id,
+                            encode_runtime_json(identity)?,
+                            now,
+                        ],
+                    )
+                    .map_err(sql_error!())?;
                 }
-                tx.execute(
-                    "UPDATE task_attempt_custody SET process_identity_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND process_identity_json IS NULL",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        encode_runtime_json(identity)?,
-                        now,
-                    ],
-                )
-                .map_err(sql_error!())?;
-                Ok(())
-            })
+                // Keep the identity when source admission fails. Returning the
+                // inner result lets task_write commit before surfacing that error.
+                Ok(open_task_source_on(tx, scope))
+            })?;
+            self.fault_on_persistence_error(&source_result);
+            source_result
         }
 
         pub fn record_task_native_session(
@@ -5010,6 +5016,33 @@ pub(super) mod runtime {
                 "Task start receipt was not found",
             )),
         }
+    }
+
+    /// Commit source ownership before the runtime can dispatch a native turn.
+    fn open_task_source_on(tx: &Transaction<'_>, runtime: &CommandScope) -> Result<()> {
+        require_current_task_scope_on(tx, runtime)?;
+        let changed = db!(tx.execute(
+            "UPDATE task_runtime_intents SET source_state='open'
+             WHERE op_id=?1 AND kind='start' AND scope_json=?2
+               AND state IN ('sending','unknown','applied')
+               AND EXISTS(SELECT 1 FROM task_attempt_custody c
+                   WHERE c.task_id=?3 AND c.gen=?4 AND c.attempt_id=?5
+                     AND c.process_identity_json IS NOT NULL)",
+            params![
+                runtime.op_id,
+                encode_json(runtime)?,
+                runtime.task,
+                runtime.r#gen,
+                runtime.attempt_id
+            ],
+        ));
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Task source requires an owned runtime start",
+            ));
+        }
+        Ok(())
     }
 
     fn settle_task_readback_on(tx: &Transaction<'_>, scope: &CommandScope, now: i64) -> Result<()> {
@@ -8359,35 +8392,6 @@ impl Store {
                     requeue: false,
                 })
             })
-        })
-    }
-
-    /// Commit source ownership before the runtime can dispatch a native turn.
-    pub fn open_task_source(&mut self, runtime: &CommandScope) -> Result<()> {
-        self.task_write(|tx| {
-            require_current_task_scope_on(tx, runtime)?;
-            let changed = db!(tx.execute(
-                "UPDATE task_runtime_intents SET source_state='open'
-                 WHERE op_id=?1 AND kind='start' AND scope_json=?2
-                   AND state IN ('sending','unknown','applied')
-                   AND EXISTS(SELECT 1 FROM task_attempt_custody c
-                       WHERE c.task_id=?3 AND c.gen=?4 AND c.attempt_id=?5
-                         AND c.process_identity_json IS NOT NULL)",
-                params![
-                    runtime.op_id,
-                    encode_json(runtime)?,
-                    runtime.task,
-                    runtime.r#gen,
-                    runtime.attempt_id
-                ],
-            ));
-            if changed != 1 {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Task source requires an owned runtime start",
-                ));
-            }
-            Ok(())
         })
     }
 

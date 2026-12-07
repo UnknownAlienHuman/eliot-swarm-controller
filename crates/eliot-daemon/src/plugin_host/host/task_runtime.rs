@@ -1044,17 +1044,12 @@ impl PluginHost {
             })?;
         let identity = starting.identity()?;
         receipt.process = Some(identity.clone());
-        self.state.store.lock().await.record_task_runtime_process(
-            &request.scope,
-            &identity,
-            now_ms(),
-        )?;
-        drop(startup);
         self.state
             .store
             .lock()
             .await
-            .open_task_source(&request.scope)?;
+            .record_task_runtime_process_and_open_source(&request.scope, &identity, now_ms())?;
+        drop(startup);
 
         let credential = starting.source_credential(credential);
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
