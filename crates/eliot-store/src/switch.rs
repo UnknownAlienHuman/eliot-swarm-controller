@@ -68,6 +68,46 @@ pub(super) fn require_no_active_checkout_switch(connection: &Connection, agent: 
     Ok(())
 }
 
+/// Before a same-checkout switch settles, the successor link is not yet
+/// committed. Its exact dispatched launch, retained switch and checkout fence
+/// together prove the successor may start on the predecessor's managed ref.
+pub(super) fn pending_same_checkout_successor(
+    connection: &Connection,
+    workspace: &str,
+    source: i64,
+    successor: i64,
+    generation: i64,
+) -> Result<bool> {
+    let key = core::workspace_path_key(workspace);
+    connection
+        .query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM commands launch
+               JOIN commands parent ON parent.id = launch.parent_command
+               JOIN switch_checkout_owners fence ON fence.switch_command = parent.id
+               WHERE launch.target = ?1 AND launch.generation = ?2
+                 AND launch.verb = 'launch' AND launch.state = 'dispatched'
+                 AND launch.link_kind = 'switch' AND launch.ordinal = 0
+                 AND parent.method = 'swarm.switch' AND parent.verb = 'switch'
+                 AND parent.state = 'dispatched'
+                 AND json_extract(parent.args, '$.from') = ?3
+                 AND json_extract(parent.args, '$.from_generation') = fence.generation
+                 AND json_extract(parent.args, '$.switch_source_checkout_key') = ?4
+                 AND json_extract(parent.args, '$.switch_target_checkout_key') = ?4
+                 AND json_extract(parent.outcome, '$.launch_command') = launch.id
+                 AND fence.checkout_key = ?4 AND fence.agent = ?5)",
+            params![
+                successor,
+                generation,
+                format_agent_id(source),
+                key.as_ref(),
+                source
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
 /// Refuse a new start while another live Agent owns this checkout. `None` is a
 /// new launch; a resume supplies its existing Agent id.
 pub(super) fn require_checkout_owner_tx(

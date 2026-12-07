@@ -634,12 +634,34 @@ pub(crate) fn needs_commit_roots(harness: &str, profile: &Value) -> bool {
 }
 
 /// Git metadata roots needed by a sandboxed Codex Agent in a managed worktree.
-/// The worktree admin directory and shared objects remain writable. Branches
-/// get their actual ref and reflog parents after the path and ref checks.
-/// A shared parent makes sibling loose refs and logs writable.
-/// Successors keep the same grant when they inherit the worktree. Hooks,
-/// repository config and packed-refs stay out.
-pub(crate) async fn commit_roots(workspace: &str, branch: &str) -> Option<Vec<String>> {
+/// Native Git needs the ref and reflog parent to create sibling lock files.
+/// An unchanged branch may use its exclusive parent namespace for Git lock
+/// files. A verified checkout to another branch uses its parent when it holds
+/// only that branch and the original managed sibling. A one-component branch
+/// needs the heads roots themselves. Hooks, repository config and packed-refs
+/// stay out.
+pub(crate) async fn commit_roots(
+    workspace: &str,
+    branch: &str,
+    original_branch: &str,
+) -> Option<Vec<String>> {
+    let switched = branch != original_branch;
+    if !safe_branch_path(branch) {
+        return None;
+    }
+    let branch_parent = branch.rsplit_once('/').map(|(parent, _)| parent);
+    if !switched && branch_parent.is_none() {
+        return None;
+    }
+    let original_sibling = original_branch
+        .rsplit_once('/')
+        .filter(|(parent, _)| {
+            Some(*parent) == branch_parent
+                && safe_branch_path(original_branch)
+                && workspace_path_key(original_branch) != workspace_path_key(branch)
+        })
+        .map(|(_, leaf)| leaf);
+    let original_sibling_ref = original_sibling.map(|_| format!("refs/heads/{original_branch}"));
     let git = GitProbe::new().ok()?;
     let root = canonical_root(workspace).ok()?;
     let deadline = Instant::now() + GIT_TIME;
@@ -700,31 +722,53 @@ pub(crate) async fn commit_roots(workspace: &str, branch: &str) -> Option<Vec<St
     // remains a shared integrity boundary; a broker would be needed to make
     // these writes per-Agent.
     let mut paths = vec![admin, objects];
-    let (parent, leaf) = branch
-        .rsplit_once('/')
-        .map_or((None, branch), |(parent, leaf)| (Some(parent), leaf));
     let mut refs = common.join("refs").join("heads");
     let mut logs = common.join("logs").join("refs").join("heads");
-    if let Some(parent) = parent {
-        refs.push(parent);
-        logs.push(parent);
+    for component in branch.split('/') {
+        refs.push(component);
+        logs.push(component);
     }
-    if ensure_plain_directory_tree(&common, &refs) && ensure_plain_directory_tree(&common, &logs) {
-        let exclusive = if let Some((parent, _)) = exclusive_agent_ref_parent(branch) {
-            contains_only_optional_file(&refs, leaf)
-                && contains_only_optional_file(&logs, leaf)
-                && branch_ref_parent_is_exclusive(&git, &root, parent, &full_ref, deadline).await
-        } else {
-            false
-        };
-        if exclusive
-            || (contains_only_plain_entries(&refs, Some(leaf))
-                && contains_only_plain_entries(&logs, Some(leaf))
-                && branch_ref_is_unambiguous(&git, &root, parent, &full_ref, deadline).await)
-        {
-            paths.push(refs);
-            paths.push(logs);
+    let ref_parent = refs.parent()?;
+    let log_parent = logs.parent()?;
+    let leaf = branch.rsplit('/').next()?;
+    if !ensure_plain_directory_tree(&common, ref_parent)
+        || !ensure_plain_directory_tree(&common, log_parent)
+        || (switched
+            && (!exact_plain_file(ref_parent, leaf) || !exact_plain_file(log_parent, leaf)))
+    {
+        return None;
+    }
+    let parent_exclusive = if let Some(parent) = branch_parent {
+        branch_ref_is_confined(
+            &git,
+            &root,
+            Some(parent),
+            &full_ref,
+            original_sibling_ref.as_deref().filter(|_| switched),
+            deadline,
+        )
+        .await
+            && contains_only_optional_files(ref_parent, leaf, original_sibling.filter(|_| switched))
+            && contains_only_optional_files(log_parent, leaf, original_sibling.filter(|_| switched))
+    } else {
+        false
+    };
+    if !parent_exclusive
+        && !branch_ref_is_confined(&git, &root, None, &full_ref, None, deadline).await
+    {
+        return None;
+    }
+    if !switched || parent_exclusive || branch_parent.is_none() {
+        paths.push(ref_parent.to_path_buf());
+        paths.push(log_parent.to_path_buf());
+    } else {
+        // An unrecognized sibling may belong to another Agent, so this
+        // checkout keeps only its file grants and cannot create Git locks.
+        if !exact_plain_file(ref_parent, leaf) || !exact_plain_file(log_parent, leaf) {
+            return None;
         }
+        paths.push(refs);
+        paths.push(logs);
     }
 
     Some(
@@ -740,31 +784,21 @@ pub(crate) async fn commit_roots(workspace: &str, branch: &str) -> Option<Vec<St
     )
 }
 
-fn exclusive_agent_ref_parent(branch: &str) -> Option<(&str, &str)> {
-    let mut components = branch.split('/');
-    components.next()?;
-    if !is_agent_id_component(components.next()?) {
-        return None;
-    }
-    let leaf = components.next()?;
-    if components.next().is_some() {
-        return None;
-    }
-    let (parent, _) = branch.rsplit_once('/')?;
-    Some((parent, leaf))
-}
-
-fn is_agent_id_component(agent: &str) -> bool {
-    agent.strip_prefix('a').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+fn safe_branch_path(branch: &str) -> bool {
+    branch.split('/').all(|component| {
+        !component.is_empty()
+            && component != "."
+            && component != ".."
+            && !component.contains(['\\', ':'])
     })
 }
 
-async fn branch_ref_parent_is_exclusive(
+async fn branch_ref_is_confined(
     git: &GitProbe,
     root: &Path,
-    parent: &str,
+    exclusive_parent: Option<&str>,
     full_ref: &str,
+    allowed_sibling: Option<&str>,
     deadline: Instant,
 ) -> bool {
     let Ok(refs) = git
@@ -779,74 +813,84 @@ async fn branch_ref_parent_is_exclusive(
     let Ok(refs) = String::from_utf8(refs.stdout) else {
         return false;
     };
-    let parent_ref = format!("refs/heads/{parent}");
-    let nested_prefix = format!("{parent_ref}/");
+    let parent_ref = exclusive_parent.map(|parent| format!("refs/heads/{parent}"));
+    let nested_prefix = parent_ref
+        .as_ref()
+        .map(|parent_ref| format!("{parent_ref}/"));
     let full_ref_key = workspace_path_key(full_ref);
-    let parent_ref_key = workspace_path_key(&parent_ref);
-    let nested_prefix_key = workspace_path_key(&nested_prefix);
+    let parent_ref_key = parent_ref.as_deref().map(workspace_path_key);
+    let nested_prefix_key = nested_prefix.as_deref().map(workspace_path_key);
     let mut current_found = false;
     for name in refs.lines() {
         if name == full_ref {
             current_found = true;
+            continue;
+        }
+        if Some(name) == allowed_sibling {
             continue;
         }
         let name_key = workspace_path_key(name);
         if name_key == full_ref_key
-            || name_key == parent_ref_key
-            || name_key.starts_with(nested_prefix_key.as_ref())
+            || parent_ref_key
+                .as_ref()
+                .is_some_and(|parent| name_key == *parent)
+            || nested_prefix_key
+                .as_ref()
+                .is_some_and(|prefix| name_key.starts_with(prefix.as_ref()))
         {
-            // This also catches packed sibling refs, which are absent from
-            // the loose refs directory but would share the granted parent.
-            // Windows path comparison also catches case-only ref collisions.
+            // A directory grant must exclude even packed siblings. Both grant
+            // forms reject case-only aliases of the selected ref on Windows.
             return false;
         }
     }
     current_found
 }
 
-async fn branch_ref_is_unambiguous(
-    git: &GitProbe,
-    root: &Path,
-    parent: Option<&str>,
-    full_ref: &str,
-    deadline: Instant,
-) -> bool {
-    let Ok(refs) = git
-        .workspace_command(root, &["for-each-ref", "--format=%(refname)"], deadline)
-        .await
-    else {
+fn exact_plain_file(directory: &Path, expected: &str) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
-    if refs.code != 0 {
-        return false;
-    }
-    let Ok(refs) = String::from_utf8(refs.stdout) else {
-        return false;
-    };
-    let full_ref_key = workspace_path_key(full_ref);
-    let parent_ref = parent.map(|parent| format!("refs/heads/{parent}"));
-    let parent_ref_key = parent_ref.as_deref().map(workspace_path_key);
-    let nested_prefix = format!("{full_ref}/");
-    let nested_prefix_key = workspace_path_key(&nested_prefix);
-    let mut current_found = false;
-    for name in refs.lines() {
-        if name == full_ref {
-            current_found = true;
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if workspace_path_key(name) != workspace_path_key(expected) {
             continue;
         }
-        let name_key = workspace_path_key(name);
-        if name_key.as_ref() == full_ref_key.as_ref()
-            || parent_ref_key
-                .as_ref()
-                .is_some_and(|parent_key| name_key.as_ref() == parent_key.as_ref())
-            || name_key.starts_with(nested_prefix_key.as_ref())
-        {
-            // Shared parents permit sibling branches, but the selected ref
-            // must remain distinct from case-only, parent, or nested refs.
+        if name != expected || found {
             return false;
         }
+        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+            return false;
+        };
+        if !metadata.is_file()
+            || is_reparse_point(&metadata)
+            || !single_link(&entry.path(), &metadata)
+            || !fs::canonicalize(entry.path())
+                .ok()
+                .is_some_and(|canonical| same_workspace_path(&canonical, &entry.path()))
+        {
+            return false;
+        }
+        found = true;
     }
-    current_found
+    found
+}
+
+#[cfg(windows)]
+fn single_link(path: &Path, _metadata: &fs::Metadata) -> bool {
+    crate::platform::windows::file_has_single_link(path)
+}
+
+#[cfg(unix)]
+fn single_link(_path: &Path, metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() == 1
 }
 
 fn ensure_plain_directory_tree(root: &Path, path: &Path) -> bool {
@@ -876,64 +920,33 @@ fn ensure_plain_directory_tree(root: &Path, path: &Path) -> bool {
         .is_some_and(|canonical| same_workspace_path(&canonical, path))
 }
 
-fn contains_only_optional_file(directory: &Path, expected: &str) -> bool {
+fn contains_only_optional_files(directory: &Path, expected: &str, sibling: Option<&str>) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
     let mut found = false;
+    let mut sibling_found = false;
     for entry in entries {
         let Ok(entry) = entry else {
             return false;
         };
         let name = entry.file_name();
-        if name.to_str() != Some(expected) || found {
-            return false;
+        match name.to_str() {
+            Some(name) if name == expected && !found => found = true,
+            Some(name) if Some(name) == sibling && !sibling_found => sibling_found = true,
+            _ => return false,
         }
         let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
             return false;
         };
-        if !metadata.is_file() || is_reparse_point(&metadata) {
+        if !metadata.is_file()
+            || is_reparse_point(&metadata)
+            || !single_link(&entry.path(), &metadata)
+            || !fs::canonicalize(entry.path())
+                .ok()
+                .is_some_and(|canonical| same_workspace_path(&canonical, &entry.path()))
+        {
             return false;
-        }
-        found = true;
-    }
-    true
-}
-
-fn contains_only_plain_entries(directory: &Path, expected: Option<&str>) -> bool {
-    let expected_key = expected.map(workspace_path_key);
-    let mut directories = vec![(directory.to_path_buf(), true)];
-    while let Some((current, is_root)) = directories.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            let is_expected = is_root && expected == Some(name);
-            if is_root
-                && expected_key.as_ref().is_some_and(|expected_key| {
-                    workspace_path_key(name).as_ref() == expected_key.as_ref() && !is_expected
-                })
-            {
-                return false;
-            }
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                return false;
-            };
-            if plain_directory_metadata(&metadata) {
-                if is_expected {
-                    return false;
-                }
-                directories.push((entry.path(), false));
-            } else if !metadata.is_file() || is_reparse_point(&metadata) {
-                return false;
-            }
         }
     }
     true

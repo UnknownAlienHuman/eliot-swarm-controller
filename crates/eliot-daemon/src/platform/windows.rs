@@ -2042,6 +2042,16 @@ pub(crate) fn disk_volume_serial(path: &Path) -> std::io::Result<u64> {
     Ok(u64::from(info.dwVolumeSerialNumber))
 }
 
+pub(crate) fn file_has_single_link(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File owns a live handle and info is writable for the call.
+    let queried = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    queried != 0 && info.nNumberOfLinks == 1
+}
+
 pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {
     let path = wide_path(path);
     let mut available = 0;
