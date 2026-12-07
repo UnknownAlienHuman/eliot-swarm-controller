@@ -17,13 +17,6 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-pub(crate) fn git_fetch_timeout_ms(timeout: Option<&str>) -> Result<i64> {
-    match timeout {
-        Some(timeout) => parse_positive_duration_ms(timeout),
-        None => Ok(eliot_core::api::DEFAULT_GIT_FETCH_TIMEOUT_MS),
-    }
-}
-
 pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
     let value = match timeout {
         Some(timeout) => parse_positive_duration_ms(timeout)?,

@@ -876,7 +876,7 @@ impl Router {
             "params.args",
         )?;
         definition.validate()?;
-        let timeout_ms = crate::automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
 
         if let Some(response) = self
             .retained_git_fetch_submit(principal, &request, timeout_ms)
@@ -1047,7 +1047,7 @@ impl Router {
             "params.args",
         )?;
         definition.validate()?;
-        let timeout_ms = crate::automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
         let _binding_args = definition.binding_args(timeout_ms)?;
         self.check_command_admission_mode(&request.verb)?;
 

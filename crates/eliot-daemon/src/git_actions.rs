@@ -10,7 +10,7 @@ pub(crate) mod task_publication;
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
 use crate::{
-    automation,
+    common::parse_positive_duration_ms,
     daemon_process::capture_bounded,
     git_monitor::{
         GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
@@ -54,6 +54,13 @@ use ulid::Ulid;
 const GIT_READ_TIME: Duration = Duration::from_secs(15);
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
 const PRIVATE_REMOTE: &str = "eliot-approved";
+
+pub(crate) fn git_fetch_timeout_ms(timeout: Option<&str>) -> Result<i64> {
+    match timeout {
+        Some(timeout) => parse_positive_duration_ms(timeout),
+        None => Ok(eliot_core::api::DEFAULT_GIT_FETCH_TIMEOUT_MS),
+    }
+}
 
 pub(crate) struct GitFetchExecution {
     pub state: CommandState,
@@ -174,7 +181,7 @@ pub(crate) async fn prepare_fetch(
             )
         })?
         .clone();
-    let timeout_ms = automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+    let timeout_ms = git_fetch_timeout_ms(definition.timeout.as_deref())?;
     let advertisement_deadline = operation_deadline(timeout_ms)?;
     endpoint_protocol(&endpoint)?;
 

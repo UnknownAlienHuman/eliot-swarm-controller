@@ -6,9 +6,12 @@ use crate::git_actions::containment::{
 };
 #[cfg(windows)]
 use crate::platform::script_file::CleanupTree;
-#[cfg(not(windows))]
-use crate::platform::script_file::cleanup::remove_dir_all;
-use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
+use crate::platform::script_file::{
+    CleanupPath, Directory,
+    cleanup::CLEANUP_PLAN_MAX_PREFLIGHT,
+    directory_identity,
+    measurement::{advisory_directory_bytes, disk_directory_bytes},
+};
 use crate::workspace_git::branch_retirement::{
     delete_local_branch, pin_local_branch_tip, valid_cleanup_branch,
 };
@@ -34,7 +37,6 @@ const CLEANUP_BACKFILL_BATCH: usize = 8;
 const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
-const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 const MAX_DIRECTORY_MEASUREMENTS: usize = 4;
 const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
@@ -100,55 +102,6 @@ async fn open_cleanup_tree(
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(100)).min(retry_until))
             .await;
     }
-}
-
-/// Called under exclusive cache custody, with no unsettled CheckRun writer.
-pub(crate) fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<()> {
-    let path = parent.direct_child_path(path).map_err(|_| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "Cargo check target is outside its owned root",
-        )
-    })?;
-    let identity = directory_identity(&path)?;
-    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-    let bytes =
-        super::disk_usage::disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
-            Error::new(
-                ErrorCode::Unavailable,
-                format!("Cargo check target size is unavailable: {reason}"),
-            )
-        })?;
-    if bytes <= cap {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
-        if tree.identity != identity || tree.contains_daemon_lock {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        tree.remove(|| false)?;
-    }
-    #[cfg(not(windows))]
-    {
-        if directory_identity(&path)? != identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        remove_dir_all(&parent, &path).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Over-cap Cargo check target could not be removed",
-            )
-        })?;
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -680,8 +633,7 @@ impl Router {
                     let path = runtime
                         .block_on(router.cleanup_measurement_path(&artifact))
                         .ok()??;
-                    super::disk_usage::advisory_directory_bytes(path.path(), &artifact.identity)
-                        .ok()
+                    advisory_directory_bytes(path.path(), &artifact.identity).ok()
                 }))
                 .ok()
                 .flatten();
@@ -2755,7 +2707,7 @@ impl Router {
         let identity = artifact.identity.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            super::disk_usage::disk_directory_bytes(&path, &identity, deadline).ok()
+            disk_directory_bytes(&path, &identity, deadline).ok()
         })
         .await
         .ok()
