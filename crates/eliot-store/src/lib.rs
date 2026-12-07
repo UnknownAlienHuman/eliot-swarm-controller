@@ -60,6 +60,7 @@ pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement, TriggerSlotSource};
+mod agent_custody;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
@@ -824,7 +825,7 @@ fn refresh_disposal_parent_command(
              (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
          WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
            AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
-        params![command_id, command_state_name(state), updated_at],
+        params![command_id, state.as_str(), updated_at],
     )
 }
 /// Legacy subject copies have the daemon's thread and report or recovery
@@ -1170,6 +1171,7 @@ mod reparent;
 pub use native_children::{
     NATIVE_CHILD_ATTENTION_PAGE_SIZE, NativeChildrenAttention, NativeChildrenAttentionPage,
 };
+mod agent_edits;
 mod agent_lifecycle;
 pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
 mod auth_login;
@@ -1182,6 +1184,7 @@ pub use owner_decisions::{
     MissingWork, OwnerDecisionAdmission, OwnerInboxPage, OwnerProjection, StuckStates,
     WorkCommitProof, WorkCommitRequest,
 };
+mod chat_organization;
 mod observer_live;
 mod organization;
 mod processes;
@@ -1668,7 +1671,7 @@ pub struct Store {
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Armed only for one synchronous remote manager mutation.
-    remote_fence: Option<tasks::RemoteFence>,
+    delegated_task_fence: Option<tasks::DelegatedTaskFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -1772,7 +1775,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1870,7 +1873,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
         };
         store.migrate()?;
         // These partial indexes support refusal of case collisions with
@@ -6743,7 +6746,7 @@ fn admit_command(
         tx,
         DaemonEventInput::new(
             command.created_at,
-            &format!("command.{}", command_state_name(command.state)),
+            &format!("command.{}", command.state.as_str()),
             "command",
             command.target,
             command.generation,
@@ -7169,7 +7172,7 @@ fn insert_command(
             command.request_id,
             command.verb,
             args,
-            command_state_name(command.state),
+            command.state.as_str(),
             outcome,
             command.created_at,
             command.updated_at,
@@ -7427,13 +7430,7 @@ fn write_command_state(
         "UPDATE commands
          SET state = ?1, outcome = ?2, generation = COALESCE(?3, generation), updated_at = ?4
          WHERE id = ?5",
-        params![
-            command_state_name(state),
-            encoded_outcome,
-            generation,
-            now,
-            id
-        ],
+        params![state.as_str(), encoded_outcome, generation, now, id],
     ));
     settle_owner_rules_failure_tx(tx, id, state, outcome)?;
     coordination::settle_notice_terminal_tx(tx, id, state, now)?;
@@ -7515,6 +7512,31 @@ fn record_retired_task_control_boundary_tx(
         ],
     ));
     Ok(())
+}
+
+// Keep event-table mutations in the table owner. Callers retain their existing
+// transactions, coverage writes, and affected-row handling.
+fn delete_agent_tree_events_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM events WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+fn delete_events_where_tx(
+    tx: &Transaction<'_>,
+    filter: &str,
+    bindings: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings)
+}
+
+fn update_native_warning_event_tx(
+    tx: &Transaction<'_>,
+    data: &str,
+    seq: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE events SET data=?1 WHERE seq=?2", params![data, seq])
 }
 
 fn insert_daemon_command_event(
@@ -9128,10 +9150,9 @@ fn decode_pending_request(
 }
 
 fn stale_generation_requests(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE pending_requests SET state = 'stale'
-         WHERE agent = ?1 AND generation = ?2 AND state = 'pending'",
-        params![agent, generation],
+    db!(native_events::stale_generation_requests_tx(
+        tx,
+        native_events::PendingRequestGeneration { agent, generation },
     ));
     Ok(())
 }
@@ -9814,6 +9835,10 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String> {
 }
 
 fn decode_json(value: &str) -> Result<Value> {
+    decode_typed_json(value)
+}
+
+fn decode_typed_json<T: DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
 
@@ -9928,19 +9953,6 @@ pub(crate) fn advance_external_call_id_fence_tx(
         [cutoff.saturating_add(RETRY_CLOCK_SKEW_MS)],
     )?;
     Ok(())
-}
-
-fn command_state_name(state: CommandState) -> &'static str {
-    match state {
-        CommandState::Accepted => "accepted",
-        CommandState::Queued => "queued",
-        CommandState::Dispatched => "dispatched",
-        CommandState::Applied => "applied",
-        CommandState::Rejected => "rejected",
-        CommandState::Failed => "failed",
-        CommandState::Unknown => "unknown",
-        CommandState::Cancelled => "cancelled",
-    }
 }
 
 fn turn_state_name(state: TurnState) -> &'static str {

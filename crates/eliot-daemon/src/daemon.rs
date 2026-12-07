@@ -1,13 +1,14 @@
-pub(crate) mod workers;
+mod maintenance_worker;
+mod restart_recovery;
+mod workers;
 
 use crate::{
     automation,
     bus::Bus,
     common::now_ms,
-    logging, maintenance,
+    logging,
     platform::{DataDir, IpcListener, IpcStream, data_dir::DaemonLock},
-    restart_capacity,
-    router::Router,
+    router::{Router, WorkerReporter},
 };
 use eliot_client::{
     MAX_RPC_FRAME_BYTES,
@@ -450,7 +451,7 @@ struct DaemonRuntime {
     daemon_config: crate::config::DaemonConfig,
     cloud_mcp_config: Option<crate::cloud_mcp::CloudMcpConfig>,
     attention_config: crate::config::AttentionConfig,
-    capacity: restart_capacity::Reconcile,
+    capacity: restart_recovery::Reconcile,
     capacity_retained: usize,
 }
 
@@ -596,9 +597,19 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
+    store.require_legacy_journal_drained()?;
+    let converted = crate::work_truth::retire_legacy_agent_journals(data_dir.path()).await?;
+    if converted != 0 {
+        logging::record(
+            &policy,
+            "daemon.legacy_agent_journals_retired",
+            &[("refs", &converted.to_string())],
+            None,
+        );
+    }
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path())?;
-    crate::automation::check_project_overlays(data_dir.path()).await?;
+    crate::project_registration::check_project_overlays(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
@@ -691,7 +702,7 @@ async fn initialize_runtime(
         agent_mcp_url,
     )?;
 
-    crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
+    crate::config::settings::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
     let previous_crash = {
         let mut writer = store.lock().await;
@@ -730,14 +741,14 @@ async fn initialize_runtime(
     router.note_events(&recovered);
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
-    let capacity = restart_capacity::Reconcile {
+    let capacity = restart_recovery::Reconcile {
         store: Arc::clone(&store),
         bus: bus.clone(),
         router: router.clone(),
         policy: Arc::clone(&policy),
         on_restart: daemon_config.on_restart,
     };
-    let report = restart_capacity::reconcile_first_pass(&capacity).await?;
+    let report = restart_recovery::reconcile_first_pass(&capacity).await?;
     let switch_events = store
         .lock()
         .await
@@ -854,8 +865,7 @@ async fn spawn_workers(
     let (monitor_stop, monitor_shutdown) = watch::channel(false);
     let mut monitor_tasks = JoinSet::new();
     let monitoring = router.monitoring();
-    let worker_reporter =
-        crate::daemon::workers::WorkerReporter::new(router.clone(), Arc::clone(&policy));
+    let worker_reporter = WorkerReporter::new(router.clone(), Arc::clone(&policy));
     let monitor_instance = monitoring.clone();
     let monitor_failure_state = monitoring.clone();
     let monitor_reporter = worker_reporter.clone();
@@ -863,7 +873,9 @@ async fn spawn_workers(
         let monitoring = monitor_instance.clone();
         let reporter = monitor_reporter.clone();
         async move {
-            let result = monitoring.run(shutdown.clone(), reporter).await;
+            let result = monitoring
+                .run(shutdown.clone(), || reporter.running("monitor"))
+                .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };
@@ -885,7 +897,13 @@ async fn spawn_workers(
             let monitoring = git_monitoring.clone();
             let reporter = git_reporter.clone();
             async move {
-                let result = monitoring.run_git(shutdown.clone(), reporter).await;
+                let result = monitoring
+                    .run_git(
+                        shutdown.clone(),
+                        || reporter.running("git_sampler"),
+                        &|event| reporter.project_readback(event),
+                    )
+                    .await;
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
@@ -1129,7 +1147,7 @@ async fn spawn_workers(
         }
         restart_ready.send_replace(true);
         if capacity_retained > 0 || retry_resume {
-            restart_capacity::recheck(capacity, retry_resume).await;
+            restart_recovery::recheck(capacity, retry_resume).await;
         }
     });
     let operations_router = router.clone();
@@ -1192,7 +1210,7 @@ async fn spawn_workers(
                     Err(error) => return crate::daemon::workers::WorkerOutcome::Failed(error),
                 },
             };
-            let result = maintenance::run(
+            let result = maintenance_worker::run(
                 store,
                 data_root,
                 policy,

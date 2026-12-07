@@ -492,13 +492,18 @@ fn validate_query(after: i64, limit: usize, filter: &EventsFilter) -> Result<()>
             "after must be a nonnegative integer",
         ));
     }
+    validate_limit(limit)?;
+    filter.validate()
+}
+
+fn validate_limit(limit: usize) -> Result<()> {
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(Error::new(
             ErrorCode::Invalid,
             "limit must be between 1 and 1000",
         ));
     }
-    filter.validate()
+    Ok(())
 }
 
 fn validate_filter_values(values: &[String]) -> Result<()> {

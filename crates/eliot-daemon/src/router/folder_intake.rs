@@ -190,7 +190,7 @@ impl Router {
                     "Folder Task project is not registered",
                 )
             })?;
-        crate::git_actions::validate_approved_endpoint(
+        crate::git_monitor::endpoint::validate_approved_endpoint(
             registration
                 .git
                 .as_ref()
@@ -203,8 +203,11 @@ impl Router {
                     )
                 })?,
         )?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         Ok(registration)
     }
 }

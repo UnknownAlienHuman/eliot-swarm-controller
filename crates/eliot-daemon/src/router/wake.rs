@@ -461,7 +461,7 @@ enum WakeFact {
 pub(crate) async fn run_agent_wakes(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
-    reporter: crate::daemon::workers::WorkerReporter,
+    reporter: super::WorkerReporter,
 ) -> Result<()> {
     let mut ticks = interval(WAKE_POLL_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
