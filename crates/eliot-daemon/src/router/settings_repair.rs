@@ -8,7 +8,7 @@ use eliot_core::api::{
 };
 use eliot_core::{Error, Result, SecretPolicy};
 
-use super::{profiles_edit, settings};
+use crate::config::{profiles_edit, settings};
 use crate::platform::DataDir;
 use crate::platform::data_dir::DaemonLock;
 

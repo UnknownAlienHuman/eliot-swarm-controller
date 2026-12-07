@@ -12,7 +12,10 @@ use crate::harness_capabilities::{
     ProfileCapabilities, native_subagents_default, profile_snapshot, validate_executable_name,
 };
 use crate::maintenance::RetentionConfig;
-use crate::platform::data_dir::MAX_CONFIG_BYTES;
+use crate::platform::{
+    data_dir::{MAX_CONFIG_BYTES, check_directory_chain},
+    script_file::STAND_MARKER,
+};
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
@@ -27,7 +30,6 @@ use std::sync::Mutex;
 mod automation;
 pub(crate) mod profiles_edit;
 mod projects;
-pub(crate) mod recovery;
 pub(crate) mod settings;
 
 pub(crate) use automation::{
@@ -295,7 +297,7 @@ fn required_route_selectors_resolved(
 }
 
 pub(crate) fn stand_store_root(data_root: &Path) -> core::Result<Option<PathBuf>> {
-    match std::fs::symlink_metadata(data_root.join(crate::stand_cleanup::STAND_MARKER)) {
+    match std::fs::symlink_metadata(data_root.join(STAND_MARKER)) {
         Ok(_) => Ok(Some(data_root.to_owned())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(core::Error::new(
@@ -518,7 +520,7 @@ pub(crate) fn capture_native_store_inputs(
 }
 
 fn canonical_stand_native_home(path: &Path, display_name: &str) -> core::Result<PathBuf> {
-    crate::stand_cleanup::check_directory_chain(path)?;
+    check_directory_chain(path)?;
     path.canonicalize().map_err(|error| {
         core::Error::new(
             ErrorCode::PlatformIo,

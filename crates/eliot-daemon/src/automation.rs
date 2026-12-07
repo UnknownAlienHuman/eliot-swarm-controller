@@ -3,9 +3,8 @@ mod projects;
 pub(crate) mod schedule;
 
 pub(crate) use projects::check_project_overlays;
-pub(crate) use schedule::parse_positive_duration_ms;
 
-use crate::{bus::Bus, logging, router::Router};
+use crate::{bus::Bus, common::parse_positive_duration_ms, logging, router::Router};
 use eliot_core::{
     Error, ErrorCode, Result, SecretPolicy,
     api::{ProjectGitView, ProjectRegistrationView},
@@ -23,14 +22,14 @@ use tokio::{
 
 pub(crate) fn git_fetch_timeout_ms(timeout: Option<&str>) -> Result<i64> {
     match timeout {
-        Some(timeout) => schedule::parse_positive_duration_ms(timeout),
+        Some(timeout) => parse_positive_duration_ms(timeout),
         None => Ok(eliot_core::api::DEFAULT_GIT_FETCH_TIMEOUT_MS),
     }
 }
 
 pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
     let value = match timeout {
-        Some(timeout) => schedule::parse_positive_duration_ms(timeout)?,
+        Some(timeout) => parse_positive_duration_ms(timeout)?,
         None => eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS,
     };
     if !(1_000..=eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS).contains(&value) {
