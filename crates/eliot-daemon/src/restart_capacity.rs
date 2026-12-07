@@ -196,7 +196,7 @@ pub(crate) async fn recheck(context: Reconcile, mut retry_resume: bool) {
                 .router
                 .recover_restart_agents(context.on_restart)
                 .await;
-            retry_resume = resumed.is_err();
+            retry_resume = resumed.as_ref().map_or(true, Option::is_some);
             if let Err(error) = resumed {
                 logging::record(
                     &context.policy,

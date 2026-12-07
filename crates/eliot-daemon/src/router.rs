@@ -1691,7 +1691,7 @@ impl Router {
     pub(crate) async fn recover_accepted_commands(
         &self,
         update_attempt: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Option<Error>> {
         if let Some(attempt) = update_attempt {
             let mut store = self.inner.store.lock().await;
             if let Some(event) = store.import_update_commit(attempt, now_ms())? {
@@ -1699,6 +1699,7 @@ impl Router {
             }
         }
         let mut after = None;
+        let mut retry_error = None;
         loop {
             let keys = {
                 let store = self.inner.store.lock().await;
@@ -1706,14 +1707,23 @@ impl Router {
             };
             if keys.is_empty() {
                 self.spawn_update_stop_recovery(None);
-                return Ok(());
+                return Ok(retry_error);
             }
             let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
             for (id, created_at, rowid) in keys {
                 after = Some((created_at, rowid));
-                let admission = {
+                let (admission, restart_intent) = {
                     let store = self.inner.store.lock().await;
-                    store.recover_accepted_admission(&id)?
+                    let admission = store.recover_accepted_admission(&id)?;
+                    let restart_intent = if admission
+                        .as_ref()
+                        .is_some_and(|admission| admission.command.verb == "resume")
+                    {
+                        store.is_restart_resume_intent(&id)?
+                    } else {
+                        false
+                    };
+                    (admission, restart_intent)
                 };
                 if let Some(admission) = admission
                     && command_needs_worker(&admission.command)
@@ -1724,19 +1734,24 @@ impl Router {
                         self.execute_user_event_command(&id, &admission.command.verb, None)
                             .await;
                     } else if admission.command.verb == "resume" {
-                        let target = admission
-                            .command
-                            .target
-                            .clone()
-                            .zip(admission.command.generation);
-                        self.queue_boot_resume(&mut resumes, &admission, target)
+                        let target = if restart_intent {
+                            admission
+                                .command
+                                .target
+                                .clone()
+                                .zip(admission.command.generation)
+                        } else {
+                            None
+                        };
+                        self.queue_boot_resume(&mut resumes, &mut retry_error, &admission, target)
                             .await?;
                     } else {
                         self.schedule_admission(&admission);
                     }
                 }
             }
-            self.wait_restart_resume_workers(resumes).await?;
+            self.wait_restart_resume_workers(resumes, &mut retry_error)
+                .await?;
             tokio::task::yield_now().await;
         }
     }
@@ -1744,12 +1759,18 @@ impl Router {
     /// Reopen eligible retained sessions in bounded, depth-ordered batches.
     /// Wait for each shallower batch before attempting deeper Agents. Store
     /// admission also holds descendants of an unresolved restart Resume.
-    pub(crate) async fn recover_restart_agents(&self, on_restart: OnRestart) -> Result<()> {
+    /// A returned Provider Hold means the scan completed but needs a later
+    /// retry; only an error means the scan itself was incomplete.
+    pub(crate) async fn recover_restart_agents(
+        &self,
+        on_restart: OnRestart,
+    ) -> Result<Option<Error>> {
         if on_restart == OnRestart::Hold {
-            return Ok(());
+            return Ok(None);
         }
         let mut after = None;
         let mut retry_error = None;
+        let mut scan_retry_error = None;
         loop {
             let candidates = {
                 let store = self.inner.store.lock().await;
@@ -1766,8 +1787,11 @@ impl Router {
             let mut depth = candidates[0].depth;
             for candidate in candidates {
                 if candidate.depth != depth {
-                    self.wait_restart_resume_workers(std::mem::take(&mut workers))
-                        .await?;
+                    self.wait_restart_resume_workers(
+                        std::mem::take(&mut workers),
+                        &mut retry_error,
+                    )
+                    .await?;
                     depth = candidate.depth;
                 }
                 self.note_update_boot_request(&candidate.agent, candidate.generation)
@@ -1777,7 +1801,7 @@ impl Router {
                         if admission.is_new && command_needs_worker(&admission.command) =>
                     {
                         let target = Some((candidate.agent, candidate.generation));
-                        self.queue_boot_resume(&mut workers, &admission, target)
+                        self.queue_boot_resume(&mut workers, &mut retry_error, &admission, target)
                             .await?;
                     }
                     Ok(_) => {
@@ -1792,7 +1816,11 @@ impl Router {
                             candidate.generation,
                         );
                         if retry_restart_resume_admission(&error.code) {
-                            retry_error.get_or_insert(error);
+                            if error.code == ErrorCode::ProviderHeld {
+                                retry_error.get_or_insert(error);
+                            } else {
+                                scan_retry_error.get_or_insert(error);
+                            }
                         } else {
                             self.report_restart_resume_blocked(
                                 &candidate.agent,
@@ -1804,16 +1832,18 @@ impl Router {
                     }
                 }
             }
-            self.wait_restart_resume_workers(workers).await?;
+            self.wait_restart_resume_workers(workers, &mut retry_error)
+                .await?;
             tokio::task::yield_now().await;
         }
         self.signal_progress();
-        retry_error.map_or(Ok(()), Err)
+        scan_retry_error.map_or(Ok(retry_error), Err)
     }
 
     async fn queue_boot_resume(
         &self,
         workers: &mut Vec<BootResumeWorker>,
+        retry_error: &mut Option<Error>,
         admission: &Admission,
         target: Option<(String, i64)>,
     ) -> Result<()> {
@@ -1825,7 +1855,7 @@ impl Router {
         let task = tokio::spawn(self.clone().process_command(id.clone(), linked));
         workers.push(BootResumeWorker { id, task, target });
         if workers.len() == RESTART_RESUME_BATCH_SIZE {
-            self.wait_restart_resume_workers(std::mem::take(workers))
+            self.wait_restart_resume_workers(std::mem::take(workers), retry_error)
                 .await?;
         }
         Ok(())
@@ -1833,7 +1863,13 @@ impl Router {
 
     /// Keep the boot batch tied to the actual command tasks. A task that
     /// returns without durably settling its command stops further recovery.
-    async fn wait_restart_resume_workers(&self, workers: Vec<BootResumeWorker>) -> Result<()> {
+    /// A settled Provider Hold leaves that Agent retryable, but does not stop
+    /// unrelated accepted commands or deeper restart candidates.
+    async fn wait_restart_resume_workers(
+        &self,
+        workers: Vec<BootResumeWorker>,
+        retry_error: &mut Option<Error>,
+    ) -> Result<()> {
         let mut first_error = None;
         for BootResumeWorker { id, task, target } in workers {
             if task.await.is_err() {
@@ -1875,7 +1911,7 @@ impl Router {
                             && generation == source_generation
                             && error.code == ErrorCode::ProviderHeld
                         {
-                            first_error.get_or_insert(error);
+                            retry_error.get_or_insert(error);
                         } else {
                             self.report_restart_resume_blocked(&agent, generation, error)
                                 .await;

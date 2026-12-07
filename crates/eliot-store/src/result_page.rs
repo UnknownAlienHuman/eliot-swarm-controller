@@ -192,6 +192,18 @@ impl Store {
         }
         Ok(unknown)
     }
+
+    /// A recovered Resume is retryable by startup only when it has the exact
+    /// retained restart intent, not merely a target and generation.
+    pub fn is_restart_resume_intent(&self, command_id: &str) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM restart_resume_intents WHERE command_id = ?1)",
+                [command_id],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
+    }
 }
 
 pub(super) fn record_generation_reason_tx(
