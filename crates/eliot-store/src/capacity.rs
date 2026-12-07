@@ -166,21 +166,26 @@ const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
       AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id)
 )";
 
-// An explicit handoff or a definitive pre-dispatch branch refusal leaves
-// no automatic Resume to try. Keep the refusal visible for Owner recovery.
-const RESTART_CHECKOUT_ELIGIBLE: &str = "NOT EXISTS (
+// A handoff or a definitive pre-dispatch refusal visible in Owner Inbox
+// leaves no automatic Resume to try.
+const RESTART_CHECKOUT_ELIGIBLE: &str = concat!(
+    "NOT EXISTS (
     SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id
-) AND NOT EXISTS (
-    SELECT 1 FROM commands refused
-    WHERE refused.target = a.id AND refused.generation = a.generation
-      AND refused.verb = 'resume' AND refused.state = 'rejected'
-      AND json_extract(refused.outcome, '$.stage') = 'workspace_resume_rejected'
-      AND json_extract(refused.outcome, '$.native_dispatched') = 0
-      AND json_extract(refused.outcome, '$.target_generation') = a.generation + 1
-      AND json_extract(refused.outcome, '$.reason') IN (
+) AND ",
+    coordination::untransferred_resume_lineage_sql!(),
+    " AND NOT EXISTS (
+    SELECT 1 FROM commands c INDEXED BY owner_inbox_resume_tip
+    WHERE c.target = a.id AND c.generation = a.generation AND ",
+    coordination::owner_resume_failure_sql!(),
+    " AND c.state = 'rejected'
+      AND json_extract(c.outcome, '$.stage') = 'workspace_resume_rejected'
+      AND json_extract(c.outcome, '$.native_dispatched') = 0
+      AND json_extract(c.outcome, '$.target_generation') = a.generation + 1
+      AND json_extract(c.outcome, '$.reason') IN (
           'workspace_branch_unattributed', 'workspace_branch_other_agent'
       )
-)";
+)"
+);
 
 // Both facts must come from the retained restart event, not a later Store read.
 fn restart_resume_base_eligibility() -> String {

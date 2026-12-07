@@ -720,7 +720,7 @@ fn classify_state(raw_state: &str) -> (&'static str, bool) {
         "completed" => ("terminal_ok", false),
         "failed" | "timed_out" => ("terminal_fail", false),
         "cancelled" => ("terminal_cancel", false),
-        _ => ("active", true),
+        _ => ("unknown", true),
     }
 }
 
