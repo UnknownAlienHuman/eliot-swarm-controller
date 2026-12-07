@@ -449,6 +449,7 @@ impl Router {
             task_ref.as_deref(),
             entry.lines().next().expect("journal entry has a heading"),
         )?;
+        let mut ambiguous_legacy_reference = false;
         if let Some(legacy) = &legacy
             && !legacy.references.is_empty()
         {
@@ -462,7 +463,7 @@ impl Router {
                 .iter()
                 .map(|(id, turn)| journal_entry(agent, generation, profile, id, turn, &policy))
                 .collect::<Vec<_>>();
-            if work_truth::legacy_journal_contains(
+            match work_truth::legacy_journal_contains(
                 &self.inner.data_root,
                 &legacy.references,
                 &entries,
@@ -471,7 +472,9 @@ impl Router {
             )
             .await?
             {
-                return Ok(None);
+                work_truth::LegacyJournalMatch::Exact => return Ok(None),
+                work_truth::LegacyJournalMatch::Ambiguous => ambiguous_legacy_reference = true,
+                work_truth::LegacyJournalMatch::Absent => {}
             }
         }
         let task_ref = if let Some(task_ref) = task_ref {
@@ -499,6 +502,7 @@ impl Router {
             &key,
             turn.legacy_covered,
             legacy.map(|readback| readback.heading_may_be_report_text),
+            ambiguous_legacy_reference,
         )
         .await;
         if publication.is_err() && row.generation > generation {
