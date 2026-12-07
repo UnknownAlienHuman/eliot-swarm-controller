@@ -1629,7 +1629,7 @@ pub(super) fn settle_send_claims_tx(
             None,
             now,
         )?;
-        let state_name = command_state_name(context_state);
+        let state_name = context_state.as_str();
         events.push(insert_daemon_command_event(
             tx,
             now,

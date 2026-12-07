@@ -824,7 +824,7 @@ fn refresh_disposal_parent_command(
              (SELECT json_extract(outcome,'$.message') FROM commands WHERE id=?1)), updated_at=?3
          WHERE id=(SELECT parent_command FROM commands WHERE id=?1 AND link_kind='switch' AND ordinal=2 AND verb='stop')
            AND method='swarm.switch' AND state='failed' AND json_extract(outcome,'$.disposal_command')=?1",
-        params![command_id, command_state_name(state), updated_at],
+        params![command_id, state.as_str(), updated_at],
     )
 }
 /// Legacy subject copies have the daemon's thread and report or recovery
@@ -1170,6 +1170,7 @@ mod reparent;
 pub use native_children::{
     NATIVE_CHILD_ATTENTION_PAGE_SIZE, NativeChildrenAttention, NativeChildrenAttentionPage,
 };
+mod agent_edits;
 mod agent_lifecycle;
 pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
 mod auth_login;
@@ -1668,7 +1669,7 @@ pub struct Store {
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Armed only for one synchronous remote manager mutation.
-    remote_fence: Option<tasks::RemoteFence>,
+    delegated_task_fence: Option<tasks::DelegatedTaskFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -1772,7 +1773,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1870,7 +1871,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
         };
         store.migrate()?;
         // These partial indexes support refusal of case collisions with
@@ -6743,7 +6744,7 @@ fn admit_command(
         tx,
         DaemonEventInput::new(
             command.created_at,
-            &format!("command.{}", command_state_name(command.state)),
+            &format!("command.{}", command.state.as_str()),
             "command",
             command.target,
             command.generation,
@@ -7169,7 +7170,7 @@ fn insert_command(
             command.request_id,
             command.verb,
             args,
-            command_state_name(command.state),
+            command.state.as_str(),
             outcome,
             command.created_at,
             command.updated_at,
@@ -7427,13 +7428,7 @@ fn write_command_state(
         "UPDATE commands
          SET state = ?1, outcome = ?2, generation = COALESCE(?3, generation), updated_at = ?4
          WHERE id = ?5",
-        params![
-            command_state_name(state),
-            encoded_outcome,
-            generation,
-            now,
-            id
-        ],
+        params![state.as_str(), encoded_outcome, generation, now, id],
     ));
     settle_owner_rules_failure_tx(tx, id, state, outcome)?;
     coordination::settle_notice_terminal_tx(tx, id, state, now)?;
@@ -8650,6 +8645,64 @@ fn load_source_state(
         .map_err(sql_error!())
 }
 
+fn delete_agent_tree_source_owners_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM source_owners WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+struct ManifestSourceOwner<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    mechanism: &'a str,
+}
+
+fn insert_manifest_source_owner_tx(
+    tx: &Transaction<'_>,
+    owner: ManifestSourceOwner<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO source_owners(agent, generation, family, source, mechanism)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            owner.agent,
+            owner.generation,
+            owner.family,
+            INITIAL_SOURCE,
+            owner.mechanism,
+        ],
+    )
+}
+
+struct SourceOwnerTransfer<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    predecessor: &'a str,
+    successor: &'a str,
+    mechanism: &'a str,
+}
+
+fn transfer_source_owner_tx(
+    tx: &Transaction<'_>,
+    transfer: SourceOwnerTransfer<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE source_owners SET source = ?1, mechanism = ?2
+                 WHERE agent = ?3 AND generation = ?4 AND family = ?5 AND source = ?6",
+        params![
+            transfer.successor,
+            transfer.mechanism,
+            transfer.agent,
+            transfer.generation,
+            transfer.family,
+            transfer.predecessor,
+        ],
+    )
+}
+
 fn install_initial_source_plan(
     tx: &Transaction<'_>,
     agent: i64,
@@ -9756,6 +9809,10 @@ fn encode_json(value: &impl serde::Serialize) -> Result<String> {
 }
 
 fn decode_json(value: &str) -> Result<Value> {
+    decode_typed_json(value)
+}
+
+fn decode_typed_json<T: DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
 
@@ -9870,19 +9927,6 @@ pub(crate) fn advance_external_call_id_fence_tx(
         [cutoff.saturating_add(RETRY_CLOCK_SKEW_MS)],
     )?;
     Ok(())
-}
-
-fn command_state_name(state: CommandState) -> &'static str {
-    match state {
-        CommandState::Accepted => "accepted",
-        CommandState::Queued => "queued",
-        CommandState::Dispatched => "dispatched",
-        CommandState::Applied => "applied",
-        CommandState::Rejected => "rejected",
-        CommandState::Failed => "failed",
-        CommandState::Unknown => "unknown",
-        CommandState::Cancelled => "cancelled",
-    }
 }
 
 fn turn_state_name(state: TurnState) -> &'static str {

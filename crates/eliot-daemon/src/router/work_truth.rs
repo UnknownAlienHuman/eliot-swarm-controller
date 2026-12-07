@@ -457,40 +457,6 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
         let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
-        let legacy = self.inner.store.lock().await.legacy_journal_readback(
-            event,
-            turn_id,
-            task_ref.as_deref(),
-            entry.lines().next().expect("journal entry has a heading"),
-        )?;
-        let mut ambiguous_legacy_reference = false;
-        if let Some(legacy) = &legacy
-            && !legacy.references.is_empty()
-        {
-            let profile = if row.generation == generation {
-                &row.profile
-            } else {
-                profile
-            };
-            let entries = legacy
-                .turns
-                .iter()
-                .map(|(id, turn)| journal_entry(agent, generation, profile, id, turn, &policy))
-                .collect::<Vec<_>>();
-            match work_truth::legacy_journal_contains(
-                &self.inner.data_root,
-                &legacy.references,
-                &entries,
-                &entry,
-                legacy.heading_may_be_report_text,
-            )
-            .await?
-            {
-                work_truth::LegacyJournalMatch::Exact => return Ok(None),
-                work_truth::LegacyJournalMatch::Ambiguous => ambiguous_legacy_reference = true,
-                work_truth::LegacyJournalMatch::Absent => {}
-            }
-        }
         let task_ref = if let Some(task_ref) = task_ref {
             task_ref
         } else if let Some(command) = command.as_deref() {
@@ -509,16 +475,8 @@ impl Router {
         let key = eliot_core::api::inference::sha256_hex(
             format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
         );
-        let publication = work_truth::append_journal(
-            &self.inner.data_root,
-            &task_ref,
-            &entry,
-            &key,
-            turn.legacy_covered,
-            legacy.map(|readback| readback.heading_may_be_report_text),
-            ambiguous_legacy_reference,
-        )
-        .await;
+        let publication =
+            work_truth::append_journal(&self.inner.data_root, &task_ref, &entry, &key).await;
         if publication.is_err() && row.generation > generation {
             return Ok(Some("superseded_generation_journal_unconfirmed"));
         }

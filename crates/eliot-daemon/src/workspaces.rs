@@ -7,7 +7,7 @@ use crate::{
     git_monitor::{canonical_root, reject_links},
     monitor::{Monitoring, WorkspaceProcessContext},
     platform::{CustodyObserver, OwnedChild, worktree_guard::WorktreeWriteGuard},
-    router::SecretSet,
+    redaction::SecretSet,
     setup,
     workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };
@@ -1643,14 +1643,14 @@ impl WorkspaceManager {
             );
         }
         if early_reclaim {
-            if let Err(error) = git
-                .require_early_reclaim_merge(
-                    &self.inner.data_root,
-                    preparation,
-                    expected_tip,
-                    deadline,
-                )
-                .await
+            if let Err(error) = crate::git_actions::containment::require_early_reclaim_merge(
+                git,
+                &self.inner.data_root,
+                preparation,
+                expected_tip,
+                deadline,
+            )
+            .await
             {
                 return removal_preflight_error(&error, "merge_proof");
             }
