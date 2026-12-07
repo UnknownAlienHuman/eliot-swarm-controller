@@ -726,6 +726,27 @@ fn session_lost_resume_blocker(
     Ok("Automatic Resume is unavailable for this lost generation.".to_owned())
 }
 
+/// The handoff wait and its executable inbox action use the same Resume checks.
+pub(crate) fn handoff_resume_refusal(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<Option<String>> {
+    let agent_num = parse_agent_id(&agent.id)?;
+    let mut resume = SubmitCommand::new(String::new(), "resume");
+    resume.expected_generation = Some(agent.generation);
+    let checked = admission::require_resume_admission_tx(connection, agent, &resume, true)
+        .and_then(|()| {
+            config_overlay::require_settled_native_configure(connection, agent, agent_num)
+        })
+        .and_then(|()| definitions::resolve_current_route(connection, agent).map(|_| ()));
+    match checked {
+        Ok(()) => Ok(safe_failed_resume_predecessor(connection, agent)?
+            .map(|_| "The native harness refused to reopen the retained session.".to_owned())),
+        Err(error) if error.code == ErrorCode::Internal => Err(error),
+        Err(error) => Ok(Some(*error.message)),
+    }
+}
+
 /// The input a successor must carry, when this generation still owes work.
 fn owed_work(
     connection: &Connection,
@@ -1680,33 +1701,18 @@ impl Store {
             };
             if fallback_empty && let Some(reason) = resume_blocker.as_mut() {
                 let blocker = format!("handoff:agent:{}:{}", agent.id, agent.generation);
-                let mut resume = SubmitCommand::new(String::new(), "resume");
-                resume.expected_generation = Some(agent.generation);
-                let available =
-                    match admission::require_resume_admission_tx(&tx, &agent, &resume, true)
-                        .and_then(|()| {
-                            config_overlay::require_settled_native_configure(&tx, &agent, source)
-                        })
-                        .and_then(|()| definitions::resolve_current_route(&tx, &agent))
-                    {
-                        Ok(_) => safe_failed_resume_predecessor(&tx, &agent)?.is_none(),
-                        Err(error) if error.code == ErrorCode::Internal => return Err(error),
-                        Err(error) => {
-                            *reason = *error.message;
-                            false
-                        }
-                    };
                 let configure = format!(
                     "Configure routing.handoff_fallback to continue Agent {} in a fresh session.",
                     agent.id
                 );
-                let owner_action = if available {
+                let owner_action = if let Some(refusal) = handoff_resume_refusal(&tx, &agent)? {
+                    *reason = refusal;
+                    configure
+                } else {
                     format!(
                         "Run `swarm resume {}` to reopen the retained session. {configure}",
                         agent.id
                     )
-                } else {
-                    configure
                 };
                 let wait = core::api::OwnerWait {
                     reason: reason.clone(),

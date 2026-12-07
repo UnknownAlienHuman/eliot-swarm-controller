@@ -1866,15 +1866,20 @@ impl Router {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("The native session could not be reopened.");
-                        self.report_restart_resume_blocked(
-                            &agent,
-                            command.generation.unwrap_or(source_generation),
-                            code.map_or_else(
-                                || Error::new(ErrorCode::ResumeRejected, message),
-                                |code| error_from_wire_code(code, message),
-                            ),
-                        )
-                        .await;
+                        let error = code.map_or_else(
+                            || Error::new(ErrorCode::ResumeRejected, message),
+                            |code| error_from_wire_code(code, message),
+                        );
+                        let generation = command.generation.unwrap_or(source_generation);
+                        if command.state == CommandState::Rejected
+                            && generation == source_generation
+                            && error.code == ErrorCode::ProviderHeld
+                        {
+                            first_error.get_or_insert(error);
+                        } else {
+                            self.report_restart_resume_blocked(&agent, generation, error)
+                                .await;
+                        }
                     }
                 }
                 Ok(Some(command))

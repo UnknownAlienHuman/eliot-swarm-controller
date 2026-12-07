@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 mod automatic;
 mod recovery;
-pub(super) use automatic::provider_response_restored_event_tx;
 pub use automatic::{
     AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
     PROVIDER_CYBER_POLICY_REFUSED,
 };
+pub(super) use automatic::{handoff_resume_refusal, provider_response_restored_event_tx};
 pub(super) use recovery::{
     has_releasable_switch_fence, owner_release_switch_fence_tx, release_rejected_switch_fence_tx,
 };

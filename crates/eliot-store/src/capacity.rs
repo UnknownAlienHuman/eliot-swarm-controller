@@ -225,11 +225,11 @@ fn restart_resume_base_eligibility() -> String {
                OR (t.state = 'unknown' AND t.turn_id IS NOT COALESCE(
                    json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id'))))
     )
+    -- A stale approval belonged to the old native turn. Only a still-pending
+    -- request fences restart Resume; command and owned-exit fences remain.
     AND NOT EXISTS (
         SELECT 1 FROM pending_requests r
-        WHERE r.agent = a.id
-          AND (r.state = 'pending'
-               OR (r.generation = a.generation AND r.state = 'stale'))
+        WHERE r.agent = a.id AND r.state = 'pending'
     )
  "#,
         interrupted_work = RESTART_INTERRUPTED_WORK,
@@ -637,7 +637,7 @@ impl Store {
                )
                AND NOT EXISTS (
                    SELECT 1 FROM pending_requests r WHERE r.agent = a.id
-                   AND (r.state = 'pending' OR (r.generation = e.generation AND r.state = 'stale'))
+                   AND r.state = 'pending'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM goal_markers g WHERE g.agent = a.id

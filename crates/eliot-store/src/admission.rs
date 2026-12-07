@@ -1457,7 +1457,7 @@ fn admit_worktree_remove_tx(
 
 /// Source checks shared with an Owner wait that offers a plain Resume.
 pub(super) fn require_resume_admission_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: &Agent,
     request: &SubmitCommand,
     explicit_owner_resume: bool,

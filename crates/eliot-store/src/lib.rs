@@ -1863,7 +1863,7 @@ fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
 }
 
 fn has_pending_resume_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: i64,
     generation: i64,
     except_id: &str,
@@ -1882,7 +1882,7 @@ fn has_pending_resume_tx(
 }
 
 /// Whether a `dispatched` and whether an `unknown` stop target this generation.
-fn open_stops_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<(bool, bool)> {
+fn open_stops_tx(tx: &Connection, agent: i64, generation: i64) -> Result<(bool, bool)> {
     tx.query_row(
         "SELECT
              EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
@@ -1905,7 +1905,7 @@ fn has_in_flight_stop_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> R
 /// stopped generation's owned exit and reader drain are proven. After that
 /// proof the old session can no longer act; the stop itself stays unknown and
 /// is never reissued.
-fn stop_fences_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
+fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64) -> Result<bool> {
     let (dispatched, unknown) = open_stops_tx(tx, agent, generation)?;
     Ok(dispatched
         || (unknown && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent, generation)?))
