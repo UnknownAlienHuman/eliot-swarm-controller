@@ -24,7 +24,6 @@ pub const fn quota_readback(
         adhoc_integration: None,
         description,
         unsupported_note: None,
-        window_projection: None,
     }
 }
 

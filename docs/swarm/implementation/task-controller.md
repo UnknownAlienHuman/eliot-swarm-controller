@@ -105,17 +105,43 @@ switch into a different Project with a Goal check returns `unsupported`
 before dispatching the source Stop. Create a Task in the destination Project
 for checked work.
 
-Control journal compatibility version 2 accepts bound launch controls. The original Task
-admission owns the checkout, Git common directory, qualified executor route,
-base commit and requested worktree branch. Claim and Start enforce those
-bindings after restart and after an edit replaces an unsent Start. The
-Workspace still uses the generated path for its exact Attempt and verifies
-the requested branch at that path. A stopped predecessor can supply a
-verified handoff tip with the original comparison base.
+Control journal compatibility version 2 accepts bound launch controls. A managed
+launch can bind the registered checkout, Git common directory, approved qualified
+executor route, resolved base commit, and requested branch. The command must
+match one required workflow check. An explicit deadline must match that check,
+and an omitted deadline uses the workflow's deadline. Claim and Start enforce
+these bindings after restart and after an edit replaces an unsent Start.
+An explicit profile pins its qualified Executor route; an explicit role pins the
+first configured candidate with one qualified Executor route. A named
+`--worktree` pins that branch, while bare `--worktree` pins the generated
+`swarm/<Task ID>-g1` branch. Both freeze the resolved Git base. Source and
+check: a private Codex stand launch with a non-default profile, worktree and
+explicit base (2026-12-07).
 
-The launch writer may emit bound controls after the previous release can
-enforce them. Readers 0 and 1 reject the bound control method during rollback
-preflight. Existing launch controls retain their original encoding.
+An Executor can take over its bound branch in the exact stopped predecessor
+Workspace after Store transfers custody in one transaction. Fresh Workspaces
+use the generated Attempt path. If the predecessor Workspace was retired,
+the exact rejected Candidate can seed the replacement after Git proves that
+it descends from the pinned comparison base. Store retains the source and both
+commit identities for retry and Start readback.
+
+An accepted `restart_clean` releases the exact stopped predecessor's bound
+Workspace through the journaled cleanup sequence after process exit and source
+drain. Archive, worktree removal, and branch removal retain their sender and
+readback fences. The old custody row becomes removed only when the final branch
+removal settles in Store; a successor then recreates the branch from the frozen
+base. An admitted cleanup step remains recoverable after a later Task edit.
+
+Deploy bound launch writes only after a release with control journal compatibility version 2.
+Readers 0 and 1 reject bound controls during rollback preflight. A transferred
+Workspace requires compatibility version 3 until its successor releases custody.
+The release that introduces compatibility version 3 keeps transferred Workspace writes
+disabled. Enable them only after that release is deployed, so rollback to the
+previous release can still read every committed Workspace custody row.
+The same deployment gate holds active `restart_clean` Workspace release before
+the first cleanup journal write. Its successor Start remains retryable with a
+visible custody blocker; terminal Task cleanup remains available. Enable both
+writes only when the rollback target can finish active cleanup.
 
 ### Запуск Task
 

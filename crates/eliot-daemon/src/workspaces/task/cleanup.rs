@@ -66,15 +66,18 @@ impl WorkspaceManager {
         }
         let workspace = &step.workspace;
         let input = workspace.preparation.clone().ok_or_else(identity_changed)?;
-        let branch = workspace.scope.workspace_branch(workspace.attempt.role);
-        let expected_path = self.inner.data_root.join("worktrees").join(&branch);
-        let expected_path = expected_path.to_str().ok_or_else(identity_changed)?;
+        let (branch, bound) = self
+            .task_workspace_branch(&workspace.scope, workspace.attempt.role)
+            .await?;
         if input.project != workspace.project_id
-            || input.requested_branch
-                != self
-                    .task_workspace_branch(&workspace.scope, workspace.attempt.role)
-                    .await?
-            || workspace_path_key(&input.worktree_path) != workspace_path_key(expected_path)
+            || input.requested_branch != branch
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                &workspace.scope,
+                workspace.attempt.role,
+                &input.worktree_path,
+                bound,
+            )
         {
             return Err(identity_changed());
         }

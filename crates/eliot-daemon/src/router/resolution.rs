@@ -184,6 +184,7 @@ impl Router {
             Ok(result) => Some(result),
             Err(error) => {
                 let policy = self.secret_policy_snapshot();
+                let detail = eliot_plugin::turn_readback::history_failure_for_log(&error);
                 crate::logging::record(
                     &policy,
                     "daemon.turn_history_readback_failed",
@@ -197,7 +198,7 @@ impl Router {
                             &policy.redact_bounded(error.code.as_str(), 64),
                         ),
                     ],
-                    None,
+                    detail.as_ref(),
                 );
                 None
             }

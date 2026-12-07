@@ -8,6 +8,18 @@ use super::tasks::{
 };
 use super::*;
 
+// Reader v2 cannot resume transferred custody or an active restart-clean
+// Workspace release. Keep both writes retryable until reader v3 is deployed.
+pub(crate) const TASK_WORKSPACE_READER_V3_WRITES_ENABLED: bool = false;
+
+// A rollback-safe active release has no scheduler deadline until reader v3
+// writes are enabled. Terminal Task cleanup remains available on reader v2.
+const TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED: &str = if TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
+    "1"
+} else {
+    "task_id IN (SELECT id FROM tasks WHERE status IN ('done','cancelled'))"
+};
+
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
@@ -234,6 +246,7 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
                 ELSE j.updated_at+30000 END AS deadline
     FROM task_attempt_custody c
     JOIN tasks t ON t.id=c.task_id
+    JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
     JOIN task_runtime_intents i ON i.op_id=(
         SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
@@ -241,8 +254,381 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
-    WHERE t.status IN ('done','cancelled') AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+    WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND (t.status IN ('done','cancelled') OR EXISTS (
+        SELECT 1 FROM integration_steps retained
+        WHERE retained.id=j.id AND retained.kind='cleanup'
+          AND retained.state IN ('planned','sending','unknown','failed')
+          AND json_extract(retained.admissions,'$.restart_clean_release') IS NOT NULL
+      ) OR EXISTS (
+        SELECT 1 FROM task_attempts successor
+        JOIN task_runtime_intents next_start ON next_start.task_id=successor.task_id
+          AND next_start.gen=successor.gen AND next_start.attempt_id=successor.attempt_id
+          AND next_start.kind='start' AND next_start.state='planned' AND next_start.rev=t.rev
+        JOIN task_attempt_custody successor_c ON successor_c.task_id=successor.task_id
+          AND successor_c.gen=successor.gen AND successor_c.attempt_id=successor.attempt_id
+        JOIN task_admissions launch ON launch.id=t.id AND launch.task_id=t.id
+          AND launch.method='task.create_from_bound_launch'
+        WHERE successor.task_id=t.id AND successor.gen=t.gen
+          AND successor.attempt_id=t.current_attempt_id AND successor.role='executor'
+          AND successor.status='starting' AND successor.authorized_rev=t.rev
+          AND successor_c.workspace_json IS NULL
+          AND t.status IN ('claimed','running')
+          AND c.gen<successor.gen AND c.workspace_ready=1 AND c.workspace_state='ready'
+          AND json_extract(launch.receipt,'$.binding.branch') IS NOT NULL
+          AND json_extract(launch.receipt,'$.binding.base_oid') IS NOT NULL
+          AND json_extract(c.workspace_json,'$.requested_branch')=
+              json_extract(launch.receipt,'$.binding.branch')
+          AND json_extract(c.workspace_json,'$.base_oid')=
+              json_extract(launch.receipt,'$.binding.base_oid')
+          AND (a.status IN ('stopped','parked') OR
+               (a.status='lost' AND a.native_work='confirmed_absent'
+                AND json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'))
+          AND c.stop_proof_json IS NOT NULL
+          AND ((json_extract(c.stop_proof_json,'$.kind')='process_exited'
+                AND json_extract(c.stop_proof_json,'$.identity.host_boot_id')=json_extract(c.process_identity_json,'$.host_boot_id')
+                AND json_extract(c.stop_proof_json,'$.identity.pid')=json_extract(c.process_identity_json,'$.pid')
+                AND json_extract(c.stop_proof_json,'$.identity.start_time')=json_extract(c.process_identity_json,'$.start_time'))
+            OR (json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'
+                AND c.process_identity_json IS NULL))
+          AND EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=t.id AND s.gen>=c.gen AND s.gen<successor.gen
+              AND s.executor_attempt_id=c.attempt_id
+              AND s.closed_at IS NOT NULL
+              AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+              AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS (
+                SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+                  AND json_extract(e.data,'$.scope.task')=s.task_id
+                  AND json_extract(e.data,'$.scope.gen')=s.gen
+                  AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+                  AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+                  AND json_extract(e.data,'$.status')='ready')))
+          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
+              AND pending.kind IN ('start','stop','readback','revision_changed')
+              AND pending.state IN ('planned','sending','unknown'))
+      ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))";
+
+/// An active replacement may release its exact stopped predecessor only after
+/// the accepted restart_clean resolution, while the replacement Start remains
+/// planned. The ordinary cleanup journal still supplies the external-effect
+/// sender fence and its archive/worktree/branch readbacks.
+pub(crate) fn task_restart_clean_release_eligible_on(
+    conn: &Connection,
+    prior_scope: &CommandScope,
+    task_rev: i64,
+) -> Result<bool> {
+    prior_scope.validate()?;
+    let Some(prior) = runtime::load_task_runtime_intent_on(conn, prior_scope)? else {
+        return Ok(false);
+    };
+    let Some(workspace) = prior.workspace.as_ref() else {
+        return Ok(false);
+    };
+    if workspace.scope != *prior_scope
+        || prior.intent_kind != TaskIntentKind::Start
+        || workspace.attempt.role != AttemptRole::Executor
+        || !workspace.ready
+        || workspace.state != "ready"
+        || !(matches!(
+            prior.attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        ) || prior.attempt.status == AttemptStatus::Lost
+            && prior.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+    {
+        return Ok(false);
+    }
+    let stopped = match (&workspace.stop_proof, &prior.process_identity) {
+        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+            identity == recorded
+        }
+        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+        _ => false,
+    };
+    if !stopped {
+        return Ok(false);
+    }
+    let Some(input) = workspace.preparation.as_ref() else {
+        return Ok(false);
+    };
+    let binding = super::tasks::task_launch_binding_on(conn, &prior_scope.task)?;
+    let Some(binding) = binding else {
+        return Ok(false);
+    };
+    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
+    else {
+        // Old bound launches did not always retain their resolved base. They
+        // cannot safely recreate a clean successor from the pinned base.
+        return Ok(false);
+    };
+    if !core::api::is_git_oid(base_oid) {
+        return Ok(false);
+    }
+    if input.requested_branch != branch
+        || input.base_oid != base_oid
+        || !binding.matches_workspace(input, base_oid)
+        || prior.project_id != workspace.project_id
+    {
+        return Ok(false);
+    }
+
+    let current: Option<(i64, i64, String, String, Option<String>)> = db!(conn
+        .query_row(
+            "SELECT t.rev,t.gen,t.current_attempt_id,t.status,
+           (SELECT i.scope_json FROM task_runtime_intents i
+            WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
+              AND i.kind='start' AND i.state='planned' AND i.rev=t.rev
+            ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
+         FROM tasks t WHERE t.id=?1",
+            [&prior_scope.task],
+            |row| Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?
+            )),
+        )
+        .optional());
+    let Some((rev, generation, attempt_id, status, Some(scope_json))) = current else {
+        return Ok(false);
+    };
+    if rev != task_rev
+        || generation <= prior_scope.r#gen
+        || !matches!(status.as_str(), "claimed" | "running")
+    {
+        return Ok(false);
+    }
+    let replacement_scope: CommandScope = runtime::decode_runtime_json(&scope_json)?;
+    if replacement_scope.task != prior_scope.task
+        || replacement_scope.rev != rev
+        || replacement_scope.r#gen != generation
+        || replacement_scope.attempt_id != attempt_id
+    {
+        return Ok(false);
+    }
+    let Some(replacement) = runtime::load_task_runtime_intent_on(conn, &replacement_scope)? else {
+        return Ok(false);
+    };
+    if replacement.intent_kind != TaskIntentKind::Start
+        || replacement.dispatch_state != TaskDispatchState::Planned
+        || replacement.attempt.role != AttemptRole::Executor
+        || replacement.attempt.status != AttemptStatus::Starting
+        || replacement.attempt.authorized_rev != rev
+        || replacement.project_id != prior.project_id
+        || replacement.workspace.is_some()
+        || !analysis::restart_clean_applied_on(conn, &replacement_scope, prior_scope.r#gen)?
+    {
+        return Ok(false);
+    }
+    let exact_verdict: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects s
+         WHERE s.task_id=?1 AND s.gen>=?2 AND s.gen<?4 AND s.executor_attempt_id=?3
+           AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.request.verdict')='restart_clean')",
+        params![
+            prior_scope.task,
+            prior_scope.r#gen,
+            prior_scope.attempt_id,
+            replacement_scope.r#gen
+        ],
+        |row| row.get(0),
+    ));
+    if !exact_verdict {
+        return Ok(false);
+    }
+    let open_effect: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
+           AND i.kind IN ('start','stop','readback','revision_changed')
+           AND i.state IN ('planned','sending','unknown'))",
+        params![prior_scope.task, prior_scope.r#gen, prior_scope.attempt_id],
+        |row| row.get(0),
+    ));
+    Ok(!open_effect)
+}
+
+/// Immutable authority captured when an active restart-clean cleanup step is
+/// first planned. Later Task edits may supersede its Start, but cannot erase
+/// the exact accepted verdict that authorized release of this predecessor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskRestartCleanReleaseAuthorization {
+    pub(crate) successor_scope: CommandScope,
+    pub(crate) analysis_gen: i64,
+    pub(crate) analyst_attempt_id: String,
+    pub(crate) verdict_id: String,
+}
+
+pub(crate) fn task_restart_clean_release_authorization_on(
+    conn: &Connection,
+    prior_scope: &CommandScope,
+    task_rev: i64,
+) -> Result<Option<TaskRestartCleanReleaseAuthorization>> {
+    if !task_restart_clean_release_eligible_on(conn, prior_scope, task_rev)? {
+        return Ok(None);
+    }
+    let successor_scope_json: Option<String> = db!(conn
+        .query_row(
+            "SELECT i.scope_json FROM tasks t JOIN task_runtime_intents i
+           ON i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
+         WHERE t.id=?1 AND t.rev=?2 AND t.status IN ('claimed','running')
+           AND i.kind='start' AND i.state='planned' AND i.rev=t.rev
+         ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+            params![prior_scope.task, task_rev],
+            |row| row.get::<_, String>(0),
+        )
+        .optional());
+    let Some(successor_scope_json) = successor_scope_json else {
+        return Ok(None);
+    };
+    let successor_scope: CommandScope = runtime::decode_runtime_json(&successor_scope_json)?;
+    let verdict: Option<(i64, String, String)> = db!(conn
+        .query_row(
+            "SELECT s.gen,s.analyst_attempt_id,json_extract(s.verdict,'$.request.id')
+         FROM task_analysis_subjects s
+         WHERE s.task_id=?1 AND s.gen>=?2 AND s.gen<?3 AND s.executor_attempt_id=?4
+           AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+           AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS (
+             SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+               AND json_extract(e.data,'$.scope.task')=s.task_id
+               AND json_extract(e.data,'$.scope.gen')=s.gen
+               AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+               AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+               AND json_extract(e.data,'$.status')='ready'))
+         ORDER BY s.gen DESC LIMIT 1",
+            params![
+                prior_scope.task,
+                prior_scope.r#gen,
+                successor_scope.r#gen,
+                prior_scope.attempt_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional());
+    let Some((analysis_gen, analyst_attempt_id, verdict_id)) = verdict else {
+        return Ok(None);
+    };
+    Ok(Some(TaskRestartCleanReleaseAuthorization {
+        successor_scope,
+        analysis_gen,
+        analyst_attempt_id,
+        verdict_id,
+    }))
+}
+
+pub(crate) fn task_restart_clean_release_authorization_valid_on(
+    conn: &Connection,
+    prior_scope: &CommandScope,
+    authorization: &TaskRestartCleanReleaseAuthorization,
+) -> Result<bool> {
+    prior_scope.validate()?;
+    authorization.successor_scope.validate()?;
+    if authorization.successor_scope.task != prior_scope.task
+        || authorization.successor_scope.r#gen <= prior_scope.r#gen
+        || authorization.analyst_attempt_id.is_empty()
+        || authorization.verdict_id.is_empty()
+    {
+        return Ok(false);
+    }
+    let Some(prior) = runtime::load_task_runtime_intent_on(conn, prior_scope)? else {
+        return Ok(false);
+    };
+    let Some(workspace) = prior.workspace.as_ref() else {
+        return Ok(false);
+    };
+    if workspace.scope != *prior_scope
+        || prior.intent_kind != TaskIntentKind::Start
+        || workspace.attempt.role != AttemptRole::Executor
+        || !workspace.ready
+        || workspace.state != "ready"
+        || !(matches!(
+            prior.attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        ) || prior.attempt.status == AttemptStatus::Lost
+            && prior.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+    {
+        return Ok(false);
+    }
+    let stopped = match (&workspace.stop_proof, &prior.process_identity) {
+        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+            identity == recorded
+        }
+        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+        _ => false,
+    };
+    if !stopped {
+        return Ok(false);
+    }
+    let Some(input) = workspace.preparation.as_ref() else {
+        return Ok(false);
+    };
+    let Some(binding) = super::tasks::task_launch_binding_on(conn, &prior_scope.task)? else {
+        return Ok(false);
+    };
+    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
+    else {
+        return Ok(false);
+    };
+    if !core::api::is_git_oid(base_oid)
+        || input.requested_branch != branch
+        || input.base_oid != base_oid
+        || !binding.matches_workspace(input, base_oid)
+        || prior.project_id != workspace.project_id
+    {
+        return Ok(false);
+    }
+    let Some(successor) =
+        runtime::load_task_runtime_intent_on(conn, &authorization.successor_scope)?
+    else {
+        return Ok(false);
+    };
+    if successor.intent_kind != TaskIntentKind::Start
+        || successor.attempt.role != AttemptRole::Executor
+        || successor.project_id != prior.project_id
+        || successor.workspace.is_some()
+        || !analysis::restart_clean_applied_on(
+            conn,
+            &authorization.successor_scope,
+            prior_scope.r#gen,
+        )?
+    {
+        return Ok(false);
+    }
+    let verdict_is_exact_and_applied: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects s
+         WHERE s.task_id=?1 AND s.gen=?2 AND s.analyst_attempt_id=?3
+           AND s.executor_attempt_id=?4 AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.request.id')=?5
+           AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+           AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS (
+             SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+               AND json_extract(e.data,'$.scope.task')=s.task_id
+               AND json_extract(e.data,'$.scope.gen')=s.gen
+               AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+               AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+               AND json_extract(e.data,'$.status')='ready'))) ",
+        params![
+            prior_scope.task,
+            authorization.analysis_gen,
+            authorization.analyst_attempt_id,
+            prior_scope.attempt_id,
+            authorization.verdict_id
+        ],
+        |row| row.get(0),
+    ));
+    let open_effect: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
+           AND i.kind IN ('start','stop','readback','revision_changed')
+           AND i.state IN ('planned','sending','unknown'))",
+        params![prior_scope.task, prior_scope.r#gen, prior_scope.attempt_id],
+        |row| row.get(0),
+    ));
+    Ok(verdict_is_exact_and_applied && !open_effect)
+}
 
 pub(super) fn record_task_source_cursor_tx(
     tx: &Transaction<'_>,
@@ -4310,6 +4696,7 @@ pub(super) mod runtime {
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
+                       WHERE {TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED}
                      UNION SELECT t.id FROM tasks t WHERE t.status='held'
                        AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
                        AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
@@ -4380,7 +4767,8 @@ pub(super) mod runtime {
                            AND t.id NOT IN (SELECT key FROM json_each(?2))
                         UNION ALL SELECT task_id,deadline FROM ({}) WHERE ?6
                              AND task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
-                        UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
+                        UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
+                          WHERE ?4 AND {TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED}
                            AND task_id NOT IN (SELECT key FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
@@ -4956,7 +5344,8 @@ mod workspaces {
                 None
             };
             let default_branch = scope.workspace_branch(intent.attempt.role);
-            let branch = launch.as_ref().and_then(|binding| binding.branch.as_deref()).unwrap_or(&default_branch);
+            let bound_branch = launch.as_ref().and_then(|binding| binding.branch.as_deref());
+            let branch = bound_branch.unwrap_or(&default_branch);
             let comparison_base = handoff.map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
             if input.project != intent.project_id
                 || input.requested_branch != branch
@@ -4976,39 +5365,94 @@ mod workspaces {
                 return Err(Error::new(ErrorCode::IdentityChanged, "Task Workspace reservation changed"));
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
-            match (predecessor.as_ref(), handoff) {
-                (None, None) => {
-                    if intent.attempt.role == AttemptRole::Executor
-                        && let Some(rework) = task_integration_rework_on(tx, scope)?
-                        && (input.base_oid != rework.rejected_commit
-                            || core::workspace_path_key(&input.repo_common_dir)
-                                != core::workspace_path_key(&rework.common_dir))
-                    {
-                        return Err(Error::new(ErrorCode::SourceIntegrity,
-                            "Task Workspace must retain the rejected Candidate"));
-                    }
-                }
-                (Some(source), Some(handoff))
-                    if source.scope == handoff.source
+            let copy_from = predecessor.as_ref().filter(|_| bound_branch.is_some());
+            if copy_from.is_some() && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Bound Workspace transfer awaits reader-v3 deployment",
+                ));
+            }
+            if let Some(source) = &predecessor {
+                let matches = handoff.is_some_and(|handoff| {
+                    source.scope == handoff.source
                         && source.attempt.authorized_rev == handoff.source_revision
                         && source.comparison_base() == Some(handoff.comparison_base.as_str())
                         && core::api::is_git_oid(&handoff.comparison_base)
-                        && input.base_oid == handoff.tip
-                        && source.preparation.as_ref().is_some_and(|prior|
-                            core::workspace_path_key(&prior.repo_common_dir)
-                                == core::workspace_path_key(&input.repo_common_dir)) => {}
-                _ => return Err(Error::new(ErrorCode::SourceIntegrity,
-                    "Task Workspace handoff does not match verified predecessor custody")),
+                        && core::api::is_git_oid(&handoff.tip)
+                        && source.wip.as_ref().is_none_or(|wip| wip.commit == handoff.tip)
+                        && source.preparation.as_ref().is_some_and(|prior| {
+                            if copy_from.is_some() {
+                                prior == input
+                            } else {
+                                input.base_oid == handoff.tip
+                                    && core::workspace_path_key(&prior.repo_common_dir)
+                                        == core::workspace_path_key(&input.repo_common_dir)
+                            }
+                        })
+                });
+                if !matches {
+                    return Err(Error::new(ErrorCode::SourceIntegrity,
+                        "Task Workspace handoff does not match verified predecessor custody"));
+                }
+            } else {
+                let rework = if intent.attempt.role == AttemptRole::Executor {
+                    task_integration_rework_on(tx, scope)?
+                } else {
+                    None
+                };
+                let expected_handoff = rework.as_ref().zip(
+                    launch.as_ref().and_then(|binding| binding.base_oid.as_deref())
+                ).map(|(rework, pinned)| rework.bound_handoff(pinned));
+                if handoff != expected_handoff.as_ref()
+                    || rework.is_some_and(|rework| {
+                        input.base_oid != rework.rejected_commit
+                            || core::workspace_path_key(&input.repo_common_dir)
+                                != core::workspace_path_key(&rework.common_dir)
+                    })
+                {
+                    return Err(Error::new(ErrorCode::SourceIntegrity,
+                        "Task Workspace must retain the exact rejected Candidate and comparison base"));
+                }
             }
+            let worktree_identity = copy_from.map(|prior| {
+                let source = &prior.scope;
+                let cleanup_open: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM integration_steps
+                     WHERE task_id=?1 AND gen=?2 AND kind='cleanup' AND state IN ('sending','unknown'))",
+                    params![source.task, source.r#gen],
+                    |row| row.get(0),
+                ).map_err(sql_error!())?;
+                if cleanup_open {
+                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
+                        "Previous Task Workspace cleanup must settle before handoff"));
+                }
+                let raw: String = tx.query_row(
+                    "SELECT workspace_json FROM task_attempt_custody
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+                    params![source.task, source.r#gen, source.attempt_id],
+                    |row| row.get(0),
+                ).map_err(sql_error!())?;
+                let retained: StoredTaskWorkspace = runtime::decode_runtime_json(&raw)?;
+                // Keep the original Workspace record for readback, but release its
+                // cleanup and writer custody in the same commit as the successor.
+                require_workspace_change(tx.execute(
+                    "UPDATE task_attempt_custody SET workspace_state='removed',workspace_ready=0,updated_at=?4
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+                    params![source.task, source.r#gen, source.attempt_id, now],
+                ))?;
+                Ok::<_, Error>(retained.worktree_identity)
+            }).transpose()?.flatten();
             let stored = StoredTaskWorkspace {
                 preparation: input.clone(),
                 handoff: handoff.cloned(),
-                worktree_identity: None,
+                worktree_identity,
             };
+            let ready = copy_from.is_some();
+            let state = if ready { "ready" } else { "reserved" };
             require_workspace_change(tx.execute(
-                "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
+                "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state=?5,workspace_ready=?6,updated_at=?7
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
+                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, state, ready, now],
             ))?;
             super::super::coordination::sync_owner_wait_tx(
                 tx, &format!("task-workspace:{}", scope.task), None, now,
@@ -5187,13 +5631,19 @@ mod workspaces {
              FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
             params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
+        let terminal_status = matches!(
+            custody.attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        ) || (custody.attempt.status == AttemptStatus::Lost
+            && custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+            && matches!(
+                custody.stop_proof.as_ref(),
+                Some(TaskStopProof::ConfirmedAbsent { .. })
+            ));
         let quiescent = custody.ready
             && custody.state == "ready"
             && custody.stop_proof.is_some()
-            && matches!(
-                custody.attempt.status,
-                AttemptStatus::Stopped | AttemptStatus::Parked
-            )
+            && terminal_status
             && !unresolved;
         Ok((custody, archive, quiescent))
     }
@@ -5265,6 +5715,9 @@ mod workspaces {
             return Ok(None);
         }
         let scope = &start.scope;
+        let bound_branch = super::tasks::task_launch_binding_on(conn, &scope.task)?
+            .and_then(|binding| binding.branch)
+            .is_some();
         let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
             "SELECT a.gen,
                     (SELECT i.scope_json FROM task_runtime_intents i
@@ -5277,17 +5730,14 @@ mod workspaces {
                USING(task_id,gen,attempt_id)
              WHERE a.task_id=?1 AND a.gen<?2 AND a.role='executor'
                AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
-               AND (c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
+               AND (?3=1 OR c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
              ORDER BY a.gen DESC,a.n DESC LIMIT 1",
-            params![scope.task, scope.r#gen],
+            params![scope.task, scope.r#gen, bound_branch],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional());
         let Some((generation, source_scope, has_open_effect)) = source else {
             return Ok(None);
         };
-        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
-            return Ok(None);
-        }
         let unproven = || {
             Error::new(
                 ErrorCode::ProcessCustodyUnproven,
@@ -5299,6 +5749,22 @@ mod workspaces {
             .map(parse_workspace_scope)
             .transpose()?
             .ok_or_else(unproven)?;
+        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
+            if bound_branch {
+                let base_is_pinned = super::tasks::task_launch_binding_on(conn, &scope.task)?
+                    .and_then(|binding| binding.base_oid)
+                    .is_some();
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    if base_is_pinned {
+                        "Restart-clean Workspace release awaits journaled Workspace release"
+                    } else {
+                        "Restart-clean Workspace release requires a pinned Task base"
+                    },
+                ));
+            }
+            return Ok(None);
+        }
         if super::admission_gate::claim_authority_on(conn, scope)?
             .and_then(|authority| authority.replacement)
             .is_some_and(|replacement| {
@@ -5307,6 +5773,9 @@ mod workspaces {
         {
             // The prior custody row and account slot remain reserved. Start from
             // the new generation's base without opening the quarantined checkout.
+            if bound_branch {
+                return Err(unproven());
+            }
             return Ok(None);
         }
         let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
@@ -5339,6 +5808,12 @@ mod workspaces {
             )
         {
             return Err(unproven());
+        }
+        if bound_branch && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Bound Workspace transfer awaits reader-v3 deployment",
+            ));
         }
         Ok(Some(workspace))
     }
@@ -5490,8 +5965,20 @@ pub(crate) struct StoredTaskWorkspace {
 pub struct TaskIntegrationRework {
     pub rejected_commit: String,
     pub required_base: String,
+    source: CommandScope,
     pub(crate) original_base: String,
     pub(crate) common_dir: String,
+}
+
+impl TaskIntegrationRework {
+    pub fn bound_handoff(&self, pinned_base: &str) -> TaskWorkspaceHandoff {
+        TaskWorkspaceHandoff {
+            source: self.source.clone(),
+            source_revision: self.source.rev,
+            tip: self.rejected_commit.clone(),
+            comparison_base: pinned_base.to_owned(),
+        }
+    }
 }
 
 pub(super) fn task_integration_rework_on(
@@ -5499,13 +5986,10 @@ pub(super) fn task_integration_rework_on(
     scope: &CommandScope,
 ) -> Result<Option<TaskIntegrationRework>> {
     scope.validate()?;
-    let row: Option<(i64, String, String, String, String, bool)> = db!(conn
+    let row: Option<(i64, String, String, String, String, String)> = db!(conn
         .query_row(
             "SELECT s.gen, s.common_dir, s.observed_oid, json_extract(s.input,'$.base'),
-                    json_extract(s.input,'$.commit'),
-                    COALESCE(json_extract(s.input,'$.author.task')=s.task_id
-                        AND json_extract(s.input,'$.author.rev')=s.rev
-                        AND json_extract(s.input,'$.author.gen')=s.gen, 0)
+                    json_extract(s.input,'$.commit'), json_extract(s.input,'$.author')
              FROM integration_steps s JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev
              JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
              WHERE s.task_id=?1 AND s.rev=?2 AND s.gen<?3 AND t.gen=?3
@@ -5524,21 +6008,18 @@ pub(super) fn task_integration_rework_on(
             )),
         )
         .optional());
-    let Some((
-        generation,
-        common_dir,
-        required_base,
-        original_base,
-        rejected_commit,
-        matches_scope,
-    )) = row
+    let Some((generation, common_dir, required_base, original_base, rejected_commit, source)) = row
     else {
         return Ok(None);
     };
     if analysis::restart_clean_applied_on(conn, scope, generation)? {
         return Ok(None);
     }
-    if !matches_scope
+    let source: CommandScope = runtime::decode_runtime_json(&source)?;
+    if source.validate().is_err()
+        || source.task != scope.task
+        || source.rev != scope.rev
+        || source.r#gen != generation
         || [&original_base, &rejected_commit, &required_base]
             .into_iter()
             .any(|oid| !core::api::is_git_oid(oid) || oid.len() != required_base.len())
@@ -5551,6 +6032,7 @@ pub(super) fn task_integration_rework_on(
     Ok(
         (original_base != required_base).then_some(TaskIntegrationRework {
             rejected_commit,
+            source,
             original_base,
             required_base,
             common_dir,

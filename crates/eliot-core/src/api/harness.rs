@@ -204,65 +204,6 @@ pub type ProviderResponseRouteIdentity = fn(&serde_json::Value) -> Option<serde_
 pub type RouteClientKeyEnvSelector = fn(&str) -> bool;
 pub type QuotaUsageWindows = fn(&serde_json::Value, i64) -> Vec<QuotaWindowBounds>;
 
-#[derive(Clone, Copy, Debug)]
-pub enum QuotaResetUnit {
-    Milliseconds,
-    Seconds,
-}
-
-/// Adapter-declared mapping from typed observation labels to provider detail slots.
-#[derive(Clone, Copy, Debug)]
-pub struct QuotaWindowSlot {
-    pub label: &'static str,
-    pub selector_key: &'static str,
-    pub used_percent_key: &'static str,
-    pub reset_key: Option<&'static str>,
-    pub reset_unit: QuotaResetUnit,
-    pub duration_mins_key: Option<&'static str>,
-}
-
-/// Provider detail keys needed to merge typed sparse observations without
-/// exposing provider wire names to the daemon.
-#[derive(Clone, Copy, Debug)]
-pub struct QuotaWindowProjection {
-    pub container_key: &'static str,
-    pub observed_at_key: &'static str,
-    pub slots: &'static [QuotaWindowSlot],
-}
-
-/// Mark every projected window unknown after a truncated sparse range. A
-/// partial range must not present stale windows as live; null is the
-/// established unknown representation for these detail keys.
-pub fn mark_quota_windows_unknown(
-    details: &mut serde_json::Value,
-    projection: QuotaWindowProjection,
-) {
-    let Some(details) = details.as_object_mut() else {
-        return;
-    };
-    let Some(container) = details
-        .get_mut(projection.container_key)
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    for slot in projection.slots {
-        let entry = container
-            .entry(slot.selector_key.to_owned())
-            .or_insert_with(|| serde_json::json!({}));
-        let Some(fields) = entry.as_object_mut() else {
-            continue;
-        };
-        fields.insert(slot.used_percent_key.to_owned(), serde_json::Value::Null);
-        if let Some(key) = slot.reset_key {
-            fields.insert(key.to_owned(), serde_json::Value::Null);
-        }
-        if let Some(key) = slot.duration_mins_key {
-            fields.insert(key.to_owned(), serde_json::Value::Null);
-        }
-    }
-}
-
 pub type QuotaRouteRefusal = fn(&serde_json::Value, &serde_json::Value) -> Option<&'static str>;
 
 /// Adapter readback shape and route preflight for provider quota.
@@ -274,8 +215,6 @@ pub struct NativeQuotaReadback {
     pub adhoc_integration: Option<&'static str>,
     pub description: fn(&serde_json::Value) -> &'static str,
     pub unsupported_note: Option<&'static str>,
-    /// Adapter-declared mapping for typed sparse window observations.
-    pub window_projection: Option<QuotaWindowProjection>,
 }
 
 /// Native account scope and diagnostics for a reader with retained turn evidence.
