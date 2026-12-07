@@ -29,8 +29,8 @@ use crate::platform::OwnedChild;
 use crate::platform::custody::{AgentCustodies, AgentSpawnError, LocalPeer};
 use actor::run_agent_inner;
 use eliot_core::{
-    Agent, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit, ProcessIdentity,
-    Result, SecretPolicy, SourceGap, SourceGapAck, StderrSource,
+    Agent, BatchAck, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit,
+    ProcessIdentity, Result, SecretPolicy, SourceBatch, SourceGap, SourceGapAck, StderrSource,
     api::{ArtifactKind, ArtifactView},
 };
 use eliot_plugin::{
@@ -969,7 +969,7 @@ async fn replay_agent_source(
     agent_id: &str,
     generation: i64,
     replay: AgentSourceReplay,
-) -> Result<()> {
+) -> Result<bool> {
     use eliot_plugin::peer::journal::{Batch, Binding};
     let producer_exited = !matches!(replay, AgentSourceReplay::ProducerUnsettled);
     let restart_seal = matches!(replay, AgentSourceReplay::RestartSeal);
@@ -1001,7 +1001,7 @@ async fn replay_agent_source(
         start
     };
     let Some(start) = start else {
-        return Ok(());
+        return Ok(true);
     };
     let binding = Binding {
         scope: ExecutionScope::AgentGeneration {
@@ -1015,14 +1015,24 @@ async fn replay_agent_source(
         return if restart_seal {
             Err(missing_journal())
         } else {
-            Ok(())
+            Ok(true)
         };
     };
     let mut retained = false;
     for (frame, digest, batch) in journal.pending().await? {
-        let (mut batch, refused, child) = match batch {
-            Batch::Agent { batch, refused } => (batch, refused, false),
-            Batch::Child { batch, .. } => (batch, Vec::new(), true),
+        let (batch, refused) = match batch {
+            Batch::Agent { batch, refused } => (batch, refused),
+            Batch::Child { batch, .. } => {
+                if producer_exited {
+                    match replay_exited_child_frame(host, (agent_id, generation), batch).await? {
+                        Some(ack) => journal.ack(frame, digest, &ack).await?,
+                        None => journal.reject(frame, digest).await?,
+                    }
+                } else {
+                    retained = true;
+                }
+                continue;
+            }
             Batch::Task(_) => {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1035,51 +1045,24 @@ async fn replay_agent_source(
                 retained = true;
                 continue;
             }
-            let agent = host
-                .store
-                .lock()
-                .await
-                .get_agent(agent_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Runtime journal's Agent is no longer retained",
-                    )
-                })?;
-            let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
-            let secrets = host
-                .secrets
-                .lock_recover()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
-            eliot_store::PreparedSourceBatch::new(batch, &secrets)?
+            prepare_agent_source_frame(host, agent_id, batch).await?
         } else {
             eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
         };
-        let diagnostic_only = !child
-            && producer_exited
+        let diagnostic_only = producer_exited
             && batch
                 .as_batch()
                 .events
                 .iter()
                 .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-        let commit = {
-            let mut store = host.store.lock().await;
-            if child {
-                store.put_native_child_batch(agent_id, generation, batch, now_ms())
-            } else {
-                store.put_batch(batch, now_ms())
-            }
-        };
+        let commit = host.store.lock().await.put_batch(batch, now_ms());
         match commit {
             Ok(commit) => {
                 host.bus.publish(&commit.events);
                 journal.ack(frame, digest, &commit.ack).await?;
             }
             Err(error)
-                if (child || diagnostic_only)
+                if diagnostic_only
                     && error.failure_where.as_deref()
                         == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
             {
@@ -1091,12 +1074,93 @@ async fn replay_agent_source(
         }
     }
     if retained {
-        return Ok(());
+        return Ok(false);
     }
     host.store
         .lock()
         .await
-        .sync_runtime_journal_wait(&binding.scope, false, now_ms())
+        .sync_runtime_journal_wait(&binding.scope, false, now_ms())?;
+    Ok(true)
+}
+
+async fn prepare_agent_source_frame(
+    host: &HostState,
+    producer: &str,
+    mut batch: SourceBatch,
+) -> Result<eliot_store::PreparedSourceBatch> {
+    let agent = host
+        .store
+        .lock()
+        .await
+        .get_agent(producer)?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Runtime journal's Agent is no longer retained",
+            )
+        })?;
+    let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+    let secrets = host
+        .secrets
+        .lock_recover()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
+    eliot_store::PreparedSourceBatch::new(batch, &secrets)
+}
+
+/// An exited child producer cannot supply a replacement for a refused frame.
+/// Preserve its receipt if it committed, otherwise record lost coverage before
+/// settling the journal. Store failures with an unknown outcome stay pending.
+async fn replay_exited_child_frame(
+    host: &HostState,
+    producer: (&str, i64),
+    batch: SourceBatch,
+) -> Result<Option<BatchAck>> {
+    let prepared = prepare_agent_source_frame(host, producer.0, batch.clone()).await;
+    let mut store = host.store.lock().await;
+    store.ensure_committed_reads()?;
+    let attempt = match prepared {
+        Ok(prepared) => {
+            if let Some(ack) = store.restore_agent_source_ack(&prepared, Some(producer))? {
+                return Ok(Some(ack));
+            }
+            store.put_native_child_batch(producer.0, producer.1, prepared, now_ms())
+        }
+        Err(error) => Err(error),
+    };
+    match attempt {
+        Ok(commit) => {
+            host.bus.publish(&commit.events);
+            Ok(Some(commit.ack))
+        }
+        Err(error)
+            if error.failure_where.as_deref()
+                == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
+        {
+            Ok(None)
+        }
+        Err(error)
+            if !error.is_persistence_failure()
+                && matches!(
+                    error.code,
+                    ErrorCode::Invalid
+                        | ErrorCode::Unsupported
+                        | ErrorCode::SourceIntegrity
+                        | ErrorCode::SecretInPayload
+                        | ErrorCode::FrameTooLarge
+                        | ErrorCode::BadState
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::StaleGeneration
+                ) =>
+        {
+            let events = store.record_unreplayable_child_gap(producer, &batch, now_ms())?;
+            host.bus.publish(&events);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl PluginHost {
@@ -1435,7 +1499,7 @@ impl PluginHost {
                     )
                 {
                     let adoption = match &source {
-                        Ok(()) => self.agent_adoption(&agent).await,
+                        Ok(_) => self.agent_adoption(&agent).await,
                         Err(error) => Err(error.clone()),
                     };
                     let outcome = match adoption {
@@ -3891,7 +3955,6 @@ impl PluginHost {
             )?;
             (namespace, guard)
         };
-        let runtime_missing = !self.controls_generation(&agent.id, agent.generation);
         let already_exited = self
             .state
             .monitoring
@@ -3944,7 +4007,7 @@ impl PluginHost {
             "native_session_end_observed": false,
             "native_stop_reason": "native_session_end_unobserved",
         });
-        if runtime_missing && already_exited {
+        if already_exited {
             outcome["stop_basis"] = json!("runtime_already_exited");
         }
         Ok((outcome, Some(guard)))
@@ -6246,7 +6309,12 @@ async fn settle_drained_source_exit(
             } else {
                 AgentSourceReplay::ProducerUnsettled
             };
-            replay_agent_source(&host, &key.id, key.generation, replay).await?;
+            if !replay_agent_source(&host, &key.id, key.generation, replay).await? {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "native reader has frames waiting for producer exit proof",
+                ));
+            }
             record_root_exit_gap(state, key, reason, exited).await?;
             let mut store = timeout_at(deadline(), host.store.lock())
                 .await

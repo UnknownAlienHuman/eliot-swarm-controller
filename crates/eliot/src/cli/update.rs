@@ -1157,6 +1157,7 @@ async fn drain_prepared(
             return Err(Failure::new(6, blocker));
         }
         if Instant::now() >= deadline {
+            inspect_unowned_turns(path, old, drain_agents).await?;
             if !std::mem::take(&mut interrupt_on_deadline) {
                 return Err(Failure::new(
                     5,
@@ -1524,10 +1525,9 @@ async fn inspect_unowned_turns(
     let Ok(Ok(summaries)) = timeout_at(deadline, agents(path)).await else {
         return Ok(());
     };
-    for summary in summaries
-        .into_values()
-        .filter(|agent| agent.state == AgentState::Busy || agent.active_turn.is_some())
-    {
+    for summary in summaries.into_values().filter(|agent| {
+        agent.active_turn.is_some() || matches!(agent.state, AgentState::Busy | AgentState::Waiting)
+    }) {
         let request = AgentGetRequest::new(&summary.id);
         if let Ok(Err(error)) = timeout_at(
             deadline,

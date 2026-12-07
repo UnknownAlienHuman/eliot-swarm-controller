@@ -2638,8 +2638,8 @@ take = "адресная почта и общие переменные пере�
 why = "reuse-map: coordination переписать; почта отменена"
 src = "checked"
 edits = [
-  { stage = 9, what = "Submit mail, variable and completion mutations through the writer and use committed snapshots for reads.", refs = ["crates/eliot-daemon/src/router/coordination.rs:137", "crates/eliot-daemon/src/router/coordination.rs:213-214", "crates/eliot-daemon/src/router/coordination.rs:250-251", "crates/eliot-daemon/src/router/coordination.rs:274", "crates/eliot-daemon/src/router/coordination.rs:357", "crates/eliot-daemon/src/router/coordination.rs:425-426", "crates/eliot-daemon/src/router/coordination.rs:451-452", "crates/eliot-daemon/src/router/coordination.rs:457", "crates/eliot-daemon/src/router/coordination.rs:500", "crates/eliot-daemon/src/router/coordination.rs:527", "crates/eliot-daemon/src/router/coordination.rs:556", "crates/eliot-daemon/src/router/coordination.rs:569-570", "crates/eliot-daemon/src/router/coordination.rs:581", "crates/eliot-daemon/src/router/coordination.rs:608-609", "crates/eliot-daemon/src/router/coordination.rs:698"], symbols = ["mail_send_from", "mail_inbox", "mail_read", "mail_ack", "flush_var_writes", "var_list", "var_get", "offer_notice", "resume_completion_parent", "idle_event_can_reoffer_mail", "run_mail_reoffer"] },
-  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router/coordination.rs:584"], symbols = ["Store::closed_completion_parent_eligible"] },
+  { stage = 9, what = "Submit mail, variable and completion mutations through the writer and use committed snapshots for reads.", refs = ["crates/eliot-daemon/src/router/coordination.rs:101", "crates/eliot-daemon/src/router/coordination.rs:164", "crates/eliot-daemon/src/router/coordination.rs:216", "crates/eliot-daemon/src/router/coordination.rs:241", "crates/eliot-daemon/src/router/coordination.rs:271", "crates/eliot-daemon/src/router/coordination.rs:375", "crates/eliot-daemon/src/router/coordination.rs:398", "crates/eliot-daemon/src/router/coordination.rs:463", "crates/eliot-daemon/src/router/coordination.rs:529", "crates/eliot-daemon/src/router/coordination.rs:562", "crates/eliot-daemon/src/router/coordination.rs:645"], symbols = ["mail_send_from", "mail_inbox", "mail_read", "mail_ack", "var_set", "var_list", "var_get", "offer_notice", "resume_completion_parent", "idle_event_can_reoffer_mail", "run_mail_reoffer"] },
+  { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-daemon/src/router/coordination.rs:537"], symbols = ["Store::closed_completion_parent_eligible"] },
 ]
 
 [[entry]]
@@ -3305,8 +3305,8 @@ path = "crates/eliot-daemon/src/rpc_latency/variable_writes.rs"
 fate = "keep"
 stage = 9
 target = "store.md"
-take = "Store-owned variable write batches, ordered Owner audit publication and per-write receipts"
-why = "the writer owns FIFO selection, the shared commit and publication"
+take = "Store-owned variable write FIFO and worker drain, ordered Owner audit publication and per-write receipts"
+why = "the writer owns admission, worker lifetime, the shared commit and publication"
 src = "checked"
 
 [[entry]]

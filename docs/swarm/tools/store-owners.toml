@@ -968,13 +968,13 @@ callers = ["src/router.rs"]
 name = "var_scope_revisions"
 owner = "src/coordination.rs"
 legacy_writers = []
-callers = ["src/router.rs", "src/router/coordination.rs"]
+callers = ["src/router.rs", "src/router/coordination.rs", "src/rpc_latency/variable_writes.rs"]
 
 [[table]]
 name = "vars"
 owner = "src/coordination.rs"
 legacy_writers = []
-callers = ["src/router.rs", "src/router/coordination.rs"]
+callers = ["src/router.rs", "src/router/coordination.rs", "src/rpc_latency/variable_writes.rs"]
 
 [[table]]
 name = "work_truth_cursor"
