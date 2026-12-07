@@ -4857,7 +4857,7 @@ why = "Ordinary Agent wake participants and retained receipts are paired with ro
 take = "Keep generation fencing and exact wake admission and settlement."
 src = "checked"
 edits = [
-  { stage = 12, what = "Refuse new Run wake registrations. Keep Store-only decoding and ordinary delivery for already-admitted wakes." },
+  { stage = 12, what = "Keep exact Run wake admission receipts. Refuse fresh Run wakes and hold startup until prior Run wake delivery has drained.", symbols = ["require_legacy_run_wakes_drained"] },
 ]
 
 [[entry]]

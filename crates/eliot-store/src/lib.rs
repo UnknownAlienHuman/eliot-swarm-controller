@@ -503,9 +503,7 @@ pub use work_truth::{CheckpointRestoreIntent, GIT_CHECKPOINT, HandoffTaskBinding
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
-pub use wakes::{
-    AgentWakeRecord, AgentWakeRunReceipt, AgentWakeTurnReadiness, agent_wake_delivery_args,
-};
+pub use wakes::{AgentWakeRecord, AgentWakeTurnReadiness, agent_wake_delivery_args};
 mod background_wakes;
 pub use background_wakes::{
     BackgroundWakeArmContext, BackgroundWakeArmInput, BackgroundWakeRecord,

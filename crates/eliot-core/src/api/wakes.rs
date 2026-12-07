@@ -22,7 +22,7 @@ pub enum AgentWakeCondition {
     FileAppears { path: String },
     /// One exact process owned by the caller's Agent or managed-workspace generation exits.
     ProcessExit { identity: ProcessIdentity },
-    /// Retained Run receipt condition. New registrations are unsupported.
+    /// Replay-only condition for an already admitted Run wake.
     ArgvExit0 { run_id: String },
     /// One exact turn of a direct child Agent settles.
     ChildCompletion { turn: WaitTurnRef },

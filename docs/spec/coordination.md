@@ -987,9 +987,10 @@ Conditions are one of:
   `swarm.wait`; an unknown child turn does not count as finished.
 - `seconds {seconds}`: elapsed from durable admission time.
 
-New `argv_exit0` registrations return `unsupported`. Same-ID retries
-return the original acknowledgement. A previously admitted Run wake still
-evaluates its exact receipt and uses its reserved delivery ID.
+Run-backed `argv_exit0` wakes are replay-only. Exact retries return the
+original acknowledgement and fresh registrations return `unsupported`.
+Startup refuses a Store with an unfinished Run-backed wake. A compatible
+prior daemon can finish it under its original delivery ID.
 
 A condition may become true while the caller's turn is still running. The
 daemon records one bounded fact, then waits until that exact turn is completed
