@@ -2497,13 +2497,14 @@ impl Store {
                     // never a foreign key, so deleting the source
                     // afterwards cannot fault the Store writer.
                     let created = parse_agent_id(&destination.id)?;
-                    // Persist ownership for the actual canonical checkout,
-                    // including an explicit workspace that names the same path.
+                    // A same-checkout switch transfers checkout ownership.
+                    // A brief-only assignment has no history lineage, so it
+                    // also needs this durable one-successor fence.
                     let same_checkout = source_checkout_key
                         .as_deref()
                         .zip(target_checkout_key.as_deref())
                         .is_some_and(|(source, target)| source == target);
-                    if same_checkout {
+                    if same_checkout || brief.enters_assignment {
                         db!(tx.execute(
                             "INSERT OR REPLACE INTO agent_successors(agent, generation, successor)
                              VALUES (?1, ?2, ?3)",
