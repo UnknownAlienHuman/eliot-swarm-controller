@@ -11,9 +11,7 @@ mod native;
 mod profile_config;
 mod quota;
 
-pub async fn run_muse() -> eliot_core::Result<()> {
-    host::run().await
-}
+pub use host::run_muse;
 
 #[cfg(any(windows, target_os = "linux"))]
 pub async fn run_attached_muse(

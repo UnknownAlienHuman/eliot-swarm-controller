@@ -156,13 +156,9 @@ pub fn declaration() -> HarnessCapabilities {
 }
 
 fn external_route(_: &Value, environment: &Value) -> Option<&'static str> {
-    uses_external_route(environment).then_some(
+    eliot_plugin::quota::has_nonempty_env_marker(environment, EXTERNAL_ROUTE_MARKERS).then_some(
         "Claude profile route is external or ambiguous; CLI OAuth quota would describe an unverified route",
     )
-}
-
-fn uses_external_route(environment: &Value) -> bool {
-    eliot_plugin::quota::has_nonempty_env_marker(environment, EXTERNAL_ROUTE_MARKERS)
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
