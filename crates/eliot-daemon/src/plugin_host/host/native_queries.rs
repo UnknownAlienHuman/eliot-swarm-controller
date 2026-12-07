@@ -1447,14 +1447,13 @@ impl PluginHost {
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets =
             metadata_secret_snapshot(&params.profile, &params.target_environment, known);
-        let until = Instant::now() + READER_DEADLINE;
         let read = async {
-            let manifest = reader.initialize(harness, until).await?;
+            let manifest = reader.initialize_wait(harness).await?;
             require_proxy_capability(&params.profile, &manifest)?;
             let request = serde_json::to_value(&params).map_err(|_| {
                 Error::new(ErrorCode::Internal, "cannot encode profile.store params")
             })?;
-            let value = reader.client.call("profile.store", request, until).await?;
+            let value = reader.client.call_wait("profile.store", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "profile.store")?;
             let preparation: ProfileStoreResult = serde_json::from_value(value).map_err(|_| {
                 Error::new(
@@ -1481,8 +1480,7 @@ impl PluginHost {
             Ok(preparation)
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "profile.store deadline exceeded"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "profile.store was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "profile.store")

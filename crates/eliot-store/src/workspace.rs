@@ -7,6 +7,33 @@ const WORKSPACE_COLUMNS: &str = "agent, target_generation, start_command_id, pro
     repo_common_dir, requested_branch, base_ref, base_oid, worktree_path, frozen_setup,
     phase, setup_index, outcome, updated_at";
 
+/// A Windows ACL undo snapshot includes one path and identity per directory.
+/// Leave room for the rest of the workspace row within its 900 KiB readback cap.
+pub const MAX_WORKTREE_ACL_JOURNAL_BYTES: usize = 768 * 1024;
+
+/// Find a retained undo journal that the selected rollback release cannot read.
+pub fn oversized_worktree_acl_journal(
+    store_path: &std::path::Path,
+    max_bytes: u32,
+) -> Result<Option<(String, i64)>> {
+    let connection =
+        Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error!())?;
+    // Workspace outcomes are persisted as compact JSON. Measure encoded bytes,
+    // as the recovery reader does, including non-ASCII directory paths.
+    connection
+        .query_row(
+            "SELECT agent, journal_bytes FROM (
+                 SELECT agent, length(CAST(json_extract(outcome, '$.removal_write_guard') AS BLOB))
+                     AS journal_bytes FROM workspaces
+             ) WHERE journal_bytes > ?1 ORDER BY agent LIMIT 1",
+            [max_bytes],
+            |row| Ok((format_agent_id(row.get(0)?), row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())
+}
+
 pub(super) fn workspace_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<WorkspacePreparation> {
@@ -1896,12 +1923,14 @@ pub(super) fn admit_workspace_preparation(
         workspace.start_command_id = request.id.clone();
         workspace.target_generation = target;
         workspace.phase = WorkspacePhase::Creating;
-        workspace.outcome = Some(json!({
+        let mut outcome = json!({
             "stage": "creation",
             "reuse": true,
             "native_git_write_dispatched": false,
             "resume_previous": resume_previous,
-        }));
+        });
+        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut outcome);
+        workspace.outcome = Some(outcome);
         workspace.updated_at = now;
         persist_workspace(tx, &old, &workspace)?;
         events.push(workspace_event(tx, &workspace, now)?);
@@ -2142,15 +2171,30 @@ fn owner_resolved_failure(command: &CommandRecord) -> bool {
             == Some("owner")
 }
 
-fn no_git_write_creation_cancel(workspace: &WorkspacePreparation) -> bool {
+fn no_git_write_creation(workspace: &WorkspacePreparation) -> bool {
     workspace.outcome.as_ref().is_some_and(|outcome| {
         outcome.get("stage").and_then(Value::as_str) == Some("creation")
-            && outcome.get("cancel_requested").and_then(Value::as_bool) == Some(true)
             && outcome
                 .get("native_git_write_dispatched")
                 .and_then(Value::as_bool)
                 == Some(false)
     })
+}
+
+fn no_git_write_creation_cancel(workspace: &WorkspacePreparation) -> bool {
+    no_git_write_creation(workspace) && workspace_cancel_requested(workspace)
+}
+
+fn can_settle_workspace_stop(
+    workspace: &WorkspacePreparation,
+    stop: &CommandRecord,
+    stopped: bool,
+) -> bool {
+    matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
+        || (stop.state == CommandState::Applied
+            && stopped
+            && workspace.phase == WorkspacePhase::Unknown
+            && no_git_write_creation_cancel(workspace))
 }
 
 fn settle_workspace_cancel_tx(
@@ -2166,6 +2210,7 @@ fn settle_workspace_cancel_tx(
     let agent_num = parse_agent_id(&agent.id)?;
     let stop = load_command_record(tx, stop_id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
+    let stopped = matches!(outcome, WorkspaceCancelOutcome::Stopped);
     if !workspace_cancel_requested(old)
         || old
             .outcome
@@ -2177,7 +2222,7 @@ fn settle_workspace_cancel_tx(
         || stop.target != Some(agent_num)
         || stop.command.generation != Some(agent.generation)
         || stop.expected_turn_id.is_some()
-        || !matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
+        || !can_settle_workspace_stop(old, &stop, stopped)
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -2185,7 +2230,6 @@ fn settle_workspace_cancel_tx(
         ));
     }
 
-    let stopped = matches!(outcome, WorkspaceCancelOutcome::Stopped);
     let pending_start = matches!(
         start.state,
         CommandState::Accepted | CommandState::Queued | CommandState::Unknown
@@ -2237,23 +2281,27 @@ fn settle_workspace_cancel_tx(
         )
     };
 
-    let stop_state = if stopped {
-        CommandState::Applied
-    } else {
-        CommandState::Unknown
-    };
-    let stop_outcome = json!({"stage": "workspace_cancel", "start_command_id": old.start_command_id,
-        "target_generation": old.target_generation, "detail": workspace.outcome});
-    update_command_state(tx, stop_id, stop_state, Some(&stop_outcome), None, now)?;
-    events.push(insert_daemon_command_event(
-        tx,
-        now,
-        &format!("command.{}", command_state_name(stop_state)),
-        Some(agent_num),
-        start.command.generation,
-        stop_id,
-        json!({"command_id": stop_id, "outcome": stop_outcome}),
-    )?);
+    // Startup can independently settle the old Agent's Stop from its process
+    // exit proof. Finish the workspace cancellation without a second receipt.
+    if stop.state != CommandState::Applied {
+        let stop_state = if stopped {
+            CommandState::Applied
+        } else {
+            CommandState::Unknown
+        };
+        let stop_outcome = json!({"stage": "workspace_cancel", "start_command_id": old.start_command_id,
+            "target_generation": old.target_generation, "detail": workspace.outcome});
+        update_command_state(tx, stop_id, stop_state, Some(&stop_outcome), None, now)?;
+        events.push(insert_daemon_command_event(
+            tx,
+            now,
+            &format!("command.{}", command_state_name(stop_state)),
+            Some(agent_num),
+            start.command.generation,
+            stop_id,
+            json!({"command_id": stop_id, "outcome": stop_outcome}),
+        )?);
+    }
 
     if let Some(restored) = restored_workspace {
         return Ok(restored);
@@ -2264,6 +2312,19 @@ fn settle_workspace_cancel_tx(
 }
 
 impl Store {
+    /// This generation only reserved a read-only check of its retained checkout.
+    pub fn resume_workspace_preflight_unperformed(workspace: &WorkspacePreparation) -> bool {
+        matches!(
+            workspace.phase,
+            WorkspacePhase::Creating | WorkspacePhase::Unknown
+        ) && no_git_write_creation(workspace)
+            && !workspace_cancel_requested(workspace)
+            && workspace.setup_index == workspace.frozen_setup.len()
+            && workspace.outcome.as_ref().is_some_and(|outcome| {
+                outcome["reuse"].as_bool() == Some(true) && outcome["resume_previous"].is_object()
+            })
+    }
+
     pub fn terminal_agent_end_time(&self, agent: &Agent) -> Result<i64> {
         self.ensure_committed_reads()?;
         terminal_agent_ended_at(
@@ -2711,7 +2772,7 @@ impl Store {
         if let Some(guard) = guard {
             if old.phase != WorkspacePhase::Removing
                 || outcome.contains_key("removal_write_guard")
-                || encode_json(&guard)?.len() > 64 * 1024
+                || encode_json(&guard)?.len() > MAX_WORKTREE_ACL_JOURNAL_BYTES
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -3823,7 +3884,10 @@ pub(super) fn recover_workspaces(
     let mut statement = tx.prepare(&format!(
         "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE phase IN ('creating','setup_running','removing')
          OR (phase IN ('setup_ready','ready') AND
-             CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)"
+             CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)
+         OR (phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
+             json_extract(outcome, '$.reuse') = 1
+             AND json_extract(outcome, '$.native_git_write_dispatched') = 0 END)"
     )).map_err(sql_error!())?;
     let rows = statement
         .query_map([], workspace_from_row)
@@ -3834,6 +3898,57 @@ pub(super) fn recover_workspaces(
     drop(statement);
     for mut workspace in workspaces {
         let old = workspace.clone();
+        if Store::resume_workspace_preflight_unperformed(&workspace) {
+            let (start, _) = match preparation_command(tx, &workspace) {
+                Ok(binding) => binding,
+                Err(error)
+                    if workspace.phase == WorkspacePhase::Unknown
+                        && matches!(
+                            error.code,
+                            ErrorCode::NotFound | ErrorCode::StaleGeneration
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if start.command.verb == "resume"
+                && matches!(start.state, CommandState::Accepted | CommandState::Unknown)
+            {
+                // This resume has never dispatched a Git or native write.
+                // Re-enter the ordinary read-only preflight, including its
+                // definitive rejection if the checkout no longer verifies.
+                if start.state == CommandState::Unknown {
+                    write_command_state(
+                        tx,
+                        &start.command.id,
+                        CommandState::Accepted,
+                        None,
+                        None,
+                        now,
+                    )?;
+                    events.push(insert_daemon_command_event(
+                        tx,
+                        now,
+                        "command.accepted",
+                        start.target,
+                        start.command.generation,
+                        &start.command.id,
+                        json!({"command_id": start.command.id, "reason": "workspace_resume_preflight"}),
+                    )?);
+                }
+                if workspace.phase == WorkspacePhase::Unknown {
+                    workspace.phase = WorkspacePhase::Creating;
+                    workspace.updated_at = now;
+                    persist_workspace(tx, &old, &workspace)?;
+                    events.push(workspace_event(tx, &workspace, now)?);
+                }
+                continue;
+            }
+        }
+        if workspace.phase == WorkspacePhase::Unknown {
+            continue;
+        }
         let removing = workspace.phase == WorkspacePhase::Removing;
         workspace.phase = WorkspacePhase::Unknown;
         let outcome = workspace.outcome.get_or_insert_with(|| json!({}));
@@ -3957,7 +4072,7 @@ fn recover_workspace_cancellation(
         || stop.target != Some(agent_num)
         || stop.command.generation != Some(agent.generation)
         || stop.expected_turn_id.is_some()
-        || !matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
+        || !can_settle_workspace_stop(workspace, &stop, true)
     {
         return Ok(());
     }

@@ -9,7 +9,7 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::time::Instant as TokioInstant;
@@ -240,7 +240,6 @@ fn selected_store(r: &NativeTurnEvidenceRequest) -> Result<Option<NativeStoreBin
 }
 
 fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> {
-    use TurnResolveStatus::{Completed, Failed, Interrupted};
     if r.profile["harness"] != "codex"
         || !is_native_uuid(&r.native_ref)
         || !is_native_uuid(&r.turn_id)
@@ -250,9 +249,25 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
     let Some(store) = selected_store(r)? else {
         return Ok(None);
     };
-    let home = PathBuf::from(store.home);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let suffix = format!("-{}.jsonl", r.native_ref);
+    read_rollout_terminal(
+        Path::new(&store.home),
+        &r.native_ref,
+        &r.turn_id,
+        Instant::now() + Duration::from_secs(5),
+    )
+}
+
+pub(crate) fn read_rollout_terminal(
+    home: &Path,
+    native_ref: &str,
+    turn_id: &str,
+    deadline: Instant,
+) -> Result<Option<TurnResolveStatus>> {
+    use TurnResolveStatus::{Completed, Failed, Interrupted};
+    if !is_native_uuid(native_ref) || !is_native_uuid(turn_id) {
+        return Ok(None);
+    }
+    let suffix = format!("-{native_ref}.jsonl");
     let Some(path) = find_exact_history(
         [home.join("sessions"), home.join("archived_sessions")],
         4,
@@ -263,7 +278,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
         return Ok(None);
     };
     let Some(root) = path
-        .strip_prefix(&home)
+        .strip_prefix(home)
         .ok()
         .and_then(|p| p.components().next())
         .map(|c| home.join(c.as_os_str()))
@@ -276,7 +291,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
         let kind = record["type"].as_str();
         let p = &record["payload"];
         if !header {
-            if kind != Some("session_meta") || p["id"].as_str() != Some(r.native_ref.as_str()) {
+            if kind != Some("session_meta") || p["id"].as_str() != Some(native_ref) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "Codex rollout header does not bind the requested session",
@@ -285,7 +300,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
             header = true;
             return Ok(());
         }
-        if kind != Some("event_msg") || p["turn_id"].as_str() != Some(r.turn_id.as_str()) {
+        if kind != Some("event_msg") || p["turn_id"].as_str() != Some(turn_id) {
             return Ok(());
         }
         let status = match p["type"].as_str() {

@@ -2718,7 +2718,6 @@ impl CodexPlugin {
             &mcp_allow,
             controller_executable,
             mcp_cloud_hostname.as_deref(),
-            Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
         serde_json::to_value(binding).map_err(|_| {
@@ -5108,7 +5107,7 @@ impl CodexPlugin {
             }
         })?;
         let native_scope = context.store.native_scope.clone();
-        let codex_home = PathBuf::from(&initialized.codex_home);
+        let codex_home = PathBuf::from(&context.store.home);
 
         let catalogue_changed = context
             .route

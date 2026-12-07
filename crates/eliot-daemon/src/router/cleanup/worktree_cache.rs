@@ -419,15 +419,7 @@ impl Router {
     async fn record_cache_reclaim(&self, items: Vec<CleanupWorktreeCache>) -> Result<()> {
         if !items.is_empty() {
             let mut store = self.inner.store.lock().await;
-            let event = store.record_automatic_cleanup(
-                json!({
-                    "plan_id": ulid::Ulid::generate().to_string(),
-                    "worktree_caches": items,
-                    "items": [],
-                    "reclaimed_bytes": items.iter().filter_map(|item| item.bytes).sum::<u64>(),
-                }),
-                now_ms(),
-            )?;
+            let event = store.record_automatic_cache_cleanup(&items, now_ms())?;
             self.publish_locked(&[event]);
         }
         Ok(())

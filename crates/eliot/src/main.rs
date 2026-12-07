@@ -176,6 +176,7 @@ fn main() -> ExitCode {
                 "backup_update": true,
                 "store_replacement_protocol": eliot_daemon::operator::STORE_REPLACEMENT_PROTOCOL,
                 "control_reader_version": eliot_daemon::operator::CONTROL_READER_VERSION,
+                "worktree_acl_journal_bytes": eliot_daemon::operator::MAX_WORKTREE_ACL_JOURNAL_BYTES,
                 "update_readiness_v1": true,
                 "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),
             }),
