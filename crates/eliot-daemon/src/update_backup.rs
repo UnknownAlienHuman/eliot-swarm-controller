@@ -81,28 +81,12 @@ pub(crate) fn record_update_candidate_attempt(
 }
 
 /// True only after this exact update attempt has a durable ready decision and
-/// its rollback point is gone. Missing marker means a normal direct start,
-/// unless update evidence shows that an attempt is pending.
+/// its rollback point is gone. A direct start or a return to an older accepted
+/// image after rollback can proceed only without a retained update backup.
 pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
     let marker_path = root.join(UPDATE_CANDIDATE_ATTEMPT);
     if !existing_store_file(&marker_path)? {
-        let entries = fs::read_dir(root)
-            .map_err(|error| io_error("list data root for update evidence", error))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| io_error("read update evidence entry", error))?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name == STORE_REPLACEMENT
-                || name == RUNTIME_RESTORE
-                || update_backup_id(&name).is_some()
-                || update_backup_manifest_id(&name).is_some()
-                || config_backup_id(&name).is_some()
-            {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
+        return no_update_backup_pending(root);
     }
     validate_private_file(&marker_path)?;
     let bytes = read_private_bytes(&marker_path, 4096)?;
@@ -119,7 +103,7 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
         .as_deref()
         != Some(expected_sha)
     {
-        return Ok(false);
+        return no_update_backup_pending(root);
     }
     let entries = fs::read_dir(root)
         .map_err(|error| io_error("list data root for update health decisions", error))?;
@@ -175,6 +159,26 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
         config_backup_name(&marker.attempt_id),
     ] {
         if existing_store_file(&root.join(name))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn no_update_backup_pending(root: &Path) -> Result<bool> {
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for update evidence", error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read update evidence entry", error))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == STORE_REPLACEMENT
+            || name == RUNTIME_RESTORE
+            || update_backup_id(&name).is_some()
+            || update_backup_manifest_id(&name).is_some()
+            || config_backup_id(&name).is_some()
+        {
             return Ok(false);
         }
     }

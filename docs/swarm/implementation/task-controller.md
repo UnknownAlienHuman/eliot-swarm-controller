@@ -146,6 +146,8 @@ candidate's exact update has completed: a ready health assessment names its
 backup, and the rollback backup has been discarded. A retained attempt marker
 binds that decision to the candidate executable across restarts. The wait appears in
 the Owner Inbox; terminal Task cleanup remains available.
+After a later update rolls back to this accepted image, cleanup resumes once
+the newer attempt's rollback backup is gone.
 
 Bound launch writes require control journal compatibility version 2. Versions 0
 and 1 reject bound controls during rollback preflight. A transferred Workspace
