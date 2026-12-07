@@ -13,6 +13,7 @@ use eliot_core::rpc::{DAEMON_RPC_PROTOCOL, DAEMON_RPC_PROTOCOL_FIELD, LEGACY_DAE
 use eliot_core::{Command, Error, RemoteAccessGrant, Result, SubmitCommand};
 use eliot_plugin::sync::LockExt;
 use serde_json::Value;
+use std::sync::Arc;
 
 impl Router {
     pub(super) async fn authenticate(
@@ -86,68 +87,14 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
-                let replay = if method == "task.verdict" {
-                    let store = self.inner.store.lock().await;
-                    payload
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(|id| store.task_verdict_replay_scope(&digest, id))
-                        .transpose()?
-                        .flatten()
-                } else if matches!(method, "task.done" | "task.note" | "task.blocked") {
-                    if let Ok(request) =
-                        serde_json::from_value::<eliot_core::TaskFactRequest>(payload.clone())
-                    {
-                        self.inner
-                            .store
-                            .lock()
-                            .await
-                            .task_fact_replay_scope(&digest, method, &request)?
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let scope = match replay {
-                    Some(scope) => scope,
-                    None => {
-                        let current = {
-                            let store = self.inner.store.lock().await;
-                            if method == "task.verdict" {
-                                store.task_verdict_scope(&digest)
-                            } else {
-                                store.task_credential_scope(&digest)
-                            }
-                        };
-                        match current.and_then(|scope| {
-                            if self.inner.plugin_host.controls_task_attempt(&scope) {
-                                Ok(scope)
-                            } else if method == "task.verdict" {
-                                Err(eliot_store::verdict_assignment_unavailable())
-                            } else {
-                                Err(Error::new(
-                                    ErrorCode::StaleGeneration,
-                                    "Task Attempt has no live Runtime",
-                                ))
-                            }
-                        }) {
-                            Ok(scope) => scope,
-                            Err(error) if method == "task.plan" => {
-                                let request =
-                                    serde_json::from_value::<TaskPlanRequest>(payload.clone())
-                                        .map_err(|_| error.clone())?;
-                                self.inner
-                                    .store
-                                    .lock()
-                                    .await
-                                    .task_plan_replay_scope(&digest, &request)?
-                                    .ok_or(error)?
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                };
+                let router = self.clone();
+                let method = method.to_owned();
+                let (scope, digest, payload) = self
+                    .read_authentication(move |store| {
+                        let scope = router.attempt_auth_scope(store, &method, &digest, &payload)?;
+                        Ok((scope, digest, payload))
+                    })
+                    .await?;
                 self.inner
                     .secrets
                     .lock_recover()
@@ -170,12 +117,13 @@ impl Router {
                             "Memory credential version is invalid",
                         )
                     })?;
-                let hash = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .inference_token_hash(client_id, version)?;
+                let client_id = client_id.to_owned();
+                let (client_id, hash) = self
+                    .read_authentication(move |store| {
+                        let hash = store.inference_token_hash(&client_id, version)?;
+                        Ok((client_id, hash))
+                    })
+                    .await?;
                 if !hash.is_some_and(|hash| {
                     secure_eq(
                         &hash,
@@ -193,7 +141,7 @@ impl Router {
                     .insert(credential.to_owned());
                 Ok((
                     Principal::MemoryInference {
-                        client_id: client_id.to_owned(),
+                        client_id,
                         token_version: version,
                     },
                     payload,
@@ -259,26 +207,28 @@ impl Router {
                         "Agent generation has no live plugin owner",
                     ));
                 }
-                let stored_token = {
-                    let store = self.inner.store.lock().await;
-                    store.get_agent_token(id, generation)?
-                };
-                if !stored_token
-                    .as_deref()
-                    .is_some_and(|known| secure_eq(credential, known))
-                {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Agent credential is invalid or revoked",
-                    ));
-                }
-                let agent = {
-                    let store = self.inner.store.lock().await;
-                    store.get_agent(id)?
-                }
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
-                })?;
+                let lookup_id = id.to_owned();
+                let presented = credential.to_owned();
+                let agent = self
+                    .read_authentication(move |store| {
+                        let token = store.get_agent_token(&lookup_id, generation)?;
+                        if !token
+                            .as_deref()
+                            .is_some_and(|known| secure_eq(&presented, known))
+                        {
+                            return Err(Error::new(
+                                ErrorCode::NotAllowed,
+                                "Agent credential is invalid or revoked",
+                            ));
+                        }
+                        store.get_agent(&lookup_id)?.ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::NotFound,
+                                format!("Agent {lookup_id} was not found"),
+                            )
+                        })
+                    })
+                    .await?;
                 if agent.generation != generation || agent.is_terminal() {
                     return Err(Error::new(
                         ErrorCode::StaleGeneration,
@@ -315,6 +265,69 @@ impl Router {
             )),
         };
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
+    }
+
+    /// A fresh snapshot per call sees prior committed revocations. Mutation
+    /// handlers still own the execution-time authority checks.
+    async fn read_authentication<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let readers = Arc::clone(&self.inner.projection_readers);
+        tokio::task::spawn_blocking(move || readers.read(read))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "authentication snapshot reader failed"))?
+    }
+
+    fn attempt_auth_scope(
+        &self,
+        store: &eliot_store::Store,
+        method: &str,
+        digest: &str,
+        payload: &Value,
+    ) -> Result<eliot_core::CommandScope> {
+        let replay = match method {
+            "task.verdict" => match payload.get("id").and_then(Value::as_str) {
+                Some(id) => store.task_verdict_replay_scope(digest, id)?,
+                None => None,
+            },
+            "task.done" | "task.note" | "task.blocked" => {
+                match serde_json::from_value::<eliot_core::TaskFactRequest>(payload.clone()) {
+                    Ok(request) => store.task_fact_replay_scope(digest, method, &request)?,
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(scope) = replay {
+            return Ok(scope);
+        }
+
+        let current = if method == "task.verdict" {
+            store.task_verdict_scope(digest)
+        } else {
+            store.task_credential_scope(digest)
+        };
+        let current = current.and_then(|scope| {
+            if self.inner.plugin_host.controls_task_attempt(&scope) {
+                Ok(scope)
+            } else if method == "task.verdict" {
+                Err(eliot_store::verdict_assignment_unavailable())
+            } else {
+                Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Task Attempt has no live Runtime",
+                ))
+            }
+        });
+        match current {
+            Err(error) if method == "task.plan" => {
+                let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                    .map_err(|_| error.clone())?;
+                store.task_plan_replay_scope(digest, &request)?.ok_or(error)
+            }
+            result => result,
+        }
     }
 
     /// Recheck a remote caller against its current Grant, as at admission,
@@ -362,8 +375,11 @@ impl Router {
         method: &str,
         params: &Value,
     ) -> Result<()> {
-        let store = self.inner.store.lock().await;
-        Self::authorize_remote_scope_on(&store, grant, method, params)
+        let (grant, method, params) = (grant.clone(), method.to_owned(), params.clone());
+        self.read_authentication(move |store| {
+            Self::authorize_remote_scope_on(store, &grant, &method, &params)
+        })
+        .await
     }
 
     fn authorize_remote_scope_on(

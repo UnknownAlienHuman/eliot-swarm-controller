@@ -13,20 +13,20 @@ use std::path::{Path, PathBuf};
 pub use crate::daemon::require_local_store_owner;
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{
-    DaemonLock, OperatorLock, StandRemovalLock, create_stand_root, lock_stand_removal,
-    lock_transition, validate_stand_directory, write_stand_record,
+    DaemonLock, OperatorLock, StandRemovalLock, check_directory_chain, create_stand_root,
+    lock_stand_removal, lock_transition, validate_stand_directory, write_stand_record,
 };
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
     StandExternalCleanupReport, StandMarker, StandRegistration, StandRegistryScan,
     StandWorktreeOutcome, UnusableStandRegistration, add_former_registrations,
-    bind_stand_owner_token, check_directory_chain, check_nested_roots, cleanup_stand_chats,
-    cleanup_stand_external_git, ensure_registry_is_external, list_stand_registrations,
-    locate_stand_registration, parse_stand_ttl_ms, read_stand_registration, refuse_issuing_root,
-    registry_name, remove_offline_stand_root, remove_stand_registration,
-    settle_former_registration, stand_base, stand_key_root, stand_now_ms, stand_registry,
-    target_is_protected_from_stand_owner_auth, verify_stand_marker, verify_stand_owner_binding,
-    verify_stand_target, verify_unpublished_stand, write_stand_registration,
+    bind_stand_owner_token, check_nested_roots, cleanup_stand_chats, cleanup_stand_external_git,
+    ensure_registry_is_external, list_stand_registrations, locate_stand_registration,
+    parse_stand_ttl_ms, read_stand_registration, refuse_issuing_root, registry_name,
+    remove_offline_stand_root, remove_stand_registration, settle_former_registration, stand_base,
+    stand_key_root, stand_now_ms, stand_registry, target_is_protected_from_stand_owner_auth,
+    verify_stand_marker, verify_stand_owner_binding, verify_stand_target, verify_unpublished_stand,
+    write_stand_registration,
 };
 pub use crate::update_backup::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION,

@@ -1,5 +1,5 @@
 //! Workspace Git identity and command preparation. Only the manager executes
-//! mutations, under its durable cancellation/spawn gate and ordinary custody.
+//! worktree mutations, under its durable cancellation/spawn gate and ordinary custody.
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
@@ -28,6 +28,7 @@ use std::{
 use tokio::process::Command;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+pub(crate) mod branch_retirement;
 pub(crate) mod containment;
 mod readback;
 pub(crate) use readback::{CheckoutReadStamp, DiffCheckout};

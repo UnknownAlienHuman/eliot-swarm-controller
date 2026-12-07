@@ -27,6 +27,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+pub(crate) mod endpoint;
 mod work_commit;
 
 const OUTPUT_BYTES: usize = 1024 * 1024;

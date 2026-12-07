@@ -5,15 +5,18 @@
 
 use crate::{
     config::{self, ProjectRegistrationConfig},
-    git_monitor::reject_links,
+    git_monitor::{endpoint::validate_approved_endpoint, reject_links},
     workspace_git::WorkspaceGit,
 };
 use eliot_core::ErrorCode;
-use eliot_core::{Error, Result, api::ProjectGitView};
+use eliot_core::{
+    Error, Result,
+    api::{ProjectGitView, ProjectRegistrationView},
+};
 use std::{fs, io::ErrorKind, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RegistrationSnapshot {
+struct RegistrationSnapshot {
     pub id: String,
     pub checkout: String,
     pub repo_common_dir: String,
@@ -22,7 +25,7 @@ pub(super) struct RegistrationSnapshot {
     pub git: Option<ProjectGitView>,
 }
 
-pub(super) async fn resolve_registrations(
+async fn resolve_registrations(
     configured: Vec<ProjectRegistrationConfig>,
 ) -> Result<Vec<RegistrationSnapshot>> {
     if configured.is_empty() {
@@ -51,10 +54,7 @@ pub(crate) async fn check_project_overlays(data_root: &Path) -> Result<()> {
 /// Re-read owner policy and Git identity before registration-dependent dispatch.
 /// A changed or invalid registration fails closed; callers compare this snapshot
 /// with the Store readback/revision before allowing an effect.
-pub(super) async fn verify_registration(
-    data_root: &Path,
-    expected: &RegistrationSnapshot,
-) -> Result<()> {
+async fn verify_registration(data_root: &Path, expected: &RegistrationSnapshot) -> Result<()> {
     let configured = config::load_project_registration_config(data_root)?;
     let project = configured
         .into_iter()
@@ -105,4 +105,73 @@ fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
             "cannot inspect project metadata",
         )),
     }
+}
+
+fn project_registration_input(
+    registration: &RegistrationSnapshot,
+) -> eliot_store::ProjectRegistrationInput {
+    eliot_store::ProjectRegistrationInput {
+        id: registration.id.clone(),
+        checkout: registration.checkout.clone(),
+        repo_common_dir: registration.repo_common_dir.clone(),
+        git: registration.git.clone(),
+        profiles: registration.profiles.clone(),
+        actions: registration.actions.clone(),
+    }
+}
+
+/// Load the canonical project registrations represented by `projects.*` in
+/// config.toml for a settings.save reconciliation. Keep this on the same
+/// resolver path used by daemon startup and automation reloads. It runs
+/// before anything is written, so a candidate that cannot be resolved (a
+/// missing folder, no Git) is a definite `invalid`, never `unavailable`:
+/// clients read that code as an unknown outcome.
+pub(crate) async fn project_registration_inputs(
+    configured: Vec<ProjectRegistrationConfig>,
+) -> Result<Vec<eliot_store::ProjectRegistrationInput>> {
+    let registrations = resolve_registrations(configured)
+        .await
+        .map_err(|mut error| {
+            if error.code == ErrorCode::Unavailable {
+                error.code = ErrorCode::Invalid;
+                *error.message = format!("project checkout cannot be used: {}", error.message);
+            }
+            error
+        })?;
+    for registration in &registrations {
+        validate_project_git_endpoints(registration.git.as_ref())?;
+    }
+    Ok(registrations
+        .iter()
+        .map(project_registration_input)
+        .collect())
+}
+
+fn project_registration_snapshot(registration: &ProjectRegistrationView) -> RegistrationSnapshot {
+    RegistrationSnapshot {
+        id: registration.id.clone(),
+        checkout: registration.checkout.clone(),
+        repo_common_dir: registration.repo_common_dir.clone(),
+        git: registration.git.clone(),
+        profiles: registration.profiles.clone(),
+        actions: registration.actions.clone(),
+    }
+}
+
+pub(crate) async fn verify_project_registration(
+    data_root: &Path,
+    registration: &ProjectRegistrationView,
+) -> Result<()> {
+    registration.validate()?;
+    validate_project_git_endpoints(registration.git.as_ref())?;
+    verify_registration(data_root, &project_registration_snapshot(registration)).await
+}
+
+fn validate_project_git_endpoints(git: Option<&ProjectGitView>) -> Result<()> {
+    if let Some(git) = git {
+        for endpoint in git.fetch_remotes.values() {
+            validate_approved_endpoint(endpoint)?;
+        }
+    }
+    Ok(())
 }

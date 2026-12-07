@@ -1291,8 +1291,11 @@ impl Router {
                 "Provider repository differs from the registered Project",
             ));
         }
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         if !self
             .inner
             .workspaces
@@ -1401,8 +1404,11 @@ impl Router {
                 })?;
             (definition, input, registration, rework, frozen_check_inputs)
         };
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         let workspace = self
             .inner
             .workspaces
@@ -1423,6 +1429,18 @@ impl Router {
         if !submission.request.no_change && workspace.paths.is_empty() {
             return Ok(TaskDoneObservation::MissingChange(
                 "No committed diff against the Workspace base.".to_owned(),
+            ));
+        }
+        if rework.is_none()
+            && self
+                .inner
+                .workspaces
+                .task_result_includes_newer_main(&input, &workspace.commit)
+                .await?
+        {
+            return Ok(TaskDoneObservation::Unavailable(
+                "Task result includes newer main commits after its frozen base. Reapply only the Task changes onto the frozen base before submitting done."
+                    .to_owned(),
             ));
         }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?

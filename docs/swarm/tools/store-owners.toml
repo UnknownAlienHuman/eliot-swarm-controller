@@ -714,7 +714,7 @@ callers = []
 name = "schema_migrations"
 owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.rs"]
 
 [[table]]
 name = "session_usage"
@@ -756,7 +756,7 @@ callers = [
 name = "store_identity"
 owner = "src/capacity.rs"
 legacy_writers = []
-callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.rs"]
 
 [[table]]
 name = "switch_checkout_owners"

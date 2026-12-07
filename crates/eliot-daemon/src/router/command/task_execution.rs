@@ -1852,7 +1852,7 @@ impl Router {
                 ));
             }
             format!(
-                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
+                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. The Task Workspace and required checks use its frozen base; do not advise merging or rebasing onto newer main unless the packet records an integration rework with a required publication base. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
         } else if let Some(continuation) = intent.continuation {
             continuation
@@ -2032,7 +2032,8 @@ impl Router {
             ));
         }
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &project).await?;
+        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
+            .await?;
         let qualification = self.task_route_qualification(&route, false).await?;
         let binding = qualification.accepted_route(routes_rev).ok_or_else(|| {
             Error::new(

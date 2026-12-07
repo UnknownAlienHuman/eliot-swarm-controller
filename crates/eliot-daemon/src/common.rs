@@ -1,5 +1,6 @@
 //! Shared daemon primitives. Wall-clock timestamps are not deadline clocks.
 
+use eliot_core::{Error, ErrorCode, parse_elapsed_duration};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const PAGE_MAX: usize = 1_000;
@@ -10,6 +11,23 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
+}
+
+/// Parses a positive elapsed interval, retaining only exact millisecond
+/// periods representable by the persisted signed epoch-millisecond schema.
+pub(crate) fn parse_positive_duration_ms(value: &str) -> Result<i64, Error> {
+    let invalid = |message| Error::new(ErrorCode::Invalid, message);
+    let duration = parse_elapsed_duration(value)
+        .ok_or_else(|| invalid("duration must be a positive duration"))?;
+    let nanos = duration.as_nanos();
+    const NANOS_PER_MILLI: u128 = 1_000_000;
+    if nanos == 0 || nanos % NANOS_PER_MILLI != 0 {
+        return Err(invalid(
+            "duration must be a positive whole number of milliseconds",
+        ));
+    }
+    i64::try_from(nanos / NANOS_PER_MILLI)
+        .map_err(|_| invalid("duration is outside signed epoch-millisecond range"))
 }
 
 pub(crate) fn secure_eq(left: &str, right: &str) -> bool {

@@ -1,10 +1,10 @@
 //! Supervised periodic maintenance workers and their shutdown loops.
 
-use super::workers::WorkerReporter;
 use crate::{
     common::now_ms,
     config, logging,
     maintenance::{maintenance_join_error, run_epochs},
+    router::WorkerReporter,
 };
 use eliot_core::{Result, SecretPolicy};
 use std::{path::PathBuf, sync::Arc, time::Duration};

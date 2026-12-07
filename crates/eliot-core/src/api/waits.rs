@@ -6,6 +6,7 @@
 
 use super::{
     ChildRunFacts,
+    read_validation::binding_mismatch,
     reads::{generation, validate_generation, validate_identifier},
 };
 use crate::ErrorCode;
@@ -468,11 +469,4 @@ fn wait_ms<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<u64, D::Error> {
     u64::deserialize(deserializer)
-}
-
-fn binding_mismatch() -> Error {
-    Error::new(
-        ErrorCode::Unknown,
-        "read response does not match the requested binding",
-    )
 }

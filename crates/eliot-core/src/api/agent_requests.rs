@@ -9,6 +9,7 @@ use super::{
     AgentEditsResponse, AgentGetResponse, AgentGitResponse, AgentListResponse,
     AgentPatchDigestResponse, AgentProcessesResponse, AgentStatsResponse, DaemonPanicTestResponse,
     DaemonStatusResponse, DiagnoseResponse, ProcessPageCursor, ProjectDiscoverResponse,
+    validate_limit,
 };
 use crate::ErrorCode;
 use crate::{Agent, AgentState, Error, Result};
@@ -239,7 +240,7 @@ impl AgentListRequest {
         if let Some(query) = &self.query {
             text(query)?;
         }
-        limit(self.limit)
+        validate_limit(self.limit)
     }
 
     /// Validate page bounds and continuation against keys from every wire row.
@@ -575,7 +576,7 @@ impl AgentProcessesRequest {
         text(&self.id)?;
         generation(self.generation)?;
         scope(self.effective_scope())?;
-        limit(self.limit)?;
+        validate_limit(self.limit)?;
         // Query binding follows Store authorization and workspace target resolution.
         self.cursor()?;
         Ok(())
@@ -804,7 +805,7 @@ impl AgentEditsRequest {
         if let Some(after) = &self.after {
             edit_cursor(after)?;
         }
-        limit(self.limit)
+        validate_limit(self.limit)
     }
 
     pub fn validate_response(&self, reply: &AgentEditsResponse) -> Result<()> {
@@ -1037,16 +1038,6 @@ fn valid_agent(agent: &Agent) -> bool {
 
 fn binding(id: &str, expected: Option<i64>, agent: &str, actual: i64) -> bool {
     agent == id && actual >= 0 && expected.is_none_or(|expected| expected == actual)
-}
-
-fn limit(value: usize) -> Result<()> {
-    if !(1..=super::MAX_LIMIT).contains(&value) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "limit must be between 1 and 1000",
-        ));
-    }
-    Ok(())
 }
 
 fn edit_cursor(value: &str) -> Result<()> {

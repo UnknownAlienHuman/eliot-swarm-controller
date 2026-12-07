@@ -306,6 +306,26 @@ impl Router {
         self.admit_submission(store, principal, request.into(), workspace, context)
     }
 
+    pub(super) async fn admit_prepared_owner_submission(
+        &self,
+        prepared: PreparedSubmission,
+    ) -> Result<Admission> {
+        let admission = {
+            let mut store = self.inner.store.lock().await;
+            let admission = self.admit_prepared_submission(
+                &mut store,
+                "owner",
+                prepared,
+                SubmissionContext::default(),
+            )?;
+            self.publish_locked(&admission.events);
+            admission
+        };
+        self.note_and_schedule_admission(&admission);
+        self.signal_progress();
+        Ok(admission)
+    }
+
     pub(super) fn admit_submission(
         &self,
         store: &mut eliot_store::Store,
@@ -385,10 +405,7 @@ impl Router {
                 self.publish_locked(&admission.events);
             }
             drop(store);
-            self.inner.bus.note_unknown_command(&admission.command);
-            if admission.is_new && command_needs_worker(&admission.command) {
-                self.schedule_admission(&admission);
-            }
+            self.note_and_schedule_admission(&admission);
             self.signal_progress();
             return Ok(admission);
         }
@@ -452,6 +469,13 @@ impl Router {
         }
     }
 
+    fn note_and_schedule_admission(&self, admission: &Admission) {
+        self.inner.bus.note_unknown_command(&admission.command);
+        if admission.is_new && command_needs_worker(&admission.command) {
+            self.schedule_admission(admission);
+        }
+    }
+
     async fn flush_command_submissions(&self) {
         let deliveries = self
             .inner
@@ -471,12 +495,7 @@ impl Router {
         self.signal_progress();
         for delivery in &deliveries {
             if let Ok(receipt) = &delivery.outcome {
-                self.inner
-                    .bus
-                    .note_unknown_command(&receipt.admission.command);
-                if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
-                    self.schedule_admission(&receipt.admission);
-                }
+                self.note_and_schedule_admission(&receipt.admission);
             }
         }
         for delivery in deliveries {
@@ -846,8 +865,11 @@ impl Router {
             ));
         }
         registration.validate()?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         self.reconcile_git_integrations(Some(&registration.repo_common_dir))
             .await?;
         let frozen =
@@ -873,7 +895,7 @@ impl Router {
             "params.args",
         )?;
         definition.validate()?;
-        let timeout_ms = crate::automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
 
         if let Some(response) = self
             .retained_git_fetch_submit(principal, &request, timeout_ms)
@@ -973,10 +995,7 @@ impl Router {
             }
         };
         let admission = submitted?;
-        self.inner.bus.note_unknown_command(&admission.command);
-        if admission.is_new && command_needs_worker(&admission.command) {
-            self.schedule_admission(&admission);
-        }
+        self.note_and_schedule_admission(&admission);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -1044,7 +1063,7 @@ impl Router {
             "params.args",
         )?;
         definition.validate()?;
-        let timeout_ms = crate::automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
+        let timeout_ms = crate::git_actions::git_fetch_timeout_ms(definition.timeout.as_deref())?;
         let _binding_args = definition.binding_args(timeout_ms)?;
         self.check_command_admission_mode(&request.verb)?;
 
