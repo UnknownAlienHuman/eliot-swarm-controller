@@ -70,6 +70,17 @@ pub struct LaunchCommandArgs {
 }
 
 impl LaunchCommandArgs {
+    /// New folder work enters through Task intake. Use this after receipt replay.
+    pub fn require_current_folder_intake(args: &Value) -> Result<()> {
+        if args.get("assignment").is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Legacy folder Agent launches have retired. Configure an accepted cron folder trigger to admit Tasks.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn selected_model(&self) -> Option<&str> {
         self.model.as_deref().or(self.profile_model.as_deref())
     }

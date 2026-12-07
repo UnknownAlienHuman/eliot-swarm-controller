@@ -154,6 +154,7 @@ impl Store {
             if let Some(view) = retained(&tx, &original.id, principal, METHOD, &digest)? {
                 return Ok(view);
             }
+            core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
             // Recheck the retained caller generation and parent authority at the writer.
             hierarchy::resolve_launch_parent(&tx, principal, &request.args)?;
             let parent_generation = parent_generation(&tx, &request)?;
