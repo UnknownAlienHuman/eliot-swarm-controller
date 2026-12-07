@@ -4,7 +4,7 @@ use super::{RpcParams, RpcReply};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
-    api::{ProfileCommandIssue, discovery::*},
+    api::{PROJECT_MANAGER_TASK_METHODS, ProfileCommandIssue, discovery::*},
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -121,6 +121,19 @@ fn grant_help_values(value: &mut Value, principal: &Principal) {
 }
 
 impl Router {
+    async fn can_discover_project_manager_tasks(&self, principal: &Principal) -> Result<bool> {
+        if !matches!(principal, Principal::Agent { .. }) {
+            return Ok(true);
+        }
+        Ok(self
+            .inner
+            .store
+            .lock()
+            .await
+            .project_manager_task_project(&super::principal_name(principal))?
+            .is_some())
+    }
+
     fn discovery_principal<'a>(
         &self,
         principal: &'a Principal,
@@ -184,9 +197,11 @@ impl Router {
             super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
         }
         let query = request.query.as_deref().unwrap_or("");
+        let manager_tasks = self.can_discover_project_manager_tasks(principal).await?;
         let mut selected: Vec<_> = METHODS
             .iter()
             .filter(|m| visible(m, principal))
+            .filter(|m| manager_tasks || !PROJECT_MANAGER_TASK_METHODS.contains(&m.name))
             .filter(|m| request.after.as_deref().is_none_or(|after| m.name > after))
             .map(|m| (m, grant_documentation(m.summary, principal)))
             .filter(|(m, summary)| m.name.contains(query) || summary.contains(query))
@@ -282,9 +297,11 @@ impl Router {
         request.validate()?;
         let current = self.discovery_principal(principal, "api.help")?;
         let principal = current.as_ref();
+        let manager_tasks = !PROJECT_MANAGER_TASK_METHODS.contains(&request.method.as_str())
+            || self.can_discover_project_manager_tasks(principal).await?;
         let Some(method) = METHODS
             .iter()
-            .find(|m| m.name == request.method && visible(m, principal))
+            .find(|m| m.name == request.method && manager_tasks && visible(m, principal))
         else {
             return Err(unavailable_method(&request.method, principal));
         };
@@ -336,10 +353,6 @@ impl Router {
             "chat.tag" => &["swarm chat tag"],
             "chat.group" => &["swarm chat group"],
             "command.cancel" => &["swarm cmd cancel"],
-            "rule.list" => &["swarm rule list"],
-            "rule.read" => &["swarm rule read"],
-            "rule.save" => &["swarm rule save"],
-            "rule.delete" => &["swarm rule delete"],
             _ => &[],
         };
         let mut unsupported = vec!["A method listing grants no additional authority. Unsupported native verbs reject; inspect agent.get for the exact target generation's capabilities.".to_owned()];
@@ -786,9 +799,6 @@ fn method_limits(name: &str) -> &'static str {
         }
         "events.read" | "events.subscribe" => {
             "At most 1000 events per page and the encoded event-page byte budget; subscribe waits at most 30000 ms. Agent events remain self-scoped. History gaps do not authorize replay."
-        }
-        "rule.read" | "rule.save" | "rule.delete" => {
-            "Owner only. Use a top-level .toml filename in the global or registered project rule root. A null expected revision on save means create only. Replace and delete require the revision from rule.read."
         }
         "goal.set" | "goal.round" => {
             "Eliot mode only. Automatic idle driving requires max_turns or max_rounds unless a cadence is set. A round names exactly one idle_seq or slot; unknown effects are not replayed."

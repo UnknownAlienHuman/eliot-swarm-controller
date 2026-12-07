@@ -1488,8 +1488,8 @@ deduplication and never written to the log. The record includes numeric
 `connection_count`, exact through 64; a value of 65 with `connections_overflow` set
 means at least 65 distinct connections. One redacted representative rule id may use
 the existing `source` field. Direct internal producers keep their method labels,
-including internal mail and attribution notices, daemon archive, attention, and
-admitted rule actions. The Router bounds its active repeat windows and pending
+including internal mail and attribution notices, daemon archive, and attention.
+The Router bounds its active repeat windows and pending
 observations to 1024 keys each. It flushes qualifying storm windows on closure or
 maintenance shutdown. Authenticated RPC methods other than
 `command.submit` use the same threshold, grouped by principal, canonical method,

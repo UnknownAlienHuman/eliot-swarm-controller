@@ -257,20 +257,31 @@ impl Store {
                         Error::new(ErrorCode::Internal, "handoff gap data is missing")
                     })?,
                 )?;
-                db!(tx.execute(
-                    "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3, gap_to = ?4,
-                     gap_seq = ?5, updated_at = ?6 WHERE agent = ?7 AND generation = ?8 AND source = ?9",
-                    params![gap.gap_id, gap_digest, gap.from, gap.to, event.seq, now, agent_num, handoff.generation, handoff.source],
+                db!(source_state::record_source_gap(
+                    &tx,
+                    source_state::SourceGapWrite {
+                        id: &gap.gap_id,
+                        digest: gap_digest.as_deref(),
+                        from: gap.from.as_deref(),
+                        to: gap.to.as_deref(),
+                        seq: event.seq,
+                        updated_at: now,
+                        agent: agent_num,
+                        generation: handoff.generation,
+                        source: &handoff.source,
+                    }
                 ));
                 gap_seq = Some(event.seq);
                 events.push(event);
             }
         }
         if successor.is_none() {
-            db!(tx.execute(
-                "INSERT INTO source_state(agent,generation,source,state,health,updated_at)
-                 VALUES (?1,?2,?3,'open','ok',?4)",
-                params![agent_num, handoff.generation, handoff.successor, now],
+            db!(source_state::open_source(
+                &tx,
+                agent_num,
+                handoff.generation,
+                &handoff.successor,
+                now
             ));
             events.push(insert_daemon_event(&tx, now, "source.opened", "source", Some(agent_num),
                 Some(handoff.generation), json!({"source":handoff.successor,"mechanism":handoff.mechanism,"families":handoff.families}))?);
@@ -323,11 +334,16 @@ impl Store {
             gap_id: handoff.gap.map(|gap| gap.gap_id),
             seq: event.seq,
         };
-        let changed = tx.execute(
-            "UPDATE source_state SET last_handoff_digest = ?1, last_handoff = ?2, updated_at = ?3
-             WHERE agent = ?4 AND generation = ?5 AND source = ?6 AND state = 'open'",
-            params![digest, encode_json(&ack)?, now, agent_num, ack.generation, ack.source],
-        ).map_err(sql_error!())?;
+        let changed = source_state::record_handoff_receipt(
+            &tx,
+            digest.as_slice(),
+            &encode_json(&ack)?,
+            now,
+            agent_num,
+            ack.generation,
+            &ack.source,
+        )
+        .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -519,10 +535,8 @@ impl Store {
         }
         let mut events = Vec::new();
         for source in sources {
-            db!(tx.execute(
-                "UPDATE source_state SET state = 'closed', updated_at = ?1
-                 WHERE agent = ?2 AND generation = ?3 AND source = ?4 AND state = 'open'",
-                params![now, agent_num, generation, source],
+            db!(source_state::close_handoff_predecessor(
+                &tx, now, agent_num, generation, &source
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -580,13 +594,10 @@ pub(super) fn native_unavailable_tx(
             continue;
         }
         let next_state = if close { "closed" } else { state.as_str() };
-        let changed = tx
-            .execute(
-                "UPDATE source_state SET health = 'stale', state = ?1, updated_at = ?2
-                 WHERE agent = ?3 AND generation = ?4 AND source = ?5",
-                params![next_state, now, agent_num, generation, source],
-            )
-            .map_err(sql_error!())?;
+        let changed = source_state::mark_handoff_source_stale(
+            tx, next_state, now, agent_num, generation, &source,
+        )
+        .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -714,23 +725,20 @@ fn native_exit_gaps_tx(
             Some(generation),
             data,
         )?;
-        let changed = tx
-            .execute(
-                "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3,
-             gap_to = NULL, gap_seq = ?4, updated_at = ?5
-             WHERE agent = ?6 AND generation = ?7 AND source = ?8 AND state = 'open'",
-                params![
-                    gap_id,
-                    digest,
-                    state.cursor,
-                    event.seq,
-                    now,
-                    agent_num,
-                    generation,
-                    source
-                ],
-            )
-            .map_err(sql_error!())?;
+        let changed = source_state::record_handoff_unavailable_gap(
+            tx,
+            source_state::OpenEndedGap {
+                id: &gap_id,
+                digest: digest.as_slice(),
+                from: state.cursor.as_deref(),
+                seq: event.seq,
+                updated_at: now,
+                agent: agent_num,
+                generation,
+                source: &source,
+            },
+        )
+        .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

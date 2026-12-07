@@ -102,10 +102,23 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        let local_manager = matches!(principal, Principal::Agent { .. });
+        if local_manager {
+            self.inner
+                .store
+                .lock()
+                .await
+                .require_project_manager_task_project(
+                    &principal_name(principal),
+                    Some(&request.definition.project_id),
+                )?;
+        }
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        if !local_manager {
+            self.flush_task_controls(&mut store)?;
+        }
         // Keep the Store guard through admission so a workflow edit cannot
         // move the head between the policy read and the Task commit.
         let workflow = store.current_workflow_policy();
@@ -114,8 +127,10 @@ impl Router {
                 store.create_task(name, &request, workflow, scope_admission, &policy, now_ms())
             })
         })?;
-        self.flush_task_controls(&mut store)?;
-        crate::rpc_latency::record_owner_ack();
+        if !local_manager {
+            self.flush_task_controls(&mut store)?;
+            crate::rpc_latency::record_owner_ack();
+        }
         self.publish_locked(&change.events);
         task_reply(change.value)
     }
@@ -267,6 +282,7 @@ impl Router {
         {
             return Ok(Some(receipt));
         }
+        LaunchCommandArgs::require_current_folder_intake(&launch.args)?;
         reject_launch_derived_keys(&launch.args)?;
         self.check_command_admission_mode("launch")?;
         self.reject_secret_command_args(launch)?;
@@ -290,7 +306,7 @@ impl Router {
                 candidate.args["registered_project"] = json!(registration.id);
             }
         }
-        let Some(goal) =
+        let Some((goal, project_policy)) =
             super::goals::launch::resolve_task_launch_goal(self, &candidate.args, principal)
                 .await?
         else {
@@ -314,37 +330,34 @@ impl Router {
         else {
             return unmapped_goal("the checkout has no registered Git Project");
         };
-        if launch.args.get("parent").is_some() || launch.args.get("assignment").is_some() {
-            return unmapped_goal("the launch is bound to an Agent parent or assignment");
+        if launch.args.get("parent").is_some() {
+            return unmapped_goal("the launch is bound to an Agent parent");
         }
         if !task_intake {
             return unmapped_goal("the caller has not opted in to Task launch receipts");
         }
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let selection = LaunchCommandArgs::read(&launch.args)?;
-        if [
-            "profile",
-            "role",
-            "harness",
-            "effort",
-            "auth",
-            "access",
-            "cmd",
-            "owner_override",
-        ]
-        .iter()
-        .any(|key| launch.args.get(key).is_some())
-            || selection.selected_model().is_some()
+        super::command_admission::check_named_launch_selectors(
+            &launch.args,
+            &selection,
+            principal,
+        )?;
+        if ["auth", "access", "cmd", "owner_override"]
+            .iter()
+            .any(|key| launch.args.get(key).is_some())
+            || selection.effort.is_some()
         {
-            return unmapped_goal("the Task cannot preserve the explicit native route");
+            return unmapped_goal("an explicit launch selector has no exact Task mapping");
         }
-        if selection.base.is_some()
-            || selection
-                .worktree
-                .as_deref()
-                .is_some_and(|name| !name.is_empty())
-        {
-            return unmapped_goal("the Task cannot preserve the requested base or worktree name");
+        if launch.args.get("role").is_some() && selection.role.is_none() {
+            return Err(Error::invalid_field("args.role", "a routing role name"));
+        }
+        if let Some(role) = selection.role.as_deref() {
+            crate::config::validate_routing_role(role)?;
+            if selection.profile.is_some() || selection.harness.is_some() {
+                return unmapped_goal("a routing role cannot also select a profile or harness");
+            }
         }
         if let Some((field, _)) = [
             ("max_rounds", goal.max_rounds),
@@ -359,37 +372,54 @@ impl Router {
             ));
         }
         if goal.check_cwd.is_some()
-            || goal.check_timeout_retry_safe
             || goal.cadence_ms.is_some()
             || goal.max_cost.is_some()
             || goal.escalation.is_some()
-            || !goal.check_inputs.is_empty()
             || !goal.policy_scope.is_empty()
         {
             return unmapped_goal("a legacy Goal override has no exact Task mapping");
         }
-        let (policy, check) = {
+        let (policy, check, required_check) = {
             let store = self.inner.store.lock().await;
             let policy = store.current_workflow_policy()?;
             let checks = store.required_task_checks_for_workflow(policy.workflow_rev)?;
             let mut matching = checks
                 .into_iter()
                 .filter(|(_, check)| check.argv == goal.check);
-            let check = match (matching.next(), matching.next()) {
+            let (name, check) = match (matching.next(), matching.next()) {
                 (Some((name, check)), None)
                     if goal
                         .check_timeout_ms
-                        .unwrap_or(eliot_core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
-                        == check.fixed_deadline_ms() =>
+                        .is_none_or(|timeout| timeout <= check.fixed_deadline_ms()) =>
                 {
-                    name
+                    (name, check)
                 }
                 _ => {
                     return unmapped_goal("the Goal must match one required workflow check");
                 }
             };
-            (policy, check)
+            (policy, name, check)
         };
+        // A Task CheckRun binds the complete frozen commit tree, including all
+        // named check inputs. Its retained command carries the approved shorter
+        // deadline and timeout retry assertion into the Task check runner.
+        let check_binding = (goal.check_timeout_retry_safe
+            || !goal.check_inputs.is_empty()
+            || goal
+                .check_timeout_ms
+                .is_some_and(|deadline| deadline != required_check.fixed_deadline_ms()))
+        .then(|| eliot_store::TaskLaunchCheckBinding {
+            check_id: check.clone(),
+            command: eliot_core::api::ProjectPolicyCheck {
+                deadline_ms: Some(
+                    goal.check_timeout_ms
+                        .unwrap_or_else(|| required_check.fixed_deadline_ms()),
+                ),
+                check_timeout_retry_safe: goal.check_timeout_retry_safe,
+                ..required_check
+            },
+            check_inputs: goal.check_inputs.clone(),
+        });
         let registration = self.verify_folder_task_project(&project).await?;
         let workspace =
             LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
@@ -406,6 +436,109 @@ impl Router {
                 "the requested checkout differs from the registered Task checkout",
             );
         }
+        let requested_profile = selection.profile.as_deref();
+        let requested_model = selection.selected_model();
+        let route_is_explicit = selection.harness.is_some()
+            || requested_model.is_some()
+            || requested_profile.is_some()
+            || selection.role.is_some();
+        let route = if let Some(role) = selection.role.as_deref() {
+            let routing = crate::config::load_routing_config(&self.inner.data_root)?;
+            let candidates = routing.candidates(role).unwrap_or_default();
+            let store = self.inner.store.lock().await;
+            let mut selected = None;
+            for profile in candidates {
+                if let Some(route) =
+                    store.select_bound_task_executor_route(&project, None, None, Some(profile))?
+                {
+                    selected = Some(route);
+                    break;
+                }
+            }
+            let Some(route) = selected else {
+                return unmapped_goal("the routing role has no qualified Task executor route");
+            };
+            Some(route)
+        } else if route_is_explicit {
+            let store = self.inner.store.lock().await;
+            let Some(route) = store.select_bound_task_executor_route(
+                &project,
+                selection.harness.as_deref(),
+                requested_model,
+                requested_profile,
+            )?
+            else {
+                return unmapped_goal(
+                    "the explicit route does not map to one qualified Task executor route",
+                );
+            };
+            Some(route)
+        } else {
+            None
+        };
+        let has_worktree = launch.args.get("worktree").is_some();
+        if has_worktree && selection.worktree.is_none() {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a branch name or empty string",
+            ));
+        }
+        if !has_worktree && selection.base.is_some() {
+            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
+        }
+        let branch = selection
+            .worktree
+            .as_deref()
+            .filter(|branch| !branch.trim().is_empty());
+        if selection
+            .worktree
+            .as_deref()
+            .is_some_and(|requested| !requested.is_empty() && branch.is_none())
+        {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a nonblank branch name",
+            ));
+        }
+        let binding_needed = route_is_explicit || selection.base.is_some() || has_worktree;
+        let task_branch = format!("swarm/{}-g1", launch.id);
+        let binding = if binding_needed {
+            let requested_branch = branch.unwrap_or(&task_branch);
+            let worktree_path = self.inner.data_root.join("worktrees").join(&task_branch);
+            let worktree_path = worktree_path.to_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "managed Task workspace path is not UTF-8",
+                )
+            })?;
+            let git = crate::workspace_git::WorkspaceGit::new()?;
+            let (checkout, repo_common_dir) =
+                git.repository_identity(&registration.checkout).await?;
+            let base_oid = if selection.base.is_some() || has_worktree {
+                let frozen = git
+                    .freeze(
+                        &registration.checkout,
+                        requested_branch,
+                        selection.base.as_deref(),
+                        None,
+                        worktree_path,
+                        false,
+                    )
+                    .await?;
+                Some(frozen.base_oid)
+            } else {
+                None
+            };
+            Some(eliot_store::TaskLaunchBinding {
+                checkout,
+                repo_common_dir,
+                route,
+                base_oid,
+                branch: has_worktree.then(|| requested_branch.to_owned()),
+            })
+        } else {
+            None
+        };
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
@@ -443,8 +576,37 @@ impl Router {
                 "Goal launch policy changed before admission",
             ));
         }
-        let change =
-            store.create_task_from_launch(launch, definition, policy, &secrets, now_ms())?;
+        // Settings publication holds this Store lock. Compare the exact policy
+        // that supplied the Goal defaults after Git verification and before
+        // the Task admission, including a policy added or removed meanwhile.
+        if candidate.args.get("no_policy").is_none() {
+            let current_policy =
+                crate::config::load_project_registration_config(&self.inner.data_root)?
+                    .into_iter()
+                    .find(|registered| registered.id == project)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::StaleSubject,
+                            "Goal launch policy changed before admission",
+                        )
+                    })?
+                    .policy;
+            if current_policy != project_policy {
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Goal launch policy changed before admission",
+                ));
+            }
+        }
+        let change = store.create_task_from_launch(
+            launch,
+            definition,
+            policy,
+            binding,
+            check_binding,
+            &secrets,
+            now_ms(),
+        )?;
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         Ok(Some(change.value))
@@ -784,6 +946,12 @@ impl Router {
             self.reauthorize_remote_on(&store, principal, "task.list", params.as_value())?
         {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
+        } else if matches!(principal, Principal::Agent { .. }) {
+            let project = store.require_project_manager_task_project(
+                &principal_name(principal),
+                request.project_id.as_deref(),
+            )?;
+            store.list_tasks_scoped(&request, &policy, Some(&[project]))?
         } else {
             store.list_tasks(&request, &policy)?
         };
@@ -806,8 +974,10 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
+        let local_manager =
+            matches!(principal, Principal::Agent { .. }).then(|| principal_name(principal));
         if task_plan_section(&request.section).is_some()
-            && matches!(principal, Principal::RemoteAccess(..))
+            && (matches!(principal, Principal::RemoteAccess(..)) || local_manager.is_some())
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -825,6 +995,9 @@ impl Router {
         let project = move |store: &Store| {
             if let Some((router, principal, scope)) = &remote {
                 router.reauthorize_remote_on(store, principal, "task.get", scope)?;
+            }
+            if let Some(principal) = &local_manager {
+                store.require_project_manager_task(principal, &request.task_id)?;
             }
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
@@ -977,7 +1150,7 @@ impl Router {
     ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        let (intent, definition, input, registration) = {
+        let (intent, definition, input, registration, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
                 Error::new(
@@ -993,6 +1166,7 @@ impl Router {
                 ));
             }
             let (input, _) = store.task_submission_workspace(scope)?;
+            let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &intent.project_id)?
                 .ok_or_else(|| {
@@ -1001,7 +1175,7 @@ impl Router {
                         "Cloud result Project registration is unavailable",
                     )
                 })?;
-            (intent, definition, input, registration)
+            (intent, definition, input, registration, frozen_check_inputs)
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
             || input.project != registration.id
@@ -1083,6 +1257,7 @@ impl Router {
                 &pinned.paths,
                 &definition.scope,
                 project.policy.as_ref(),
+                frozen_check_inputs.as_deref(),
             )
             .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         }
@@ -1120,7 +1295,7 @@ impl Router {
         submission: &TaskDoneSubmission,
     ) -> Result<TaskDoneObservation> {
         let scope = &submission.scope;
-        let (definition, input, registration, rework) = {
+        let (definition, input, registration, rework, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
             let (_, definition) = store.task_definition(&scope.task)?;
             if definition.kind == TaskKind::Report {
@@ -1138,6 +1313,7 @@ impl Router {
                 );
             }
             let (input, rework) = store.task_submission_workspace(scope)?;
+            let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &definition.project_id)?
                 .ok_or_else(|| {
@@ -1146,7 +1322,7 @@ impl Router {
                         "The Task project registration is unavailable",
                     )
                 })?;
-            (definition, input, registration, rework)
+            (definition, input, registration, rework, frozen_check_inputs)
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
             .await?;
@@ -1185,6 +1361,7 @@ impl Router {
             &workspace.paths,
             &definition.scope,
             project.policy.as_ref(),
+            frozen_check_inputs.as_deref(),
         )
         .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
         if submission.request.no_change

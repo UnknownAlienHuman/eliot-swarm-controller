@@ -31,10 +31,10 @@ const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
-/// Control-journal reader version this release speaks: 0 reads only the
-/// frozen reader-0 frame shape, 1 also reads adoption frames. A new frame
-/// kind bumps this and adds the previous version's frozen shape below.
-pub const CONTROL_READER_VERSION: u8 = 2;
+/// Control compatibility version. Version 1 adds adoption frames, version 2
+/// adds bound launch frames, version 3 supports transferred Workspaces, and
+/// version 4 retains the bound launch's check policy on replay.
+pub const CONTROL_READER_VERSION: u8 = 4;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1623,12 +1623,22 @@ struct FrozenControlSubmission {
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
     match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1 && READER_ZERO_METHODS.contains(&record.method.as_str())
-        }),
-        1 | 2 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
+                && record
+                    .payload
+                    .get("check_binding")
+                    .is_none_or(serde_json::Value::is_null)
+                && READER_ZERO_METHODS.contains(&record.method.as_str())
+        }),
+        1..=4 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+            record.version == 1
+                && (reader >= 4
+                    || record
+                        .payload
+                        .get("check_binding")
+                        .is_none_or(serde_json::Value::is_null))
                 && (record.method == "task.adopt"
-                    || (reader == 2
+                    || (reader >= 2
                         && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)
                     || READER_ZERO_METHODS.contains(&record.method.as_str()))
         }),
@@ -1799,7 +1809,10 @@ impl RollbackReaderCheck {
         let (head, mut file) = open_rollback_control_journal(root)?;
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
-        let watermark = read_task_control_store(store, |store| store.watermark())?;
+        let watermark = read_task_control_store(store, |store| {
+            verify_rollback_workspace_reader(&store, readers.control)?;
+            store.watermark()
+        })?;
         let mut cursor = ControlCursor::default();
         if let Some(file) = &mut file {
             let mut journal = BufReader::new(file);
@@ -1835,6 +1848,7 @@ impl RollbackReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
+            verify_rollback_workspace_reader(&store, self.readers.control)?;
             validate_control_journal(
                 file.as_mut(),
                 &head,
@@ -1845,6 +1859,20 @@ impl RollbackReaderCheck {
             .map(|_| ())
         })
     }
+}
+
+fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader == 2
+        && let Some(task) = store.transferred_workspace_task()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Task {task} still owns a transferred Workspace; rollback requires control journal compatibility version 3"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate a settled journal against the Store the previous release will open.

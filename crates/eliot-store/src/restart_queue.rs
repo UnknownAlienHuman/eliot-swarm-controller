@@ -148,6 +148,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
+        let resolved = wait.is_some()
+            && tx
+                .query_row(
+                    &format!("SELECT EXISTS({RESOLVED_UPDATE_STOP} AND stopped.id=?1)"),
+                    [stop],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error!())?;
+        let wait = if resolved { None } else { wait };
         coordination::sync_owner_wait_tx(&tx, &subject, wait, now)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -506,17 +515,19 @@ pub(super) fn settle_applied_resume_tx(
     let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
         return Ok(());
     };
-    if record.command.verb != "resume"
-        || !load_agent_by_num(tx, agent)?.is_some_and(|current| {
-            current.generation == generation
-                && !current.observe_only
-                && !current.archived
-                && matches!(
-                    current.state,
-                    AgentState::Idle | AgentState::Busy | AgentState::Waiting
-                )
-        })
-    {
+    if record.command.verb != "resume" {
+        return Ok(());
+    }
+    close_resolved_update_stop_waits_tx(tx, Some(agent), now)?;
+    if !load_agent_by_num(tx, agent)?.is_some_and(|current| {
+        current.generation == generation
+            && !current.observe_only
+            && !current.archived
+            && matches!(
+                current.state,
+                AgentState::Idle | AgentState::Busy | AgentState::Waiting
+            )
+    }) {
         return Ok(());
     }
     if record
@@ -536,25 +547,7 @@ pub(super) fn settle_applied_resume_tx(
         return Ok(());
     }
 
-    let mut statement = tx
-        .prepare_cached(
-            "UPDATE commands SET generation=?2, updated_at=?3
-         WHERE target=?1 AND generation<?2 AND verb='send' AND state IN ('accepted','queued')
-           AND EXISTS (SELECT 1 FROM restart_deferred_sends d
-               JOIN agents a ON a.id=?1 AND a.generation=?2
-                 AND a.state IN ('idle','busy','waiting')
-                 AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               WHERE d.command_id=commands.id)
-         RETURNING id",
-        )
-        .map_err(sql_error!())?;
-    let ids = statement
-        .query_map(params![agent, generation, now], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(sql_error!())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(sql_error!())?;
+    let ids = promote_deferred_sends(tx, agent, generation, now).map_err(sql_error!())?;
     for id in ids {
         // Keep the marker through recovery and work scheduling. Dispatch
         // consumes it atomically with the no-replay boundary.
@@ -624,5 +617,49 @@ pub(super) fn settle_applied_resume_tx(
         params![agent, generation],
     )
     .map_err(sql_error!())?;
+    Ok(())
+}
+
+// Recovery ends when the stopped Agent resumes or transfers its checkout.
+// A same-checkout Switch records the handoff generation in agent_successors.
+const RESOLVED_UPDATE_STOP: &str = "
+    SELECT 1 FROM commands stopped JOIN agents a ON a.id=stopped.target
+    WHERE stopped.verb='stop' AND stopped.state='applied'
+      AND json_type(stopped.args,'$.update_stop_preparation')='text'
+      AND (EXISTS (
+        SELECT 1 FROM commands resumed
+        WHERE resumed.target=stopped.target
+          AND resumed.verb='resume' AND resumed.state='applied'
+          AND resumed.generation>stopped.generation
+          AND resumed.generation<=a.generation
+      ) OR EXISTS (
+        SELECT 1 FROM agent_successors handed
+        WHERE handed.agent=stopped.target
+          AND handed.generation BETWEEN stopped.generation AND a.generation
+      ))";
+
+pub(super) fn close_resolved_update_stop_waits_tx(
+    tx: &Transaction<'_>,
+    agent: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    let mut statement = tx
+        .prepare_cached(&format!(
+            "SELECT thread FROM messages
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL AND thread GLOB 'update-stop:*'
+           AND EXISTS (
+             {RESOLVED_UPDATE_STOP} AND stopped.id=substr(messages.thread,13)
+             AND (?1 IS NULL OR stopped.target=?1)
+           )"
+        ))
+        .map_err(sql_error!())?;
+    let threads = statement
+        .query_map([agent], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    for thread in threads {
+        coordination::sync_owner_wait_tx(tx, &thread, None, now)?;
+    }
     Ok(())
 }

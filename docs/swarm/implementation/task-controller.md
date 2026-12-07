@@ -27,7 +27,7 @@
 
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Порог shared progress detector закреплён контрактом runtime.md, другие пороги детектора и размер порций требуют измерения; польза ролей измеряется по принятому результату.
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
+Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `crates/eliot-daemon/src/git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [counter writer at tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398).
 
 ---
@@ -58,7 +58,9 @@ transaction. Manual replay reads the original receipt before selecting a brief
 and preserves the scheduled cursor. Legacy source records remain admitted.
 Explicit owner inclusion can select an unadmitted brief below the legacy floor.
 Intake checks the existing stable-file or `.ready` evidence and limits active
-Tasks per assignment. Cutover waits for retained legacy timer outcomes.
+Tasks per assignment. Cutover waits for retained legacy timer outcomes and
+queued legacy folder launches. Fresh Agent launch requests with the old
+`assignment` argument are refused after exact receipt lookup.
 
 The accepted Task template names the required workflow checks. Preserve the
 previous check command and deadline when migrating a folder. Terminal change
@@ -105,17 +107,51 @@ switch into a different Project with a Goal check returns `unsupported`
 before dispatching the source Stop. Create a Task in the destination Project
 for checked work.
 
-Control journal compatibility version 2 accepts bound launch controls. The original Task
-admission owns the checkout, Git common directory, qualified executor route,
-base commit and requested worktree branch. Claim and Start enforce those
-bindings after restart and after an edit replaces an unsent Start. The
-Workspace still uses the generated path for its exact Attempt and verifies
-the requested branch at that path. A stopped predecessor can supply a
-verified handoff tip with the original comparison base.
+Control journal compatibility version 2 accepts bound launch controls. A managed
+launch can bind the registered checkout, Git common directory, approved qualified
+executor route, resolved base commit, and requested branch. The command must
+uniquely match one required workflow check. An explicit deadline can shorten
+that check's workflow TTL; an omitted deadline uses the workflow TTL. The
+bound launch receipt freezes the check's input globs, deadline and Owner-approved
+timeout retry flag. A CheckRun key includes those globs and the complete frozen
+commit tree, so a changed input cannot reuse passing evidence. A retry-safe
+timeout of the initial CheckRun permits one replacement only after exact
+process-family exit and check cleanup; an uncertain outcome remains held.
+Control compatibility level 4 replays this frozen check policy; rollback
+preflight returns RollbackHeld for a level-3 release after such a launch is witnessed.
+Claim and Start enforce
+these bindings after restart and after an edit replaces an unsent Start.
+An explicit profile pins its qualified Executor route; an explicit role pins the
+first configured candidate with one qualified Executor route. A named
+`--worktree` pins that branch, while bare `--worktree` pins the generated
+`swarm/<Task ID>-g1` branch. Both freeze the resolved Git base. Source and
+check: a private Codex stand launch with a non-default profile, worktree and
+explicit base (2026-12-07).
 
-The launch writer may emit bound controls after the previous release can
-enforce them. Readers 0 and 1 reject the bound control method during rollback
-preflight. Existing launch controls retain their original encoding.
+An Executor can take over its bound branch in the exact stopped predecessor
+Workspace after Store transfers custody in one transaction. Fresh Workspaces
+use the generated Attempt path. If the predecessor Workspace was retired,
+the exact rejected Candidate can seed the replacement after Git proves that
+it descends from the pinned comparison base. Store retains the source and both
+commit identities for retry and Start readback.
+
+An accepted `restart_clean` releases the exact stopped predecessor's bound
+Workspace through the journaled cleanup sequence after process exit and source
+drain. Archive, worktree removal, and branch removal retain their sender and
+readback fences. The old custody row becomes removed only when the final branch
+removal settles in Store; a successor then recreates the branch from the frozen
+base. An admitted cleanup step remains recoverable after a later Task edit.
+
+Deploy bound launch writes only after a release with control journal compatibility version 2.
+Readers 0 and 1 reject bound controls during rollback preflight. A transferred
+Workspace requires compatibility version 3 until its successor releases custody.
+The release that introduces compatibility version 3 keeps transferred Workspace writes
+disabled. Enable them only after that release is deployed, so rollback to the
+previous release can still read every committed Workspace custody row.
+The same deployment gate holds active `restart_clean` Workspace release before
+the first cleanup journal write. Its successor Start remains retryable with a
+visible custody blocker; terminal Task cleanup remains available. Enable both
+writes only when the rollback target can finish active cleanup.
 
 ### Запуск Task
 
@@ -136,6 +172,8 @@ Task с definition.mode=direct исполняется непосредствен
 
 Отмена ребёнка отзывает ещё не отправленные команды запуска и смены ревизии. Контроллер назначает нового менеджера после завершения Runtime-эффектов ребёнка и его текущих потомков. При изменении состава детей Store повторно проверяет их custody.
 
+The Owner can launch a local Project manager with `swarm project assignment launch <project> --profile <profile> --task-authority`. `project.assignment.get` shows the active delegation in `task_methods`. It covers `task.create`, `task.list` and `task.get` within the assigned Project. Create requires all dependencies to belong to that Project and preserves required review. The Store checks the live assignment before mutation or receipt replay. Release, reassignment or a new Agent generation ends the delegation. Launches without the flag and self-claims grant no Task methods through this delegation.
+
 Manager получает определение текущей ревизии Task с исходным запросом и целью. Manager передаёт task.plan: полный следующий набор текущих детей (сохранённые id/rev и определения новых), связь с критериями владельца. Store сохраняет предложение под исходным id; children ещё не выпускаются. После подтверждённой остановки manager и терминальных квитанций controller повторно проверяет parent rev, полномочия, состояние затронутых детей и одной транзакцией применяет план через edit. Повтор id возвращает тот же набор child id; ошибка не оставляет половину плана. Неизменённые дети могут продолжать работать; изменение или исключение ребёнка требует отсутствия его живых/неподтверждённых эффектов. Для завершённого ребёнка parked Attempt с подтверждением остановки считается остановленным; открытые эффекты по-прежнему блокируют изменение. Старые результаты и связи остаются в истории.
 
 Принятый plan сохраняет автора для исключения из reviewer assignment. После принятого плана родитель ждёт в held(children); all-done для непустого актуального набора создаёт aggregate report и независимое review. Отказ Reviewer или отказ владельца на Gate приёмки передаёт причину следующему bounded manager Attempt; analyst split остаётся способом восстановления, а не обязательным входом обычного планирования. Канонические поля, приём плана, fencing и отказы manager — [automata.md](automata.md#план-менеджера).
@@ -149,7 +187,7 @@ The Store freezes the aggregate report with reviewer admission. The admission ev
 - Исполнение. Один исполнитель на задачу в своём worktree и ветке.
 - Результат. Task.kind = change принимает change либо обоснованный no_change; Task.kind = report принимает report. Ошибка kind отвергается до перехода и не увеличивает false_done. Пустой дифф при заявленном change — ложное «готово»; для no_change сначала обязательные проверки на зафиксированной базе, затем отдельное ревью даже при review.enabled=false. Before Stage 4, the submission returns unsupported because acceptance requires review. Report не требует фиктивного Git-коммита. Облачный terminal-результат проходит ту же приёмку после fetch/сканирования; без commit/no_change он сразу идёт на разбор и учитывается как false_done один раз по terminal id. Первый cloud slice не реактивирует terminal session; новая попытка проходит обычный analysis/Gate/claim.
 - Report executors receive instructions to put the complete report in `task.done` text. Swarm freezes that text as the report artifact. A submission with an empty body or only references follows the shared `false_done` transition with a continuation asking for the report itself. The independent reviewer checks the report against the Task criteria. When independent review is disabled, the Owner checks the exact saved report through the `accept_review` Gate before completion.
-- «Готово». Агент говорит swarm done или останавливается. Демон словам не верит: Betterleaks и проверки из workflow запускает сам в check runner на итоговом состоянии ветки. Упали — агент получает текст ошибки и возвращается к работе; это ложное «готово», второе подряд идёт на разбор. K считается только из механических проверок (определение ниже); ни LLM-судья, ни слова агента решение о прогрессе не принимают. Основание: в EvilGenie GPT-5 как судья пропускал 16,7% нарушений (FNR; «holdout tests are not foolproof»; исследование 2026-12-01-r3, https://arxiv.org/pdf/2511.21654); METR (2025-06-05) фиксирует reward hacking у моделей, в том числе у o3 (0,7% запусков по всем HCAST-задачам; https://metr.org/blog/2025-06-05-recent-reward-hacking).
+- «Готово». Агент говорит swarm task done или останавливается. Демон словам не верит: Betterleaks и проверки из workflow запускает сам в check runner на итоговом состоянии ветки. Упали — агент получает текст ошибки и возвращается к работе; это ложное «готово», второе подряд идёт на разбор. K считается только из механических проверок (определение ниже); ни LLM-судья, ни слова агента решение о прогрессе не принимают. Основание: в EvilGenie GPT-5 как судья пропускал 16,7% нарушений (FNR; «holdout tests are not foolproof»; исследование 2026-12-01-r3, https://arxiv.org/pdf/2511.21654); METR (2025-06-05) фиксирует reward hacking у моделей, в том числе у o3 (0,7% запусков по всем HCAST-задачам; https://metr.org/blog/2025-06-05-recent-reward-hacking).
 - The Stage 8 Stop callback can offer a bounded continuation for actionable committed evidence without changing the false-done series. The Store owns the Task counter and admits at most three blocks without a proved change in both F and K. The fourth callback yields to the existing detector. [Hook contract](hooks.md)
 - Ревью. Назначается, когда проверки зелёные. Ревьюер — независимое задание; его маршрут выбирает код по [правилу независимости](routing.md#маршрут-ревьюера-и-разборщика): другая семья моделей, иначе другая модель, иначе та же модель в новой сессии с пометкой в Verdict и уведомлением владельца. Получает task.md с ревизией и исходным запросом, уже просканированный дифф, раздел архитектуры, которому принадлежит изменяемый модуль, и затронутые вызывающие пути; рассуждения исполнителя не получает (ADA SYS-D62). Вердикт по каждому критерию, плюс пять вопросов к фактическому диффу: какая обязанность меняется и у кого остаётся единственное владение; какой существующий механизм использован, а если появился новый — какой старый путь удалён; нет ли второй копии состояния, независимого retry, скрытого fallback или обхода общего эффекта; не расширились ли публичный API, зависимости и полномочия сверх задачи; проверен ли вызывающий путь и сборка затронутых частей. Итог: принять, доработать с конкретикой, отклонить.
 - Очередь merge. Принятый кандидат ставится в очередь интегратора (раздел 6 [↗](integrator.md)).
@@ -200,7 +238,7 @@ When the current executor finishes successfully without an admitted result, the 
 
 ### «Заблокирован»
 
-Агент говорит swarm blocked и выбирает тип: нет доступа или ключа, нужен ответ владельца, ждёт другую задачу, задача неясна, «не могу». Первые три законные: задача уходит в held с этим типом, владелец получает уведомление, счётчики не растут. «Задача неясна» идёт менеджеру. «Не могу» дважды подряд без новой причины идёт на разбор. Ложно названный законный тип виден по ответу владельца; задача возвращается в работу с причиной blocked:false. Выход из held возвращает задачу в тот этап, из которого она ушла.
+Агент говорит swarm task blocked и выбирает тип: нет доступа или ключа, нужен ответ владельца, ждёт другую задачу, задача неясна, «не могу». Первые три законные: задача уходит в held с этим типом, владелец получает уведомление, счётчики не растут. «Задача неясна» идёт менеджеру. «Не могу» дважды подряд без новой причины идёт на разбор. Ложно названный законный тип виден по ответу владельца; задача возвращается в работу с причиной blocked:false. Выход из held возвращает задачу в тот этап, из которого она ушла.
 
 ### Сроки ожиданий
 
@@ -230,7 +268,7 @@ The false-done controller can resume the same native session after the scoped st
 
 Пакет передачи не синхронизируется отдельной копией, а собирается при передаче из владельцев по id: исходное поручение и его изменения; действующие ограничения; ревизия Task и номер Attempt; сохранённый Git SHA или WIP-коммит; проверки и вердикты, привязанные к этому SHA; незавершённые команды с unknown; следующая работа и причины прошлых отказов; ссылка на нативную сессию, если харнесс тот же. При смене харнесса нативная сессия остаётся ссылкой для диагностики, а не курсором новой.
 
-ADA AUT-P64: продолжение с остаточного состояния без истории и сигнала ошибки снижало успех на 20,6–53,5 п.п. Это довод передавать ветку вместе с историей, а не довод выбрасывать работу. Поэтому если заметки swarm note нет, демон собирает факты сам (дифф, последний вывод проверок, причины остановок), и новый исполнитель продолжает с ветки. Старт с чистого main — вердикт разбора, а не умолчание. Выжимки моделью нет.
+ADA AUT-P64: продолжение с остаточного состояния без истории и сигнала ошибки снижало успех на 20,6–53,5 п.п. Это довод передавать ветку вместе с историей, а не довод выбрасывать работу. Поэтому если заметки swarm task note нет, демон собирает факты сам (дифф, последний вывод проверок, причины остановок), и новый исполнитель продолжает с ветки. Старт с чистого main — вердикт разбора, а не умолчание. Выжимки моделью нет.
 
 Доставка инструкции хранит путь источника, размер и SHA-256, привязку Attempt, факты усечения/редактирования и способ доставки. Доступность механизма отличается от доказательства чтения; хеш источника не доказывает, что весь текст попал в контекст. Обязательное условие проверяется по действию и артефакту, а не флагом «агент прочитал».
 
@@ -245,7 +283,7 @@ The claim Gate opens after definition, dependency, writer scope, route, Hold and
 - Use the closed list and per-kind guards in [automata.md](automata.md#условия-gate). Deploy is reserved.
 - Approval binds the exact Gate subject, Task revision and generation, workflow and policy revisions, and the applicable route binding. Revalidate the applicable conditions at the effect boundary. Supersede changed decision bases and keep temporarily blocked decisions visible with the next action.
 
-- swarm cancel \<id> — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
+- swarm task cancel \<id> — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
 - `swarm task stop` ставит обратимую owner-паузу. `swarm task resume` снимает её или повторяет допуск после Owner sign-in при `auth_required`. Перед повтором Store проверяет, что прежний писатель остановлен. При integrating сначала устанавливается фактический исход: выполненный push остаётся выполненным, unknown не превращается в отмену. Правка задачи снимает допуски старой ревизии, но сама не снимает auth, infra или pause владельца. Типизированный unblock исправляет конкретную причину и повторно проверяет условия. Полный протокол — [automata.md](automata.md), wire-методы — [cli-mcp.md](cli-mcp.md).
 - Supported Gates can be configured individually. The default workflow selects auto for supported Gates.
 - Ожидание владельца не останавливает остальное: агенты на других задачах работают, ждёт только эта задача. Ожидание само не истекает; раз в held\_ttl владелец получает напоминание.
@@ -260,7 +298,7 @@ The claim Gate opens after definition, dependency, writer scope, route, Hold and
 - Менеджер создаёт дочерние Task с parent только принятым планом. Пределы: глубина не больше 3, у родителя не больше 10 открытых дочерних, роли дочерних — из разрешённого списка родителя, область — не шире родительской. Admission правки родителя проверяет уже существующих открытых детей; несовместимое с их scope/ролями сужение отклоняется целиком с child id, без изменения их полномочий задним числом.
 - Store допускает перенос нефинальной дочерней между ожидающими aggregate родителями в held(children), когда нет активных manager или pending plan и у поддерева нет действующих Attempts, незавершённых CheckRun/IntegrationStep или unknown effects. Store проверяет expected_rev ребёнка и обоих родителей, циклы, глубину, scope и роли. Одна транзакция меняет membership и ревизии, снимает plan_ready у обоих родителей и сохраняет исходную атрибуцию расхода.
 - Пробуждение. Child done/cancelled — Event controller родителя. Отменённый ребёнок оставляет held(children) и уведомляет владельца/менеджера; не вызывает dep_resolved и не возобновляет executor родителя. План или список дочерних меняет назначенный manager через task.plan с expected_rev/rev; отменённый ребёнок снимает plan_ready, controller назначает менеджера заново, история не удаляется. The manager's brief binds each current child to its planned revision and includes the retained terminal Event when available. Обычный reply_to будит совместимый действующий Attempt только если его Task допускает продолжение и нет owner stop or an applicable Hold.
-- Фоновые процессы агента: swarm bg \<команда> запускает процесс под custody runtime; выход процесса — сообщение агенту с кодом и хвостом вывода. Агент не опрашивает сам.
+- Фоновые процессы агента: процесс, запущенный нативными средствами харнесса, отслеживается через custody runtime; выход процесса — сообщение агенту с кодом и хвостом вывода. Агент не опрашивает сам.
 
 ## Этапы миграции (раздел 12)
 

@@ -185,13 +185,12 @@ fn dispatch_launch_tx(
         })
         .transpose()?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(tx.execute(
-        "UPDATE agents SET generation = 1, state = 'starting', token = ?1,
-                                 updated_at = ?2,
-                                 custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1),
-                                 profile_snapshot = COALESCE(?3, profile_snapshot)
-             WHERE id = ?4 AND generation = 0 AND state = 'created'",
-        params![token, now, snapshot, agent_num],
+    let changed = db!(start_first_generation(
+        tx,
+        &token,
+        now,
+        snapshot.as_deref(),
+        agent_num
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -402,35 +401,28 @@ fn dispatch_resume_tx(
             json!({"command_id": old_id, "reason": "generation_resumed"}),
         )?);
     }
-    db!(tx.execute(
-        "UPDATE source_state SET state = 'closed', updated_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND state = 'open' AND source NOT IN ('os', 'git', 'workspace_process')",
-        params![now, agent_num, agent.generation],
+    db!(source_state::close_non_native_for_resume(
+        tx,
+        now,
+        agent_num,
+        agent.generation
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());
-    let changed = db!(tx.execute(
-        "UPDATE agents
-         SET generation = ?1, state = 'starting', active_turn = NULL,
-             pending = '[]', token = ?2, updated_at = ?3,
-             native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
-             native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
-             profile_snapshot = COALESCE(?9, profile_snapshot),
-             custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
-         WHERE id = ?4 AND generation = ?5
-           AND state IN ('stopped', 'failed', 'lost')
-           AND active_turn IS NULL AND native_scope = ?6 AND native_ref = ?7",
-        params![
-            next_generation,
-            token,
-            now,
-            agent_num,
-            agent.generation,
+    let refreshed_snapshot = refreshed_profile_snapshot.map(encode_json).transpose()?;
+    let changed = db!(resume_generation(
+        tx,
+        ResumeGenerationArgs {
+            generation: next_generation,
+            token: &token,
+            updated_at: now,
+            id: agent_num,
+            previous_generation: agent.generation,
             native_scope,
             native_ref,
-            restart_fresh_native,
-            refreshed_profile_snapshot.map(encode_json).transpose()?
-        ],
+            clear_native: restart_fresh_native,
+            profile_snapshot: refreshed_snapshot.as_deref(),
+        },
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -506,10 +498,7 @@ fn dispatch_resume_tx(
              VALUES (?1, ?2, 1, ?3, ?4, 'next_turn', 'inherited_from', ?5, ?6)",
             params![agent_num, next_generation, requested, effective, id, now],
         ));
-        db!(tx.execute(
-            "UPDATE commands SET config_revision = 1 WHERE id = ?1",
-            [id],
-        ));
+        db!(inherit_command_config_revision(tx, id));
     }
     project_assignment::advance_resume(tx, agent, agent_num, next_generation, id)?;
     super::work_truth::inherit_work_task_generation_tx(
@@ -773,9 +762,11 @@ fn dispatch_send_tx(
     // before an overlay never runs under newer configuration.
     let revision = current_config_revision_tx(tx, agent_num, agent.generation)?;
     let assignment_usage = usage::send_assignment_usage(tx, agent)?;
-    db!(tx.execute(
-        "UPDATE commands SET config_revision = ?1, assignment_usage = ?2 WHERE id = ?3",
-        params![revision, assignment_usage, id],
+    db!(stamp_send_command_config(
+        tx,
+        revision,
+        assignment_usage.as_deref(),
+        id
     ));
     let mut send_args = context::send_args(&command.command.args, &claimed_input.context_items)?;
     if let Some(text) = &claimed_input.text_with_mail {
@@ -872,11 +863,7 @@ fn dispatch_stop_tx(
     if command.expected_turn_id.is_none()
         && let Some(turn_id) = turn.as_deref()
     {
-        db!(tx.execute(
-            "UPDATE commands SET expected_turn_id = ?1
-             WHERE id = ?2 AND state IN ('accepted', 'queued')",
-            params![turn_id, id],
-        ));
+        db!(capture_stop_expected_turn(tx, turn_id, id));
     }
     if core::StopCommandArgs::retained(&command.command.args).force != Some(true)
         && has_in_flight_stop_tx(tx, agent_num, agent.generation)?
@@ -1261,9 +1248,10 @@ fn dispatch_control_tx(
     if command.command.verb == "interrupt"
         && native_events::explicit_input_principal(&command.command.principal)
     {
-        db!(tx.execute(
-            "UPDATE agents SET native_wake_interrupted_generation = ?1 WHERE id = ?2",
-            params![agent.generation, agent_num],
+        db!(record_native_wake_interruption(
+            tx,
+            agent.generation,
+            agent_num
         ));
     }
     update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;
@@ -1346,11 +1334,7 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            db!(tx.execute(
-                "UPDATE commands SET parent_command = ?1, link_kind = 'interrupt_stop', ordinal = 0
-                 WHERE id = ?2",
-                params![interrupt_id, request.id],
-            ));
+            db!(link_interrupt_fallback_stop(&tx, interrupt_id, &request.id));
             let stop = load_dispatchable_tx(&tx, &request.id)?;
             dispatch_stop_tx(
                 &tx,

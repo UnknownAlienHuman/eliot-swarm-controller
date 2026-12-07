@@ -228,6 +228,7 @@ pub(crate) fn project_item(
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
+            || subject.starts_with("project-check:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
@@ -696,6 +697,7 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'handoff:agent:*'
+                OR thread GLOB 'project-check:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*')
@@ -2708,7 +2710,8 @@ fn project_resume_failures(
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
         db,
-        "SELECT a.id,a.generation,c.id,c.updated_at,
+        concat!(
+            "SELECT a.id,a.generation,c.id,c.updated_at,
              a.state <> 'stopped' AND length(trim(a.native_scope)) > 0
                AND length(trim(a.native_ref)) > 0 AND a.active_turn IS NULL
                AND NOT EXISTS (SELECT 1 FROM commands start WHERE start.target=a.id
@@ -2720,21 +2723,9 @@ fn project_resume_failures(
                  AND p.state IN ('running','unknown'))
          FROM commands c INDEXED BY owner_inbox_resume_tip
          CROSS JOIN agents a ON a.id=c.target AND a.generation=c.generation
-         WHERE c.verb='resume' AND c.principal='owner' AND c.state<>'cancelled'
-           AND c.state IN ('failed','rejected')
-           AND a.state IN ('stopped','failed','lost') AND a.archived=0 AND a.observe_only=0
-           AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
-           AND NOT EXISTS (SELECT 1 FROM agent_successors s
-               WHERE s.agent=a.id AND s.generation=a.generation)
-           AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
-               AND stop.generation=a.generation AND stop.verb='stop' AND stop.principal='owner'
-               AND stop.state='applied' AND stop.created_at > c.updated_at
-               AND json_extract(stop.outcome,'$.process_custody_exit_proven') = 1
-               AND json_extract(stop.outcome,'$.native_source_drain_proven') = 1)
-           AND c.id=(SELECT newest.id FROM commands newest INDEXED BY owner_inbox_resume_tip
-             WHERE newest.target=a.id AND newest.generation=a.generation
-               AND newest.verb='resume' AND newest.principal='owner' AND newest.state<>'cancelled'
-             ORDER BY newest.created_at DESC,newest.rowid DESC LIMIT 1)",
+         WHERE ",
+            super::coordination::owner_resume_failure_sql!(),
+        ),
         "a.id=?1",
         bindings,
     )?;

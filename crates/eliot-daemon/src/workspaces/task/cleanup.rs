@@ -8,7 +8,39 @@ use eliot_core::api::is_git_oid;
 use eliot_core::{Event, workspace_path_key};
 use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
 
+struct TaskRemovalPreflight {
+    card: Option<(Directory, Vec<u8>)>,
+    #[cfg(windows)]
+    caches: Option<crate::workspace_git::TaskCleanupCaches>,
+}
+
 impl WorkspaceManager {
+    async fn matches_retained_task_card(&self, scope: &CommandScope, bytes: &[u8]) -> Result<bool> {
+        // Use the card's revision only as a lookup key. The exact Attempt's
+        // retained definition must reproduce all of the bytes before removal.
+        let revision = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.strip_prefix("+++\n"))
+            .and_then(|text| text.split_once("\n+++\n"))
+            .and_then(|(header, _)| toml::from_str::<toml::Table>(header).ok())
+            .and_then(|header| header.get("rev").and_then(toml::Value::as_integer));
+        let Some(revision) = revision else {
+            return Ok(false);
+        };
+        let definition = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_cleanup_card_definition(scope, revision)?;
+        let Some(definition) = definition else {
+            return Ok(false);
+        };
+        let expected =
+            crate::work_truth::render_task_definition(&scope.task, revision, &definition)?;
+        Ok(bytes == expected.as_bytes())
+    }
+
     pub(crate) async fn cleanup_task_workspace(
         &self,
         task: &str,
@@ -60,15 +92,18 @@ impl WorkspaceManager {
         }
         let workspace = &step.workspace;
         let input = workspace.preparation.clone().ok_or_else(identity_changed)?;
-        let branch = workspace.scope.workspace_branch(workspace.attempt.role);
-        let expected_path = self.inner.data_root.join("worktrees").join(&branch);
-        let expected_path = expected_path.to_str().ok_or_else(identity_changed)?;
+        let (branch, bound) = self
+            .task_workspace_branch(&workspace.scope, workspace.attempt.role)
+            .await?;
         if input.project != workspace.project_id
-            || input.requested_branch
-                != self
-                    .task_workspace_branch(&workspace.scope, workspace.attempt.role)
-                    .await?
-            || workspace_path_key(&input.worktree_path) != workspace_path_key(expected_path)
+            || input.requested_branch != branch
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                &workspace.scope,
+                workspace.attempt.role,
+                &input.worktree_path,
+                bound,
+            )
         {
             return Err(identity_changed());
         }
@@ -78,7 +113,7 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         if step.reconciling {
-            return git.reconcile(step).await.map(Some);
+            return git.reconcile(self, step).await.map(Some);
         }
 
         let deadline = Instant::now() + GIT_TIME;
@@ -134,7 +169,7 @@ impl WorkspaceManager {
             }
         };
 
-        let task_card = if step.effect == Effect::RemoveWorktree
+        let preflight = if step.effect == Effect::RemoveWorktree
             && !git
                 .checkout_absent(refs.branch.as_deref(), branch_tip)
                 .await
@@ -143,7 +178,10 @@ impl WorkspaceManager {
                 &self.inner.data_root,
                 Path::new(&git.preparation.worktree_path),
             )?;
-            Some(git.preflight_removal(step, branch_tip, deadline).await?)
+            Some(
+                git.preflight_removal(self, step, branch_tip, deadline)
+                    .await?,
+            )
         } else {
             None
         };
@@ -165,13 +203,22 @@ impl WorkspaceManager {
             return Ok(None);
         }
 
-        if let Some(card) = task_card {
+        if let Some(preflight) = preflight {
             let refs = git.refs(deadline).await?;
             git.require_archive(&refs, &tip, deadline).await?;
-            if let Some((parent, bytes)) = card {
+            if let Some((parent, bytes)) = preflight.card {
                 let mut store = self.inner.store.lock().await;
                 store.require_task_cleanup_effect(&step.id)?;
                 parent.remove_file("task.md", &bytes)?;
+            }
+            #[cfg(windows)]
+            if let Some(caches) = preflight.caches {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .require_task_cleanup_effect(&step.id)?;
+                Self::remove_task_tagged_caches(caches, deadline).await?;
             }
             let covered = step
                 .workspace
@@ -309,7 +356,7 @@ impl WorkspaceManager {
         }
 
         let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
-        git.reconcile(&sent).await.map(Some)
+        git.reconcile(self, &sent).await.map(Some)
     }
 
     #[expect(
@@ -652,10 +699,11 @@ impl TaskCleanupGit {
 
     async fn preflight_removal(
         &self,
+        manager: &WorkspaceManager,
         step: &TaskCleanupStep,
         tip: &str,
         deadline: Instant,
-    ) -> Result<Option<(Directory, Vec<u8>)>> {
+    ) -> Result<TaskRemovalPreflight> {
         // The branch tip is the WIP parent exactly when the frozen archive tip
         // is the WIP commit: the checkout keeps archived dirt by design.
         let covered = step
@@ -667,30 +715,17 @@ impl TaskCleanupGit {
                 commit: wip.commit.as_str(),
                 parent: tip,
             });
-        let preflight = match &covered {
-            None => {
-                self.workspace
-                    .removal_candidates(
-                        &self.preparation,
-                        &[".swarm/task.md".to_owned()],
-                        Some(tip),
-                        deadline,
-                    )
-                    .await
-            }
-            Some(coverage) => {
-                self.workspace
-                    .removal_candidates_covered_by_wip(
-                        &self.preparation,
-                        &[".swarm/task.md".to_owned()],
-                        Some(tip),
-                        coverage,
-                        deadline,
-                    )
-                    .await
-            }
-        };
-        let (_, files) = preflight.map_err(|error| {
+        let preflight = self
+            .workspace
+            .task_removal_candidates(
+                &self.preparation,
+                &[".swarm/task.md".to_owned()],
+                Some(tip),
+                covered.as_ref(),
+                deadline,
+            )
+            .await;
+        let preflight = preflight.map_err(|error| {
             if error.code == ErrorCode::NotAllowed {
                 problem(
                     ErrorCode::Dirty,
@@ -700,8 +735,15 @@ impl TaskCleanupGit {
                 error
             }
         })?;
+        let files = preflight.files;
+        #[cfg(windows)]
+        let caches = preflight.caches;
         let Some(candidate) = files.first() else {
-            return Ok(None);
+            return Ok(TaskRemovalPreflight {
+                card: None,
+                #[cfg(windows)]
+                caches,
+            });
         };
         let parent = Path::new(&self.preparation.worktree_path).join(".swarm");
         let expected = parent.join("task.md");
@@ -720,23 +762,29 @@ impl TaskCleanupGit {
             .as_ref()
             .ok_or_else(identity_changed)?;
         let scope = &step.workspace.scope;
-        let bytes = crate::work_truth::render_task_definition(
+        let authorized_card = crate::work_truth::render_task_definition(
             &scope.task,
             step.workspace.attempt.authorized_rev,
             definition,
-        )?
-        .into_bytes();
+        )?;
         let parent = Directory::open(&parent)?;
-        if crate::platform::script_file::read(&mut parent.file("task.md")?)? != bytes {
+        let bytes = crate::platform::script_file::read(&mut parent.file("task.md")?)?;
+        if bytes != authorized_card.as_bytes()
+            && !manager.matches_retained_task_card(scope, &bytes).await?
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "Task card contains uncommitted edits",
             ));
         }
-        Ok(Some((parent, bytes)))
+        Ok(TaskRemovalPreflight {
+            card: Some((parent, bytes)),
+            #[cfg(windows)]
+            caches,
+        })
     }
 
-    async fn reconcile(&self, step: &TaskCleanupStep) -> Result<bool> {
+    async fn reconcile(&self, manager: &WorkspaceManager, step: &TaskCleanupStep) -> Result<bool> {
         let tip = step
             .tip
             .as_deref()
@@ -780,7 +828,7 @@ impl TaskCleanupGit {
                 }
                 // An intact, clean checkout proves Git did not remove it. A
                 // partial deletion or an unreadable checkout stays unknown.
-                self.preflight_removal(step, branch_tip, deadline)
+                self.preflight_removal(manager, step, branch_tip, deadline)
                     .await
                     .map_err(|_| unknown_effect())?;
                 Ok(false)

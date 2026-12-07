@@ -15,8 +15,6 @@ use eliot_core::api::{
     SendTransfer,
 };
 
-pub const GIT_CHECKPOINT: &str = "git.checkpoint";
-
 const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
 
 pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {

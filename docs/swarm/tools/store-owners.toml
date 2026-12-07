@@ -68,19 +68,7 @@ callers = ["src/router/wake.rs"]
 [[table]]
 name = "agents"
 owner = "src/lib.rs"
-legacy_writers = [
-    "src/admission.rs",
-    "src/agent_lifecycle.rs",
-    "src/capacity.rs",
-    "src/dispatch.rs",
-    "src/lifecycle.rs",
-    "src/native_children.rs",
-    "src/native_events.rs",
-    "src/observer.rs",
-    "src/observer_live.rs",
-    "src/reparent.rs",
-    "src/workspace.rs",
-]
+legacy_writers = []
 callers = [
     "src/daemon.rs",
     "src/monitor.rs",
@@ -256,18 +244,7 @@ callers = [
 [[table]]
 name = "commands"
 owner = "src/lib.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/config_overlay.rs",
-    "src/context.rs",
-    "src/dispatch.rs",
-    "src/handoff.rs",
-    "src/hierarchy.rs",
-    "src/native_events.rs",
-    "src/restart_queue.rs",
-    "src/retention.rs",
-    "src/switch.rs",
-]
+legacy_writers = []
 callers = [
     "src/daemon.rs",
     "src/monitor.rs",
@@ -775,22 +752,8 @@ callers = ["src/monitor.rs"]
 
 [[table]]
 name = "source_state"
-owner = "src/source_batches.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/capacity.rs",
-    "src/dispatch.rs",
-    "src/failed_custody.rs",
-    "src/git.rs",
-    "src/lib.rs",
-    "src/lifecycle.rs",
-    "src/native_children.rs",
-    "src/observer.rs",
-    "src/observer_live.rs",
-    "src/processes.rs",
-    "src/source_handoff.rs",
-    "src/source_install.rs",
-]
+owner = "src/source_state.rs"
+legacy_writers = []
 callers = [
     "src/daemon.rs",
     "src/monitor.rs",
