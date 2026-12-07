@@ -5,7 +5,7 @@
 //! The shared runtime owns child registration and turn state.
 use super::*;
 use crate::native::types::ThreadReadback;
-use eliot_core::ErrorCode;
+use eliot_core::{ErrorCode, api::TurnResolveStatus};
 use eliot_plugin::native_child::ChildLifecycle;
 /// Bound on tracked child threads, unconfirmed threads and in-flight spawns per
 /// generation; overflow is a source gap.
@@ -701,6 +701,79 @@ impl EventProcessor {
             }
             self.collect_orphan_child_state();
         }
+    }
+
+    pub(super) async fn recover_stopped_child_terminals(&mut self) {
+        let Some(home) = self.codex_home.clone() else {
+            return;
+        };
+        let active: Vec<_> = self
+            .child_states
+            .iter()
+            .filter(|(_, state)| state.ready_committed && !state.writes_blocked)
+            .filter_map(|(thread, state)| {
+                let turn = state.lifecycle.active_turn.as_ref()?;
+                Some((
+                    thread.clone(),
+                    state.binding.native_ref.clone(),
+                    turn.clone(),
+                ))
+            })
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+
+        // Share one budget across the child lookups and leave time to commit
+        // their receipts before the parent publishes session.ended.
+        let started = Instant::now();
+        let read_until = started + std::time::Duration::from_secs(1);
+        let publish_until = started + std::time::Duration::from_secs(2);
+        let scan = tokio::task::spawn_blocking(move || {
+            active
+                .into_iter()
+                .take_while(|_| Instant::now() < read_until)
+                .filter_map(|(thread, native_ref, turn)| {
+                    let outcome = crate::history::read_rollout_terminal(
+                        &home,
+                        &native_ref,
+                        &turn,
+                        read_until.into(),
+                    )
+                    .ok()??;
+                    Some((thread, turn, outcome))
+                })
+                .collect::<Vec<_>>()
+        });
+        let _ = tokio::time::timeout_at(publish_until, async {
+            let Ok(terminals) = scan.await else {
+                return;
+            };
+            for (thread, turn_id, outcome) in terminals {
+                let status = match outcome {
+                    TurnResolveStatus::Completed => NativeTurnStatus::Completed,
+                    TurnResolveStatus::Failed => NativeTurnStatus::Failed,
+                    TurnResolveStatus::Interrupted => NativeTurnStatus::Interrupted,
+                };
+                let model = self.child_states.get(&thread).and_then(|state| {
+                    state
+                        .effective_model
+                        .as_ref()
+                        .filter(|(turn, _)| turn == &turn_id)
+                        .map(|(_, model)| model.clone())
+                });
+                let native_status = outcome.as_str().to_owned();
+                let data = json!({"turn_id": turn_id, "status": native_status});
+                let terminal = ChildTerminal {
+                    turn_id,
+                    status,
+                    native_status,
+                    data,
+                };
+                let _ = self.finish_child_turn(&thread, terminal, model).await;
+            }
+        })
+        .await;
     }
 
     /// Whether this frame is a native-child frame (bounded/unconfirmed/confirmed).

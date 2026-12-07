@@ -5108,7 +5108,7 @@ impl CodexPlugin {
             }
         })?;
         let native_scope = context.store.native_scope.clone();
-        let codex_home = PathBuf::from(&initialized.codex_home);
+        let codex_home = PathBuf::from(&context.store.home);
 
         let catalogue_changed = context
             .route
