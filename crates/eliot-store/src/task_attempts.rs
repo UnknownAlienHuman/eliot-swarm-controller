@@ -6387,6 +6387,18 @@ pub(crate) fn persist_task_execution_transition_tx(
         })
         .collect::<Result<_>>()?;
     events.extend(manager_failed);
+    if let Some(attempt) = transition.state.current_attempt.as_ref()
+        && matches!(
+            attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        )
+    {
+        events.extend(provider_holds::release_retired_task_route_hold_tx(
+            tx,
+            &attempt.route_binding,
+            now,
+        )?);
+    }
     Ok(events)
 }
 

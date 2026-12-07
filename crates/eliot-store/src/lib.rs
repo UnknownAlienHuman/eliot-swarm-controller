@@ -3990,6 +3990,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        restart_queue::close_restored_update_stop_waits_tx(&tx, None, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {
@@ -4231,6 +4232,7 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
+        events.extend(provider_holds::recover_removed_route_holds_tx(&tx, now)?);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
