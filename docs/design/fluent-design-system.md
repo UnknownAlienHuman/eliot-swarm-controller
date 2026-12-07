@@ -616,13 +616,13 @@ Project More: Rename, Open folder, Archive finished, Delete stopped по усл�
 
 Autonomy за 24h/7d — дополнительное чтение по запросу: реальные counts, вмешательства, holds, outcome и coverage. Универсальный процент «агент автономен на 98%» без определённого backend показателя не вводить. Cloud MCP owner не является локальным процессом/Agent; observed native subagents имеют отдельный тип строки. [R2], [R8]
 
-## 14. Automations и Scripts
+## 14. Automations
 
 ### 14.1. Организация страницы
 
-Два раздела: **Automations** и **Scripts**. На Automations — фильтры project/type/state и список с Name, Trigger, Scope, Enabled, Next run и Last outcome. Next run показывается только для расписания, где backend действительно вычислил его; rule на event не получает выдуманную дату следующего запуска.
+Один раздел: **Automations**. На нём — фильтры project/type/state и список с Name, Trigger, Scope, Enabled, Next run и Last outcome. Next run показывается только для расписания, где backend действительно вычислил его; event trigger не получает выдуманную дату следующего запуска.
 
-Типы различаются: event rule, timer, recurring assignment. Один и тот же rule не редактируется независимо на странице проекта и в Settings: оба перехода открывают этот редактор. Текущее приложение уже показывает assignments/rules/timers и отдельные действия, но полный редактор ниже — **задание реализации**, а не описание готового GUI. [R7], [C15]
+Типы различаются: cron, event и folder trigger. Один и тот же trigger не редактируется независимо на странице проекта и в Settings: оба перехода открывают этот редактор. Текущее приложение уже показывает triggers и отдельные действия, но полный редактор ниже — **задание реализации**, а не описание готового GUI. [R7], [C15]
 
 ### 14.2. Редактор automation
 
@@ -633,25 +633,13 @@ Autonomy за 24h/7d — дополнительное чтение по запр
 | Name & scope | Название, enabled, project или конкретный допустимый scope. |
 | When | Event type либо поддерживаемый timer schedule. Только grammar и trigger types из owning spec. |
 | Only if | Типизированные условия, которые daemon действительно умеет проверить. Не редактор свободного исполняемого JS. |
-| Do | Разрешённое action: запуск/dispatch, message, check/integrate, script и другие фактически поддерживаемые router actions. UI подставляет форму по выбранному action. |
+| Do | Task или message — единственные действия trigger. UI подставляет форму по выбранному action. |
 | Repeat & limits | Interval/cron/once, time zone и ограничения только в поддерживаемой форме; ясно показать итоговое расписание. Не заявлять RRULE, если его нет в API. |
 | Advanced | Source/revision, binding и дополнительные поля без дублирования базовой формы. |
 
-Save валидирует и сохраняет; он не исполняет rule/script. Validation error привязан к полю и не стирает draft. Если после hot reload остаётся last valid version, показать `Changes are invalid; previous version is still active` с доступом к ошибке. Disabled и invalid — разные состояния.
+Save валидирует и сохраняет; он не запускает trigger. Validation error привязан к полю и не стирает draft. Если после hot reload остаётся last valid version, показать `Changes are invalid; previous version is still active` с доступом к ошибке. Disabled и invalid — разные состояния.
 
-Run now — отдельное осознанное действие timer через существующий `timer.run`, с исходной командной идентичностью и результатом admission. Для settings-managed assignments текущие действия — Pause/Resume/Edit; универсальный Run now для assignment не обещать без соответствующей операции. `rule.catch_up` — ограниченная повторная обработка подходящих событий, а не просмотр run history. Перед запуском такого действия показывать его реальный scope и ограничения. `rule.get` даёт последнее outcome/refusal/cursors; отдельного `rule.history` в проверенном API нет. Полную вкладку History не рисовать до reader API. [R5], [R7]
-
-### 14.3. Recurring assignments
-
-Карточка: имя, brief/folder source, project/workspace, role/routing, schedule/concurrency, paused state, последнее outcome. Edit открывает соответствующую typed form; Pause/Resume не удаляет configuration. Очередной запуск выбирает допустимую модель через daemon routing, а не сохраняет случайный прошлый model ID как вечный default.
-
-Brief directory, policy и пределы исполнения показываются до включения assignment. Errors/unknown outcome не создают второе задание по таймеру UI. Configuration раздел содержит ссылку на тот же редактор; поддерживать два независимых набора полей не нужно.
-
-### 14.4. Scripts
-
-Список ограничен разрешёнными roots из backend; путь, тип, revision, состояние чтения. Пустая страница с `next_cursor` означает, что нужно продолжить pagination, а не что scripts отсутствуют. Не сканировать произвольный диск из desktop.
-
-Редактор использует native multiline TextBox, Save/Reload и indication of unsaved changes. В проверенном Reactor snapshot `font_family` есть у TextBlock, но отсутствует у TextBox: editable поля Scripts/TOML сохраняют штатный UI font, а code preview использует scoped monospace. Для полноценного редактирования кода доступен Open in editor; для больших файлов — bounded preview. Это явная граница первой поставки, а не повод глобально менять шрифт всех полей. Сохранение связано с исходной revision; конфликт сохраняет локальный текст и предлагает загрузить новую версию для сравнения. Save не запускает script. Run допускается только через существующий разрешённый daemon operation; не вводить прямой shell executor в UI. [R7], [Q2]
+Run now для прежних timer и повторная обработка через `rule.catch_up` удалены вместе с прежним движком. Единственное ручное срабатывание — `triggers.folder_intake` для folder trigger; универсальный Run now не обещать без соответствующей операции. Перед запуском такого действия показывать его реальный scope и ограничения. `triggers.get` даёт принятые определения и checkpoint; отдельного history API для trigger нет. Полную вкладку History не рисовать до reader API. [R5], [R7]
 
 ## 15. Settings, модели и провайдеры
 
