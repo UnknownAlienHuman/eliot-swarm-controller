@@ -1107,12 +1107,13 @@ invalidated observations
 ([`MAX_UNVERIFIED_PROJECT_READS`](../../crates/eliot-daemon/src/workspace_git/readback.rs)).
 The OS sets no fixed delivery deadline for the notification itself.
 Before publication, monitoring
-checks the registered checkout HEAD and index stamps on both sides of the
+checks the registered checkout bindings and HEAD files on both sides of the
 Git read. Git configuration and checkout inventory changes depend on watcher
 coverage. Worktree membership and pointer changes invalidate the read and
-refresh the watch set. Ordinary directory modifications are content changes
-where they affect the inventory. Backend errors, rescan notices, replacement
-of a required watch root and failures to arm checkout bindings trigger one
+refresh the watch set. Index writes and loose or packed ref tip updates leave
+the checkout inventory current while its bindings and branch names stay the
+same. Backend errors, rescan notices, replacement of a required watch root,
+and failures to arm checkout bindings trigger one
 rebuild. Repeated loss reports unavailable. Legacy callers
 get a bounded live Git read on a cache miss. Callers
 that send `include_git_state: true` receive `git_refreshing: true` without
