@@ -728,7 +728,7 @@ macro_rules! swarm_methods {
                 checked, "Replace tag groups of Agents or chats with revision readback.", {"id":$crate::api::discovery::EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]};
             ChatGroup: "chat.group", $crate::api::ChatGroupRequest => $crate::api::ChatOrganizationMutationResponse,
                 true, [Owner], false, 30, direct chat_group(request, principal),
-                "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
+                checked, "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]};
             CleanupPlan: "cleanup.plan", $crate::api::CleanupPlanRequest => $crate::api::CleanupPlan,
                 true, [Owner, Agent], false, 30, direct cleanup_plan(request, principal),
                 "Retain a bounded cleanup plan: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"};
@@ -817,9 +817,6 @@ macro_rules! swarm_methods {
             MaintenanceRun: "maintenance.run", $crate::api::MaintenanceRunRequest => $crate::api::MaintenanceRunResponse,
                 true, [Owner], false, 30, direct maintenance_run(request, principal),
                 checked, "Run the bounded retention pass now and report pruned counts.", {};
-            MaintenancePurgeLegacyAttentionAdvisories: "maintenance.purge_legacy_attention_advisories", $crate::api::MaintenancePurgeLegacyAttentionRequest => $crate::api::MaintenancePurgeLegacyAttentionResponse,
-                true, [Owner], false, 30, direct maintenance_purge_legacy_attention_advisories(request, principal),
-                checked, "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.", {};
             CommandSubmit: "command.submit", $crate::api::CommandSubmitRequest => $crate::api::CommandSubmitResponse,
                 true, [Owner, Agent], false, 30, direct rpc_command_submit(request, principal, context),
                 checked, "Submit a command with launch/send/wait child verbs.", {"id":$crate::api::discovery::EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}};
@@ -993,10 +990,10 @@ macro_rules! swarm_methods {
                 checked, "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
             RoutesGet: "routes.get", $crate::api::RoutesGetRequest => $crate::api::RoutesGetResponse,
                 false, [Owner], false, 30, direct routes_get(request, principal),
-                "Read the accepted routes definition and revision.", {};
+                checked, "Read the accepted routes definition and revision.", {};
             RoutesEdit: "routes.edit", $crate::api::RoutesEditRequest => $crate::api::RoutesEditResponse,
                 true, [Owner], false, 30, direct routes_edit(request, principal),
-                "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
+                checked, "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
             RoutesQualification: "routes.qualification", $crate::api::RoutesQualificationRequest => $crate::api::RoutesQualificationResponse,
                 false, [Owner], false, 30, direct routes_qualification(request, principal),
                 "Read qualification and refusal reasons for accepted routes.", {};
@@ -1005,19 +1002,19 @@ macro_rules! swarm_methods {
                 "Qualify one selected local route for Task launch.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"default"};
             WorkflowGet: "workflow.get", $crate::api::WorkflowGetRequest => $crate::api::WorkflowGetResponse,
                 false, [Owner], false, 30, direct workflow_get(request, principal),
-                "Read the accepted workflow definition and revision.", {};
+                checked, "Read the accepted workflow definition and revision.", {};
             WorkflowEdit: "workflow.edit", $crate::api::WorkflowEditRequest => $crate::api::WorkflowEditResponse,
                 true, [Owner], false, 30, direct workflow_edit(request, principal),
-                "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
+                checked, "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
             TriggersGet: "triggers.get", $crate::api::TriggersGetRequest => $crate::api::TriggersGetResponse,
                 false, [Owner], false, 30, direct triggers_get(request, principal),
                 "Read the accepted trigger definitions and bounded firing checkpoints.", {};
             TriggersEdit: "triggers.edit", $crate::api::TriggersEditRequest => $crate::api::TriggersEditResponse,
                 true, [Owner], false, 30, direct triggers_edit(request, principal),
-                "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
+                checked, "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
             TriggerFolderIntake: "triggers.folder_intake", $crate::api::TriggerFolderIntakeRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct triggers_folder_intake(request, principal),
-                "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
+                checked, "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
                 checked, "Preview the routing decision for a role; advisory only.", {"role":"worker"};
@@ -1110,7 +1107,7 @@ macro_rules! define_methods {
         }
 
         impl MethodHandler {
-            const fn name(self) -> &'static str {
+            pub(crate) const fn name(self) -> &'static str {
                 match self {
                     $($(#[$attr])* Self::$variant => $name,)*
                 }

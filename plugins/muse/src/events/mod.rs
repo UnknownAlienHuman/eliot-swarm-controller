@@ -19,7 +19,7 @@ use eliot_plugin::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text, attach_native_error,
         attach_provider_restriction, event_id as shared_event_id, native_no_write,
         next_input_outcomes, rejected_control, request_event_id, request_reply_applied,
-        unknown_control,
+        request_settlement_event, unknown_control,
     },
     settle::{ModelDisposition, model_disposition},
 };
@@ -4565,35 +4565,11 @@ impl EventProcessor {
                 .is_some_and(|ours| {
                     resolved_decider_matches(notification.decided_by_command_id.as_deref(), ours)
                 });
-        let (kind, data) = match (entry.reply_state, entry.reply_command_id.as_ref()) {
-            (NativeReplyState::Written, Some(command_id)) => (
-                "request.resolved",
-                json!({
-                    "command_id": command_id,
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-            (NativeReplyState::Writing | NativeReplyState::Unknown, Some(command_id))
-                if proven_ours =>
-            {
-                (
-                    "request.resolved",
-                    json!({
-                        "command_id": command_id,
-                        "request_id": request_id,
-                        "turn_id": turn_id,
-                    }),
-                )
-            }
-            _ => (
-                "request.closed",
-                json!({
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-        };
+        let command_id = entry
+            .reply_command_id
+            .as_deref()
+            .filter(|_| entry.reply_state == NativeReplyState::Written || proven_ours);
+        let (kind, data) = request_settlement_event(&request_id, &turn_id, command_id);
         let commit_id = request_event_id(&request_id, kind, "muse", "Muse")?;
         let bound_to_ours = kind == "request.resolved";
         self.commit_event(kind, commit_id, data).await?;
@@ -4764,23 +4740,11 @@ impl EventProcessor {
                 .await;
         }
         let turn_id = entry.request.turn_id.clone();
-        let (kind, data) = match (entry.reply_state, entry.reply_command_id.as_ref()) {
-            (NativeReplyState::Written, Some(command_id)) => (
-                "request.resolved",
-                json!({
-                    "command_id": command_id,
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-            _ => (
-                "request.closed",
-                json!({
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-        };
+        let command_id = entry
+            .reply_command_id
+            .as_deref()
+            .filter(|_| entry.reply_state == NativeReplyState::Written);
+        let (kind, data) = request_settlement_event(&request_id, &turn_id, command_id);
         let commit_id = request_event_id(&request_id, kind, "muse", "Muse")?;
         self.commit_event(kind, commit_id, data).await?;
         self.pending_requests.remove(&request_id);

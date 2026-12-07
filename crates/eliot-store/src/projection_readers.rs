@@ -37,6 +37,13 @@ impl ProjectionReaders {
             .connection
             .unchecked_transaction()
             .map_err(sql_error!())?;
+        // BEGIN DEFERRED does not pin a snapshot until the first database read.
+        // Pin it before the callback can recheck an external Grant, so the
+        // authorized scope and projected rows refer to the same Store state.
+        let _: i64 = store
+            .connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| row.get(0))
+            .map_err(sql_error!())?;
         // Source and workspace views repeatedly resolve the same Agent.
         // Reuse that row only inside this read transaction.
         *store.snapshot_agent.borrow_mut() = Some(SnapshotAgentCache::default());

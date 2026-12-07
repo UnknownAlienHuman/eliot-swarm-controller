@@ -25,7 +25,7 @@ use crate::StderrView;
 use crate::native_transport::{
     NativeChild, NativeFrameReceiver, NativeLabels, NativeRpcError, NativeWriter,
     OutboundNotification, OutboundRequest, OutboundResponse, OutboundResult, PendingCalls,
-    PumpAction, PumpMode, encode_frame, spawn_pumped,
+    ProcessExit, PumpAction, PumpMode, encode_frame, spawn_pumped,
 };
 use std::sync::Arc;
 
@@ -102,6 +102,7 @@ pub struct StdioClient<C> {
     writer: NativeWriter,
     pending: PendingCalls,
     pending_slots: Arc<Semaphore>,
+    process_exit: watch::Receiver<Option<ProcessExit>>,
     stderr: StderrView,
     policy: SecretPolicy,
     config: PhantomData<C>,
@@ -174,6 +175,7 @@ impl<C: NativeStdioConfig> StdioProcess<C> {
             writer: transport.writer(),
             pending,
             pending_slots: Arc::new(Semaphore::new(MAX_PENDING_CALLS)),
+            process_exit: transport.process_exit_signal(),
             stderr: transport.stderr_view(),
             policy,
             config: PhantomData,
@@ -241,7 +243,15 @@ impl<C> Drop for StdioProcess<C> {
 
 impl<C: NativeStdioConfig> StdioClient<C> {
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
-        self.call_inner(method, params, deadline)
+        self.call_inner(method, params, Some(deadline))
+            .await
+            .map_err(|error| self.diagnostic_error(error))
+    }
+
+    /// Wait for the correlated reply or owned process/stream exit. Used only
+    /// for a tracked metadata startup reader; its owner can cancel and reap it.
+    pub async fn call_wait(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_inner(method, params, None)
             .await
             .map_err(|error| self.diagnostic_error(error))
     }
@@ -254,7 +264,12 @@ impl<C: NativeStdioConfig> StdioClient<C> {
         crate::harness_diagnostic(error, &self.policy, Some(self.stderr_snapshot()))
     }
 
-    async fn call_inner(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
+    async fn call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -275,9 +290,9 @@ impl<C: NativeStdioConfig> StdioClient<C> {
                 params,
             },
         )?;
-        let _permit = timeout_at(deadline, Arc::clone(&self.pending_slots).acquire_owned())
-            .await
-            .map_err(|_| {
+        let slot = Arc::clone(&self.pending_slots).acquire_owned();
+        let _permit = if let Some(deadline) = deadline {
+            timeout_at(deadline, slot).await.map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
                     format!(
@@ -286,12 +301,15 @@ impl<C: NativeStdioConfig> StdioClient<C> {
                     ),
                 )
             })?
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    format!("{} response router closed before dispatch", C::SHORT),
-                )
-            })?;
+        } else {
+            slot.await
+        }
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                format!("{} response router closed before dispatch", C::SHORT),
+            )
+        })?;
 
         if self.pending.is_closed() {
             return Err(Error::new(
@@ -301,7 +319,12 @@ impl<C: NativeStdioConfig> StdioClient<C> {
         }
         let request_bytes = encoded.len();
         let (_guard, response_rx) = self.pending.insert(id, method, request_bytes);
-        if let Err(error) = self.write_encoded(encoded, deadline).await {
+        let write = if let Some(deadline) = deadline {
+            self.write_encoded(encoded, deadline).await
+        } else {
+            self.write_encoded_wait(encoded).await
+        };
+        if let Err(error) = write {
             if error.code == ErrorCode::NativeNotDispatched {
                 return Err(error);
             }
@@ -326,20 +349,39 @@ impl<C: NativeStdioConfig> StdioClient<C> {
                 &[("request_bytes", request_bytes.min(u64::MAX as usize) as u64)],
             );
         }
-        timeout_at(deadline, response_rx)
-            .await
-            .map_err(|_| {
+        let response = if let Some(deadline) = deadline {
+            timeout_at(deadline, response_rx).await.map_err(|_| {
                 Error::new(
                     ErrorCode::Unknown,
                     format!("{} {method} response is unknown", C::SHORT),
                 )
             })?
-            .map_err(|_| {
-                Error::new(
+        } else {
+            let mut process_exit = self.process_exit.clone();
+            let mut response_rx = response_rx;
+            tokio::select! {
+                biased;
+                response = &mut response_rx => response,
+                _ = async {
+                    loop {
+                        if process_exit.borrow().is_some()
+                            || process_exit.changed().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                } => return Err(Error::new(
                     ErrorCode::Unknown,
-                    format!("{} {method} response channel closed", C::SHORT),
-                )
-            })?
+                    format!("{} process exited before {method} replied", C::SERVER),
+                )),
+            }
+        };
+        response.map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("{} {method} response channel closed", C::SHORT),
+            )
+        })?
     }
 
     pub async fn notify(
@@ -381,6 +423,24 @@ impl<C: NativeStdioConfig> StdioClient<C> {
             );
         }
         self.write_encoded(encoded, deadline).await
+    }
+
+    pub async fn notify_wait(&self, method: &str, params: Option<Value>) -> Result<()> {
+        if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                format!("{} notification has invalid method or params", C::SERVER),
+            ));
+        }
+        let encoded = encode_frame(
+            C::SERVER,
+            &OutboundNotification {
+                jsonrpc: "2.0",
+                method,
+                params,
+            },
+        )?;
+        self.write_encoded_wait(encoded).await
     }
 
     pub async fn close_input(&self, deadline: Instant) -> Result<()> {
@@ -430,6 +490,13 @@ impl<C: NativeStdioConfig> StdioClient<C> {
     async fn write_encoded(&self, encoded: String, deadline: Instant) -> Result<()> {
         self.writer
             .send(encoded, deadline)
+            .await
+            .map_err(|error| self.diagnostic_error(error))
+    }
+
+    async fn write_encoded_wait(&self, encoded: String) -> Result<()> {
+        self.writer
+            .send_wait(encoded)
             .await
             .map_err(|error| self.diagnostic_error(error))
     }

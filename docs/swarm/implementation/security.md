@@ -35,6 +35,7 @@ An explicitly selected hardened route requires evidence for its configured OS, n
 - SecretRef {kind: keyring | env | password_manager, locator} — опциональная ссылка в конфигурации выбранного credential provider в любом режиме. Само значение не сериализуется в config, Store, task.md, Note, журнал или fixture. Наличие ссылки не гарантирует, что native harness не может прочитать исходный credential.
 - ProjectPolicy {canonical_roots, denied_operations} ограничивает разрешённые действия Swarm и проверяет scope на границе commit/integration. Это не sandbox shell-процесса владельца: там, где механизм харнесса/ОС не применяет запрет, он best-effort и так показывается в doctor.
 - Удалённое действие GitHub выполняется forge process, чтобы не исполнять код агента в том же процессе, где хранится токен. Различная ОС-учётка — дополнительная опция hardened deployment, а не требование локальной машины.
+- После собственного, подтверждённого Store переключения ветки Agent Codex может записывать другие loose branch refs в том же репозитории.
 
 ## Секреты, hooks и текстовые данные
 

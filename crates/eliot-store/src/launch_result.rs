@@ -1,6 +1,34 @@
 use super::*;
 use eliot_core::ErrorCode;
 
+pub(super) struct NewProjectCheckObligation<'a> {
+    pub(super) completion_seq: i64,
+    pub(super) agent: i64,
+    pub(super) generation: i64,
+    pub(super) turn_id: &'a str,
+    pub(super) fingerprint: &'a str,
+    pub(super) created_at: i64,
+}
+
+pub(super) fn insert_project_check_obligation_tx(
+    tx: &Transaction<'_>,
+    obligation: NewProjectCheckObligation<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT OR IGNORE INTO project_check_obligations
+                       (completion_seq,agent,generation,turn_id,fingerprint,state,created_at)
+                     VALUES (?1,?2,?3,?4,?5,'not_started',?6)",
+        params![
+            obligation.completion_seq,
+            obligation.agent,
+            obligation.generation,
+            obligation.turn_id,
+            obligation.fingerprint,
+            obligation.created_at
+        ],
+    )
+}
+
 impl Store {
     pub fn pending_project_check_obligations(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         let mut statement = self.connection.prepare(

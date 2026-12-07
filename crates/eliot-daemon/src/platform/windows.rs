@@ -896,7 +896,7 @@ impl Drop for Job {
 /// nothing to terminate. Returns false only when the name is absent; a live
 /// Job must be observed empty within the bounded wait or the outcome is unknown.
 pub(crate) fn terminate_named_generation_job(name: &str) -> Result<bool> {
-    terminate_named_job(name)
+    terminate_named_job(name, JobTermination::Generation)
 }
 
 /// Terminate one recorded TaskAttempt Job only when its exact plugin root is
@@ -906,81 +906,19 @@ pub(crate) fn terminate_named_task_job(
     name: &str,
     expected: &eliot_core::ProcessIdentity,
 ) -> Result<bool> {
-    let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
-    const TERMINATE_AND_QUERY: u32 = 0x0008 | 0x0004;
-    // SAFETY: `wide` is a NUL-terminated name that outlives the call.
-    let handle = unsafe { OpenJobObjectW(TERMINATE_AND_QUERY, 0, wide.as_ptr()) };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-            Ok(false)
-        } else {
-            Err(io_error("open recorded Task custody Job Object", error))
-        };
-    }
-    let verified = job_members(handle).and_then(|(members, complete)| {
-        if !complete {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task Job membership is incomplete; no process was terminated",
-            ));
-        }
-        if members.is_empty() {
-            return Ok(false);
-        }
-        let member = if members.contains(&expected.pid) {
-            let process = verified_process(expected.pid, expected.start_time, 0)?;
-            process_in_job(&process, handle)?
-        } else {
-            false
-        };
-        if !member {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task Job does not contain the exact recorded plugin root; no process was terminated",
-            ));
-        }
-        Ok(true)
-    });
-    if !matches!(verified, Ok(true)) {
-        // SAFETY: this function owns the handle and has not dispatched termination.
-        unsafe { CloseHandle(handle) };
-        return verified;
-    }
-    // SAFETY: handle was opened above and is not shared.
-    let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
-    let terminated_error = std::io::Error::last_os_error();
-    let mut empty = false;
-    if terminated {
-        for _ in 0..20 {
-            match job_members(handle) {
-                Ok((members, complete)) if complete && members.is_empty() => {
-                    empty = true;
-                    break;
-                }
-                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(_) => break,
-            }
-        }
-    }
-    // SAFETY: this function owns the handle and has not shared it.
-    unsafe { CloseHandle(handle) };
-    if !terminated {
-        return Err(io_error(
-            "terminate recorded Task custody Job Object",
-            terminated_error,
-        ));
-    }
-    if !empty {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "terminated Task Job did not confirm empty before its deadline",
-        ));
-    }
-    Ok(true)
+    terminate_named_job(name, JobTermination::Task(expected))
 }
 
-fn terminate_named_job(name: &str) -> Result<bool> {
+enum JobTermination<'a> {
+    Generation,
+    Task(&'a eliot_core::ProcessIdentity),
+}
+
+fn terminate_named_job(name: &str, target: JobTermination<'_>) -> Result<bool> {
+    let (label, job_kind) = match target {
+        JobTermination::Generation => ("recorded custody Job Object", "generation"),
+        JobTermination::Task(_) => ("recorded Task custody Job Object", "Task"),
+    };
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     // JOB_OBJECT_TERMINATE (0x0008) plus the query-only rights from
     // Job::observer; neither is exported by windows-sys 0.61.2.
@@ -992,8 +930,39 @@ fn terminate_named_job(name: &str) -> Result<bool> {
         return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
             Ok(false)
         } else {
-            Err(io_error("open recorded custody Job Object", error))
+            Err(io_error(&format!("open {label}"), error))
         };
+    }
+    if let JobTermination::Task(expected) = target {
+        let verified = job_members(handle).and_then(|(members, complete)| {
+            if !complete {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task Job membership is incomplete; no process was terminated",
+                ));
+            }
+            if members.is_empty() {
+                return Ok(false);
+            }
+            let member = if members.contains(&expected.pid) {
+                let process = verified_process(expected.pid, expected.start_time, 0)?;
+                process_in_job(&process, handle)?
+            } else {
+                false
+            };
+            if !member {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task Job does not contain the exact recorded plugin root; no process was terminated",
+                ));
+            }
+            Ok(true)
+        });
+        if !matches!(verified, Ok(true)) {
+            // SAFETY: this function owns the handle and has not dispatched termination.
+            unsafe { CloseHandle(handle) };
+            return verified;
+        }
     }
     // SAFETY: handle was opened above and is not shared.
     let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
@@ -1016,15 +985,12 @@ fn terminate_named_job(name: &str) -> Result<bool> {
     // SAFETY: handle was opened above and is not shared.
     unsafe { CloseHandle(handle) };
     if !terminated {
-        return Err(io_error(
-            "terminate recorded custody Job Object",
-            terminated_error,
-        ));
+        return Err(io_error(&format!("terminate {label}"), terminated_error));
     }
     if !empty {
         return Err(Error::new(
             ErrorCode::Unknown,
-            "terminated generation Job did not confirm empty before its deadline",
+            format!("terminated {job_kind} Job did not confirm empty before its deadline"),
         ));
     }
     Ok(true)
@@ -2074,6 +2040,16 @@ pub(crate) fn disk_volume_serial(path: &Path) -> std::io::Result<u64> {
         return Err(std::io::ErrorKind::NotADirectory.into());
     }
     Ok(u64::from(info.dwVolumeSerialNumber))
+}
+
+pub(crate) fn file_has_single_link(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File owns a live handle and info is writable for the call.
+    let queried = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    queried != 0 && info.nNumberOfLinks == 1
 }
 
 pub(crate) fn disk_space(path: &Path) -> Result<(u64, u64)> {

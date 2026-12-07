@@ -943,6 +943,8 @@ pub struct NativeThreadResumeParams {
     pub thread_id: String,
     pub exclude_turns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_workspace_roots: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,

@@ -10,9 +10,10 @@ use eliot_core::api::{
     TaskStatus,
 };
 use eliot_core::{
-    AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
-    ErrorCode, Event, FailureOrigin, NativeWorkEvidence, ProviderRestrictionKind, Result,
-    RuntimeDeadlines, TaskNativeSession, TaskRevisionChangedParams, TaskRouteWait,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
+    CommandScope, Error, ErrorCode, Event, FailureOrigin, NativeWorkEvidence,
+    ProviderRestrictionKind, Result, RuntimeDeadlines, TaskNativeSession,
+    TaskRevisionChangedParams, TaskRouteWait,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
@@ -133,18 +134,23 @@ impl Router {
             let excluded = queue.keys.union(&deferred).cloned().collect();
             let control_capacity = controls < DISPATCH_LIMIT;
             let work_capacity = workers.len() - controls < DISPATCH_LIMIT;
-            let deadline = self
-                .inner
-                .store
-                .lock()
-                .await
-                .next_task_controller_deadline(
-                    now_ms(),
-                    &in_flight,
-                    &excluded,
-                    work_capacity,
-                    control_capacity,
-                )?;
+            // The deadline only enqueues a Task. Reconciliation checks the
+            // current journal and Task state before admitting or dispatching it.
+            let readers = self.inner.projection_readers.clone();
+            let (in_flight, deadline) = tokio::task::spawn_blocking(move || {
+                let deadline = readers.read(|store| {
+                    store.next_task_controller_deadline(
+                        now_ms(),
+                        &in_flight,
+                        &excluded,
+                        work_capacity,
+                        control_capacity,
+                    )
+                })?;
+                Ok::<_, Error>((in_flight, deadline))
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task deadline reader failed"))??;
             let wake_at = deadline.as_ref().map_or(recovery_at, |(_, at)| {
                 let delay =
                     Duration::from_millis(at.saturating_sub(now_ms()).max(0).unsigned_abs());
@@ -1148,10 +1154,29 @@ impl Router {
                 )
                 .await;
         };
-        let request = match self
-            .task_attempt_runtime(intent, qualification, executable, workspace, resume_session)
-            .await
-        {
+        // Subscribe before the read so a committed Stop cannot be missed
+        // between checking the Attempt and waiting for its event. Dropping
+        // profile.store closes the caller reply and stops its owned reader.
+        let mut events = self.inner.bus.subscribe();
+        let mut stops = self
+            .inner
+            .store
+            .task_control_journal
+            .stop_committed
+            .subscribe();
+        let request = tokio::select! {
+            request = self.task_attempt_runtime(
+                intent, qualification, executable, workspace, resume_session,
+            ) => request,
+            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events, &mut stops) => {
+                cancelled?;
+                return Ok(());
+            },
+        };
+        if !self.task_start_preparation_active(&scope).await? {
+            return Ok(());
+        }
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 return self
@@ -1223,6 +1248,44 @@ impl Router {
                 };
                 self.defer_task_intent(&scope, work, "task.launch_unconfirmed", &failure.error)
                     .await
+            }
+        }
+    }
+
+    async fn task_start_preparation_active(&self, scope: &CommandScope) -> Result<bool> {
+        let store = self.inner.store.lock().await;
+        let Some(intent) = store.task_runtime_intent(scope)? else {
+            return Ok(false);
+        };
+        Ok(intent.scope == *scope
+            && intent.intent_kind == TaskIntentKind::Start
+            && intent.dispatch_state == TaskDispatchState::Planned
+            && intent.attempt.status == AttemptStatus::Starting)
+    }
+
+    async fn wait_for_task_start_preparation_end(
+        &self,
+        scope: &CommandScope,
+        events: &mut broadcast::Receiver<Event>,
+        stops: &mut watch::Receiver<()>,
+    ) -> Result<()> {
+        loop {
+            if !self.task_start_preparation_active(scope).await? {
+                return Ok(());
+            }
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "Task controller event bus is closed",
+                    )),
+                },
+                signal = stops.changed() => signal.map_err(|_| Error::new(
+                    ErrorCode::Unavailable,
+                    "Task Stop commit signal is closed",
+                ))?,
             }
         }
     }
@@ -2020,7 +2083,7 @@ impl Router {
             (project, revision, route)
         };
         if !eliot_core::api::HarnessCapabilities::of(&route.harness).task_external_adoption
-            || route.legacy_profile.is_some()
+            || !route.has_task_model()
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,

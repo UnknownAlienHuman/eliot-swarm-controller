@@ -951,26 +951,6 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
             ),
         ));
     }
-    let latest: i64=tx.query_row("SELECT COALESCE(MAX(seq),0) FROM events WHERE agent IN (SELECT id FROM deleted_agents)",[],|r|r.get(0)).map_err(delete_sql_error!())?;
-    // Rules traverse the global log. Per-Agent sources consume only their own
-    // generation's history; the stopped-and-drained guard already excludes
-    // every live source in the selected tree.
-    let pin: Option<(String, String)> = delete_db!(
-        tx.query_row(
-            "SELECT principal,rule FROM rule_state WHERE enabled=1
-         AND (current_cursor<?1 OR (retiring_cursor<?1 AND retiring_cursor<retire_through))
-         ORDER BY principal,rule LIMIT 1",
-            [latest],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-    );
-    if let Some((principal, rule)) = pin {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            format!("retained history is pinned by a live rule cursor ({principal}/{rule}); retry after it catches up or remove the obsolete rule"),
-        ).with_where(AGENT_DELETE_RULE_CURSOR));
-    }
     let ids: Vec<String> = tx
         .prepare(
             "WITH RECURSIVE tree(id,depth) AS (
@@ -996,8 +976,6 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     }
     Ok(ids)
 }
-
-pub const AGENT_DELETE_RULE_CURSOR: &str = "store.agent_delete.rule_cursor";
 
 fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()> {
     let ids = prepare_delete_tree_tx(tx, members)?;
@@ -1067,10 +1045,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     }
     delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
-    delete_db!(tx.execute(
-        "DELETE FROM attention_wakes WHERE recipient IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
     delete_db!(tx.execute(
         "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
@@ -1087,10 +1062,10 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
             []
         ));
     }
-    delete_db!(tx.execute("DELETE FROM native_child_registrations WHERE producer IN (SELECT id FROM deleted_agents) OR parent IN (SELECT id FROM deleted_agents) OR child IN (SELECT id FROM deleted_agents)",[]));
+    delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
     delete_db!(tx.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)",[]));
     // Mark a conservative history floor before removing individual retained events.
-    delete_db!(tx.execute("UPDATE rule_history_coverage SET pruned_through=MAX(pruned_through,COALESCE((SELECT MAX(seq) FROM events WHERE agent IN (SELECT id FROM deleted_agents)),0)) WHERE singleton=1",[]));
+    delete_db!(retention::advance_rule_history_for_deleted_agents_tx(tx));
     delete_db!(crate::event_coverage::record_event_pruning_tx(
         tx,
         "agent IN (SELECT id FROM deleted_agents)",

@@ -4,6 +4,7 @@ use super::args::{
     GoalRoundArgs, GoalSetArgs, GoalShowArgs, ProjectArgs, ProjectCommand, ProjectShowArgs,
     ProviderArgs, ProviderClearHoldArgs, ProviderCommand, ProviderHoldsArgs,
 };
+use super::render;
 use super::support::{
     Failure, mutate_and_print, mutation_id, print_value, print_value_or_human, read_and_print,
 };
@@ -11,9 +12,9 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalClearRequest, GoalCostLimit, GoalDefinition, GoalEscalation, GoalGetRequest, GoalMode,
     GoalPauseRequest, GoalResumeRequest, GoalRetirementStatus, GoalRetirementStatusRequest,
-    GoalRoundRequest, GoalRoundResponse, GoalSetRequest, GoalView, ProjectOverviewRequest,
-    ProjectOverviewResponse, ProjectRegistrationView, ProviderClearHoldRequest,
-    ProviderCorrectiveEvidence, ProviderHoldsRequest,
+    GoalRoundRequest, GoalSetRequest, GoalView, ProjectOverviewRequest, ProjectOverviewResponse,
+    ProjectRegistrationView, ProviderClearHoldRequest, ProviderCorrectiveEvidence,
+    ProviderHoldsRequest,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -256,6 +257,25 @@ pub(crate) async fn run_project(
     }
 }
 
+// Goal mutations report a reply validation error as a mutation failure.
+macro_rules! submit_goal {
+    ($data_dir:expr, $json_output:expr, $method:literal, $request:ident) => {{
+        $request.validate().map_err(Failure::for_mutation)?;
+        let response = super::support::call_typed($data_dir, $method, &$request)
+            .await
+            .map_err(Failure::for_mutation)?;
+        $request
+            .validate_response(&response)
+            .map_err(Failure::for_mutation)?;
+        render::reply(
+            response,
+            $json_output,
+            concat!($method, " response is invalid"),
+        )?;
+        Ok(0)
+    }};
+}
+
 pub(crate) async fn run_goal(
     GoalArgs { command }: GoalArgs,
     data_dir: PathBuf,
@@ -336,18 +356,7 @@ pub(crate) async fn run_goal(
                     escalation,
                 },
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: GoalView =
-                crate::cli::support::call_typed(&data_dir, "goal.set", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "goal.set response is invalid"))?;
-            print_value(&value, json_output);
-            Ok(0)
+            submit_goal!(&data_dir, json_output, "goal.set", request)
         }
         GoalCommand::Show(GoalShowArgs { agent, mode }) => {
             let request = GoalGetRequest {
@@ -385,18 +394,7 @@ pub(crate) async fn run_goal(
                 mode: goal_mode(&mode)?,
                 reason,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: GoalView =
-                crate::cli::support::call_typed(&data_dir, "goal.pause", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "goal.pause response is invalid"))?;
-            print_value(&value, json_output);
-            Ok(0)
+            submit_goal!(&data_dir, json_output, "goal.pause", request)
         }
         GoalCommand::Clear(GoalClearArgs { agent, mode }) => {
             let request = GoalClearRequest {
@@ -404,18 +402,7 @@ pub(crate) async fn run_goal(
                 agent,
                 mode: goal_mode(&mode)?,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: GoalView =
-                crate::cli::support::call_typed(&data_dir, "goal.clear", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "goal.clear response is invalid"))?;
-            print_value(&value, json_output);
-            Ok(0)
+            submit_goal!(&data_dir, json_output, "goal.clear", request)
         }
         GoalCommand::Resume(GoalResumeArgs { agent, mode }) => {
             let request = GoalResumeRequest {
@@ -423,18 +410,7 @@ pub(crate) async fn run_goal(
                 agent,
                 mode: goal_mode(&mode)?,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: GoalView =
-                crate::cli::support::call_typed(&data_dir, "goal.resume", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "goal.resume response is invalid"))?;
-            print_value(&value, json_output);
-            Ok(0)
+            submit_goal!(&data_dir, json_output, "goal.resume", request)
         }
         GoalCommand::Round(GoalRoundArgs {
             agent,
@@ -451,18 +427,7 @@ pub(crate) async fn run_goal(
                     generation: close.generation,
                     revision: close.revision,
                 };
-                request.validate().map_err(Failure::for_mutation)?;
-                let response: eliot_core::api::GoalRoundCloseResponse =
-                    crate::cli::support::call_typed(&data_dir, "goal.round.close", &request)
-                        .await
-                        .map_err(Failure::for_mutation)?;
-                request
-                    .validate_response(&response)
-                    .map_err(Failure::for_mutation)?;
-                let value = serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "goal.round.close response is invalid"))?;
-                print_value(&value, json_output);
-                return Ok(0);
+                return submit_goal!(&data_dir, json_output, "goal.round.close", request);
             }
             let agent = agent.ok_or_else(|| Failure::new(2, "goal round needs an Agent"))?;
             if idle_seq.is_none() == slot.is_none() {
@@ -478,18 +443,7 @@ pub(crate) async fn run_goal(
                 idle_seq,
                 slot,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: GoalRoundResponse =
-                crate::cli::support::call_typed(&data_dir, "goal.round", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(response)
-                .map_err(|_| Failure::new(4, "goal.round response is invalid"))?;
-            print_value(&value, json_output);
-            Ok(0)
+            submit_goal!(&data_dir, json_output, "goal.round", request)
         }
     }
 }

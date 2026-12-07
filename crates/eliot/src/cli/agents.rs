@@ -5,6 +5,7 @@ use super::args::{
     LaunchQueueArgs, ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs,
     SteerArgs, StopArgs, WaitArgs, WakeArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
 };
+use super::render;
 use super::support::{
     DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, command_value,
     mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
@@ -170,9 +171,7 @@ pub(crate) async fn run_quota(
     let request = HarnessQuotaRequest { harness, profile };
     let response = super::support::read_checked(&data_dir, &request).await?;
     if json_output {
-        let value = serde_json::to_value(response)
-            .map_err(|_| Failure::new(4, "harness.quota response is invalid"))?;
-        print_value(&value, true);
+        render::reply(response, true, "harness.quota response is invalid")?;
         return Ok(0);
     }
     outln!("Quota {} ({})", response.scope, response.status);
@@ -1017,11 +1016,7 @@ pub(crate) async fn run_reparent(
     if response.id != request.id {
         return Err(Failure::new(4, "swarm.reparent response id differs"));
     }
-    print_value(
-        &serde_json::to_value(response)
-            .map_err(|_| Failure::new(4, "invalid reparent response"))?,
-        json_output,
-    );
+    render::reply(response, json_output, "invalid reparent response")?;
     Ok(0)
 }
 
@@ -1108,10 +1103,7 @@ pub(crate) async fn run_switch(
             .map(str::to_owned);
     }
     let exit = response_exit_code(response.state);
-    print_value(
-        &serde_json::to_value(response).map_err(|_| Failure::new(4, "invalid switch response"))?,
-        json_output,
-    );
+    render::reply(response, json_output, "invalid switch response")?;
     Ok(exit)
 }
 
@@ -1165,10 +1157,7 @@ pub(crate) async fn run_handoff(
     } else {
         response_exit_code(response.brief_state)
     };
-    print_value(
-        &serde_json::to_value(response).map_err(|_| Failure::new(4, "invalid handoff response"))?,
-        json_output,
-    );
+    render::reply(response, json_output, "invalid handoff response")?;
     Ok(exit)
 }
 
@@ -1407,9 +1396,7 @@ pub(crate) async fn swarm_wait(
         .wait_set(params, deadline)
         .await?
         .ok_or_else(|| unsettled("wait set", "no validated snapshot"))?;
-    let value = serde_json::to_value(&response)
-        .map_err(|_| Failure::new(4, "swarm.wait response is invalid"))?;
-    print_value(&value, json_output);
+    render::reply(&response, json_output, "swarm.wait response is invalid")?;
     if !response.completed && !response.mail_wake {
         return Err(unsettled("wait set", "still_running"));
     }
@@ -1482,9 +1469,7 @@ pub(crate) async fn swarm_digest(
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
-    let value = serde_json::to_value(&response)
-        .map_err(|_| Failure::new(4, "swarm.digest response is invalid"))?;
-    print_value(&value, json_output);
+    render::reply(&response, json_output, "swarm.digest response is invalid")?;
     Ok(0)
 }
 

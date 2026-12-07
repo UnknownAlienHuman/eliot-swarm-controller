@@ -29,7 +29,7 @@ use eliot_plugin::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
         attach_native_error as shared_attach_native_error, attach_provider_restriction,
         event_id as shared_event_id, native_no_write, next_input_outcomes, rejected_control,
-        request_reply_applied, unknown_control,
+        request_reply_applied, request_settlement_event, unknown_control,
     },
     usage::{FirstCallUsage, call_input_tokens},
 };
@@ -1997,23 +1997,11 @@ impl EventProcessor {
                 .record_gap("Codex request resolution arrived outside its active turn")
                 .await;
         }
-        let (kind, data) = match (entry.reply_state, entry.reply_command_id.as_ref()) {
-            (NativeReplyState::Written, Some(command_id)) => (
-                "request.resolved",
-                json!({
-                    "command_id": command_id,
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-            _ => (
-                "request.closed",
-                json!({
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-        };
+        let command_id = entry
+            .reply_command_id
+            .as_deref()
+            .filter(|_| entry.reply_state == NativeReplyState::Written);
+        let (kind, data) = request_settlement_event(&request_id, &turn_id, command_id);
         let native_id = request_event_id(&request_id, kind)?;
         self.commit_event(kind, native_id, data).await?;
         self.pending_requests.remove(&request_id);
@@ -2472,29 +2460,9 @@ impl EventProcessor {
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
             }
-            "turn/moderationMetadata" => {
-                if self.status.ready
-                    && params.get("threadId").and_then(Value::as_str)
-                        == self.status.thread_id.as_deref()
-                {
-                    let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                    if let Some(batch) = self.warnings.observe_moderation_metadata(
-                        self.status.thread_id.as_deref(),
-                        &params,
-                        &policy,
-                    )? {
-                        self.commit_warning_batch(batch).await?;
-                    } else {
-                        self.record_unclassified_native("codex.native_rpc.notification", method)
-                            .await?;
-                    }
-                } else if self.status.ready && params.get("threadId").is_none() {
-                    self.record_unclassified_native("codex.native_rpc.notification", method)
-                        .await?;
-                }
-                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
-                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
-            }
+            // Codex provides no versioned action contract for this opaque
+            // metadata. Its contents are never read or retained.
+            "turn/moderationMetadata" => {}
             _ if is_advisory_notification(method) => {}
             _ => {
                 if self.status.ready

@@ -25,6 +25,7 @@ use tokio::{
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
 const PIPE_QUEUE_CAPACITY: usize = 16;
+const METADATA_DISPATCH_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const MAX_PENDING_CALLS: usize = 32;
 pub(super) const PLUGIN_TRANSPORT_WHERE: &str = "plugin.command.transport";
 
@@ -318,6 +319,16 @@ impl PluginClient {
         result
     }
 
+    /// A metadata startup call may be slow while its owned native process is
+    /// initializing. Bound dispatch, then wait for a reply or connection loss;
+    /// the owning reader's cancellation closes the process and drops this call.
+    pub(crate) async fn call_wait(&self, method: &str, params: Value) -> Result<Value> {
+        self.begin_call(method, params, Instant::now() + METADATA_DISPATCH_GRACE)
+            .await?
+            .finish_wait()
+            .await
+    }
+
     pub(crate) async fn respond(
         &self,
         id: Value,
@@ -454,6 +465,20 @@ impl PendingCall {
                 ));
             }
         };
+        self.resolve_response(response).await
+    }
+
+    /// The pending map is failed by connection EOF, so this does not require a
+    /// wall-clock response deadline for an owned metadata reader.
+    pub(crate) async fn finish_wait(mut self) -> Result<Value> {
+        let response = (&mut self.response).await;
+        self.resolve_response(response).await
+    }
+
+    async fn resolve_response(
+        &mut self,
+        response: std::result::Result<Result<RpcResponse>, oneshot::error::RecvError>,
+    ) -> Result<Value> {
         self.remove_pending().await;
 
         let response = match response {

@@ -928,7 +928,7 @@ pub struct NativeChild {
 }
 
 #[derive(Clone)]
-struct ProcessExit {
+pub(crate) struct ProcessExit {
     status: ExitStatus,
     observed_at: Instant,
 }
@@ -941,6 +941,7 @@ pub struct NativeWriter {
     writer: Arc<tokio::sync::Mutex<Option<FramedWrite<ChildStdin, LinesCodec>>>>,
     process_exited: Arc<AtomicBool>,
     reader_closed: Arc<AtomicBool>,
+    unavailable: watch::Sender<bool>,
     labels: NativeLabels,
 }
 
@@ -1286,7 +1287,7 @@ impl NativeChild {
         self.pid
     }
 
-    fn process_exit_signal(&self) -> watch::Receiver<Option<ProcessExit>> {
+    pub(crate) fn process_exit_signal(&self) -> watch::Receiver<Option<ProcessExit>> {
         self.process_exit.clone()
     }
 
@@ -1516,8 +1517,17 @@ impl Drop for NativeChild {
     }
 }
 
+async fn wait_writer_unavailable(signal: &mut watch::Receiver<bool>) {
+    loop {
+        if *signal.borrow() || signal.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 impl NativeWriter {
     pub fn new(stdin: ChildStdin, labels: NativeLabels) -> Self {
+        let (unavailable, _) = watch::channel(false);
         Self {
             writer: Arc::new(tokio::sync::Mutex::new(Some(FramedWrite::new(
                 stdin,
@@ -1525,6 +1535,7 @@ impl NativeWriter {
             )))),
             process_exited: Arc::new(AtomicBool::new(false)),
             reader_closed: Arc::new(AtomicBool::new(false)),
+            unavailable,
             labels,
         }
     }
@@ -1535,6 +1546,7 @@ impl NativeWriter {
     /// queued keep their unknown outcome through the pending calls.
     pub fn mark_reader_closed(&self) {
         self.reader_closed.store(true, Ordering::Release);
+        self.unavailable.send_replace(true);
     }
 
     pub fn reader_closed(&self) -> bool {
@@ -1552,6 +1564,7 @@ impl NativeWriter {
         if let Ok(mut writer) = self.writer.try_lock() {
             *writer = None;
         }
+        self.unavailable.send_replace(true);
     }
 
     /// True once the owned child waiter finished (exit or wait error)
@@ -1616,6 +1629,71 @@ impl NativeWriter {
                 ErrorCode::Unknown,
                 format!("{} write outcome is unknown", self.labels.server),
             )),
+        }
+    }
+
+    /// Send a metadata request while the owned native child is alive. Process
+    /// exit or fatal reader closure cancels a blocked pipe write; any partial
+    /// write keeps the dispatch outcome unknown.
+    pub async fn send_wait(&self, encoded: String) -> Result<()> {
+        if self.process_unavailable() {
+            return Err(self.process_exited_error());
+        }
+        if self.reader_closed() {
+            return Err(self.reader_closed_error());
+        }
+        let mut unavailable = self.unavailable.subscribe();
+        let mut writer = tokio::select! {
+            biased;
+            writer = self.writer.lock() => writer,
+            _ = wait_writer_unavailable(&mut unavailable) => {
+                return Err(if self.process_unavailable() {
+                    self.process_exited_error()
+                } else if self.reader_closed() {
+                    self.reader_closed_error()
+                } else {
+                    Error::new(ErrorCode::Unknown, format!(
+                        "{} input transport became unavailable before dispatch", self.labels.server
+                    ))
+                });
+            }
+        };
+        if self.process_unavailable() {
+            *writer = None;
+            return Err(self.process_exited_error());
+        }
+        if self.reader_closed() {
+            return Err(self.reader_closed_error());
+        }
+        let Some(framed) = writer.as_mut() else {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                format!(
+                    "{} stdin is shut down; write was not dispatched",
+                    self.labels.short
+                ),
+            ));
+        };
+        let sent = tokio::select! {
+            biased;
+            sent = framed.send(encoded) => Some(sent),
+            _ = wait_writer_unavailable(&mut unavailable) => None,
+        };
+        match sent {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err(Error::new(
+                ErrorCode::Unknown,
+                format!("{} write outcome is unknown", self.labels.server),
+            )),
+            None => {
+                // The line may have been partly written. Drop its buffered
+                // remainder so cleanup cannot flush it to a surviving child.
+                *writer = None;
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    format!("{} write outcome is unknown", self.labels.server),
+                ))
+            }
         }
     }
 

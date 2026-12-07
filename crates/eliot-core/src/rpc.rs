@@ -1,7 +1,7 @@
 //! Shared JSON-RPC envelopes.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// Major version of the authenticated local daemon RPC contract.
 pub const DAEMON_RPC_PROTOCOL: u64 = 1;
@@ -29,16 +29,12 @@ pub fn requires_explicit_write_intent(method: &str) -> bool {
     )
 }
 
-fn empty_object() -> Value {
-    Value::Object(Map::new())
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct RpcRequest {
     pub jsonrpc: String,
     pub id: Value,
     pub method: String,
-    #[serde(default = "empty_object")]
+    #[serde(default = "crate::empty_object")]
     pub params: Value,
 }
 

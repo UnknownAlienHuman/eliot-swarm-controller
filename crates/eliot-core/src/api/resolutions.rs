@@ -38,35 +38,17 @@ pub struct FailedCustodyResolveResponse {
     pub basis: String,
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandResolution {
-    Applied,
-    Failed,
-    Rejected,
+crate::wire_enum! {
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum CommandResolution {
+        Applied => "applied",
+        Failed => "failed",
+        Rejected => "rejected",
+    }
+    parse_error: Invalid, "command.resolve outcome must be applied, failed, or rejected",
 }
 
 impl CommandResolution {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Applied => "applied",
-            Self::Failed => "failed",
-            Self::Rejected => "rejected",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "applied" => Ok(Self::Applied),
-            "failed" => Ok(Self::Failed),
-            "rejected" => Ok(Self::Rejected),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "command.resolve outcome must be applied, failed, or rejected",
-            )),
-        }
-    }
-
     pub fn state(self) -> CommandState {
         match self {
             Self::Applied => CommandState::Applied,
@@ -223,34 +205,14 @@ pub struct RequestReplySettlement {
     pub receipt_seq: i64,
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnResolveStatus {
-    Completed,
-    Failed,
-    Interrupted,
-}
-
-impl TurnResolveStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Interrupted => "interrupted",
-        }
+crate::wire_enum! {
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum TurnResolveStatus {
+        Completed => "completed",
+        Failed => "failed",
+        Interrupted => "interrupted",
     }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            "interrupted" => Ok(Self::Interrupted),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "turn.resolve status must be completed, failed, or interrupted",
-            )),
-        }
-    }
+    parse_error: Invalid, "turn.resolve status must be completed, failed, or interrupted",
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

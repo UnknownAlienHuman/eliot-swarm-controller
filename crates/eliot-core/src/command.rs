@@ -6,6 +6,17 @@ use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Validate the UTF-8 byte length of text retained by a durable Agent command.
+pub fn validate_persisted_command_text_len(len: usize) -> crate::Result<()> {
+    if len > crate::limits::MAX_EVENT_BYTES {
+        return Err(crate::Error::new(
+            ErrorCode::FrameTooLarge,
+            "command text exceeds the 64 KiB persisted-text limit",
+        ));
+    }
+    Ok(())
+}
+
 /// Command dispatch identity. The persisted and public envelopes retain the
 /// original verb and argument shape used for same-ID replay.
 #[derive(Clone, Debug, PartialEq, Eq)]

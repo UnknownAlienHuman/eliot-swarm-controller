@@ -14,9 +14,7 @@ mod profile_config;
 mod route;
 mod task_hooks;
 
-pub async fn run_codex() -> eliot_core::Result<()> {
-    host::run().await
-}
+pub use host::run_codex;
 
 #[cfg(any(windows, target_os = "linux"))]
 pub async fn run_attached_codex(

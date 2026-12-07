@@ -17,8 +17,9 @@ use std::{ffi::OsString, path::Path, time::Duration};
 
 use eliot_core::limits::{MAX_SOURCE_BATCH_BYTES, MAX_TOOL_EVENTS_PER_BATCH};
 use eliot_core::{
-    ContextItem, ContextOutcome, Error, InjectPoint, NativeEvent, PermissionRefusal, ProcessRecord,
-    ProcessState, ProviderRestriction, Result, SecretPolicy, SessionUsage, SourceBatch, SourceGap,
+    ContextItem, ContextOutcome, Error, InjectPoint, NativeEvent, PendingRequest,
+    PermissionRefusal, ProcessRecord, ProcessState, ProviderRestriction, Result, SecretPolicy,
+    SessionUsage, SourceBatch, SourceGap,
 };
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -365,6 +366,14 @@ pub fn validate_identity(
 /// Decode typed plugin params, mapping any shape mismatch to `invalid`.
 pub fn decode<T: serde::de::DeserializeOwned>(raw: &Value, message: &str) -> Result<T> {
     serde_json::from_value(raw.clone()).map_err(|_| Error::new(ErrorCode::Invalid, message))
+}
+
+/// Decode typed params from a native request. The adapter supplies the diagnostic.
+pub fn decode_native_request<T: serde::de::DeserializeOwned>(
+    raw: &Value,
+    message: &str,
+) -> Result<T> {
+    serde_json::from_value(raw.clone()).map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
 }
 
 /// Local non-dispatch codes: the write provably never reached the native
@@ -1019,6 +1028,58 @@ pub async fn register_native_process(
         ));
     }
     Ok(())
+}
+
+/// Build a retained request after bounding its adapter-supplied ID and details.
+pub fn make_pending_request(
+    id: String,
+    turn_id: &str,
+    kind: &str,
+    details: impl FnOnce() -> Map<String, Value>,
+) -> Result<PendingRequest> {
+    if id.len() > MAX_COMMAND_ID_BYTES {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "native request identity exceeds the public id limit",
+        ));
+    }
+    let details = Value::Object(details());
+    let encoded_details = serde_json::to_vec(&details).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "native request details could not be encoded",
+        )
+    })?;
+    if encoded_details.len() > MAX_EVENT_BYTES {
+        return Err(Error::new(
+            ErrorCode::FrameTooLarge,
+            "native request details exceed the persisted-event limit",
+        ));
+    }
+    Ok(PendingRequest {
+        id,
+        turn_id: turn_id.to_owned(),
+        kind: kind.to_owned(),
+        details,
+    })
+}
+
+/// Project native settlement. Only a proven Swarm reply supplies a command ID.
+pub fn request_settlement_event(
+    request_id: &str,
+    turn_id: &str,
+    command_id: Option<&str>,
+) -> (&'static str, Value) {
+    match command_id {
+        Some(command_id) => (
+            "request.resolved",
+            json!({"command_id": command_id, "request_id": request_id, "turn_id": turn_id}),
+        ),
+        None => (
+            "request.closed",
+            json!({"request_id": request_id, "turn_id": turn_id}),
+        ),
+    }
 }
 
 /// Native identity for one request event under the exact native `request_id`,

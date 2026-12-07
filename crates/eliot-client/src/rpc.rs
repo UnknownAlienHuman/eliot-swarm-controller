@@ -700,13 +700,15 @@ pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
     method: &str,
     params: &P,
 ) -> Result<R> {
-    let params = serde_json::to_value(params).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "daemon RPC parameters could not be serialized",
-        )
-    })?;
+    let params = serde_json::to_value(params).map_err(|_| request_encoding_error())?;
     decode_client_result(method, client_call(data_dir, method, params).await)
+}
+
+fn request_encoding_error() -> Error {
+    Error::new(
+        ErrorCode::Invalid,
+        "daemon RPC parameters could not be serialized",
+    )
 }
 
 /// Failure phase for a checked call, so callers can retain their diagnostics.
@@ -741,6 +743,19 @@ pub async fn client_call_checked<R: eliot_core::api::Checked>(
         .check_reply(&reply)
         .map_err(CheckedCallError::Reply)?;
     Ok(reply)
+}
+
+async fn checked_typed_call<R: eliot_core::api::Checked>(
+    data_dir: &Path,
+    request: &R,
+) -> Result<R::Reply> {
+    client_call_checked(data_dir, request, CheckedReplyShape::ObjectOrNull)
+        .await
+        .map_err(|error| match error {
+            CheckedCallError::Call(error) | CheckedCallError::Reply(error) => error,
+            CheckedCallError::Encode => request_encoding_error(),
+            CheckedCallError::Decode(_) => unreadable_daemon_result(R::METHOD),
+        })
 }
 
 /// Resolve current extension authorization using the original caller's identity.
@@ -786,11 +801,7 @@ pub async fn extension_launch_profile(
 
 /// Read the accepted trigger definition and its durable scheduler checkpoints.
 pub async fn get_triggers(data_dir: &Path) -> Result<TriggersGetResponse> {
-    let request = TriggersGetRequest {};
-    let response: TriggersGetResponse =
-        client_call_typed(data_dir, "triggers.get", &request).await?;
-    request.validate_response(&response)?;
-    Ok(response)
+    checked_typed_call(data_dir, &TriggersGetRequest {}).await
 }
 
 /// Admit a complete trigger definition against its expected configuration revision.
@@ -805,11 +816,7 @@ pub async fn edit_triggers(
         expected_rev,
         definition,
     };
-    request.validate()?;
-    let response: TriggersEditResponse =
-        client_call_typed(data_dir, "triggers.edit", &request).await?;
-    request.validate_response(&response)?;
-    Ok(response)
+    checked_typed_call(data_dir, &request).await
 }
 
 /// Admit one folder brief through the accepted trigger and return its Task receipt.
@@ -826,11 +833,7 @@ pub async fn folder_intake(
         expected_rev,
         include,
     };
-    request.validate()?;
-    let response: TaskMutationResponse =
-        client_call_typed(data_dir, "triggers.folder_intake", &request).await?;
-    request.validate_response(&response)?;
-    Ok(response)
+    checked_typed_call(data_dir, &request).await
 }
 
 /// Wait server-side (`swarm.wait`, mode `all`) until every listed command and

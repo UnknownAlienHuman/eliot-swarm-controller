@@ -91,7 +91,7 @@ pub struct ProjectPolicyCheck {
     pub argv: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "project_policy_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_turn_end: Option<bool>,
@@ -145,10 +145,6 @@ struct ProjectPolicySettingsInput {
     check: Vec<String>,
     check_at_turn_end: bool,
     max_rounds: Option<i64>,
-}
-
-fn project_policy_false(value: &bool) -> bool {
-    !value
 }
 
 /// Normalize the canonical policy and the legacy #879 project fields into
@@ -419,17 +415,13 @@ pub fn section_name(section: SettingsSection) -> &'static str {
     }
 }
 
-fn empty_object() -> Value {
-    Value::Object(JsonMap::new())
-}
-
 /// One section of an already-parsed file as the settings reader shows it.
 pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
     let Some(value) = parsed.get(name) else {
         let mut value = match name {
             "routing" => serde_json::json!({"default": [], "auto_handoff": true}),
             "desktop" => desktop_default(),
-            _ => empty_object(),
+            _ => crate::empty_object(),
         };
         if name == "daemon" {
             add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());

@@ -171,7 +171,7 @@ callers = []
 [[table]]
 name = "attention_wakes"
 owner = "src/coordination.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/native_events.rs", "src/retention.rs"]
+legacy_writers = []
 callers = ["src/router/coordination.rs"]
 
 [[table]]
@@ -550,7 +550,7 @@ callers = ["src/router.rs", "src/router/coordination.rs", "src/router/disk_usage
 [[table]]
 name = "native_child_registrations"
 owner = "src/native_children.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host/native_children.rs",
     "src/router/attention/observe.rs",
@@ -616,13 +616,13 @@ callers = ["src/monitor.rs", "src/router.rs", "src/router/status.rs"]
 [[table]]
 name = "project_assignments"
 owner = "src/project_assignment.rs"
-legacy_writers = ["src/remote_managers.rs"]
+legacy_writers = []
 callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 
 [[table]]
 name = "project_check_obligations"
 owner = "src/launch_result.rs"
-legacy_writers = ["src/source_batches.rs"]
+legacy_writers = []
 callers = ["src/router/goals/project_worker.rs"]
 
 [[table]]
@@ -689,7 +689,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "rule_history_coverage"
 owner = "src/retention.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/maintenance.rs"]
 
 [[table]]
@@ -767,7 +767,7 @@ callers = ["src/router/switch.rs"]
 [[table]]
 name = "switch_child_id_reservations"
 owner = "src/switch.rs"
-legacy_writers = ["src/switch/recovery.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]

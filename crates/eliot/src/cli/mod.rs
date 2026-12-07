@@ -55,6 +55,20 @@ pub(crate) fn foreground_daemon(command: Option<&CliCommand>) -> bool {
 }
 
 pub(crate) fn prepare_input(command: &mut CliCommand) -> Result<(), Failure> {
+    let load_text = match &*command {
+        // The daemon can admit a top-level Project launch as a Task using
+        // the registered Project policy or an explicit Goal.
+        CliCommand::Launch(args)
+            if !args.queue
+                && (args.chat
+                    || args.parent.is_some()
+                    || (args.no_policy.is_some() && args.goal_json.is_none())) =>
+        {
+            support::load_persisted_command_text
+        }
+        CliCommand::Resume(_) | CliCommand::Send(_) => support::load_persisted_command_text,
+        _ => support::load_text,
+    };
     let (text, file) = match command {
         CliCommand::Launch(args) => (&mut args.prompt, args.text_file.take()),
         CliCommand::Resume(args) => (&mut args.prompt, args.text_file.take()),
@@ -77,7 +91,7 @@ pub(crate) fn prepare_input(command: &mut CliCommand) -> Result<(), Failure> {
         }
         _ => return Ok(()),
     };
-    *text = support::load_text(text.take(), file.as_deref())?;
+    *text = load_text(text.take(), file.as_deref())?;
     Ok(())
 }
 

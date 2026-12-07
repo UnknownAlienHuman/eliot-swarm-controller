@@ -531,7 +531,7 @@ fn mail(
         "attention_wakes",
         "thread wake ledger",
         wake_ledger,
-        &orphan_attention_wake_select(&remaining),
+        &coordination::orphan_attention_wake_select(&remaining),
         rusqlite::params_from_iter(wake_params.iter()),
     )?);
     Ok(())

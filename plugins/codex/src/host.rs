@@ -676,6 +676,14 @@ fn agent_resume_params(
     serde_json::to_value(NativeThreadResumeParams {
         thread_id: thread_id.to_owned(),
         exclude_turns: true,
+        // Codex restores runtimeWorkspaceRoots from the earlier turn unless
+        // this field is explicit. A checkout must replace its old Git roots,
+        // not accumulate them alongside the new, confined branch files.
+        runtime_workspace_roots: (!start.commit_roots.is_empty()).then(|| {
+            std::iter::once(plan.workspace.to_string_lossy().into_owned())
+                .chain(start.commit_roots.iter().cloned())
+                .collect()
+        }),
         model: Some(model.to_owned()),
         model_provider: Some(plan.route.provider().to_owned()),
         cwd: Some(plan.workspace.to_string_lossy().into_owned()),
@@ -704,7 +712,7 @@ fn agent_settings_match(
         && readback.model == model
         && readback.model_provider == plan.route.provider()
         && paths_equal(Path::new(&readback.cwd), &plan.workspace)
-        && readback_approval_matches(&readback.approval_policy, &plan.approval_policy)
+        && readback.approval_policy.as_str() == Some(plan.approval_policy.as_str())
         && effort.is_none_or(|expected| {
             readback
                 .reasoning_effort
@@ -1936,7 +1944,7 @@ fn toml_string(value: &str) -> Result<String> {
     })
 }
 
-pub(crate) async fn run() -> Result<()> {
+pub async fn run_codex() -> Result<()> {
     let peer = Peer::stdio();
     let client = peer.client();
     let (request_tx, requests) = mpsc::channel(16);
@@ -2139,7 +2147,7 @@ pub(crate) async fn run_attached(
             };
             native_endpoint_retired = true;
         } else {
-            plugin.shutdown_owned().await;
+            let _ = plugin.shutdown_all(None, true).await;
         }
     }
     if native_endpoint_retired {
@@ -2718,7 +2726,6 @@ impl CodexPlugin {
             &mcp_allow,
             controller_executable,
             mcp_cloud_hostname.as_deref(),
-            Instant::now() + crate::discovery::READ_TIMEOUT,
         )
         .await?;
         serde_json::to_value(binding).map_err(|_| {
@@ -3120,6 +3127,7 @@ impl CodexPlugin {
             serde_json::to_value(NativeThreadResumeParams {
                 thread_id: session.native_ref.clone(),
                 exclude_turns: true,
+                runtime_workspace_roots: None,
                 model: Some(selected.id.clone()),
                 model_provider: Some(route.provider().to_owned()),
                 cwd: Some(workspace.to_string_lossy().into_owned()),
@@ -6687,10 +6695,6 @@ impl CodexPlugin {
         self.shutdown_all(stop.as_ref(), false).await
     }
 
-    async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_all(None, true).await;
-    }
-
     async fn shutdown_all(
         &mut self,
         stop: Option<&CommandScope>,
@@ -7296,10 +7300,6 @@ fn sandbox_matches(
         }
         _ => false,
     }
-}
-
-fn readback_approval_matches(actual: &Value, requested: &str) -> bool {
-    actual.as_str() == Some(requested)
 }
 
 async fn verify_resume_preflight(
