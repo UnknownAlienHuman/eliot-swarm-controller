@@ -753,10 +753,7 @@ impl Store {
                         now,
                     )?);
                 }
-                db!(tx.execute(
-                    "UPDATE agents SET archived=?1,updated_at=?2 WHERE id=?3",
-                    params![archived, now, num],
-                ));
+                db!(set_archived(&tx, archived, now, *num));
                 if archived {
                     coordination::close_retired_workspace_resume_waits_tx(&tx, Some(*num), now)?;
                 }
@@ -1146,14 +1143,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         tx,
         ids.iter().map(String::as_str)
     ));
-    delete_db!(tx.execute(
-        "UPDATE agents SET parent=NULL,root=NULL WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
-    delete_db!(tx.execute(
-        "DELETE FROM agents WHERE id IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(clear_deleted_agent_links(tx));
+    delete_db!(delete_selected_agents(tx));
     delete_db!(tx.execute_batch("DELETE FROM deleted_commands; DELETE FROM deleted_agents;"));
     Ok(())
 }

@@ -214,14 +214,12 @@ pub(super) fn reparent_tx(
     }
     // Check the final topology in this transaction; every error rolls it back.
     for (num, moved) in &moves {
-        tx.execute(
-            "UPDATE agents SET parent = ?2, root = ?3, depth = ?4 WHERE id = ?1",
-            params![
-                num,
-                moved.parent.as_deref().map(parse_agent_id).transpose()?,
-                parse_agent_id(&moved.root)?,
-                moved.depth
-            ],
+        move_agent_tree_node(
+            tx,
+            *num,
+            moved.parent.as_deref().map(parse_agent_id).transpose()?,
+            parse_agent_id(&moved.root)?,
+            moved.depth,
         )
         .map_err(sql_error!())?;
     }
