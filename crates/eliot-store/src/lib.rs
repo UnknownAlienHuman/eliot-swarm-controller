@@ -120,16 +120,6 @@ pub use workspace::{
     MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
 };
 
-/// A retained command whose legacy automation effect still needs reconciliation.
-/// The command ID is the original admission ID used for readback and settlement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegacyAutomationBlocker {
-    pub command_id: String,
-    pub verb: String,
-    pub state: CommandState,
-    pub subject_state: Option<String>,
-}
-
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
 pub const SEND_SOURCE_BASE_BYTES_ARG: &str = "_owner_rules_base_bytes";
@@ -1722,86 +1712,6 @@ pub struct RestartSources<'a> {
     pub live: &'a [(String, i64)],
     /// Generations whose host read back the retained journal under the startup fence.
     pub exited: &'a [(String, i64)],
-}
-
-impl Store {
-    /// Return legacy Rule, timer, and Run commands whose effects are still
-    /// unresolved. Callers must reconcile each result by `command_id` before
-    /// removing the legacy admission authority.
-    pub fn pending_legacy_automation(&self) -> Result<Vec<LegacyAutomationBlocker>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, verb, state FROM commands
-                 WHERE state IN ('accepted','queued','dispatched','unknown')
-                   AND (verb IN ('rule','rule.catch_up','timer.run','run')
-                        OR link_kind IN ('rule_action','run_output')
-                        OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
-                 ORDER BY created_at, id",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map([], |row| {
-                let state: String = row.get(2)?;
-                Ok(LegacyAutomationBlocker {
-                    command_id: row.get(0)?,
-                    verb: row.get(1)?,
-                    state: parse_command_state(&state),
-                    subject_state: None,
-                })
-            })
-            .map_err(sql_error!())?;
-        let mut blockers = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        drop(statement);
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT l.id, l.target, l.generation, a.state FROM commands l
-             JOIN agents a ON a.id=l.target
-             WHERE l.verb='launch' AND l.state='applied'
-               AND json_extract(l.args,'$.assignment.key') IS NOT NULL
-               AND l.target IS NOT NULL AND l.generation IS NOT NULL
-             ORDER BY l.created_at, l.id",
-            )
-            .map_err(sql_error!())?;
-        let launches = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        for launch in launches {
-            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
-            if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
-                blockers.push(LegacyAutomationBlocker {
-                    command_id,
-                    verb: "launch".to_owned(),
-                    state: CommandState::Applied,
-                    subject_state: Some(subject_state),
-                });
-            }
-        }
-        blockers.sort_by(|left, right| left.command_id.cmp(&right.command_id));
-        Ok(blockers)
-    }
-}
-
-fn parse_command_state(state: &str) -> CommandState {
-    match state {
-        "accepted" => CommandState::Accepted,
-        "queued" => CommandState::Queued,
-        "dispatched" => CommandState::Dispatched,
-        "unknown" => CommandState::Unknown,
-        _ => unreachable!("legacy automation query filters unresolved states"),
-    }
 }
 
 impl Store {
@@ -6323,23 +6233,6 @@ fn command_binding(connection: &Connection, id: &str) -> Result<Option<(String, 
         .map_err(sql_error!())
 }
 
-fn repo_git_write_blocked_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    common_dir: &str,
-) -> Result<bool> {
-    let restoring: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents WHERE common_dir = ?1)",
-            [common_dir],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    Ok(restoring || repo_git_write_conflicts_tx(tx, command_id, common_dir)?)
-}
-
-/// Different checkout restores may import immutable Git objects concurrently.
-/// Other repository writers still serialize with every restore.
 fn repo_git_write_conflicts_tx(
     tx: &Transaction<'_>,
     command_id: &str,
@@ -6364,7 +6257,7 @@ fn repo_git_write_conflicts_tx(
              ) OR EXISTS(
              SELECT 1
              FROM commands prior
-             WHERE prior.verb IN ('git.fetch','git.publish','git.integrate')
+             WHERE prior.verb IN ('git.fetch','git.integrate')
                AND prior.id <> ?1
                AND prior.state IN ('accepted','queued','dispatched','unknown')
                AND json_extract(prior.args, '$.common_dir') = ?2

@@ -1838,42 +1838,9 @@ impl PluginHost {
                 .await;
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        // A legacy Runtime can still have one fact batch staged by the old writer.
-        let legacy_path = self
-            .state
-            .data_root
-            .join("plugins")
-            .join(eliot_core::task_source_pending_name(&runtime.op_id));
-        let path = legacy_path.clone();
-        let legacy = tokio::task::spawn_blocking(move || read_pending_task_fact(&path))
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    "Task pending source read did not complete",
-                )
-            })??;
         let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
         // Family exit is already proven. A retained correction receipt can
         // settle the send and identify the exact turn for terminal proof.
-        if let Some(batch) = legacy {
-            let change =
-                self.state
-                    .store
-                    .lock()
-                    .await
-                    .put_task_batch(runtime, batch, &secrets, now_ms())?;
-            self.state.bus.publish(&change.events);
-            if !matches!(
-                tokio::task::spawn_blocking(move || std::fs::remove_file(legacy_path)).await,
-                Ok(Ok(()))
-            ) {
-                return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    "Task recovered source receipt could not be cleared",
-                ));
-            }
-        }
         if let Some(journal) = journal {
             for (frame, digest, batch) in journal.pending().await? {
                 let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
@@ -2188,65 +2155,6 @@ fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
 
 /// Stable opaque key used only by local process containment and Job naming.
 /// It is never parsed as an Agent id and never written to the Agent table.
-fn read_pending_task_fact(path: &std::path::Path) -> Result<Option<eliot_core::TaskSourceBatch>> {
-    use std::io::{ErrorKind, Read};
-
-    match std::fs::symlink_metadata(path.with_extension("staging")) {
-        Ok(_) => {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task has an unfinished legacy source frame",
-            ));
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "Task staged source receipt could not be inspected",
-            ));
-        }
-    }
-
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "Task pending source receipt could not be inspected",
-            ));
-        }
-    };
-    let limit = eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task pending source receipt is invalid",
-        ));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take((limit + 1) as u64).read_to_end(&mut bytes))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "Task pending source receipt could not be read",
-            )
-        })?;
-    if bytes.len() > limit {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task pending source receipt exceeds its bound",
-        ));
-    }
-    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task pending source receipt could not be decoded",
-        )
-    })
-}
-
 pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
     format!("task-{}-{}", scope.task, scope.attempt_id)
 }

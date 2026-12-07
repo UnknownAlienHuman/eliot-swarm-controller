@@ -363,9 +363,7 @@ impl Store {
     }
 
     fn reserve_cache_workspace(&self, path: &str) -> Result<Option<Arc<String>>> {
-        if Arc::strong_count(&self.cleanup_attempts) > 1
-            || work_truth::checkpoint_restore_overlaps(&self.connection, path)?
-        {
+        if Arc::strong_count(&self.cleanup_attempts) > 1 {
             return Ok(None);
         }
         let mut slot = self
