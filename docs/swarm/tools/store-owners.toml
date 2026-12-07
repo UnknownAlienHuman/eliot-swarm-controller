@@ -200,8 +200,8 @@ callers = [
 
 [[table]]
 name = "chat_organization"
-owner = "src/organization.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/switch.rs"]
+owner = "src/chat_organization.rs"
+legacy_writers = []
 callers = ["src/router.rs", "src/router/organization.rs"]
 
 [[table]]
