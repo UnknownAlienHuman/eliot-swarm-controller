@@ -943,25 +943,18 @@ at admission and at the dispatch effect boundary; adapters whose effective
 `context_points` lack the requested point return their typed `unsupported`, never a
 weaker send. `inject` requires an event trigger and is unsupported for timers.
 
-Swarm uses the same insertion path for notes about a confirmed edit outside the
-worktree or the frozen Goal scope, repeated command failures, and a turn with edits
-and no passing configured check covers its latest observed edit. Swarm does not queue
-`no_check_before_end` when passing check evidence covers that edit, or
-when the automatic driver's own enablement, key, probe and gates admit a round for
-that idle point (#904, #868, #881). A recorded Goal check has no `completed_at`
-upper bound: a round commits only while the Agent is idle, so its check lands after
-the turn and covers the turn's final files. A round already in flight also counts,
-because the driver runs on the newest unspent idle key when that round ends. Notes bind to the captured
-Agent and generation. Git snapshots supply scope evidence when Swarm can bind
-the observation to a running turn. A worktree note identifies the reported path
+Swarm uses the same insertion path for notes about an edit outside the worktree
+and for repeated command failures. Task verification checks changed paths against
+the accepted scope and requires the workflow's CheckRun evidence. Previously
+admitted `outside_scope` and `no_check_before_end` notes retain their delivery and
+readback. Notes bind to the captured Agent and generation. A worktree note identifies the reported path
 and asks the Agent to move an outside change into the worktree or explain why
 it belongs outside. Edit facts use workspace-relative paths when verified inside
 the worktree. Outside paths retain a bounded, redacted location and replace the
 user-profile prefix with `%USERPROFILE%` before persistence. Unavailable paths
 use the redacted basename and a hash.
 Swarm deduplicates worktree notes by captured Agent, generation, turn and path.
-Goal scope notes deduplicate each path across the generation. Up to four edit
-notes can be admitted for a turn.
+Up to four edit notes can be admitted for a turn.
 The note worker logs individual fact errors and advances its persisted cursor
 after processing each event. A task card summarizes the retained task brief, branch and Goal in
 at most 700 bytes. With no Goal set, it names the first linked input as the objective
@@ -973,19 +966,8 @@ for the lifecycle and attention behavior of the deferred note.
 
 A completed fast project check records a daemon event in the `project` family
 with kind `project.check.finished`, its triggering edit sequence and exit code.
-If the turn start falls within pruned event history, edit and check coverage
-for the turn are unknown and Swarm skips the reminder. The turn-end reminder
-accepts a zero-exit receipt for the same generation and turn window when its
-triggering edit sequence covers the latest observed edit.
-An exact native check must start after the latest edit and retain a matching
-successful completion. A zero exit counts, and native `completed` counts when
-the adapter reports no exit code. A reported failure status or nonzero exit
-does not count. A passing Goal round that settles the current Goal revision also
-counts after the latest edit, including when it settles after turn completion.
-Older native command events without a truncation flag count when the exact
-command is short enough to rule out truncation. Fact counters use later
-confirmed check, command or Git evidence where available. Without a confirming
-fact, correction remains unverified.
+Fact counters use later confirmed check, command or Git evidence where
+available. Without a confirming fact, correction remains unverified.
 
 Successful turn-end checks create durable completion obligations before the
 event is acknowledged. The daemon claims an obligation before running its

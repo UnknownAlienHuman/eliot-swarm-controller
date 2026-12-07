@@ -2618,13 +2618,13 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/context_notes.rs"
-take = "Keep AgentGeneration edit and unchecked-turn notes, inject.wait and handoff."
+take = "Keep AgentGeneration edit notes, inject.wait and handoff."
 target = "task-controller.md"
 fate = "keep"
 stage = 8
 why = "The ordinary Agent committed-fact handler queues context at context_notes.rs:199 and :242-279."
 src = "checked"
-edits = [{ stage = 8, what = "Preserve ordinary Agent context, including edit and unchecked-turn notes.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:199", "crates/eliot-daemon/src/router/context_notes.rs:242", "crates/eliot-daemon/src/router/context_notes.rs:270", "crates/eliot-daemon/src/router/context_notes.rs:274"], symbols = ["Router::note_committed_fact"] }, { stage = 9, what = "Use the writer for context note admission, expiry and settlement, with committed facts for eligibility reads.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:119", "crates/eliot-daemon/src/router/context_notes.rs:126", "crates/eliot-daemon/src/router/context_notes.rs:162", "crates/eliot-daemon/src/router/context_notes.rs:190", "crates/eliot-daemon/src/router/context_notes.rs:230", "crates/eliot-daemon/src/router/context_notes.rs:238", "crates/eliot-daemon/src/router/context_notes.rs:251", "crates/eliot-daemon/src/router/context_notes.rs:267", "crates/eliot-daemon/src/router/context_notes.rs:310", "crates/eliot-daemon/src/router/context_notes.rs:347-348", "crates/eliot-daemon/src/router/context_notes.rs:390", "crates/eliot-daemon/src/router/context_notes.rs:450", "crates/eliot-daemon/src/router/context_notes.rs:518", "crates/eliot-daemon/src/router/context_notes.rs:567"], symbols = ["run_context_notes", "expire_next_input_contexts", "note_committed_fact", "deliver_git_base_notice", "queue_fact_note_with_id", "selected_task_text_for_card", "queue_resume_task_card"] }]
+edits = [{ stage = 8, what = "Preserve ordinary Agent edit context and historical note delivery.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:199", "crates/eliot-daemon/src/router/context_notes.rs:242", "crates/eliot-daemon/src/router/context_notes.rs:270", "crates/eliot-daemon/src/router/context_notes.rs:274"], symbols = ["Router::note_committed_fact"] }, { stage = 9, what = "Use the writer for context note admission, expiry and settlement, with committed facts for eligibility reads.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:119", "crates/eliot-daemon/src/router/context_notes.rs:126", "crates/eliot-daemon/src/router/context_notes.rs:162", "crates/eliot-daemon/src/router/context_notes.rs:190", "crates/eliot-daemon/src/router/context_notes.rs:230", "crates/eliot-daemon/src/router/context_notes.rs:238", "crates/eliot-daemon/src/router/context_notes.rs:251", "crates/eliot-daemon/src/router/context_notes.rs:267", "crates/eliot-daemon/src/router/context_notes.rs:310", "crates/eliot-daemon/src/router/context_notes.rs:347-348", "crates/eliot-daemon/src/router/context_notes.rs:390", "crates/eliot-daemon/src/router/context_notes.rs:450", "crates/eliot-daemon/src/router/context_notes.rs:518", "crates/eliot-daemon/src/router/context_notes.rs:567"], symbols = ["run_context_notes", "expire_next_input_contexts", "note_committed_fact", "deliver_git_base_notice", "queue_fact_note_with_id", "selected_task_text_for_card", "queue_resume_task_card"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/coordination.rs"
@@ -2699,7 +2699,7 @@ fate = "rewrite"
 stage = 3
 target = "task-controller.md"
 take = "Reuse the frozen scope baseline, changed paths, checker identity and fail-closed check-input evidence."
-why = "Task result verification uses the shared scope and protected-input findings. Insertion facts can still compare changed paths with a retained Goal definition."
+why = "Task result verification uses the shared scope and protected-input findings."
 src = "checked"
 edits = [
   { stage = 3, what = "Check changed paths against the Task scope and protected check inputs.", refs = ["crates/eliot-daemon/src/router/goal_scope.rs:43"], symbols = ["task_result_finding"] },
@@ -2795,11 +2795,11 @@ path = "crates/eliot-daemon/src/router/insertion_facts.rs"
 fate = "keep"
 stage = 8
 target = "hooks.md"
-why = "Reads ordinary Agent generation, goal and turn evidence at insertion_facts.rs:16-75 and makes informational context at :190-200."
-take = "Keep ordinary Agent edit evidence and unchecked-turn guidance. Task Stop uses the Task Store writer."
+why = "Reads exact-generation native edit evidence for ordinary Agent worktree advisories."
+take = "Keep ordinary Agent edit evidence. The Task workflow owns required check evidence."
 src = "checked"
 edits = [
-  { stage = 3, what = "Reuse exact scope/change-input evidence for Tasks. Keep normal Agent goal/check insertion facts until their separate hook migration.", refs = ["crates/eliot-daemon/src/router/insertion_facts.rs:16-67", "crates/eliot-daemon/src/router/insertion_facts.rs:137-187"], symbols = ["insertion_facts"] },
+  { stage = 3, what = "Review Task scope through Task verification. Keep ordinary Agent outside-worktree advisories.", symbols = ["outside_worktree_edits"] },
 ]
 
 [[entry]]

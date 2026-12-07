@@ -1,4 +1,4 @@
-use super::{MODE_OPEN, Principal, Router, insertion_facts::InsertionFact};
+use super::{MODE_OPEN, Principal, Router};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
@@ -239,45 +239,13 @@ impl Router {
                 self.queue_task_card_locked(&mut store, event, None, selected_task.as_deref())?;
             }
         }
-        let facts = self.insertion_facts(event).await?;
-        if facts.is_empty() {
-            return Ok(());
-        }
-        let mut captured = event.clone();
-        if event.source == "git"
-            && captured.data["turn_id"].is_null()
-            && let (Some(id), Some(generation)) = (event.agent.as_deref(), event.generation)
-        {
-            let store = self.inner.store.lock().await;
-            if let Some(agent) = store
-                .get_agent(id)?
-                .filter(|agent| agent.generation == generation)
-                && let Some(turn) = agent.active_turn.as_deref()
-                && store
-                    .get_turn(id, generation, turn)?
-                    .and_then(|record| record.started_at)
-                    .is_some_and(|started_at| started_at <= event.ts)
-            {
-                captured.data["turn_id"] = json!(turn);
-            }
-        }
-        if event.source == "git" && captured.data["turn_id"].is_null() {
+        let paths = self.outside_worktree_edits(event).await?;
+        if paths.is_empty() {
             return Ok(());
         }
         let mut store = self.inner.store.lock().await;
-        for fact in facts {
-            match fact {
-                InsertionFact::Edits { kind, paths } => {
-                    let change = store.queue_edit_note(&captured, kind, &paths, now_ms());
-                    self.publish_fact_note(change)?;
-                }
-                InsertionFact::NoCheckBeforeEnd => self.queue_fact_note_locked(
-                    &mut store, &captured, "no_check_before_end",
-                    "The turn changed files and Swarm has no passing configured check covering the latest observed edit.", None,
-                )?,
-            }
-        }
-        Ok(())
+        let change = store.queue_worktree_edit_note(event, &paths, now_ms());
+        self.publish_fact_note(change)
     }
 
     async fn deliver_git_base_notice(&self, event: &Event) -> Result<()> {
