@@ -62,67 +62,25 @@ pub struct GoalCheckDeadlineStatus {
     pub timeout_retry_safe: bool,
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalMode {
-    Eliot,
-    Native,
+crate::wire_enum! {
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoalMode {
+        Eliot => "eliot",
+        Native => "native",
+    }
+    parse_error: Invalid, "goal mode must be eliot or native",
 }
 
-impl GoalMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Eliot => "eliot",
-            Self::Native => "native",
-        }
+crate::wire_enum! {
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoalStatus {
+        Active => "active",
+        Paused => "paused",
+        Cleared => "cleared",
+        Completed => "completed",
+        Blocked => "blocked",
     }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "eliot" => Ok(Self::Eliot),
-            "native" => Ok(Self::Native),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "goal mode must be eliot or native",
-            )),
-        }
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalStatus {
-    Active,
-    Paused,
-    Cleared,
-    Completed,
-    Blocked,
-}
-
-impl GoalStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Paused => "paused",
-            Self::Cleared => "cleared",
-            Self::Completed => "completed",
-            Self::Blocked => "blocked",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "active" => Ok(Self::Active),
-            "paused" => Ok(Self::Paused),
-            "cleared" => Ok(Self::Cleared),
-            "completed" => Ok(Self::Completed),
-            "blocked" => Ok(Self::Blocked),
-            _ => Err(Error::new(
-                ErrorCode::Internal,
-                "invalid stored goal status",
-            )),
-        }
-    }
+    parse_error: Internal, "invalid stored goal status",
 }
 
 /// Frozen Goal inputs. Any change advances the Goal revision.
@@ -506,35 +464,17 @@ pub struct GoalScopeStart {
     pub check_files: Vec<String>,
 }
 
-/// Durable single-flight marker for one round: `running` while its check
-/// runs, `unknown` when the round ended without a commit (check unknown,
-/// interference, crash). An unknown marker burns its round key: the next
-/// round needs a new idle key.
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalMarkerState {
-    Running,
-    Unknown,
-}
-
-impl GoalMarkerState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Unknown => "unknown",
-        }
+crate::wire_enum! {
+    /// Durable single-flight marker for one round: `running` while its check
+    /// runs, `unknown` when the round ended without a commit (check unknown,
+    /// interference, crash). An unknown marker burns its round key: the next
+    /// round needs a new idle key.
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoalMarkerState {
+        Running => "running",
+        Unknown => "unknown",
     }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "running" => Ok(Self::Running),
-            "unknown" => Ok(Self::Unknown),
-            _ => Err(Error::new(
-                ErrorCode::Internal,
-                "invalid stored goal marker state",
-            )),
-        }
-    }
+    parse_error: Internal, "invalid stored goal marker state",
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

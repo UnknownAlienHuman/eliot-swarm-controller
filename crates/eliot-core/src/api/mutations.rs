@@ -128,40 +128,16 @@ pub struct CommandSubmitResponse {
     pub linked_command: Option<String>,
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShutdownMode {
-    Drain,
-    Force,
-    PrepareRestart,
-    CancelRestart,
-    Restart,
-}
-
-impl ShutdownMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Drain => "drain",
-            Self::Force => "force",
-            Self::PrepareRestart => "prepare_restart",
-            Self::CancelRestart => "cancel_restart",
-            Self::Restart => "restart",
-        }
+crate::wire_enum! {
+    #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ShutdownMode {
+        Drain => "drain",
+        Force => "force",
+        PrepareRestart => "prepare_restart",
+        CancelRestart => "cancel_restart",
+        Restart => "restart",
     }
-
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "drain" => Ok(Self::Drain),
-            "force" => Ok(Self::Force),
-            "prepare_restart" => Ok(Self::PrepareRestart),
-            "cancel_restart" => Ok(Self::CancelRestart),
-            "restart" => Ok(Self::Restart),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid daemon.shutdown mode",
-            )),
-        }
-    }
+    parse_error: Invalid, "invalid daemon.shutdown mode",
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
