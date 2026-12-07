@@ -3946,9 +3946,9 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
 pub(super) fn validate_task_edit_on(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
-) -> Result<TaskSummary> {
+    task: &TaskSummary,
+) -> Result<()> {
     request.validate()?;
-    let task = task_summary(tx, &request.task_id)?;
     if request.expected_rev != task.rev {
         return Err(Error::new(
             ErrorCode::StaleRevision,
@@ -3995,8 +3995,7 @@ pub(super) fn validate_task_edit_on(
         }
         require_registered_task_project(tx, &request.definition.project_id)?;
     }
-    check_dependencies(tx, &task.task_id, &request.definition.depends)?;
-    Ok(task)
+    check_dependencies(tx, &task.task_id, &request.definition.depends)
 }
 
 pub(super) fn task_dependencies_on(conn: &Connection, task: &str) -> Result<Vec<String>> {
@@ -4179,13 +4178,14 @@ fn retire_dependency_gate_tx(
 pub(super) fn edit_task_definition_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
+    task: TaskSummary,
     now: i64,
     apply_execution: impl FnOnce(
         &TaskDefinition,
         Option<String>,
     ) -> Result<core::TaskExecutionTransition>,
 ) -> Result<(TaskMutationResponse, core::TaskExecutionTransition)> {
-    let task = validate_task_edit_on(tx, request)?;
+    validate_task_edit_on(tx, request, &task)?;
     let mut definition = request.definition.clone();
     let review = *definition.review.get_or_insert(task.review);
     let unmet_dependency = if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {

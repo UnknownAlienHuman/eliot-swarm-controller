@@ -59,7 +59,8 @@ use eliot_core::{
         TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
         TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
         TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
-        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, WorkflowDefinition,
+        TaskPlanResponse, TaskPlanSection, TaskPlanStatus, TaskStatus, TaskSummary,
+        WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -7187,15 +7188,21 @@ fn persist_task_edit_tx(
 fn apply_task_edit_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
+    task: TaskSummary,
     now: i64,
 ) -> Result<(TaskMutationResponse, Vec<Event>)> {
     let superseded_gate = admission_gate::read_executor_gate_on(tx, &request.task_id)?
         .filter(|gate| gate.retained_start_scope.is_some())
         .map(|gate| gate.view);
-    let (receipt, execution) =
-        super::tasks::edit_task_definition_tx(tx, request, now, |definition, unmet_dependency| {
+    let (receipt, execution) = super::tasks::edit_task_definition_tx(
+        tx,
+        request,
+        task,
+        now,
+        |definition, unmet_dependency| {
             edit_task_execution_tx(tx, request, definition, unmet_dependency)
-        })?;
+        },
+    )?;
     let events = persist_task_edit_tx(tx, &execution, request.expected_rev, superseded_gate, now)?;
     Ok((receipt, events))
 }
@@ -7265,46 +7272,6 @@ pub(super) fn decide_verdict_gate_tx(
     Ok(true)
 }
 
-pub(super) fn decide_dependency_gate_tx(
-    tx: &Transaction<'_>,
-    request: &TaskGateDecisionRequest,
-    fence: Option<&super::tasks::RemoteFence>,
-    now: i64,
-) -> Result<bool> {
-    let Some(gate) = super::tasks::dependency_task_gate_on(tx, &request.task_id)?
-        .filter(|gate| gate.id == request.gate_id)
-    else {
-        return Ok(false);
-    };
-    if gate.rev != request.expected_rev || task_summary(tx, &gate.task_id)?.rev != gate.rev {
-        return Err(Error::new(
-            ErrorCode::StaleRevision,
-            "Dependency Gate revision changed",
-        ));
-    }
-    let TaskGateSubject::Dependency {
-        edit_id,
-        definition_digest,
-        depends,
-    } = gate.subject
-    else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Invalid persisted dependency Gate",
-        ));
-    };
-    apply_dependency_gate_tx(
-        tx,
-        request,
-        &edit_id,
-        &definition_digest,
-        &depends,
-        fence,
-        now,
-    )?;
-    Ok(true)
-}
-
 fn changes_task_dependencies_on(conn: &Connection, request: &TaskEditRequest) -> Result<bool> {
     let mut current = super::tasks::task_dependencies_on(conn, &request.task_id)?;
     let mut proposed = request.definition.depends.clone();
@@ -7358,16 +7325,38 @@ fn validate_deferred_task_edit_on(
     super::tasks::check_dependencies(conn, &task.task_id, &request.definition.depends)
 }
 
-pub(super) fn apply_dependency_gate_tx(
+pub(super) fn decide_dependency_gate_tx(
     tx: &Transaction<'_>,
-    decision: &core::api::TaskGateDecisionRequest,
-    edit_id: &str,
-    digest: &str,
-    dependencies: &[String],
+    decision: &TaskGateDecisionRequest,
     fence: Option<&super::tasks::RemoteFence>,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let task = &decision.task_id;
+    let Some(gate) =
+        super::tasks::dependency_task_gate_on(tx, task)?.filter(|gate| gate.id == decision.gate_id)
+    else {
+        return Ok(false);
+    };
+    let stale_revision =
+        || Error::new(ErrorCode::StaleRevision, "Dependency Gate revision changed");
+    if gate.rev != decision.expected_rev || gate.task_id != *task {
+        return Err(stale_revision());
+    }
+    let summary = task_summary(tx, task)?;
+    if summary.rev != gate.rev {
+        return Err(stale_revision());
+    }
+    let TaskGateSubject::Dependency {
+        edit_id,
+        definition_digest,
+        depends,
+    } = &gate.subject
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid persisted dependency Gate",
+        ));
+    };
     let stale = || {
         Error::new(
             ErrorCode::StaleSubject,
@@ -7376,10 +7365,10 @@ pub(super) fn apply_dependency_gate_tx(
     };
     let edit = super::tasks::pending_dependency_edit_on(tx, task, edit_id)?.ok_or_else(stale)?;
     if edit.task_id != *task
-        || edit.id != edit_id
+        || &edit.id != edit_id
         || edit.expected_rev != decision.expected_rev
-        || edit.definition.depends != dependencies
-        || dependency_definition_digest(&edit)? != digest
+        || &edit.definition.depends != depends
+        || &dependency_definition_digest(&edit)? != definition_digest
         || !changes_task_dependencies_on(tx, &edit)?
     {
         return Err(stale());
@@ -7404,10 +7393,6 @@ pub(super) fn apply_dependency_gate_tx(
         }
     }
     let receipt = if rejecting {
-        let summary = task_summary(tx, task)?;
-        if summary.rev != edit.expected_rev {
-            return Err(stale());
-        }
         TaskMutationResponse {
             id: edit.id,
             task_id: summary.task_id,
@@ -7419,17 +7404,17 @@ pub(super) fn apply_dependency_gate_tx(
         }
     } else {
         if super::tasks::task_has_open_integration_tx(tx, task)? {
-            let summary = task_summary(tx, task)?;
             validate_deferred_task_edit_on(tx, &edit, &summary)?;
             super::tasks::approve_deferred_dependency_edit_tx(tx, task, edit_id, now)?;
-            return Ok(());
+            return Ok(true);
         }
-        let (mut receipt, _gate_events) = apply_task_edit_tx(tx, &edit, now)?;
+        let (mut receipt, _gate_events) = apply_task_edit_tx(tx, &edit, summary, now)?;
         receipt.edit_disposition = Some(core::api::TaskEditDisposition::AppliedRevision);
         receipt
     };
     super::tasks::finish_dependency_edit_tx(tx, task, &receipt)?;
-    super::tasks::sync_dependency_gate_closed_tx(tx, task, now)
+    super::tasks::sync_dependency_gate_closed_tx(tx, task, now)?;
+    Ok(true)
 }
 
 pub(super) fn task_held_resume_on(
@@ -8309,7 +8294,7 @@ impl Store {
                     if integrating {
                         validate_deferred_task_edit_on(tx, request, &task)?;
                     } else {
-                        super::tasks::validate_task_edit_on(tx, request)?;
+                        super::tasks::validate_task_edit_on(tx, request, &task)?;
                     }
                     let response = pending_task_edit_response(&task, &request.id);
                     let mut receipt = json!({"response":response, "request":payload});
@@ -8345,7 +8330,7 @@ impl Store {
                     }
                     (response, receipt, "task.edit_pending")
                 } else {
-                    let (response, gate_events) = apply_task_edit_tx(tx, request, now)?;
+                    let (response, gate_events) = apply_task_edit_tx(tx, request, task, now)?;
                     events.extend(gate_events);
                     let receipt = json!(response);
                     (response, receipt, "task.edited")
