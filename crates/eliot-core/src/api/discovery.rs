@@ -625,34 +625,34 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 60, direct task_adopt(request, principal),
                 checked, "Admit a released native session as the first Attempt of a direct Task. Replay this request with the same ID to recover the original start ID.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"local-executor","native":{"native_scope":"native:scope","native_ref":"019b070f-0000-7000-8000-000000000001"},"definition":{"project_id":"project-1","source_request":"Finish setup notes.","goal":"Report on setup","criteria":["C1: Include setup instructions"],"kind":"report"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_edit(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_edit(request, principal),
                 checked, "Replace a ready, claimed, running, or held Task definition at its expected revision. The definition is complete and keeps its Project.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_cancel(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_cancel(request, principal),
                 checked, "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
             TaskStop: "task.stop", $crate::api::TaskStopRequest => $crate::api::TaskControlResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_stop(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_stop(request, principal),
                 checked, "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_resume(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_resume(request, principal),
                 checked, "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
-                true, [Owner, RemoteManager], true, 40, direct task_steer(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 40, direct task_steer(request, principal),
                 checked, "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
             TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
-                true, [Owner, RemoteManager], true, 40, direct task_interrupt(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 40, direct task_interrupt(request, principal),
                 checked, "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
             TaskTurnControlGet: "task.turn_control.get", $crate::api::TaskTurnControlGetRequest => $crate::api::TaskTurnControlReceipt,
-                false, [Owner, RemoteManager], true, 10, direct task_turn_control_get(request, principal),
+                false, [Owner, RemoteManager, Agent], true, 10, direct task_turn_control_get(request, principal),
                 checked, "Read a Task steer or interrupt by its original operation ID and captured native turn.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"op_id":$crate::api::discovery::EXAMPLE_ID};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 checked, "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskGateGet: "task.gate.get", $crate::api::TaskGateGetRequest => $crate::api::TaskGateGetResponse,
-                false, [Owner, RemoteManager], true, 30, direct task_gate_get(request, principal),
+                false, [Owner, RemoteManager, Agent], true, 30, direct task_gate_get(request, principal),
                 checked, "Read the active owner Gate and its exact subject.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskGateDecide: "task.gate.decide", $crate::api::TaskGateDecisionRequest => $crate::api::TaskMutationResponse,
-                true, [Owner, RemoteManager], true, 30, direct task_gate_decide(request, principal),
+                true, [Owner, RemoteManager, Agent], true, 30, direct task_gate_decide(request, principal),
                 checked, "Approve or reject the specified current Task Gate by retained decision id.", {"task_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner, RemoteManager, Agent], true, 30, direct task_list(request, principal),
