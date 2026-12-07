@@ -1815,9 +1815,7 @@ impl Router {
         let deadlines = RuntimeDeadlines::from(&workflow.limits);
         let binding = &intent.attempt.route_binding;
         let mut profile = self.task_process_profile(binding, &executable)?;
-        let target_environment = Value::Object(
-            crate::router::plugin_host::build_process_environment(&profile)?,
-        );
+        let target_environment = Value::Object(crate::config::build_process_environment(&profile)?);
         crate::proxy::check_profile_ready(&profile)
             .await
             .map_err(|error| error.with_code(ErrorCode::ProfileError))?;
@@ -2114,7 +2112,7 @@ impl Router {
             .await?;
         }
         let profile = self.task_process_profile(&binding, executable)?;
-        let environment = crate::router::plugin_host::build_process_environment(&profile)?;
+        let environment = crate::config::build_process_environment(&profile)?;
         crate::config::verify_stand_native_route(
             self.inner.stand_store_root.as_deref(),
             &binding.harness,

@@ -13,6 +13,7 @@ use crate::harness_capabilities::{
 };
 use crate::maintenance::RetentionConfig;
 use crate::platform::{
+    BASE_ENVIRONMENT_NAMES,
     data_dir::{MAX_CONFIG_BYTES, check_directory_chain},
     script_file::STAND_MARKER,
 };
@@ -1756,6 +1757,265 @@ fn scope_managed_secret_refs(config: &FileConfig, snapshot: &mut Value) {
             })
         });
     }
+}
+
+pub(crate) fn build_process_environment(profile: &Value) -> core::Result<JsonMap<String, Value>> {
+    prepare_process_environment(profile).map(|(environment, _)| environment)
+}
+
+/// A prepared metadata reader uses the same private environment that was
+/// verified before cache lookup. Readers that require a verified route can
+/// refuse legacy snapshots before spawning.
+pub(crate) struct MetadataRoute {
+    pub(crate) environment: Value,
+    pub(crate) identity: Option<String>,
+}
+
+pub(crate) fn metadata_route(profile: &Value) -> core::Result<MetadataRoute> {
+    let (environment, identity) = prepare_process_environment(profile)?;
+    let identity = identity.filter(|_| metadata_route_scope_known(profile, &environment));
+    Ok(MetadataRoute {
+        environment: Value::Object(environment),
+        identity,
+    })
+}
+
+fn captured_store_inputs_valid(values: &JsonMap<String, Value>) -> bool {
+    let frozen = frozen_store_selectors;
+    let legacy =
+        || profile_environments().flat_map(|profile| profile.legacy_captured_paths.iter().copied());
+    let has_exact_key = |selector| {
+        values
+            .keys()
+            .filter(|name| native_store_selector(name) == Some(selector))
+            .count()
+            == 1
+    };
+    values
+        .values()
+        .all(|value| value.is_null() || value.is_string())
+        && frozen().all(has_exact_key)
+        && (values.len() == frozen().count()
+            || (values.len() == frozen().count() + legacy().count() && legacy().all(has_exact_key)))
+}
+
+fn prepare_process_environment(
+    profile: &Value,
+) -> core::Result<(JsonMap<String, Value>, Option<String>)> {
+    let restrictions = process_restrictions(profile)?;
+    let harness = profile["harness"].as_str().unwrap_or_default();
+    if let Some(reason) = unverified_process_restriction(restrictions)
+        .or_else(|| shell_credential_protection_refusal(harness, restrictions))
+    {
+        return Err(core::Error::new(
+            ErrorCode::Unsupported,
+            reason.description(),
+        ));
+    }
+    let captured = profile
+        .get("pass_env_values")
+        .map(|value| {
+            value
+                .as_object()
+                .filter(|values| captured_store_inputs_valid(values))
+                .ok_or_else(|| {
+                    core::Error::new(
+                        ErrorCode::Invalid,
+                        "frozen native store inputs are malformed",
+                    )
+                })
+        })
+        .transpose()?;
+    if captured.is_none()
+        && core::api::HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
+            .frozen_store_environment
+            .is_some()
+    {
+        return Err(core::Error::new(
+            ErrorCode::Invalid,
+            "frozen native store inputs are missing",
+        ));
+    }
+    let mut environment = JsonMap::new();
+    for name in BASE_ENVIRONMENT_NAMES {
+        if let Some(value) = std::env::var_os(name) {
+            let value = value.into_string().map_err(|_| {
+                core::Error::new(
+                    ErrorCode::Invalid,
+                    format!("base environment variable {name} is not valid Unicode"),
+                )
+            })?;
+            insert_environment(&mut environment, name, value);
+        }
+    }
+
+    let pass_env = match profile.get("pass_env") {
+        Some(Value::Array(names)) => Some(names.as_slice()),
+        None => None,
+        _ => {
+            return Err(core::Error::new(
+                ErrorCode::Invalid,
+                "frozen profile pass_env must be an array of names",
+            ));
+        }
+    };
+    if let Some(pass_env) = pass_env {
+        for value in pass_env {
+            let name = value
+                .as_str()
+                .filter(|name| crate::common::valid_environment_name(name))
+                .ok_or_else(|| {
+                    core::Error::new(
+                        ErrorCode::Invalid,
+                        "frozen profile pass_env entries must be environment variable names",
+                    )
+                })?;
+            if reserved_eliot_environment_name(name) {
+                return Err(core::Error::new(
+                    ErrorCode::Invalid,
+                    "frozen profile pass_env cannot include reserved ELIOT_* names",
+                ));
+            }
+            if managed_native_update_environment_name(name) {
+                continue;
+            }
+            if let Some(selector) = native_store_selector(name) {
+                let frozen = captured.into_iter().flatten().find_map(|(name, value)| {
+                    (native_store_selector(name) == Some(selector)).then_some(value)
+                });
+                match frozen {
+                    Some(Value::String(value)) => {
+                        insert_environment(&mut environment, selector, value.to_owned());
+                        continue;
+                    }
+                    // A captured null suppresses future ambient values. Empty
+                    // stays empty.
+                    Some(_) => continue,
+                    // A legacy snapshot predates this selector: keep the
+                    // previous live lookup instead of failing the launch.
+                    None => {}
+                }
+            }
+            if let Some(value) = std::env::var_os(name) {
+                let value = value.into_string().map_err(|_| {
+                    core::Error::new(
+                        ErrorCode::Invalid,
+                        format!("pass_env variable {name} is not valid Unicode"),
+                    )
+                })?;
+                insert_environment(&mut environment, name, value);
+            }
+        }
+    }
+    if harness_secret_refs(profile).any(|name| {
+        !environment.iter().any(|(key, value)| {
+            env_name_matches(key, name) && value.as_str().is_some_and(|value| !value.is_empty())
+        })
+    }) {
+        return Err(core::Error::new(
+            ErrorCode::AuthRequired,
+            "A selected harness credential environment reference is unavailable",
+        ));
+    }
+
+    // These captured default paths select the native home. Reapply them before
+    // checking the route so the controller launcher's environment cannot reselect it.
+    let frozen_home = profile.get("native_route_home");
+    if let Some(home) = frozen_home {
+        let home = home.as_object().ok_or_else(|| {
+            core::Error::new(
+                ErrorCode::Invalid,
+                "frozen native route home inputs are malformed",
+            )
+        })?;
+        for (name, value) in home {
+            if !ROUTE_HOME_SELECTORS.contains(&name.as_str()) || !is_native_route_home_value(value)
+            {
+                return Err(core::Error::new(
+                    ErrorCode::Invalid,
+                    "frozen native route home inputs are malformed",
+                ));
+            }
+            if let Some(value) = value.as_str() {
+                insert_environment(&mut environment, name, value.to_owned());
+            } else {
+                environment.retain(|key, _| {
+                    key != name && (!cfg!(windows) || !key.eq_ignore_ascii_case(name))
+                });
+            }
+        }
+    }
+
+    let identity = match profile.get("native_route_identity") {
+        None => None,
+        Some(frozen) => {
+            let selectors = native_route_selectors(profile, |name| {
+                Ok(environment.iter().find_map(|(key, value)| {
+                    (key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name)))
+                        .then(|| value.as_str().map(str::to_owned))
+                        .flatten()
+                }))
+            })?;
+            let current = native_route_identity(selectors.clone())?;
+            if frozen.as_str() != Some(current.as_str()) {
+                let prior = frozen
+                    .as_str()
+                    .filter(|value| {
+                        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .unwrap_or("invalid");
+                let changed =
+                    if let Some(expected) = profile["native_route_fingerprints"].as_object() {
+                        let observed = native_route_fingerprints(&selectors)?;
+                        // Only keys derived from the known selector set and valid
+                        // fingerprints can be displayed from persisted evidence.
+                        observed
+                            .iter()
+                            .filter_map(|(name, new)| {
+                                let old = expected.get(name)?.as_str()?;
+                                let new = new.as_str()?;
+                                (old != new && safe_route_fingerprint(name, old))
+                                    .then(|| format!("{name} {old} -> {new}"))
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                let change = if changed.is_empty() {
+                    format!("native_route_identity {prior} -> {current}")
+                } else {
+                    changed.join(", ")
+                };
+                return Err(core::Error::new(
+                    if frozen_home.is_some() {
+                        ErrorCode::ProfileError
+                    } else {
+                        ErrorCode::Unavailable
+                    },
+                    format!("frozen native route changed: {change}"),
+                ));
+            }
+            Some(current)
+        }
+    };
+    Ok((environment, identity))
+}
+
+pub(crate) fn insert_environment(
+    environment: &mut JsonMap<String, Value>,
+    name: &str,
+    value: String,
+) {
+    #[cfg(windows)]
+    if let Some(existing) = environment
+        .keys()
+        .find(|existing| existing.eq_ignore_ascii_case(name))
+        .cloned()
+    {
+        environment.insert(existing, Value::String(value));
+        return;
+    }
+    environment.insert(name.to_owned(), Value::String(value));
 }
 
 fn valid_environment_name(name: &str) -> bool {

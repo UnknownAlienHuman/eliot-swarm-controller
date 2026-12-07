@@ -2,6 +2,20 @@
 
 use super::*;
 
+fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
+    let value = match timeout {
+        Some(timeout) => crate::common::parse_positive_duration_ms(timeout)?,
+        None => eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS,
+    };
+    if !(1_000..=eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS).contains(&value) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "git.integrate timeout must be between 1000 and 600000 ms",
+        ));
+    }
+    Ok(value)
+}
+
 pub(crate) struct PreparedSubmission {
     pub(crate) request: SubmitCommand,
     pub(crate) workspace: Option<WorkspacePreparationInput>,
@@ -119,7 +133,7 @@ impl Router {
                 .await?;
             let change = {
                 let mut store = self.inner.store.lock().await;
-                owner_inbox::check_binding(&store)?;
+                check_binding(&store)?;
                 self.check_command_admission_mode("configure")?;
                 let change = store.apply_task_config(&scope, &request, &effort, now_ms())?;
                 self.publish_locked(&change.events);
@@ -370,7 +384,7 @@ impl Router {
         request: &SubmitCommand,
         context: SubmissionContext<'_>,
     ) -> Result<CommandSubmissionPreflight> {
-        let binding = owner_inbox::current_binding();
+        let binding = crate::rpc_latency::command_submissions::current_binding();
         preflight_command_submission(
             store,
             principal,
@@ -421,7 +435,7 @@ impl Router {
         }
         let queued_at = std::time::Instant::now();
         // The elected leader may belong to a different RPC.
-        let owner_decision = owner_inbox::current_binding();
+        let owner_decision = crate::rpc_latency::command_submissions::current_binding();
         let (reply, mut received) = oneshot::channel();
         {
             let mut pending = queue.pending.lock_recover();
@@ -656,8 +670,7 @@ impl Router {
                     eliot_core::api::GitIntegrateDefinitionArgs,
                 >(request.args.clone(), "params.args")?;
                 definition.validate()?;
-                let timeout_ms =
-                    crate::automation::git_integrate_timeout_ms(definition.timeout.as_deref())?;
+                let timeout_ms = git_integrate_timeout_ms(definition.timeout.as_deref())?;
                 authorize_command(principal, &mut request)?;
                 self.authorize_submission_scope(&mut request, principal)
                     .await?;
@@ -790,8 +803,7 @@ impl Router {
             eliot_core::api::GitIntegrateDefinitionArgs,
         >(request.args.clone(), "params.args")?;
         definition.validate()?;
-        let timeout_ms =
-            crate::automation::git_integrate_timeout_ms(definition.timeout.as_deref())?;
+        let timeout_ms = git_integrate_timeout_ms(definition.timeout.as_deref())?;
         let caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {

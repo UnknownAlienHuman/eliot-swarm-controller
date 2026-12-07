@@ -1,9 +1,9 @@
 mod maintenance_worker;
+mod project_operations;
 mod restart_recovery;
 mod workers;
 
 use crate::{
-    automation,
     bus::Bus,
     common::now_ms,
     logging,
@@ -1112,9 +1112,7 @@ async fn spawn_workers(
             let router = operations_router.clone();
             let data_root = operations_root.clone();
             let bus = operations_bus.clone();
-            async move {
-                automation::run_project_operations(router, bus, data_root, shutdown).await
-            }
+            project_operations::run_project_operations(router, bus, data_root, shutdown)
         },
     ));
 

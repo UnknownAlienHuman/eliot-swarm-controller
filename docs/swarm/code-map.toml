@@ -501,7 +501,7 @@ fate = "keep"
 stage = 2
 target = "task-controller.md"
 take = "Keep manual Project, selected Folder and No project (chat) starts on Agent launch. Keep Queue it on LaunchQueue."
-why = "Issue #1290: the manual choices share launch_draft and use desktop client submit_launch or enqueue_launch. Automated brief intake uses automation/assignment.rs."
+why = "Issue #1290: the manual choices share launch_draft and use desktop client submit_launch or enqueue_launch. Automated brief intake uses router/folder_intake/assignment.rs."
 src = "checked"
 edits = [
   { stage = 1, what = "Read profile and launch effort vocabulary from the same cached daemon projection.", symbols = ["picker_rows", "load_harness_ui"] },
@@ -871,7 +871,7 @@ take = "Use separate Task claim inputs and frozen route/workflow revisions. Keep
 why = "The daemon launch router consumes LaunchCommandArgs and freezes Agent profile selectors. Folder preparation currently generates an ordinary launch command."
 src = "checked"
 edits = [
-  { stage = 4, what = "Remove the use of Agent launch argument parsing as the folder-brief admission boundary. Retain the Agent selectors for independent launch callers. The folder preparer builds a legacy launch request, while router launch and LaunchQueue still need the Agent argument parser.", refs = ["crates/eliot-core/src/api/launch.rs:18", "crates/eliot-core/src/api/launch.rs:124", "crates/eliot-core/src/api/launch.rs:183", "crates/eliot-daemon/src/automation/assignment.rs:194", "crates/eliot-daemon/src/router/rules.rs:448"], symbols = ["LaunchCommandArgs", "LaunchCommandArgs::freeze_saved_selectors", "LaunchCommandArgs::read"] },
+  { stage = 4, what = "Remove the use of Agent launch argument parsing as the folder-brief admission boundary. Retain the Agent selectors for independent launch callers. The folder preparer builds a legacy launch request, while router launch and LaunchQueue still need the Agent argument parser.", refs = ["crates/eliot-core/src/api/launch.rs:18", "crates/eliot-core/src/api/launch.rs:124", "crates/eliot-core/src/api/launch.rs:183", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:194", "crates/eliot-daemon/src/router/rules.rs:448"], symbols = ["LaunchCommandArgs", "LaunchCommandArgs::freeze_saved_selectors", "LaunchCommandArgs::read"] },
 ]
 
 [[entry]]
@@ -1438,17 +1438,26 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/automation/assignment.rs"
+path = "crates/eliot-daemon/src/daemon/project_operations.rs"
+fate = "keep"
+stage = 12
+target = "daemon.md"
+take = "Project registration reconciliation, launch arbitration, and supervised cleanup scheduling."
+why = "The daemon supervisor owns the project worker lifecycle."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/folder_intake/assignment.rs"
 fate = "rewrite"
 stage = 4
 target = "task-controller.md"
 take = "Keep stable brief acquisition and source identity. Use the existing automated branch for one durable Task admission per brief and reuse selected-route preflight before claim."
-why = "Issue #1290: the scheduled timer in automation.rs and the Owner-invoked timer.run in router/rules.rs both feed the same automated folder rule through prepare. The manual desktop launcher keeps its Agent and LaunchQueue paths."
+why = "Scheduled and Owner-invoked folder intake share the same stable brief selection under the folder intake controller."
 src = "checked"
 edits = [
-  { stage = 12, what = "Use accepted trigger definitions and ordinary folder Task admission. Keep the stable brief identity and current folder eligibility checks.", refs = ["crates/eliot-daemon/src/automation/assignment.rs:5", "crates/eliot-daemon/src/automation/assignment.rs:66", "crates/eliot-daemon/src/automation/assignment.rs:79", "crates/eliot-daemon/src/automation/assignment.rs:113", "crates/eliot-daemon/src/automation/assignment.rs:120", "crates/eliot-daemon/src/automation/assignment.rs:149"] },
-  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to qualify the selected route before claim and launch. The scheduled worker and Router::timer_run call assignment::prepare. Router::task_route_qualification belongs to the Task scheduler.", refs = ["crates/eliot-daemon/src/automation/assignment.rs:53", "crates/eliot-daemon/src/automation/assignment.rs:83", "crates/eliot-daemon/src/automation/assignment.rs:187", "crates/eliot-daemon/src/automation/assignment.rs:271", "crates/eliot-daemon/src/automation/assignment.rs:285", "crates/eliot-daemon/src/automation/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/command/task_execution.rs:1195"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_qualification"] },
-  { stage = 7, what = "Reuse committed folder source admission for scheduled and manual ingestion.", refs = ["crates/eliot-daemon/src/automation/assignment.rs:109"] },
+  { stage = 12, what = "Use accepted trigger definitions and ordinary folder Task admission. Keep the stable brief identity and current folder eligibility checks.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:5", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:66", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:79", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:113", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:120", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:149"] },
+  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to qualify the selected route before claim and launch. The scheduled worker and Router::timer_run call assignment::prepare. Router::task_route_qualification belongs to the Task scheduler.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:53", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:83", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:187", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:271", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:285", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/command/task_execution.rs:1195"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_qualification"] },
+  { stage = 7, what = "Reuse committed folder source admission for scheduled and manual ingestion.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:109"] },
 ]
 
 [[entry]]

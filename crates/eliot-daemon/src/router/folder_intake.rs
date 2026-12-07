@@ -1,7 +1,8 @@
 //! Folder-backed trigger source selection and owner manual intake.
 
 use super::{Principal, Router, RpcParams, RpcReply, require_owner};
-use crate::{automation::assignment, common::now_ms};
+pub(super) mod assignment;
+use crate::common::now_ms;
 use eliot_core::api::{
     ProjectRegistrationView, TaskDefinition, TaskMutationResponse, TriggerAction,
     TriggerFolderIntakeRequest, TriggerFolderSource,
@@ -166,7 +167,7 @@ impl Router {
         &self,
         key: &str,
         folder: &Path,
-        versions: &[(String, crate::automation::assignment::BriefVersion)],
+        versions: &[(String, assignment::BriefVersion)],
     ) -> HashSet<String> {
         self.inner
             .assignment_observations

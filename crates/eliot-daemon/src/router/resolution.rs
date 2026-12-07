@@ -269,7 +269,7 @@ impl Router {
         })?;
         let (change, restart_ids) = {
             let mut store = self.inner.store.lock().await;
-            super::owner_inbox::check_binding(&store)?;
+            super::check_binding(&store)?;
             let change = store.settle_stopped(&request, now_ms())?;
             self.publish_locked(&change.events);
             let mut restart_ids = std::collections::BTreeSet::new();
@@ -398,7 +398,7 @@ impl Router {
         };
         let change = {
             let mut store = self.inner.store.lock().await;
-            super::owner_inbox::check_binding(&store)?;
+            super::check_binding(&store)?;
             let change = store.resolve_command_with_readback(
                 "owner",
                 &request,
@@ -518,7 +518,7 @@ impl Router {
         };
         let change = {
             let mut store = self.inner.store.lock().await;
-            super::owner_inbox::check_binding(&store)?;
+            super::check_binding(&store)?;
             let change = store.resolve_turn("owner", &request, proof.as_ref(), now_ms())?;
             self.publish_locked(&change.events);
             change
