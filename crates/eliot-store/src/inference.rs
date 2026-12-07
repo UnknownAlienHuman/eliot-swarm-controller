@@ -16,6 +16,29 @@ fn owner(client: &str) -> String {
     format!("memory_inference:{client}")
 }
 
+struct InferenceClientRetention<'a> {
+    client_id: &'a str,
+    retain_after_seq: i64,
+    write_retain_after_seq: i64,
+    expired_id_through_ms: i64,
+}
+
+fn update_inference_client_retention_tx(
+    tx: &Transaction<'_>,
+    retention: InferenceClientRetention<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE inference_clients SET retain_after_seq=?2,write_retain_after_seq=?3,expired_id_through_ms=?4
+                 WHERE client_id=?1",
+        params![
+            retention.client_id,
+            retention.retain_after_seq,
+            retention.write_retain_after_seq,
+            retention.expired_id_through_ms,
+        ],
+    )
+}
+
 fn replay(
     tx: &Connection,
     id: &str,

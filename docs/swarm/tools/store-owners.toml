@@ -509,7 +509,7 @@ callers = ["src/daemon.rs", "src/router/inference.rs"]
 [[table]]
 name = "inference_clients"
 owner = "src/inference.rs"
-legacy_writers = ["src/inference/continuity.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router/auth.rs", "src/router/inference.rs"]
 
 [[table]]
