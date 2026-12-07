@@ -508,8 +508,9 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
     }
 
-    /// Reuse the native adapter's exact start-plan validator in a tracked
-    /// reader. This lane cannot publish Agent facts or dispatch a native start.
+    /// Reuse the native adapter's start-plan validator in a tracked reader.
+    /// This advisory lane cannot publish Agent facts or dispatch a native start.
+    /// Git roots are resolved only after the real start re-verifies its checkout.
     pub(crate) async fn validate_retained_start(
         &self,
         mut agent: eliot_core::Agent,
@@ -590,7 +591,6 @@ impl PluginHost {
             params.effort_override = if caps.effort { overlay.effort } else { None };
             params.config_revision = Some(overlay.revision);
         }
-        params.commit_roots = super::commit_roots_for(&agent, &self.state.store).await?;
         let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
         let host = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
