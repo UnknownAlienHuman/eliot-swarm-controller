@@ -1,10 +1,10 @@
 //! Shared stand registration, expiry, external-repo Git proof, and offline cleanup.
 
-use crate::common::now_ms;
+use crate::common::{now_ms, parse_positive_duration_ms};
 use crate::git_monitor::{GitProbe, canonical_root, reject_links};
 use crate::platform::data_dir::{
-    DaemonLock, create_stand_root, lock_stand_removal, lock_transition, validate_stand_directory,
-    write_stand_record,
+    DaemonLock, check_directory_chain, create_stand_root, lock_stand_removal, lock_transition,
+    validate_stand_directory, write_stand_record,
 };
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
@@ -459,7 +459,7 @@ pub struct SettledRegistration {
 }
 
 pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
-    let ms = crate::automation::parse_positive_duration_ms(value).map_err(|_| {
+    let ms = parse_positive_duration_ms(value).map_err(|_| {
         Error::new(
             ErrorCode::Invalid,
             "TTL must be a positive duration (e.g. 30m, 24h, 7d)",
@@ -1104,37 +1104,6 @@ fn read_record<T: serde::de::DeserializeOwned>(
             error.column()
         ))
     })
-}
-
-pub fn check_directory_chain(path: &Path) -> Result<()> {
-    if path.components().any(|part| part == Component::ParentDir) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "stand path must not contain a parent-directory component",
-        ));
-    }
-    for ancestor in path
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-    {
-        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
-            Error::new(
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    ErrorCode::NotFound
-                } else {
-                    ErrorCode::PlatformIo
-                },
-                format!("inspect stand directory: {error}"),
-            )
-        })?;
-        if !metadata.is_dir() || is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "stand path must name a directory without symbolic links or reparse points",
-            ));
-        }
-    }
-    Ok(())
 }
 
 pub fn verify_stand_marker(root: &Path, registration: &StandRegistration) -> Result<()> {

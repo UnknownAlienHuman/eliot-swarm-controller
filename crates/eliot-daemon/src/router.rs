@@ -45,6 +45,7 @@ mod provider_resilience;
 mod quota;
 mod resolution;
 mod routing;
+pub(super) mod settings_repair;
 mod sources;
 mod status;
 mod swarm_usage;

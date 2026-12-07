@@ -3213,8 +3213,7 @@ impl Router {
         if config.auto_cleanup != Some(true) {
             return Ok(());
         }
-        let retention_ms =
-            crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let mut after = self
             .inner
             .automatic_cleanup
@@ -3464,8 +3463,7 @@ impl Router {
                 .automatic_cleanup
                 .lock_recover()
                 .first_sweep_complete;
-        let retention_ms =
-            crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let params = json!({"scope": "all", "continuation": after.clone()});
         let plan = self
             .auto_cleanup_plan(&params, retention_ms, !plan_only)
@@ -3560,7 +3558,7 @@ impl Router {
                 "the first complete daemon-startup cleanup sweep must be plan-only",
             ));
         }
-        let age = crate::automation::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let age = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         if let Some(reason) = self
             .automatic_cleanup_keep_reason(artifact, age, now_ms(), true)
             .await?

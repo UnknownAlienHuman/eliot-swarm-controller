@@ -1629,15 +1629,6 @@ edits = [
 ]
 
 [[entry]]
-path = "crates/eliot-daemon/src/config/recovery.rs"
-fate = "keep"
-stage = 12
-target = "operations.md"
-take = "сохранить Owner-only offline settings repair: подтвердить локального Owner, открыть существующий data dir и offline daemon lock, восстановить SecretPolicy с owner token, использовать тот же settings validator/revision writer; project source/candidate revisions связывать до save"
-why = "repair намеренно обходит только normal startup config failure: не обходит lock, validation, expected revision, settings.save transaction и response validation"
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-daemon/src/config/settings.rs"
 fate = "rewrite"
 stage = 7
@@ -3126,6 +3117,15 @@ edits = [
   { stage = 6, what = "Keep the current session-growth policy until Stage 7. Any resulting Runtime restart uses exact scoped custody and session readback before another start.", refs = ["crates/eliot-daemon/src/router/session_growth.rs:11"] },
   { stage = 7, what = "Stop new growth reactions, then read back admitted compact and switch commands by their original identity.", refs = ["crates/eliot-daemon/src/router/session_growth.rs:177", "crates/eliot-daemon/src/router/session_growth.rs:234", "crates/eliot-daemon/src/router/session_growth.rs:242", "crates/eliot-daemon/src/router/session_growth.rs:246"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/settings_repair.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "сохранить Owner-only offline settings repair: подтвердить локального Owner, открыть существующий data dir и offline daemon lock, восстановить SecretPolicy с owner token, использовать тот же settings validator/revision writer; project source/candidate revisions связывать до save"
+why = "repair намеренно обходит только normal startup config failure: не обходит lock, validation, expected revision, settings.save transaction и response validation"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/sources.rs"

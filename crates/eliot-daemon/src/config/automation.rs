@@ -61,7 +61,7 @@ impl AutomationConfig {
         if self.auto_cleanup_after.trim() != self.auto_cleanup_after
             || self.auto_cleanup_after.is_empty()
             || self.auto_cleanup_after.len() > 64
-            || crate::automation::parse_positive_duration_ms(&self.auto_cleanup_after).is_err()
+            || crate::common::parse_positive_duration_ms(&self.auto_cleanup_after).is_err()
         {
             return Err(core::Error::new(
                 ErrorCode::ProfileError,
