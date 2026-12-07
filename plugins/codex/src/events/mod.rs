@@ -2460,29 +2460,9 @@ impl EventProcessor {
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
             }
-            "turn/moderationMetadata" => {
-                if self.status.ready
-                    && params.get("threadId").and_then(Value::as_str)
-                        == self.status.thread_id.as_deref()
-                {
-                    let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                    if let Some(batch) = self.warnings.observe_moderation_metadata(
-                        self.status.thread_id.as_deref(),
-                        &params,
-                        &policy,
-                    )? {
-                        self.commit_warning_batch(batch).await?;
-                    } else {
-                        self.record_unclassified_native("codex.native_rpc.notification", method)
-                            .await?;
-                    }
-                } else if self.status.ready && params.get("threadId").is_none() {
-                    self.record_unclassified_native("codex.native_rpc.notification", method)
-                        .await?;
-                }
-                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
-                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
-            }
+            // Codex provides no versioned action contract for this opaque
+            // metadata. Its contents are never read or retained.
+            "turn/moderationMetadata" => {}
             _ if is_advisory_notification(method) => {}
             _ => {
                 if self.status.ready
