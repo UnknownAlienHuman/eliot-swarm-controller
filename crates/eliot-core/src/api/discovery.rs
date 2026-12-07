@@ -1011,10 +1011,10 @@ macro_rules! swarm_methods {
                 "Read the accepted trigger definitions and bounded firing checkpoints.", {};
             TriggersEdit: "triggers.edit", $crate::api::TriggersEditRequest => $crate::api::TriggersEditResponse,
                 true, [Owner], false, 30, direct triggers_edit(request, principal),
-                "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
+                checked, "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
             TriggerFolderIntake: "triggers.folder_intake", $crate::api::TriggerFolderIntakeRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct triggers_folder_intake(request, principal),
-                "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
+                checked, "Admit one folder brief from the selected accepted cron trigger.", {"id":$crate::api::discovery::EXAMPLE_ID,"trigger_id":"briefs","expected_rev":1};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
                 checked, "Preview the routing decision for a role; advisory only.", {"role":"worker"};
