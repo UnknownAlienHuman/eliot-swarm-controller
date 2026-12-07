@@ -735,7 +735,17 @@ async fn check_after_edit(
                     // The content walk ran out of time before the checker
                     // started: leave the check pending and retry it instead
                     // of recording a refusal for work that was never examined.
-                    release_project_check_obligations(router, &edit.review).await;
+                    // A failed release keeps checker_started rows a retry
+                    // could never claim, so say so instead of promising one.
+                    if !release_project_check_obligations(router, &edit.review).await {
+                        sync_fingerprint_stuck_wait(router, key).await;
+                        return CheckDisposition {
+                            uncertain: false,
+                            fingerprint: None,
+                            passed: None,
+                            retry: CheckRetry::No,
+                        };
+                    }
                     sync_fingerprint_deadline_wait(router, key, true).await;
                     log_error(
                         router,
@@ -1107,7 +1117,15 @@ async fn pre_dispatch_fingerprint(
         Ok(fingerprint) => fingerprint,
         Err(error) => {
             if fingerprint_deadline_elapsed(&error) {
-                release_project_check_obligations(router, review).await;
+                if !release_project_check_obligations(router, review).await {
+                    sync_fingerprint_stuck_wait(router, key).await;
+                    return Err(Box::new(CheckDisposition {
+                        uncertain: false,
+                        fingerprint: None,
+                        passed: None,
+                        retry: CheckRetry::No,
+                    }));
+                }
                 sync_fingerprint_deadline_wait(router, key, true).await;
                 log_error(
                     router,
@@ -1200,6 +1218,37 @@ async fn sync_fingerprint_deadline_wait(router: &Router, key: &WorkKey, blocked:
         .lock()
         .await
         .sync_project_check_fingerprint_wait(&key.agent, key.generation, wait.as_ref(), now_ms());
+    if let Err(error) = result {
+        log_error(
+            router,
+            "daemon.project_check_owner_wait_failed",
+            key,
+            0,
+            &error,
+        );
+    }
+}
+
+/// The obligation release failed, so a retry could never claim its rows.
+/// Say the check is stuck instead of promising an automatic retry; the next
+/// daemon restart abandons the checker_started rows as unknown.
+async fn sync_fingerprint_stuck_wait(router: &Router, key: &WorkKey) {
+    let wait = eliot_core::api::OwnerWait {
+        reason: format!(
+            "Project check stuck: the obligation release failed for {} generation {}; no automatic retry can claim it",
+            key.agent, key.generation
+        ),
+        next_step: "The check did not run. The stuck obligation is settled unknown at the next daemon restart; no edit will retry it before then."
+            .to_owned(),
+        next_at_ms: None,
+        owner_action: None,
+    };
+    let result = router
+        .inner
+        .store
+        .lock()
+        .await
+        .sync_project_check_fingerprint_wait(&key.agent, key.generation, Some(&wait), now_ms());
     if let Err(error) = result {
         log_error(
             router,
@@ -1311,10 +1360,12 @@ async fn settle_project_check_obligations(router: &Router, events: &[Event], out
     }
 }
 
-async fn release_project_check_obligations(router: &Router, events: &[Event]) {
+async fn release_project_check_obligations(router: &Router, events: &[Event]) -> bool {
     let mut store = router.inner.store.lock().await;
+    let mut released = true;
     for event in events {
         if let Err(error) = store.release_project_check_obligation(event) {
+            released = false;
             log_error(
                 router,
                 "daemon.project_worktree_obligation_release_failed",
@@ -1327,6 +1378,7 @@ async fn release_project_check_obligations(router: &Router, events: &[Event]) {
             );
         }
     }
+    released
 }
 
 async fn load_project_work(
