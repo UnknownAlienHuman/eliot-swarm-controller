@@ -181,6 +181,125 @@ impl<'connection> MailNoticeCommandCleanup<'connection> {
     }
 }
 
+pub(super) fn delete_agent_tree_messages(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)", [])
+}
+
+pub(super) fn clear_orphaned_message_presentations(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE messages SET presentation_command = NULL
+             WHERE presentation_command IS NOT NULL AND presented_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = messages.presentation_command)",
+        [],
+    )
+}
+
+pub(super) fn acknowledge_inline_mail(
+    connection: &rusqlite::Connection,
+    now: i64,
+    recipient: i64,
+    generation: i64,
+    command_id: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE messages SET presented_at = ?1, read_at = ?1, inline_ack_pending = 1
+         WHERE recipient = ?2 AND recipient_generation = ?3
+           AND presentation_command = ?4 AND presented_at IS NULL AND read_at IS NULL",
+        params![now, recipient, generation, command_id],
+    )
+}
+
+pub(super) fn confirm_inline_mail(
+    connection: &rusqlite::Connection,
+    recipient: i64,
+    generation: i64,
+    command_id: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE messages SET inline_ack_pending = 0
+         WHERE recipient = ?1 AND recipient_generation = ?2 AND presentation_command = ?3
+           AND inline_ack_pending = 1",
+        params![recipient, generation, command_id],
+    )
+}
+
+pub(super) fn rollback_inline_mail(
+    connection: &rusqlite::Connection,
+    recipient: i64,
+    generation: i64,
+    command_id: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE messages SET presented_at = NULL, read_at = NULL, inline_ack_pending = 0,
+             inline_wake_retries = MIN(2, inline_wake_retries + wake)
+         WHERE recipient = ?1 AND recipient_generation = ?2 AND presentation_command = ?3
+           AND inline_ack_pending = 1",
+        params![recipient, generation, command_id],
+    )
+}
+
+pub(super) const OWNER_WAIT_CLOSED: &str = "(recipient<>0 OR owner_wait_closed_at IS NOT NULL)";
+pub(super) const MAIL_ACKNOWLEDGED: &str = "read_at IS NOT NULL";
+const ACK_AGE: &str = "read_at <= ?1";
+pub(super) const ACK_UNPINNED: &str = "inline_ack_pending = 0";
+
+pub(super) fn prune_acknowledged_mail_select(owner_wait_closed: &str) -> String {
+    format!(
+        "SELECT delivery_id FROM messages
+        WHERE {MAIL_ACKNOWLEDGED} AND {ACK_AGE} AND {ACK_UNPINNED}
+          AND {owner_wait_closed}
+        ORDER BY read_at, delivery_id LIMIT ?2"
+    )
+}
+
+pub(super) fn delete_acknowledged_messages(
+    connection: &rusqlite::Connection,
+    delivery_cutoff: i64,
+    page_limit: i64,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        &format!(
+            "DELETE FROM messages WHERE delivery_id IN ({})",
+            prune_acknowledged_mail_select(OWNER_WAIT_CLOSED)
+        ),
+        params![delivery_cutoff, page_limit],
+    )
+}
+
+pub(super) fn delete_legacy_advisory_messages(
+    connection: &rusqlite::Connection,
+    candidate_ids: &[i64],
+) -> Result<usize> {
+    connection
+        .execute(
+            "DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?1))",
+            [encode_json(&candidate_ids)?],
+        )
+        .map_err(sql_error!())
+}
+
+pub(super) struct MessageCommandPresentationCleanup<'connection> {
+    statement: rusqlite::Statement<'connection>,
+}
+
+impl<'connection> MessageCommandPresentationCleanup<'connection> {
+    pub(super) fn prepare(connection: &'connection rusqlite::Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            statement: connection.prepare(
+                "UPDATE messages SET presentation_command=NULL WHERE presentation_command=?1 AND presented_at IS NULL",
+            )?,
+        })
+    }
+
+    pub(super) fn clear(&mut self, command_id: &str) -> rusqlite::Result<usize> {
+        self.statement.execute([command_id])
+    }
+}
+
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 

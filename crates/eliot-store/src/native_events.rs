@@ -1413,11 +1413,8 @@ fn ack_inline_mail_tx(
     command_id: &str,
     now: i64,
 ) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE messages SET presented_at = ?1, read_at = ?1, inline_ack_pending = 1
-         WHERE recipient = ?2 AND recipient_generation = ?3
-           AND presentation_command = ?4 AND presented_at IS NULL AND read_at IS NULL",
-        params![now, agent_num, generation, command_id],
+    db!(coordination::acknowledge_inline_mail(
+        tx, now, agent_num, generation, command_id
     ));
     Ok(())
 }
@@ -1444,11 +1441,8 @@ fn confirm_inline_mail_tx(
             presentation_command: &command,
         },
     ));
-    db!(tx.execute(
-        "UPDATE messages SET inline_ack_pending = 0
-         WHERE recipient = ?1 AND recipient_generation = ?2 AND presentation_command = ?3
-           AND inline_ack_pending = 1",
-        params![agent, generation, command],
+    db!(coordination::confirm_inline_mail(
+        tx, agent, generation, &command
     ));
     Ok(())
 }
@@ -1464,12 +1458,8 @@ pub(super) fn rollback_inline_mail_tx(
     let Some(command) = command_id_for_turn_tx(tx, agent, generation, turn)? else {
         return Ok(());
     };
-    db!(tx.execute(
-        "UPDATE messages SET presented_at = NULL, read_at = NULL, inline_ack_pending = 0,
-             inline_wake_retries = MIN(2, inline_wake_retries + wake)
-         WHERE recipient = ?1 AND recipient_generation = ?2 AND presentation_command = ?3
-           AND inline_ack_pending = 1",
-        params![agent, generation, command],
+    db!(coordination::rollback_inline_mail(
+        tx, agent, generation, &command
     ));
     Ok(())
 }
