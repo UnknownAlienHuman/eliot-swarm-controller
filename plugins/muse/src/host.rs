@@ -52,7 +52,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
-    path::Path,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -3394,26 +3395,22 @@ impl MusePlugin {
                 ));
             }
             client.notify("initialized", None, deadline).await?;
-            // The persisted view can be read without composing the session's
-            // retained permission profile. `session/read` can refuse an old
-            // auto-review profile on a credentialless history host even while
-            // the exact durable terminal remains available through `view/page`.
-            let turn = read_owned_turn_history(
-                &client,
-                &request.native_ref,
-                &request.turn_id,
-                None,
-                &[],
-                false,
-            )
-            .await?;
-            let terminal = turn.and_then(|turn| turn.status);
-            let outcome = match terminal.as_deref() {
-                Some("completed") => Some(TurnResolveStatus::Completed),
-                Some("failed") => Some(TurnResolveStatus::Failed),
-                Some("interrupted") => Some(TurnResolveStatus::Interrupted),
-                _ => None,
-            };
+            // A persisted view can synthesize a failed completion from an
+            // unfinished run prefix. Only the raw durable run terminal is
+            // sufficient for historical settlement.
+            let home = PathBuf::from(identity.muse_home);
+            let session_id = request.native_ref.clone();
+            let run_id = request.turn_id.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                read_durable_muse_terminal(&home, &session_id, &run_id, deadline)
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse history reader stopped unexpectedly",
+                )
+            })??;
             Ok(json!({"native_scope":request.native_scope,
                 "native_ref":request.native_ref,"turn_id":request.turn_id,"outcome":outcome}))
         };
@@ -4723,6 +4720,142 @@ pub(crate) fn muse_scope(muse_home: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("muse-home:{hash:016x}")
+}
+
+/// Read only the exact durable run terminal in Muse's retained session log.
+/// The projected view is deliberately excluded: it can synthesize failure.
+fn read_durable_muse_terminal(
+    home: &Path,
+    session_id: &str,
+    run_id: &str,
+    deadline: Instant,
+) -> Result<Option<TurnResolveStatus>> {
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    const MAX_LINE: u64 = 4 * 1024 * 1024;
+    const MAX_LINES: usize = 100_000;
+    let unavailable = || {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Muse durable history could not be verified",
+        )
+    };
+    let bytes = session_id.as_bytes();
+    if bytes.get(14) != Some(&b'7') {
+        return Err(unavailable());
+    }
+    let prefix = format!("{}{}", &session_id[..8], &session_id[9..13]);
+    let milliseconds = u64::from_str_radix(&prefix, 16).map_err(|_| unavailable())?;
+    let date = time::OffsetDateTime::from_unix_timestamp((milliseconds / 1000) as i64)
+        .map_err(|_| unavailable())?
+        .date();
+    let canonical_home = home.canonicalize().map_err(|_| unavailable())?;
+    let mut found = None;
+    for candidate_date in [date.previous_day(), Some(date), date.next_day()]
+        .into_iter()
+        .flatten()
+    {
+        if Instant::now() >= deadline {
+            return Err(unavailable());
+        }
+        let path = home
+            .join("sessions")
+            .join(format!("{:04}", candidate_date.year()))
+            .join(format!("{:02}", u8::from(candidate_date.month())))
+            .join(format!("{:02}", candidate_date.day()))
+            .join(session_id)
+            .join("session.jsonl");
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unavailable()),
+        };
+        if !metadata.is_file() || found.replace(path).is_some() {
+            return Err(unavailable());
+        }
+    }
+    let Some(path) = found else {
+        return Ok(None);
+    };
+    #[cfg(windows)]
+    if path_has_reparse_component(&path, &canonical_home) {
+        return Err(unavailable());
+    }
+    #[cfg(not(windows))]
+    {
+        let mut component = path.as_path();
+        while component != canonical_home {
+            if std::fs::symlink_metadata(component)
+                .map_err(|_| unavailable())?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(unavailable());
+            }
+            component = component.parent().ok_or_else(unavailable)?;
+        }
+    }
+    let file = std::fs::File::open(&path).map_err(|_| unavailable())?;
+    let metadata = file.metadata().map_err(|_| unavailable())?;
+    let final_path = eliot_plugin::file_final_path(&file).map_err(|_| unavailable())?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES || !final_path.starts_with(&canonical_home)
+    {
+        return Err(unavailable());
+    }
+    let mut reader = BufReader::new((&file).take(metadata.len()));
+    let mut line = Vec::new();
+    let mut outcome = None;
+    for _ in 0..MAX_LINES {
+        if Instant::now() >= deadline {
+            return Err(unavailable());
+        }
+        line.clear();
+        let size = (&mut reader)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| unavailable())?;
+        if size == 0 {
+            let latest = file.metadata().map_err(|_| unavailable())?;
+            if latest.len() != metadata.len() || latest.modified().ok() != metadata.modified().ok()
+            {
+                return Err(unavailable());
+            }
+            return Ok(outcome);
+        }
+        if size as u64 > MAX_LINE || !line.ends_with(b"\n") {
+            return Err(unavailable());
+        }
+        if !line
+            .windows(run_id.len())
+            .any(|part| part == run_id.as_bytes())
+        {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(&line).map_err(|_| unavailable())?;
+        if value.get("record_type").and_then(Value::as_str) != Some("event")
+            || value.get("durability").and_then(Value::as_str) != Some("durable")
+            || value.pointer("/stream/kind").and_then(Value::as_str) != Some("session")
+            || value.pointer("/stream/id").and_then(Value::as_str) != Some(session_id)
+            || value.get("payload_type").and_then(Value::as_str) != Some("runtime.session")
+            || value.pointer("/payload/kind").and_then(Value::as_str) != Some("run")
+            || value.pointer("/payload/run_id").and_then(Value::as_str) != Some(run_id)
+            || value.pointer("/payload/event/kind").and_then(Value::as_str) != Some("terminal")
+        {
+            continue;
+        }
+        let terminal = match value
+            .pointer("/payload/event/terminal")
+            .and_then(Value::as_str)
+        {
+            Some("completed") => TurnResolveStatus::Completed,
+            Some("failed") => TurnResolveStatus::Failed,
+            Some("cancelled") => TurnResolveStatus::Interrupted,
+            _ => return Err(unavailable()),
+        };
+        if outcome.replace(terminal).is_some() {
+            return Err(unavailable());
+        }
+    }
+    Err(unavailable())
 }
 
 #[cfg(windows)]
