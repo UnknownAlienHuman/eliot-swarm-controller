@@ -1182,6 +1182,7 @@ pub use owner_decisions::{
     MissingWork, OwnerDecisionAdmission, OwnerInboxPage, OwnerProjection, StuckStates,
     WorkCommitProof, WorkCommitRequest,
 };
+mod chat_organization;
 mod observer_live;
 mod organization;
 mod processes;

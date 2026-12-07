@@ -1107,7 +1107,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ("attention_wakes", "recipient"),
         ("completion_digests", "parent"),
         ("artifacts", "agent"),
-        ("chat_organization", "agent"),
+    ] {
+        delete_db!(tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
+            []
+        ));
+    }
+    delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
+    for (table, column) in [
         ("git_checkpoints", "agent"),
         ("git_checkpoint_restore_points", "agent"),
         ("git_work_tasks", "agent"),

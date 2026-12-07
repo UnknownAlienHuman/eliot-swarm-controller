@@ -2522,13 +2522,13 @@ impl Store {
                     // An existing row (a menu write raced the handoff)
                     // moves to a new revision like any overlay write, so
                     // a menu that read it before the switch is refused.
-                    db!(tx.execute(
-                            "INSERT INTO chat_organization(agent, project_link, tags, continued_from)
-                             VALUES (?1, NULL, '[]', ?2)
-                             ON CONFLICT(agent) DO UPDATE SET continued_from = excluded.continued_from,
-                                 revision = chat_organization.revision + 1",
-                            params![created, request.from],
-                        ));
+                    db!(chat_organization::record_chat_continuation_tx(
+                        &tx,
+                        chat_organization::ChatContinuation {
+                            agent: created,
+                            continued_from: &request.from,
+                        },
+                    ));
                     // The event names B's row as this write left it, so a
                     // loaded sidebar refreshes B by id at its revision.
                     let (organization, tags, revision) =

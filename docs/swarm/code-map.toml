@@ -4295,6 +4295,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/chat_organization.rs"
+fate = "keep"
+stage = 1
+target = "store.md"
+take = "Keep display overlay writes in their callers' existing transactions."
+why = "The chat organization overlay is written by organization, handoff and Agent deletion."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/organization.rs"
 fate = "keep"
 stage = 1

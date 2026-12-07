@@ -1002,13 +1002,15 @@ impl Store {
                         )
                     }
                 };
-                db!(tx.execute(
-                    "INSERT INTO chat_organization(agent, project_link, tags, revision, content_source)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(agent) DO UPDATE SET project_link = excluded.project_link,
-                         tags = excluded.tags, revision = excluded.revision,
-                         content_source = excluded.content_source",
-                    params![num, link, tags, revision, content_source],
+                db!(chat_organization::upsert_chat_overlay_tx(
+                    &tx,
+                    chat_organization::ChatOverlayUpdate {
+                        agent: num,
+                        project_link: link.as_deref(),
+                        tags_json: &tags,
+                        revision,
+                        content_source: content_source.as_deref(),
+                    },
                 ));
                 // The event row is the Agent's `agent.list` placement as
                 // this write left it, read through the same group key.
