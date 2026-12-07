@@ -183,7 +183,7 @@ callers = ["src/router/work_truth.rs"]
 [[table]]
 name = "background_process_wakes"
 owner = "src/background_wakes.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/wakes.rs"]
+legacy_writers = []
 callers = ["src/router.rs", "src/router/background_wake.rs"]
 
 [[table]]

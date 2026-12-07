@@ -1076,13 +1076,13 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     for (table, column) in [
         ("workspaces", "agent"),
         ("agent_wakes", "agent"),
-        ("background_process_wakes", "agent"),
     ] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(background_wakes::delete_agent_tree_background_wakes_tx(tx));
     delete_db!(delete_agent_tree_turns(tx));
     delete_db!(tx.execute(
         "DELETE FROM pending_requests WHERE agent IN (SELECT id FROM deleted_agents)",
