@@ -1975,6 +1975,15 @@ why = "перечисление имён NTFS для регенерируемы�
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/script_file/measurement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep bounded directory walks, identity checks, and resumable scan cursors."
+why = "The platform file layer provides the same measurements to Router reporting and publication cache cleanup."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/runtime_protocol.rs"
 fate = "keep"
 stage = 6

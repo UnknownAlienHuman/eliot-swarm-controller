@@ -4,6 +4,9 @@ use super::Directory;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::time::Duration;
+
+pub(crate) const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
 
 #[expect(
     clippy::disallowed_methods,
