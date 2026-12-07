@@ -366,7 +366,7 @@ callers = []
 [[table]]
 name = "git_checkpoints"
 owner = "src/work_truth.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/router.rs",
     "src/router/context_notes.rs",

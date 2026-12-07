@@ -1072,17 +1072,13 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         []
     ));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
-    for (table, column) in [
-        ("artifacts", "agent"),
-    ] {
-        delete_db!(tx.execute(
-            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
-            []
-        ));
-    }
+    delete_db!(tx.execute(
+        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        []
+    ));
     delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
+    delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
     for (table, column) in [
-        ("git_checkpoints", "agent"),
         ("git_checkpoint_restore_points", "agent"),
         ("git_work_tasks", "agent"),
     ] {
