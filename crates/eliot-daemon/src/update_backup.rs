@@ -23,8 +23,8 @@ use eliot_client::DaemonInfo;
 
 mod retention;
 pub(crate) use retention::{
-    RUNTIME_TEMP_VARIABLES, apply_runtime_temp_environment, prepare_runtime_temp,
-    sweep_runtime_retention,
+    RUNTIME_TEMP_VARIABLES, RuntimeRetentionObservation, apply_runtime_temp_environment,
+    prepare_runtime_temp, sweep_runtime_retention,
 };
 
 const CONTROL_LOG: &str = "control.log";

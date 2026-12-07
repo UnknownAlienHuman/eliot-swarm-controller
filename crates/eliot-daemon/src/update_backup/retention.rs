@@ -138,10 +138,17 @@ struct RetirementReceipt {
     part_hashes: Vec<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct RuntimeRetentionObservation {
+    pub(crate) journal: Option<String>,
+    pub(crate) target: Option<ExecutionScope>,
+}
+
 pub(crate) fn sweep_runtime_retention(
     root: &Path,
     store: &StoreHandle,
     after: &mut Option<String>,
+    observation: &mut RuntimeRetentionObservation,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
     #[cfg(windows)] remove_temp: fn(
@@ -150,6 +157,7 @@ pub(crate) fn sweep_runtime_retention(
         &str,
     ) -> Result<()>,
 ) -> Result<()> {
+    *observation = RuntimeRetentionObservation::default();
     let plugins = root.join("plugins");
     if !plugins
         .try_exists()
@@ -171,13 +179,17 @@ pub(crate) fn sweep_runtime_retention(
         *after = None;
         return Ok(());
     };
+    observation.journal = Some(name.clone());
     *after = Some(name.clone());
+    #[cfg(windows)]
+    let mut temp_scope = None;
     #[cfg(windows)]
     let temp: Result<Option<_>> = (|| {
         let parent = crate::platform::script_file::Directory::open(&plugins)?;
         let Some((record, bytes)) = read_runtime_temp(&parent, &name)? else {
             return Ok(None);
         };
+        temp_scope = Some(record.binding.scope.clone());
         let writer = match retention_writer(store) {
             Ok(writer) => writer,
             Err(error) if error.code == ErrorCode::Busy => return Ok(None),
@@ -201,12 +213,20 @@ pub(crate) fn sweep_runtime_retention(
     };
     #[cfg(windows)]
     {
-        if let Some((parent, record, bytes)) = temp? {
+        if let Some((parent, record, bytes)) = temp.inspect_err(|_| {
+            observation.target = temp_scope.clone();
+        })? {
             let parent = std::sync::Arc::new(parent);
-            remove_temp(parent.clone(), &record.directory, &record.identity)?;
+            remove_temp(parent.clone(), &record.directory, &record.identity).inspect_err(|_| {
+                observation.target = temp_scope.clone();
+            })?;
             // A crash after removal leaves a retryable record, with no live writer.
             // The existing relative removal checks the originally read bytes.
-            parent.remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)?;
+            parent
+                .remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)
+                .inspect_err(|_| {
+                    observation.target = temp_scope.clone();
+                })?;
         }
     }
     result

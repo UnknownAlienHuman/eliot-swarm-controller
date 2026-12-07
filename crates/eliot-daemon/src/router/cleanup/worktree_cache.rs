@@ -473,6 +473,7 @@ impl Router {
                 break;
             }
             let path = policy.redact_bounded(&candidate.cache.path.to_string_lossy(), 4096);
+            let cache_id = candidate.cache.identity.clone();
             let (bytes, error) = match self
                 .reclaim_cache(
                     &candidate.binding,
@@ -491,7 +492,7 @@ impl Router {
                 crate::logging::record(
                     &policy,
                     "daemon.worktree_cache_cleanup_failed",
-                    &[("cache", &path)],
+                    &[("path", &path), ("cache_id", &cache_id)],
                     Some(&error),
                 );
                 if bytes == 0 {
@@ -724,6 +725,7 @@ impl Router {
         let mut items = Vec::new();
         for cache in caches {
             let path = cache.path.to_string_lossy().into_owned();
+            let cache_id = cache.identity.clone();
             let bytes = if reclaim {
                 if Instant::now() >= deadline {
                     break;
@@ -740,7 +742,7 @@ impl Router {
                     crate::logging::record(
                         &policy,
                         "daemon.worktree_cache_cleanup_failed",
-                        &[("cache", &path)],
+                        &[("path", &path), ("cache_id", &cache_id)],
                         Some(&error),
                     );
                     if bytes == 0 {

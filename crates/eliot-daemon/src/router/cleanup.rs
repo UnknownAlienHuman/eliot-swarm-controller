@@ -3215,17 +3215,19 @@ impl Router {
         let root = self.inner.data_root.clone();
         let store = self.inner.store.clone();
         let policy = self.secret_policy_snapshot();
-        let (after, result) = tokio::task::spawn_blocking(move || {
+        let (after, observation, result) = tokio::task::spawn_blocking(move || {
+            let mut observation = crate::update_backup::RuntimeRetentionObservation::default();
             let result = crate::update_backup::sweep_runtime_retention(
                 &root,
                 &store,
                 &mut after,
+                &mut observation,
                 retention_ms,
                 &policy,
                 #[cfg(windows)]
                 remove_runtime_temp,
             );
-            (after, result)
+            (after, observation, result)
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Runtime retention sweep stopped"))?;
@@ -3233,7 +3235,42 @@ impl Router {
             .automatic_cleanup
             .lock_recover()
             .runtime_retention_after = after;
-        result
+        if let Err(error) = result {
+            // The selected journal and validated temp binding are only known
+            // inside the sweep. Early setup failures still reach the caller.
+            let valid_id = |id: &str| {
+                eliot_core::validate_command_id(id).is_ok()
+                    && id.trim() == id
+                    && !id.chars().any(char::is_control)
+            };
+            let mut ids = Vec::new();
+            if let Some(journal) = observation.journal.as_deref() {
+                ids.push(("runtime_journal", journal));
+            }
+            match observation.target.as_ref() {
+                Some(eliot_core::ExecutionScope::TaskAttempt {
+                    task_id,
+                    attempt_id,
+                    ..
+                }) if valid_id(task_id) && valid_id(attempt_id) => {
+                    ids.push(("task_id", task_id.as_str()));
+                    ids.push(("attempt", attempt_id.as_str()));
+                }
+                Some(eliot_core::ExecutionScope::AgentGeneration { agent_id, .. })
+                    if eliot_core::parse_agent_id(agent_id).is_ok() =>
+                {
+                    ids.push(("agent", agent_id.as_str()));
+                }
+                _ => {}
+            }
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.runtime_retention_failed",
+                &ids,
+                Some(&error),
+            );
+        }
+        Ok(())
     }
 
     /// Release a terminal generation's caches via the ordinary automatic lane.
