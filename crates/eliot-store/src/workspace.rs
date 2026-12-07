@@ -3809,13 +3809,14 @@ impl Store {
                                     }
                                 } else {
                                     prior.as_ref() == Some(&drift.prior)
-                                        && head.get(..drift.reflog_to.len()).is_some_and(|prefix| {
-                                            prefix.eq_ignore_ascii_case(&drift.reflog_to)
-                                        })
+                                        && (head == drift.reflog_to
+                                            || prior_detached_start_applied(
+                                                &tx, agent_num, &workspace,
+                                            )?)
                                         && drift
                                             .git_checkout
                                             .as_ref()
-                                            .is_none_or(|proof| proof.head == head)
+                                            .is_none_or(|proof| proof.head == drift.reflog_to)
                                         && drift.native_generation == command.command.generation
                                 };
                                 drift.original_branch == workspace.requested_branch

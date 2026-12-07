@@ -5481,9 +5481,14 @@ while read -r old new ref; do
         "checkout: moving from "*)
             if [ -z "$destination" ]; then
                 case "$subject" in *" to "*) destination=${subject##* to } ;; *) exit 0 ;; esac
-                [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
-                case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
-                [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
+                if [ "$destination" = HEAD ]; then
+                    [ "$commit" = "$new" ] || exit 0
+                    destination=$new
+                else
+                    [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
+                    case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
+                    [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
+                fi
             fi
             ;;
         "commit: "*)

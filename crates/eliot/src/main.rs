@@ -335,14 +335,17 @@ fn record_git_head_hook(committed: bool) {
             let Some(destination) = subject.rsplit_once(" to ").map(|(_, token)| token) else {
                 return;
             };
-            if !(7..=64).contains(&destination.len())
-                || !destination.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || !new.starts_with(destination)
-                || commit != new
+            if destination == "HEAD" && commit == new {
+                new.to_owned()
+            } else if (7..=64).contains(&destination.len())
+                && destination.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && new.starts_with(destination)
+                && commit == new
             {
+                destination.to_owned()
+            } else {
                 return;
             }
-            destination.to_owned()
         }
     } else if subject.starts_with("commit: ")
         && receipt.is_empty()

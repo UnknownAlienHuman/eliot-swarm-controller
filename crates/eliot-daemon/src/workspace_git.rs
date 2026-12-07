@@ -167,9 +167,10 @@ fn owned_checkout(
 
 fn checkout_endpoint(value: &str, commit: &str) -> String {
     let value = value.strip_prefix("refs/heads/").unwrap_or(value);
-    if (4..=64).contains(&value.len())
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && commit.starts_with(value)
+    if value == "HEAD" && is_git_oid(commit)
+        || (4..=64).contains(&value.len())
+            && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && commit.starts_with(value)
     {
         commit.to_owned()
     } else {
@@ -1427,7 +1428,26 @@ impl WorkspaceGit {
                 .map(|start| read_checkout_evidence(&subject.target, start))
                 .transpose()?
                 .unwrap_or_default();
-            let mut expected_to = target_head.as_str();
+            let checkout_head = checkouts.first().map(|checkout| checkout.head.as_str());
+            if let Some(checkout_head) = checkout_head
+                && checkout_head != target_head
+            {
+                let start = prior_start.ok_or_else(|| {
+                    problem(
+                        ErrorCode::WorkspaceBranchUnattributed,
+                        "prior generation has no start-bound commit evidence",
+                    )
+                })?;
+                self.verify_detached_commit_chain(
+                    &subject.target,
+                    start,
+                    checkout_head,
+                    target_head,
+                    deadline,
+                )
+                .await?;
+            }
+            let mut expected_to = checkout_head.unwrap_or(target_head).to_owned();
             let mut before_seq = i64::MAX;
             let mut newest_proof = None;
             let mut reached_prior = false;
@@ -1521,7 +1541,7 @@ impl WorkspaceGit {
                 if reached_prior {
                     break;
                 }
-                expected_to = &checkout.from;
+                expected_to = checkout.from.clone();
             }
 
             if !reached_prior {
