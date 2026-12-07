@@ -2465,8 +2465,9 @@ mod cleanup {
 
     use super::*;
     use crate::task_attempts::{
-        TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
-        settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
+        TASK_WORKSPACE_CLEANUPS, TASK_WORKSPACE_READER_V3_WRITES_ENABLED,
+        TaskRestartCleanReleaseAuthorization, settle_task_cleanup_workspace_tx,
+        task_cleanup_workspace_on,
     };
     use eliot_core::api::{
         OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
@@ -2522,6 +2523,16 @@ mod cleanup {
     impl Store {
         pub fn has_due_task_cleanup(&self, task: &str, now: i64) -> Result<bool> {
             self.ensure_committed_reads()?;
+            if !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
+                let terminal: bool = db!(self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status IN ('done','cancelled'))",
+                    [task],
+                    |row| row.get(0),
+                ));
+                if !terminal {
+                    return Ok(false);
+                }
+            }
             Ok(db!(self.connection.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE task_id=?1 AND deadline<=?2)"),
                 params![task, now], |row| row.get(0),
@@ -2600,6 +2611,12 @@ mod cleanup {
                 )? {
                     return Ok(None);
                 }
+                if restart_clean_release.is_some()
+                    && !terminal
+                    && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED
+                {
+                    return Err(reader_v3_cleanup_wait());
+                }
                 let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
                 let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
                 let id = ulid::Ulid::generate().to_string();
@@ -2640,6 +2657,12 @@ mod cleanup {
                 };
                 if step.reconciling || step.effect != effect {
                     return Ok(Change { value: false, events: Vec::new() });
+                }
+                if step.admission.restart_clean_release.is_some()
+                    && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED
+                    && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+                {
+                    return Err(reader_v3_cleanup_wait());
                 }
                 if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                     return Err(cleanup_integrity());
@@ -3104,6 +3127,13 @@ mod cleanup {
             params![scope.task, task_rev],
             |row| row.get(0),
         )))
+    }
+
+    fn reader_v3_cleanup_wait() -> Error {
+        Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "Restart-clean Workspace release awaits reader-v3 deployment",
+        )
     }
 
     fn cancel_unstarted_cleanup_tx(

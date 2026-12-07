@@ -8,9 +8,9 @@ use super::tasks::{
 };
 use super::*;
 
-// Reader v2 cannot safely replay a Task Workspace custody transfer. Keep Start
-// retryable until the reader-v3 release is deployed.
-const TASK_WORKSPACE_TRANSFER_WRITES_ENABLED: bool = false;
+// Reader v2 cannot resume transferred custody or an active restart-clean
+// Workspace release. Keep both writes retryable until reader v3 is deployed.
+pub(crate) const TASK_WORKSPACE_READER_V3_WRITES_ENABLED: bool = false;
 
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -5311,7 +5311,7 @@ mod workspaces {
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
             let copy_from = predecessor.as_ref().filter(|_| bound_branch.is_some());
-            if copy_from.is_some() && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+            if copy_from.is_some() && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
                 return Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
                     "Bound Workspace transfer awaits reader-v3 deployment",
@@ -5754,7 +5754,7 @@ mod workspaces {
         {
             return Err(unproven());
         }
-        if bound_branch && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+        if bound_branch && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Bound Workspace transfer awaits reader-v3 deployment",

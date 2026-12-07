@@ -125,6 +125,10 @@ Workspace requires compatibility version 3 until its successor releases custody.
 The release that introduces compatibility version 3 keeps transferred Workspace writes
 disabled. Enable them only after that release is deployed, so rollback to the
 previous release can still read every committed Workspace custody row.
+The same deployment gate holds active `restart_clean` Workspace release before
+the first cleanup journal write. Its successor Start remains retryable with a
+visible custody blocker; terminal Task cleanup remains available. Enable both
+writes only when the rollback target can finish active cleanup.
 
 ### Запуск Task
 
