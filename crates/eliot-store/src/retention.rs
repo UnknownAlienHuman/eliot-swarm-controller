@@ -607,7 +607,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        detach_first_messages_tx(&tx, &doomed).map_err(sql_error!())?;
+        // Preserve the input rows and retire the expansion before deleting its other members.
+        detach_first_message_commands(
+            &tx,
+            doomed
+                .iter()
+                .filter(|member| member.first_owner_message_ref)
+                .map(|member| member.id.as_str()),
+        )
+        .map_err(sql_error!())?;
         let deleted = delete_commands_tx(
             &tx,
             doomed
@@ -1269,20 +1277,6 @@ fn subtree_members_tx(
         ));
     }
     Ok((members, false))
-}
-
-/// Preserve the input rows and retire the expansion before deleting its other members.
-fn detach_first_messages_tx(
-    tx: &Transaction<'_>,
-    members: &[SubtreeMember],
-) -> rusqlite::Result<()> {
-    detach_first_message_commands(
-        tx,
-        members
-            .iter()
-            .filter(|member| member.first_owner_message_ref)
-            .map(|member| member.id.as_str()),
-    )
 }
 
 /// The shared leaf-first physical command cleanup for retention and explicit Agent deletion.
