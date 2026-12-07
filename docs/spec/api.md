@@ -555,6 +555,7 @@ command id frozen at claim. The settled event's persisted `kind` is exactly
 | `routing.preview` | owner-only advisory `RoutingDecision` for a role, computed like admission without admitting, freezing or reserving; see configuration |
 | `timer.get/run` | owner-only timer read and idempotent manual firing |
 | `goal.set` | Replay an accepted Owner Agent Goal write with the original request. Create or edit a Task for new managed work. |
+| `goal.retirement_status` | Owner read of the Store evidence that permits retirement of the legacy Agent Goal driver. |
 | `goal.get/pause/clear/resume/round` | Owner controls and readback for retained Eliot-mode Agent Goals and their rounds. |
 | `provider.holds/clear_hold` | owner-only provider hold readback and constrained correction |
 | `events.bounds/read/subscribe` | journal bounds, persisted replay and bounded live delivery |
@@ -2577,6 +2578,10 @@ workspace/worktree/base overrides still use normal launch validation. The route
 preserves A's project authorization scope for handoff. The new Agent records the
 registration resolved from its workspace. No launch prompt or parent override is accepted.
 
+The handoff can carry the source's retained Goal. Switching into a different
+Project with a Goal check returns `unsupported` before the source Stop.
+Create a Task in that Project for checked work.
+
 A switch reusing its source's preset carries each frozen launch override into
 the successor unless the Owner supplies that selector. An explicit Owner switch
 to a different named profile of the same harness also carries the overrides,
@@ -3830,7 +3835,10 @@ bound. `stand down` and `stand prune` report the skipped count as
 After proving the stand daemon stopped, `stand down`, `stand prune`, and parent
 `cleanup` remove stand files owned by the stand, including its scratch
 repository, and remove stand-created clean worktrees in external repositories
-under the `#885` write fence. Detached stand-created branches in external
+under the `#885` write fence. Recorded chat workspaces under the stand's
+derived chats root are removed with a matching directory identity, and the
+chats root itself once empty; chats under an explicit `daemon.chats_root`
+and the Owner's chats root are never touched. Detached stand-created branches in external
 repositories are retired to local `refs/eliot/archive/<branch>` refs. A worktree
 or branch from the stand Store is touched
 only when the external creation record matches its repository common directory,
@@ -3962,6 +3970,7 @@ swarm provider holds [--after SCOPE] [--limit N]
 swarm provider clear-hold SCOPE --corrective-evidence credentials_updated|configuration_updated|owner_verified [--expected-probe-command ID]
 swarm project assignment claim PROJECT [AGENT] [--generation N] [--revision REVISION] [--remote INSTANCE --grant-revision REV]
 swarm project assignment launch PROJECT --profile P [--adopt-worktree PATH] [--no-policy REASON] [--goal-json JSON_OBJECT]
+swarm task manager-start --task-id TASK --expected-rev REV
 swarm plugin NAME | plugin-test ... | hook ... | mcp
 swarm harnesses | doctor | quota --harness H [--profile P] | identity
 swarm launch-queue [INTENT] [--project P] [--after A]

@@ -120,7 +120,7 @@ const INSTRUCTIONS: &str = "instructions.json";
 const MAX_INSTRUCTIONS_BYTES: usize = 896 * 1024;
 const MAX_OMISSION_SOURCES: usize = 32;
 
-async fn task_blob(
+pub(super) async fn task_blob(
     git: &GitProbe,
     root: &Path,
     commit: &str,
@@ -405,7 +405,7 @@ pub(crate) async fn record_task_inputs(
         INSTRUCTIONS.to_owned(),
     ));
     let tree = write_tree(&git, &root, &files, deadline).await?;
-    publish_task(&git, &root, task_ref, &tree, &commit, deadline).await?;
+    publish_task(&git, &root, task_ref, &tree, &commit, None, deadline).await?;
     Ok(inputs)
 }
 

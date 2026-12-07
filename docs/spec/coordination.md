@@ -982,21 +982,14 @@ Conditions are one of:
   the caller's current `agent.processes` or workspace-process scope. The Store
   verifies the owner is that exact Agent generation; an unknown observation
   does not count as exit.
-- `argv_exit0 {run_id}`: wait for an existing `run` command. Admission rechecks
-  the command's retained owner-approved rule origin and requires the frozen
-  event's Agent, generation and workspace to match the caller's exact current
-  binding. Timer runs and runs without that event binding are ineligible. Only
-  an applied `ScriptRunApplied` receipt with known zero exit, quiescent custody
-  and known custody reports success. A definite `script_exit_failed` receipt
-  with a known nonzero direct exit also wakes the Agent with its exit code and
-  bounded redacted stderr tail from the retained Run outcome. Failed receipts
-  without that exact exit proof do not claim a nonzero code; malformed or
-  unknown receipts remain unknown. This condition never starts an Agent-supplied
-  argv.
 - `child_completion {turn}`: one exact retained turn of a direct child in its
   current generation. Reconciliation uses the same exact-turn projection as
   `swarm.wait`; an unknown child turn does not count as finished.
 - `seconds {seconds}`: elapsed from durable admission time.
+
+New `argv_exit0` registrations return `unsupported`. Same-ID retries
+return the original acknowledgement. A previously admitted Run wake still
+evaluates its exact receipt and uses its reserved delivery ID.
 
 A condition may become true while the caller's turn is still running. The
 daemon records one bounded fact, then waits until that exact turn is completed

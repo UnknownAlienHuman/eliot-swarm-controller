@@ -88,6 +88,42 @@ Provider quota governs admission. Goal usage is accounting only. Legacy cost
 caps and missing cost evidence do not gate rounds. The Owner can resume a Goal
 blocked by old cost accounting while retaining its definition and usage history.
 
+Before retiring the legacy driver, run `swarm goal retirement-status` on the
+drain release. It reads one committed Store snapshot of legacy launch intents,
+Goals, rounds and process custody, continuation commands, and audit cycles.
+The auditor's frozen profile identifies its pending Stops and custody even
+after Goal Clear removes the audit cycle. A nonzero count keeps the retirement
+gate closed.
+
+The ProjectAssignment launch owns a manager lease for the project team. For
+managed planning, create an aggregate Task and call `task.manager.start`
+with its current revision. A lease launch with an explicit or inherited Goal
+returns `unsupported` before Workspace preparation. The Owner can
+choose a plain manager with an explicit policy opt-out. Exact retries of
+previously accepted manager launches return the original assignment receipt.
+
+Agent switch and Project transfer continue retained Agent work. A successor
+keeps a Goal already frozen in its admitted launch, and the same handoff or
+transfer Commit can move the retained source Goal. Preparing a successor
+does not create a Goal from current Project policy. An Agent switch into a
+different Project with a Goal check returns `unsupported` before dispatching
+the source Stop. Create a Task in the destination Project for checked work.
+The queue can still recover a launch intent accepted before the plain Agent
+decision was persisted. Its original admission and frozen successor launch
+remain under their existing IDs.
+
+Control journal compatibility version 2 accepts bound launch controls. The original Task
+admission owns the checkout, Git common directory, qualified executor route,
+base commit and requested worktree branch. Claim and Start enforce those
+bindings after restart and after an edit replaces an unsent Start. The
+Workspace still uses the generated path for its exact Attempt and verifies
+the requested branch at that path. A stopped predecessor can supply a
+verified handoff tip with the original comparison base.
+
+The launch writer may emit bound controls after the previous release can
+enforce them. Readers 0 and 1 reject the bound control method during rollback
+preflight. Existing launch controls retain their original encoding.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

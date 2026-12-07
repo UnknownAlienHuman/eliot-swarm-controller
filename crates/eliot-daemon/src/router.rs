@@ -76,7 +76,7 @@ pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
-use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions, UnknownCommands};
+use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions};
 use crate::{
     bus::Bus,
     common::{now_ms, valid_environment_name},
@@ -288,8 +288,6 @@ struct RouterInner {
     cloud_mcp_credential: OnceLock<String>,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    unknown_commands: UnknownCommands,
-    unknown_causes: Arc<Mutex<HashMap<String, String>>>,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
@@ -298,8 +296,6 @@ struct RouterInner {
     catalog_updates: tokio::sync::watch::Sender<catalog::AggregateUpdate>,
     owner_submissions: OwnerSubmissionQueue,
     command_submits: CommandSubmissionQueue,
-    var_writes: Arc<Mutex<crate::rpc_latency::variable_writes::VarWriteQueue>>,
-    var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
     workspaces: WorkspaceManager,
@@ -310,7 +306,6 @@ struct RouterInner {
     /// Worker names already reported as unregistered. In-memory only, so a
     /// restart logs each missing registration once more.
     worker_registration_missing_logged: Mutex<HashSet<String>>,
-    turn_history_unsupported: Mutex<TurnHistoryUnsupported>,
     automatic_cleanup: Mutex<cleanup::AutomaticCleanupState>,
     cleanup_worker: Mutex<Option<String>>,
     mode: Arc<AtomicU8>,
@@ -357,51 +352,9 @@ struct RouterInner {
     launch_arbitration: watch::Sender<u64>,
     direct_launches: Mutex<launch_queue::DirectLaunches>,
     usage_summary_cache: Mutex<UsageSummaryCache>,
-    recent_patch_reads: patch_digest::PatchReadCache,
 }
 
 const USAGE_SUMMARY_CACHE_CAPACITY: usize = 8;
-
-/// Historical native-turn readbacks already refused as unsupported, by
-/// (agent, generation): the stand refusal is stable for the generation,
-/// so a retry would only repeat the refused plugin open and its log.
-/// Bounded and in-memory only: caching a newer generation drops that
-/// agent's older generations, entries past the cap evict oldest-first,
-/// and a restart logs each refusal once more.
-#[derive(Default)]
-struct TurnHistoryUnsupported {
-    seen: HashSet<(String, i64)>,
-    order: VecDeque<(String, i64)>,
-}
-
-impl TurnHistoryUnsupported {
-    /// Bound on retained refusals; far above one stand's agent generations.
-    const CAPACITY: usize = 4_096;
-
-    fn contains_key(&self, key: &(String, i64)) -> bool {
-        self.seen.contains(key)
-    }
-
-    fn insert(&mut self, key: (String, i64)) {
-        if !self.seen.insert(key.clone()) {
-            return;
-        }
-        // A newer generation supersedes the agent's older refusals.
-        self.order.retain(|prior| {
-            let superseded = prior.0 == key.0 && prior.1 < key.1;
-            if superseded {
-                self.seen.remove(prior);
-            }
-            !superseded
-        });
-        self.order.push_back(key);
-        while self.order.len() > Self::CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            }
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct UsageSummaryCacheKey {
@@ -770,7 +723,6 @@ impl Router {
         let stand_store_root = crate::config::stand_store_root(&data_root)?;
         let secrets: SecretSet = Arc::new(Mutex::new(HashSet::from([owner_token.clone()])));
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
-        let unknown_commands: UnknownCommands = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
         let (operation_cancellation, _) = watch::channel(false);
         let (goal_reconcile, _) = watch::channel(0_u64);
@@ -797,7 +749,6 @@ impl Router {
             bus.clone(),
             Arc::clone(&secrets),
             Arc::clone(&agent_credentials),
-            Arc::clone(&unknown_commands),
             progress.clone(),
             monitoring.clone(),
             Arc::clone(&acl_notices),
@@ -829,8 +780,6 @@ impl Router {
                 cloud_mcp_credential: OnceLock::new(),
                 secrets,
                 agent_credentials,
-                unknown_commands,
-                unknown_causes: Arc::default(),
                 assignment_observations: Mutex::default(),
                 catalog_cache,
                 allowance_reads: Mutex::new(quota::AllowanceReads::default()),
@@ -839,8 +788,6 @@ impl Router {
                 catalog_updates: tokio::sync::watch::channel(None).0,
                 owner_submissions: OwnerSubmissionQueue::default(),
                 command_submits: CommandSubmissionQueue::default(),
-                var_writes: Arc::default(),
-                var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
                 workspaces: workspaces.clone(),
@@ -861,7 +808,6 @@ impl Router {
                         .collect(),
                 ),
                 worker_registration_missing_logged: Mutex::new(HashSet::new()),
-                turn_history_unsupported: Mutex::new(TurnHistoryUnsupported::default()),
                 automatic_cleanup: Mutex::new(cleanup::AutomaticCleanupState::default()),
                 cleanup_worker: Mutex::new(None),
                 mode: Arc::new(AtomicU8::new(MODE_OPEN)),
@@ -881,7 +827,6 @@ impl Router {
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
-                recent_patch_reads: Default::default(),
             }),
         };
         Ok((router, workspaces))
@@ -1758,7 +1703,12 @@ impl Router {
                 if let Some(admission) = admission
                     && command_needs_worker(&admission.command)
                 {
-                    if admission.command.verb == "resume" {
+                    if admission.command.state == CommandState::Dispatched
+                        && is_user_event_verb(&admission.command.verb)
+                    {
+                        self.execute_user_event_command(&id, &admission.command.verb, None)
+                            .await;
+                    } else if admission.command.verb == "resume" {
                         let target = admission
                             .command
                             .target
@@ -2137,16 +2087,25 @@ impl Router {
     }
 
     pub(crate) fn note_events(&self, events: &[Event]) {
-        self.note_unknown(events);
+        self.inner.bus.note_command_events(events);
         self.signal_progress();
     }
 
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Event> {
-        self.inner.bus.subscribe()
-    }
-
-    pub(crate) async fn event_high_water(&self) -> Result<i64> {
-        self.inner.store.lock().await.high_water()
+    async fn turn_preview_watch(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TurnPreviewWatchRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::TurnPreviewWatchResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let response = self
+            .inner
+            .bus
+            .previews()
+            .watch(&self.inner.store, request, principal)
+            .await?;
+        RpcReply::encode(response)
+            .map_err(|_| Error::new(ErrorCode::Internal, "turn preview could not be encoded"))
     }
 
     pub(crate) fn operation_cancellation_receiver(&self) -> watch::Receiver<bool> {
@@ -2427,7 +2386,6 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
-                let plain_agent_launch = request.verb == "launch";
                 let PreparedSubmission { request, workspace } = self
                     .prepare_submission_with_routing(
                         request,
@@ -2439,7 +2397,7 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        plain_agent_launch,
+                        false,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -2472,19 +2430,16 @@ impl Router {
             Ok(admission) => admission,
             Err(error) => {
                 let mut retry = replay_request;
-                if let Some(result) = self
+                let replay = self
                     .replay_command_submission(&mut retry, principal, remote)
-                    .await?
-                {
-                    return Ok(result);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
         // Grouped admission already published, noted, scheduled and
         // signalled; the repeats below are idempotent, like the direct
         // launch path that never scheduled here.
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
@@ -2600,7 +2555,7 @@ impl Router {
                 self.publish_locked(&admission.events);
             }
             drop(store);
-            self.note_unknown_command(&admission.command);
+            self.inner.bus.note_unknown_command(&admission.command);
             if admission.is_new && command_needs_worker(&admission.command) {
                 self.schedule_admission(&admission);
             }
@@ -2677,8 +2632,6 @@ impl Router {
                     mode: Arc::clone(&self.inner.mode),
                     restart_lease: Arc::clone(&self.inner.restart_lease),
                     bus: self.inner.bus.clone(),
-                    unknown_commands: Arc::clone(&self.inner.unknown_commands),
-                    unknown_causes: Arc::clone(&self.inner.unknown_causes),
                 },
             )
             .await;
@@ -2688,7 +2641,9 @@ impl Router {
         self.signal_progress();
         for delivery in &deliveries {
             if let Ok(receipt) = &delivery.outcome {
-                self.note_unknown_command(&receipt.admission.command);
+                self.inner
+                    .bus
+                    .note_unknown_command(&receipt.admission.command);
                 if receipt.admission.is_new && command_needs_worker(&receipt.admission.command) {
                     self.schedule_admission(&receipt.admission);
                 }
@@ -2810,7 +2765,7 @@ impl Router {
             linked_command,
             ..
         } = admission;
-        self.note_unknown_command(&command);
+        self.inner.bus.note_unknown_command(&command);
         self.signal_progress();
         self.adjust_command_for_read(&mut command);
         serde_json::to_value(submit_result(&command, linked_command.as_ref())).map_err(|_| {
@@ -2873,16 +2828,13 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_integrate_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new {
             self.schedule_command(admission.command.id.clone(), None);
         }
@@ -2914,8 +2866,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(None);
         };
-        self.note_unknown(&admission.events);
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_command_events(&admission.events);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -3131,16 +3083,13 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                if let Some(response) = self
+                let replay = self
                     .retained_git_fetch_submit(principal, &request, timeout_ms)
-                    .await?
-                {
-                    return Ok(response);
-                }
-                return Err(error);
+                    .await;
+                return settle_admission_reply(error, replay);
             }
         };
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new {
             self.schedule_command(admission.command.id.clone(), None);
         }
@@ -3194,7 +3143,7 @@ impl Router {
             }
         };
         let admission = submitted?;
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new && command_needs_worker(&admission.command) {
             self.schedule_admission(&admission);
         }
@@ -3225,8 +3174,8 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(None);
         };
-        self.note_unknown(&admission.events);
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_command_events(&admission.events);
+        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -3363,7 +3312,7 @@ impl Router {
         project_authority_preverified: bool,
         submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
-        defer_launch_goal: bool,
+        legacy_queued_goal: bool,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
@@ -3424,7 +3373,7 @@ impl Router {
                             ));
                         }
                     };
-                    if chat {
+                    let stand_parent_identity = if chat {
                         require_owner(principal)?;
                         if ["workspace", "worktree", "base", "parent", "project"]
                             .iter()
@@ -3440,7 +3389,11 @@ impl Router {
                             &self.inner.data_root,
                             configured.chats_root.as_deref(),
                         )?;
-                        let root = cleanup::private_chat_root(&root)?;
+                        let (root, stand_parent_identity) = cleanup::prepare_chat_root(
+                            &self.inner.data_root,
+                            &root,
+                            configured.chats_root.is_none(),
+                        )?;
                         let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
                             Error::new(ErrorCode::Unavailable, "data root unavailable")
                         })?;
@@ -3451,8 +3404,14 @@ impl Router {
                             ));
                         }
                         request.args["workspace"] = json!(root.to_string_lossy());
-                    }
+                        stand_parent_identity
+                    } else {
+                        None
+                    };
                     normalize_launch(&mut request, principal)?;
+                    if let Some(identity) = stand_parent_identity {
+                        request.args[eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG] = json!(identity);
+                    }
                     let parent_workspace_shared = {
                         let store = self.inner.store.lock().await;
                         hierarchy::inherit_launch_project_scope(&store, &mut request)?
@@ -3467,7 +3426,9 @@ impl Router {
                             routing,
                         )
                         .await?;
-                    if !defer_launch_goal {
+                    if legacy_queued_goal {
+                        // Only launch intents queued before Task classification
+                        // still need to resolve a legacy launch Goal.
                         goals::launch::freeze_launch_goal(self, &mut request, principal).await?;
                     }
                     Ok(input)
@@ -4677,10 +4638,10 @@ impl Router {
 
     fn adjust_command_for_read(&self, command: &mut Command) {
         if command.state.is_terminal() {
-            self.clear_unknown_id(&command.id);
+            self.inner.bus.clear_unknown_id(&command.id);
         } else if command.state == CommandState::Unknown {
             command.turn_id = None;
-        } else if let Some(cause) = self.unknown_cause(&command.id) {
+        } else if let Some(cause) = self.inner.bus.unknown_cause(&command.id) {
             command.state = CommandState::Unknown;
             command.outcome = Some(json!({"code": "unknown", "cause": cause}));
             command.turn_id = None;
@@ -5319,6 +5280,27 @@ impl Router {
             .map(Some)
     }
 
+    async fn agent_patch_digest(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentPatchDigestRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentPatchDigestResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let digest = patch_digest::read_agent_patch_digest(
+            &self.inner.store,
+            &self.inner.monitoring,
+            &request,
+            principal,
+        )
+        .await?;
+        let mut reply = RpcReply::encode(digest)
+            .map_err(|_| Error::new(ErrorCode::Internal, "patch digest could not be encoded"))?;
+        self.secret_policy_snapshot()
+            .redact_values(reply.as_value_mut());
+        Ok(reply)
+    }
+
     async fn agent_get(
         &self,
         params: RpcParams<'_, eliot_core::api::AgentGetRequest>,
@@ -5859,7 +5841,6 @@ impl Router {
         let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
-            // A remote manager's `project` filter was checked before dispatch.
             Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
             Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
@@ -5884,6 +5865,23 @@ impl Router {
         let limit = request.limit;
         let observations = request.observations;
         let after = request.after.clone();
+        let remote_scope = matches!(principal, Principal::RemoteAccess(..))
+            .then(|| Arc::new((principal.clone(), params.as_value().clone())));
+        let router = self.clone();
+        let page_scope = remote_scope.clone();
+        let read_page = move |store: &eliot_store::Store| {
+            if let Some((principal, params)) = page_scope.as_deref() {
+                router.reauthorize_remote_on(store, principal, "agent.list", params)?;
+            }
+            Self::read_agent_list_page_from_store(
+                store,
+                agent_caller.as_deref(),
+                &filter,
+                after.as_deref(),
+                limit,
+                now_ms(),
+            )
+        };
         let page = if !observations {
             let permit = self
                 .inner
@@ -5893,32 +5891,15 @@ impl Router {
                 .await
                 .map_err(|_| Error::new(ErrorCode::Unavailable, "agent list readers are closed"))?;
             let readers = Arc::clone(&self.inner.projection_readers);
-            let filter_clone = filter.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                readers.read(|store| {
-                    Self::read_agent_list_page_from_store(
-                        store,
-                        agent_caller.as_deref(),
-                        &filter_clone,
-                        after.as_deref(),
-                        limit,
-                        now_ms(),
-                    )
-                })
+                readers.read(read_page)
             })
             .await
             .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
         } else {
             let store = self.inner.store.lock().await;
-            Self::read_agent_list_page_from_store(
-                &store,
-                agent_caller.as_deref(),
-                &filter,
-                after.as_deref(),
-                limit,
-                now_ms(),
-            )?
+            read_page(&store)?
         };
         if !observations {
             return RpcReply::encode(AgentListResponse {
@@ -5958,6 +5939,7 @@ impl Router {
                 request.order,
                 page.truncated,
                 cached,
+                remote_scope,
             )
             .await?;
         if let Some(revision) = revision {
@@ -5976,6 +5958,7 @@ impl Router {
                         request.order,
                         page.truncated,
                         Arc::default(),
+                        None,
                     )
                     .await?;
             }
@@ -6001,6 +5984,7 @@ impl Router {
         order: eliot_core::api::AgentListOrder,
         truncated: bool,
         cached: Arc<FleetObservationFacts>,
+        remote_scope: Option<Arc<(Principal, Value)>>,
     ) -> Result<ObservedFleetPage> {
         use futures_util::{StreamExt, stream};
 
@@ -6012,6 +5996,7 @@ impl Router {
         let reads = stream::iter(batches)
             .map(|batch| {
                 let cached = Arc::clone(&cached);
+                let remote_scope = remote_scope.clone();
                 async move {
                     let permit = self
                         .inner
@@ -6024,13 +6009,14 @@ impl Router {
                         })?;
                     let readers = Arc::clone(&self.inner.projection_readers);
                     let monitoring = self.inner.monitoring.clone();
+                    let router = self.clone();
                     let mut read = tokio::task::JoinSet::new();
                     read.spawn_blocking(move || {
                         let _permit = permit;
                         let all_cached = batch
                             .iter()
                             .all(|summary| fleet_observation(&cached, summary).is_some());
-                        if all_cached {
+                        if remote_scope.is_none() && all_cached {
                             Ok(Self::render_fleet_batch(
                                 &monitoring,
                                 None,
@@ -6040,6 +6026,26 @@ impl Router {
                             ))
                         } else {
                             readers.read(|store| {
+                                if let Some((principal, params)) = remote_scope.as_deref() {
+                                    router.reauthorize_remote_on(
+                                        store,
+                                        principal,
+                                        "agent.list",
+                                        params,
+                                    )?;
+                                    // A Project transfer can preserve the generation between reads.
+                                    for summary in &batch {
+                                        if store
+                                            .get_agent(&summary.id)?
+                                            .is_some_and(|agent| agent.project != summary.project)
+                                        {
+                                            return Err(Error::new(
+                                                ErrorCode::NotAllowed,
+                                                "Agent Project changed during read",
+                                            ));
+                                        }
+                                    }
+                                }
                                 Ok(Self::render_fleet_batch(
                                     &monitoring,
                                     Some(store),
@@ -6531,11 +6537,11 @@ impl Router {
     /// masking). Masking uses the post-clear ids, also like before. Taken
     /// before the snapshot's Store guard, so the guarded part never awaits.
     async fn wait_unknown_marks(&self) -> UnknownMarks {
-        let causes = self.inner.unknown_causes.lock_recover().clone();
+        let causes = self.inner.bus.unknown_causes();
         self.clear_terminal_unknown_cache().await;
         UnknownMarks {
             causes,
-            memory: self.unknown_ids(),
+            memory: self.inner.bus.unknown_ids(),
         }
     }
 
@@ -7191,7 +7197,7 @@ impl Router {
             }),
         };
         self.inner.plugin_host.close_discovery_admission();
-        self.finish_var_writes().await;
+        self.inner.store.finish_var_writes().await;
         self.signal_progress();
         RpcReply::encode(response?)
             .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))
@@ -7798,7 +7804,7 @@ impl Router {
         match result {
             Ok(change) => {
                 if change.value.state.is_terminal() {
-                    self.clear_unknown_id(id);
+                    self.inner.bus.clear_unknown_id(id);
                     if let (Some(agent), Some(generation)) =
                         (change.value.target.as_deref(), change.value.generation)
                     {
@@ -7834,8 +7840,7 @@ impl Router {
     }
 
     fn publish_locked(&self, events: &[Event]) {
-        self.inner.bus.publish(events);
-        self.note_unknown(events);
+        self.inner.bus.publish_commands(events);
         for event in events {
             if event.kind == "command.restart_released"
                 && let Some(command) = event.data["command_id"].as_str()
@@ -7843,31 +7848,6 @@ impl Router {
                 self.schedule_command(command.to_owned(), None);
             }
         }
-    }
-
-    /// Remember a durable Unknown observed during admission or readback.
-    fn note_unknown_command(&self, command: &Command) {
-        if command.state == CommandState::Unknown {
-            self.inner
-                .unknown_commands
-                .lock_recover()
-                .insert(command.id.clone());
-        }
-    }
-
-    pub(crate) fn note_unknown(&self, events: &[Event]) {
-        crate::bus::note_unknown_commands(
-            events,
-            &self.inner.unknown_commands,
-            &self.inner.unknown_causes,
-        );
-    }
-
-    fn note_unknown_id(&self, id: &str, cause: &str) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        unknown.insert(id.to_owned());
-        causes.insert(id.to_owned(), cause.to_owned());
     }
 
     pub(crate) async fn note_unknown_if_uncertain(&self, id: &str, cause: &str) {
@@ -7879,22 +7859,15 @@ impl Router {
                     CommandState::Dispatched | CommandState::Unknown
                 ) =>
             {
-                self.note_unknown_id(id, cause);
+                self.inner.bus.note_unknown_id(id, cause);
             }
-            Err(_) => self.note_unknown_id(id, cause),
+            Err(_) => self.inner.bus.note_unknown_id(id, cause),
             Ok(Some(_)) | Ok(None) => {}
         }
     }
 
-    fn clear_unknown_id(&self, id: &str) {
-        let mut unknown = self.inner.unknown_commands.lock_recover();
-        let mut causes = self.inner.unknown_causes.lock_recover();
-        unknown.remove(id);
-        causes.remove(id);
-    }
-
     pub(crate) async fn clear_terminal_unknown_cache(&self) {
-        let ids = self.unknown_ids();
+        let ids = self.inner.bus.unknown_ids();
         if ids.is_empty() {
             return;
         }
@@ -7911,12 +7884,8 @@ impl Router {
                 .collect::<Vec<_>>()
         };
         for id in terminal {
-            self.clear_unknown_id(&id);
+            self.inner.bus.clear_unknown_id(&id);
         }
-    }
-
-    fn unknown_cause(&self, id: &str) -> Option<String> {
-        self.inner.unknown_causes.lock_recover().get(id).cloned()
     }
 
     async fn mask_unknown_turns(&self, agent: &str, turns: &mut [Turn]) -> Result<()> {
@@ -7924,7 +7893,7 @@ impl Router {
         if turns.is_empty() {
             return Ok(());
         }
-        let memory_unknown = self.unknown_ids();
+        let memory_unknown = self.inner.bus.unknown_ids();
         let turn_keys = turns
             .iter()
             .map(|turn| (turn.generation, turn.turn_id.clone()))
@@ -7940,18 +7909,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    fn unknown_ids(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self
-            .inner
-            .unknown_commands
-            .lock_recover()
-            .iter()
-            .cloned()
-            .collect();
-        ids.sort();
-        ids
     }
 
     fn mode_name(&self) -> &'static str {
@@ -9128,6 +9085,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "instruction_sources",
         sources::RETAINED_SOURCE_SNAPSHOT,
         sources::LAUNCH_OWNER_RULES,
+        eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG,
         "source_plan",
         "target_environment",
         "workspace_preparation",
@@ -9273,6 +9231,22 @@ fn take_task_launch_intake(args: &mut Value, principal: &Principal) -> bool {
         .and_then(|args| args.remove("task_intake"))
         .is_some_and(|flag| flag == Value::Bool(true))
         && matches!(principal, Principal::Owner)
+}
+
+fn settle_admission_reply(admission_error: Error, replay: Result<Option<Value>>) -> Result<Value> {
+    match replay {
+        Ok(receipt) => receipt.ok_or(admission_error),
+        // A failed read cannot resolve an unconfirmed admission.
+        Err(_)
+            if matches!(
+                admission_error.code,
+                ErrorCode::Unknown | ErrorCode::AdmissionUnknown
+            ) =>
+        {
+            Err(admission_error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {

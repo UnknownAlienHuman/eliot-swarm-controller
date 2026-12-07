@@ -1432,7 +1432,7 @@ pub fn is_approval_mode(value: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// One workflow child lifecycle fact: a `children[]` entry of a `workflow`
-/// item. Only the fields the turn-only observer consumes are modelled.
+/// item. Only the fields retained as parent workflow observations are modeled.
 ///
 /// Installed `WorkflowChild` wire schema (Muse Code 1.4.0, bundle fingerprint
 /// `sha256:36466f63…0d3d7f`, wave3b probe receipt; re-verified against
@@ -1441,7 +1441,7 @@ pub fn is_approval_mode(value: &str) -> bool {
 /// `durationMs`, `label`, `phase`, `resultRef`, `status`, `terminal`, `usage`.
 /// Correlation boundary: keyed strictly by `(childId, attempt)` inside
 /// `Item.children` under `workflowRunId` — no `sessionId` or `turnId` exists
-/// on the wire for a child, so the Eliot turn key is synthesized, never read.
+/// on the wire for a child. Swarm records the parent turn supplied by the item.
 /// Deliberately unmodelled: `durationMs` (a duration, never converted into an
 /// invented timestamp), `resultRef` (never dereferenced; no `message.completed`
 /// or `session.*` fact is ever synthesized from it), `usage` (provenance and
@@ -1458,16 +1458,12 @@ pub struct NativeWorkflowChild {
 }
 
 /// A `workflow` transcript item at one revision: a full re-emission of the
-/// child list, never a delta. `revision`/`status`/`sourceRange` stay the
-/// actual wire values; the child terminal (not the item status) drives the
-/// mapping, and the `message` workflow-summary composite is unsupported — no
-/// public history fact is ever synthesized from it.
+/// child list, never a delta. Only a child terminal describes its outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeWorkflowItem {
     pub item_id: String,
     pub revision: i64,
-    pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     pub workflow_run_id: String,
@@ -1476,27 +1472,12 @@ pub struct NativeWorkflowItem {
 }
 
 /// `item/started` | `item/updated` | `item/completed` envelope for a workflow
-/// item. The view cursor is not needed (revisions order the evidence); the
-/// `sourceRange` is retained for provenance, never as a replay cursor.
+/// item. The view cursor contributes to the fact identity, not to child state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeWorkflowItemNotification {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_range: Option<Value>,
+    pub view_cursor: Option<String>,
     pub item: NativeWorkflowItem,
-}
-
-impl NativeTurnTerminal {
-    /// Parse a workflow-child `terminal` string with the turn-terminal
-    /// vocabulary (`completed` | `failed` | `cancelled`). Wire-open: unknown
-    /// values decode as `Other` and must not settle a turn.
-    pub fn parse_workflow_terminal(value: &str) -> Self {
-        match value {
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            _ => Self::Other,
-        }
-    }
 }

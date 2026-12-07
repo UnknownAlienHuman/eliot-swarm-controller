@@ -62,7 +62,7 @@ fn fallback_home() -> Option<std::path::PathBuf> {
     None
 }
 
-fn owner_chats_root() -> core::Result<std::path::PathBuf> {
+pub(crate) fn owner_chats_root() -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
         core::Error::new(
             ErrorCode::ProfileError,
@@ -74,7 +74,7 @@ fn owner_chats_root() -> core::Result<std::path::PathBuf> {
 
 /// Deterministic per-data-dir fallback beside (never under) the owner's
 /// chats tree, for data dirs whose sibling would overlap a protected root.
-fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathBuf> {
+pub(crate) fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
         core::Error::new(
             ErrorCode::ProfileError,
@@ -109,7 +109,7 @@ fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathB
         .join(format!("chats-{sanitized}-{hash:016x}")))
 }
 
-fn sibling_chats_root(data_root: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn sibling_chats_root(data_root: &Path) -> Option<std::path::PathBuf> {
     let name = data_root.file_name()?.to_str()?;
     if name.is_empty() {
         return None;

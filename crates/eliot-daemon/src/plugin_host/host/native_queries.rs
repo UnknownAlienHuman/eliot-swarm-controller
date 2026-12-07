@@ -147,10 +147,16 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
     }
 
+    /// Skip generations whose native history reader already refused support.
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,
-    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
+    ) -> Option<Result<Option<TurnResolveStatus>>> {
+        let key = (turn.agent.id.clone(), turn.generation);
+        let refusals = &self.state.turn_history_unsupported;
+        if refusals.lock_recover().contains_key(&key) {
+            return None;
+        }
         let request = NativeTurnEvidenceRequest {
             native_scope: turn.native_scope.clone(),
             native_ref: turn.native_ref.clone(),
@@ -159,9 +165,13 @@ impl PluginHost {
             profile: turn.profile.clone(),
             detector_op_id: None,
         };
-        self.native_turn_evidence("native.turn_evidence", request)
-            .await
-            .map(|evidence| evidence.outcome)
+        let result = self
+            .native_turn_evidence("native.turn_evidence", request)
+            .await;
+        if matches!(&result, Err(error) if error.code.as_str() == "stand_codex_login_unsupported") {
+            refusals.lock_recover().insert(key);
+        }
+        Some(result.map(|evidence| evidence.outcome))
     }
 
     pub(super) async fn task_turn_evidence(

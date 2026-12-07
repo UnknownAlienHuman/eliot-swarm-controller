@@ -9,6 +9,7 @@ use crate::platform::windows::runtime as runtime_platform;
 use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
+mod active_turn_recovery;
 mod actor;
 mod mcp_sources;
 mod native_children;
@@ -28,8 +29,8 @@ use crate::platform::OwnedChild;
 use crate::platform::custody::{AgentCustodies, AgentSpawnError, LocalPeer};
 use actor::run_agent_inner;
 use eliot_core::{
-    Agent, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit, ProcessIdentity,
-    Result, SecretPolicy, SourceGap, SourceGapAck, StderrSource,
+    Agent, BatchAck, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit,
+    ProcessIdentity, Result, SecretPolicy, SourceBatch, SourceGap, SourceGapAck, StderrSource,
     api::{ArtifactKind, ArtifactView},
 };
 use eliot_plugin::{
@@ -142,8 +143,8 @@ impl StopDeadlines {
 }
 
 /// Read back the independent process-custody and native-source facts that
-/// make a stop applied. Sampling the exact generation is bounded by one
-/// absolute deadline; neither fact substitutes for the other.
+/// make a stop applied. Allow one final Store read after the sampling budget
+/// so lock contention at the deadline cannot hide already committed proof.
 async fn wait_for_stop_exit_proof(
     state: &Weak<HostState>,
     agent: &Agent,
@@ -155,27 +156,23 @@ async fn wait_for_stop_exit_proof(
             "plugin host is unavailable for stop proof",
         )
     })?;
+    let read_until = until + RPC_GRACE;
     let last = loop {
-        let proof = if Instant::now() >= until {
-            let store = state.store.try_lock().map_err(|_| {
+        let proof = timeout_at(read_until, state.store.lock())
+            .await
+            .map_err(|_| {
                 Error::new(
                     ErrorCode::Unknown,
-                    "stop proof deadline elapsed while Store was busy",
+                    "final stop proof Store readback timed out",
+                )
+            })?
+            .owned_exit_proof(&agent.id, agent.generation)
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!("stop proof readback failed: {}", error.message),
                 )
             })?;
-            store.owned_exit_proof(&agent.id, agent.generation)
-        } else {
-            timeout_at(until, state.store.lock())
-                .await
-                .map_err(|_| Error::new(ErrorCode::Unknown, "stop proof Store readback timed out"))?
-                .owned_exit_proof(&agent.id, agent.generation)
-        }
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::Unknown,
-                format!("stop proof readback failed: {}", error.message),
-            )
-        })?;
         if proof.is_complete() {
             return Ok(proof);
         }
@@ -191,12 +188,10 @@ async fn wait_for_stop_exit_proof(
         }
         if !proof.process_custody_exited {
             #[cfg(windows)]
-            if proof.native_source_drained
-                && matches!(
-                    timeout_at(until, state.monitoring.close_drained_generation_job(agent)).await,
-                    Ok(Ok(true))
-                )
-            {
+            if matches!(
+                timeout_at(until, state.monitoring.close_exited_generation_job(agent)).await,
+                Ok(Ok(true))
+            ) {
                 continue;
             }
             // A single sampling failure does not invalidate independent
@@ -292,8 +287,6 @@ async fn settle_orphaned_source_reader(
 
 pub(crate) type SecretSet = Arc<Mutex<HashSet<String>>>;
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
-
-pub(crate) type UnknownCommands = Arc<Mutex<HashSet<String>>>;
 
 use crate::rpc_latency::StoreHandle;
 
@@ -778,7 +771,6 @@ struct HostState {
     agent_custodies: AgentCustodies,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    unknown_commands: UnknownCommands,
     progress: watch::Sender<u64>,
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
@@ -788,6 +780,7 @@ struct HostState {
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
     readers: Mutex<HashMap<String, native_queries::Reader>>,
+    turn_history_unsupported: Mutex<active_turn_recovery::TurnHistoryUnsupported>,
     discovery_closed: AtomicBool,
     reader_slots: Arc<Semaphore>,
     launch_reader_slots: Arc<Semaphore>,
@@ -971,7 +964,7 @@ async fn replay_agent_source(
     agent_id: &str,
     generation: i64,
     producer_exited: bool,
-) -> Result<()> {
+) -> Result<bool> {
     use eliot_plugin::peer::journal::{Batch, Binding};
     let start = host
         .store
@@ -979,7 +972,7 @@ async fn replay_agent_source(
         .await
         .generation_start_command(agent_id, generation)?;
     let Some(start) = start else {
-        return Ok(());
+        return Ok(true);
     };
     let binding = Binding {
         scope: ExecutionScope::AgentGeneration {
@@ -990,13 +983,23 @@ async fn replay_agent_source(
         start_rev: None,
     };
     let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await? else {
-        return Ok(());
+        return Ok(true);
     };
     let mut retained = false;
     for (frame, digest, batch) in journal.pending().await? {
-        let (mut batch, refused, child) = match batch {
-            Batch::Agent { batch, refused } => (batch, refused, false),
-            Batch::Child { batch, .. } => (batch, Vec::new(), true),
+        let (batch, refused) = match batch {
+            Batch::Agent { batch, refused } => (batch, refused),
+            Batch::Child { batch, .. } => {
+                if producer_exited {
+                    match replay_exited_child_frame(host, (agent_id, generation), batch).await? {
+                        Some(ack) => journal.ack(frame, digest, &ack).await?,
+                        None => journal.reject(frame, digest).await?,
+                    }
+                } else {
+                    retained = true;
+                }
+                continue;
+            }
             Batch::Task(_) => {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -1009,44 +1012,17 @@ async fn replay_agent_source(
                 retained = true;
                 continue;
             }
-            let agent = host
-                .store
-                .lock()
-                .await
-                .get_agent(agent_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Runtime journal's Agent is no longer retained",
-                    )
-                })?;
-            let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
-            let secrets = host
-                .secrets
-                .lock_recover()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
-            eliot_store::PreparedSourceBatch::new(batch, &secrets)?
+            prepare_agent_source_frame(host, agent_id, batch).await?
         } else {
             eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
         };
-        let diagnostic_only = !child
-            && producer_exited
+        let diagnostic_only = producer_exited
             && batch
                 .as_batch()
                 .events
                 .iter()
                 .all(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT);
-        let commit = {
-            let mut store = host.store.lock().await;
-            if child {
-                store.put_native_child_batch(agent_id, generation, batch, now_ms())
-            } else {
-                store.put_batch(batch, now_ms())
-            }
-        };
+        let commit = host.store.lock().await.put_batch(batch, now_ms());
         match commit {
             Ok(commit) => {
                 host.bus.publish(&commit.events);
@@ -1057,20 +1033,101 @@ async fn replay_agent_source(
                     && error.failure_where.as_deref()
                         == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
             {
-                // Restart already sealed this source. Preserve the diagnostic
-                // frame without recording a Store ACK or reopening the stream.
+                // The Store verified the batch binding and refused new input
+                // on the closed source. Retain the original rejected frame.
                 journal.reject(frame, digest).await?;
             }
             Err(error) => return Err(error),
         }
     }
     if retained {
-        return Ok(());
+        return Ok(false);
     }
     host.store
         .lock()
         .await
-        .sync_runtime_journal_wait(&binding.scope, false, now_ms())
+        .sync_runtime_journal_wait(&binding.scope, false, now_ms())?;
+    Ok(true)
+}
+
+async fn prepare_agent_source_frame(
+    host: &HostState,
+    producer: &str,
+    mut batch: SourceBatch,
+) -> Result<eliot_store::PreparedSourceBatch> {
+    let agent = host
+        .store
+        .lock()
+        .await
+        .get_agent(producer)?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Runtime journal's Agent is no longer retained",
+            )
+        })?;
+    let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+    let secrets = host
+        .secrets
+        .lock_recover()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
+    eliot_store::PreparedSourceBatch::new(batch, &secrets)
+}
+
+/// An exited child producer cannot supply a replacement for a refused frame.
+/// Preserve its receipt if it committed, otherwise record lost coverage before
+/// settling the journal. Store failures with an unknown outcome stay pending.
+async fn replay_exited_child_frame(
+    host: &HostState,
+    producer: (&str, i64),
+    batch: SourceBatch,
+) -> Result<Option<BatchAck>> {
+    let prepared = prepare_agent_source_frame(host, producer.0, batch.clone()).await;
+    let mut store = host.store.lock().await;
+    store.ensure_committed_reads()?;
+    let attempt = match prepared {
+        Ok(prepared) => {
+            if let Some(ack) = store.restore_agent_source_ack(&prepared, Some(producer))? {
+                return Ok(Some(ack));
+            }
+            store.put_native_child_batch(producer.0, producer.1, prepared, now_ms())
+        }
+        Err(error) => Err(error),
+    };
+    match attempt {
+        Ok(commit) => {
+            host.bus.publish(&commit.events);
+            Ok(Some(commit.ack))
+        }
+        Err(error)
+            if error.failure_where.as_deref()
+                == Some(eliot_store::CLOSED_SOURCE_BATCH_LOCATION) =>
+        {
+            Ok(None)
+        }
+        Err(error)
+            if !error.is_persistence_failure()
+                && matches!(
+                    error.code,
+                    ErrorCode::Invalid
+                        | ErrorCode::Unsupported
+                        | ErrorCode::SourceIntegrity
+                        | ErrorCode::SecretInPayload
+                        | ErrorCode::FrameTooLarge
+                        | ErrorCode::BadState
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::StaleGeneration
+                ) =>
+        {
+            let events = store.record_unreplayable_child_gap(producer, &batch, now_ms())?;
+            host.bus.publish(&events);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl PluginHost {
@@ -1404,7 +1461,7 @@ impl PluginHost {
                     )
                 {
                     let adoption = match &source {
-                        Ok(()) => self.agent_adoption(&agent).await,
+                        Ok(_) => self.agent_adoption(&agent).await,
                         Err(error) => Err(error.clone()),
                     };
                     let outcome = match adoption {
@@ -1799,7 +1856,6 @@ impl PluginHost {
         bus: Bus,
         secrets: SecretSet,
         agent_credentials: AgentCredentials,
-        unknown_commands: UnknownCommands,
         progress: watch::Sender<u64>,
         monitoring: Monitoring,
         acl_notices: Arc<crate::acl_notice::AclNotices>,
@@ -1824,7 +1880,6 @@ impl PluginHost {
                 agent_custodies: AgentCustodies::default(),
                 secrets,
                 agent_credentials,
-                unknown_commands,
                 progress,
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
@@ -1834,6 +1889,7 @@ impl PluginHost {
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
                 readers: Mutex::new(HashMap::new()),
+                turn_history_unsupported: Mutex::default(),
                 discovery_closed: AtomicBool::new(false),
                 reader_slots: Arc::new(Semaphore::new(native_queries::MAX_READERS)),
                 launch_reader_slots: Arc::new(Semaphore::new(native_queries::MAX_LAUNCH_READERS)),
@@ -2139,6 +2195,14 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
+        let runtime_temp =
+            crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+        if let Some(environment) = target_environment.as_object_mut() {
+            crate::update_backup::apply_runtime_temp_environment(
+                environment,
+                runtime_temp.as_deref(),
+            );
+        }
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
@@ -2185,7 +2249,9 @@ impl PluginHost {
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let spawned = self.spawn_plugin(&agent, binding).await;
+        let spawned = self
+            .spawn_plugin(&agent, binding, runtime_temp.as_deref())
+            .await;
         let starting = match spawned {
             Ok(child) => {
                 *may_have_spawned = true;
@@ -2492,7 +2558,7 @@ impl PluginHost {
 
     pub(crate) fn stop_reply_budget() -> Duration {
         let now = Instant::now();
-        StopDeadlines::new(now).reply_until.duration_since(now)
+        StopDeadlines::new(now).reply_until.duration_since(now) + RPC_GRACE
     }
 
     pub(crate) async fn stop(
@@ -2514,14 +2580,17 @@ impl PluginHost {
         #[cfg(windows)]
         if force {
             let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + RPC_GRACE;
-            return timeout_at(until, self.force_stop_generation(agent, &command, until))
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "force-stop custody settlement timed out",
-                    )
-                })?;
+            return timeout_at(
+                until + RPC_GRACE,
+                self.force_stop_generation(agent, &command, until),
+            )
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "force-stop custody settlement timed out",
+                )
+            })?;
         }
         let key = AgentKey {
             id: agent.id.clone(),
@@ -2530,9 +2599,10 @@ impl PluginHost {
         let (sender, stderr, credentials) = match self.sender(&key, "stop") {
             Ok(sender) => sender,
             Err(error) => {
-                let value = self
+                let mut value = self
                     .reconcile_stop_error(agent, error, deadlines.reply_until)
                     .await?;
+                value["stop_basis"] = json!("runtime_already_exited");
                 return Ok((value, None));
             }
         };
@@ -3570,6 +3640,7 @@ impl PluginHost {
         &self,
         agent: &Agent,
         binding: eliot_plugin::peer::journal::Binding,
+        runtime_temp: Option<&str>,
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
             AgentSpawnError::NotSpawned(Error::new(
@@ -3608,7 +3679,7 @@ impl PluginHost {
             .map_err(AgentSpawnError::NotSpawned)?;
         }
         let command = self
-            .plugin_command(&agent.harness, Path::new(workspace), true)
+            .plugin_command(&agent.harness, Path::new(workspace), true, runtime_temp)
             .map_err(AgentSpawnError::NotSpawned)?;
         self.start_plugin_process(
             command,
@@ -3629,7 +3700,7 @@ impl PluginHost {
     }
 
     fn spawn_plugin_process(&self, harness: &str, workspace: &Path) -> Result<OwnedChild> {
-        let command = self.plugin_command(harness, workspace, false)?;
+        let command = self.plugin_command(harness, workspace, false, None)?;
         OwnedChild::spawn(command)
     }
 
@@ -3642,6 +3713,7 @@ impl PluginHost {
         harness: &str,
         workspace: &Path,
         crash_nonce_stdin: bool,
+        runtime_temp: Option<&str>,
     ) -> Result<ProcessCommand> {
         let executable = std::env::current_exe().map_err(|error| {
             Error::new(
@@ -3670,6 +3742,9 @@ impl PluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (name, value) in runtime_temp_entries(runtime_temp) {
+            command.env(name, value);
+        }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {
             command.env(
@@ -3792,12 +3867,12 @@ impl PluginHost {
             )?;
             (namespace, guard)
         };
-        if !self
+        let already_exited = self
             .state
             .monitoring
-            .close_drained_generation_job(agent)
-            .await?
-        {
+            .close_exited_generation_job(agent)
+            .await?;
+        if !already_exited {
             if self.detached_runtime_enabled(&agent.harness)
                 && let Some(identity) = self.agent_plugin_identity(agent).await?
             {
@@ -3834,19 +3909,20 @@ impl PluginHost {
                     )
                 })?;
             }
-            wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, until).await?;
         }
-        Ok((
-            json!({
-                "state": "applied", "custody": "exact", "terminated": true,
-                "graceful": false,
-                "process_custody_exit_proven": true,
-                "native_source_drain_proven": true,
-                "native_session_end_observed": false,
-                "native_stop_reason": "native_session_end_unobserved",
-            }),
-            Some(guard),
-        ))
+        wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, until).await?;
+        let mut outcome = json!({
+            "state": "applied", "custody": "exact", "terminated": true,
+            "graceful": false,
+            "process_custody_exit_proven": true,
+            "native_source_drain_proven": true,
+            "native_session_end_observed": false,
+            "native_stop_reason": "native_session_end_unobserved",
+        });
+        if already_exited {
+            outcome["stop_basis"] = json!("runtime_already_exited");
+        }
+        Ok((outcome, Some(guard)))
     }
 
     async fn mark_reader_unavailable(&self, key: &AgentKey) {
@@ -5801,6 +5877,12 @@ fn insert_environment(environment: &mut Map<String, Value>, name: &str, value: S
     environment.insert(name.to_owned(), Value::String(value));
 }
 
+fn runtime_temp_entries(temp: Option<&str>) -> impl Iterator<Item = (&'static str, &str)> {
+    crate::update_backup::RUNTIME_TEMP_VARIABLES
+        .into_iter()
+        .filter_map(move |name| temp.map(|value| (name, value)))
+}
+
 fn deadline() -> Instant {
     Instant::now() + RPC_DEADLINE
 }
@@ -6134,7 +6216,12 @@ async fn settle_drained_source_exit(
             let host = state
                 .upgrade()
                 .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-            replay_agent_source(&host, &key.id, key.generation, exited).await?;
+            if !replay_agent_source(&host, &key.id, key.generation, exited).await? {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "native reader has frames waiting for producer exit proof",
+                ));
+            }
             record_root_exit_gap(state, key, reason, exited).await?;
             let mut store = timeout_at(deadline(), host.store.lock())
                 .await
@@ -6150,16 +6237,30 @@ async fn settle_drained_source_exit(
             host.bus.publish(&events);
             drop(store);
             host.source_readers.lock_recover().remove(key);
-            if native_children::has_native_child_grant(&host.store, &key.id).await? {
-                native_children::mark_children_unavailable(
-                    &host.store,
-                    &host.bus,
-                    &key.id,
-                    key.generation,
-                    reason,
-                    reader_closed,
-                )
-                .await?;
+            let children = async {
+                if native_children::has_native_child_grant(&host.store, &key.id).await? {
+                    native_children::mark_children_unavailable(
+                        &host.store,
+                        &host.bus,
+                        &key.id,
+                        key.generation,
+                        reason,
+                        reader_closed,
+                    )
+                    .await?;
+                }
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(error) = children {
+                // The parent drain is committed. Child readback cannot undo
+                // it or prevent an observed parent exit from settling.
+                crate::logging::record(
+                    &SecretPolicy::default(),
+                    "daemon.native_child_exit_settlement_failed",
+                    &[("agent", &key.id)],
+                    Some(&error),
+                );
             }
             return Ok(());
         }
@@ -6198,12 +6299,21 @@ async fn settle_drained_source_exit(
         Ok(())
     }
     .await;
-    settlement.map_err(|mut error: Error| {
-        error.code = ErrorCode::Unknown;
-        error.message = "owned exit native source settlement is unconfirmed"
-            .to_owned()
-            .into();
-        error
+    settlement.map_err(|error: Error| {
+        if let Some(host) = state.upgrade() {
+            let policy = SecretPolicy::new(host.secrets.lock_recover().iter());
+            crate::logging::record(
+                &policy,
+                "daemon.owned_source_exit_settlement_failed",
+                &[("agent", &key.id), ("reason", reason)],
+                Some(&error),
+            );
+        }
+        let message = format!(
+            "owned exit native source settlement is unconfirmed: {}",
+            error.message
+        );
+        error.with_code(ErrorCode::Unknown).with_message(message)
     })?;
     if !reader_closed {
         return Err(Error::new(
@@ -6338,7 +6448,7 @@ async fn mark_lost_state_with_exit(
             store.mark_lost_with_exit(&key.id, key.generation, now_ms(), reason, &evidence)
         {
             state.bus.publish(&events);
-            note_unknown_commands(&state, &events);
+            state.bus.note_lost_commands(&events);
         }
     }
     forget_if_revoked(&state, key).await;
@@ -6362,18 +6472,6 @@ async fn forget_if_revoked(state: &HostState, key: &AgentKey) {
             &state.secrets,
             &(key.id.clone(), key.generation),
         );
-    }
-}
-
-fn note_unknown_commands(state: &HostState, events: &[eliot_core::Event]) {
-    let mut unknown = state.unknown_commands.lock_recover();
-    for event in events
-        .iter()
-        .filter(|event| event.kind == "command.unknown")
-    {
-        if let Some(command_id) = event.data.get("command_id").and_then(Value::as_str) {
-            unknown.insert(command_id.to_owned());
-        }
     }
 }
 

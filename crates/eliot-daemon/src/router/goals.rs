@@ -35,14 +35,13 @@ use eliot_core::{
     api::{
         CHECK_SPAWN_RETRYABLE, GoalCheckDeadlineStatus, GoalClearRequest, GoalContinuationStage,
         GoalDefinition, GoalGetRequest, GoalMode, GoalPauseRequest, GoalResumeRequest,
-        GoalRoundCloseRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest, GoalStatus,
-        GoalView, MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS,
-        MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms, goal_check_digest,
-        inference::sha256_hex, truncate_bytes,
+        GoalRetirementStatusRequest, GoalRoundCloseRequest, GoalRoundRequest, GoalRoundResponse,
+        GoalSetRequest, GoalStatus, GoalView, MAX_GOAL_CHECK_DEADLINE_STATUS,
+        MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms,
+        goal_check_digest, inference::sha256_hex, truncate_bytes,
     },
     limits::MAX_FRAME_BYTES,
 };
-use eliot_plugin::sync::LockExt;
 use eliot_store::{
     GoalCheckCustody, GoalCheckDeadlineTarget, GoalCheckHistoryEntry, GoalCheckResult,
     GoalContinuation, GoalRoundClaim, GoalRoundCommit, GoalRoundDecision, GoalRoundKey,
@@ -338,6 +337,31 @@ impl Router {
         request.validate_response(&view)?;
         RpcReply::encode(view)
             .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+    }
+
+    pub(super) async fn goal_retirement_status(
+        &self,
+        params: RpcParams<'_, GoalRetirementStatusRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::GoalRetirementStatus>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.retirement_status",
+                GoalRetirementStatusRequest::validate,
+            )
+        })?;
+        request.validate()?;
+        let status = self.inner.store.lock().await.goal_retirement_status()?;
+        request.validate_response(&status)?;
+        RpcReply::encode(status).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Goal retirement status could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn goal_get(
@@ -1187,12 +1211,7 @@ impl Router {
             self.schedule_command(escalation.command.id.clone(), None);
         }
         if let Some(admission) = &result.admission {
-            if admission.command.state == eliot_core::CommandState::Unknown {
-                self.inner
-                    .unknown_commands
-                    .lock_recover()
-                    .insert(admission.command.id.clone());
-            }
+            self.inner.bus.note_unknown_command(&admission.command);
             if admission.is_new {
                 self.schedule_command(
                     admission.command.id.clone(),
@@ -1309,7 +1328,7 @@ pub(crate) async fn run_goal_driver(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("goal_driver");
-    let mut events = router.subscribe_events();
+    let mut events = router.inner.bus.subscribe();
     let mut goal_changes = router.subscribe_goal_reconcile();
     let mut followup_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     followup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

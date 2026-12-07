@@ -1,6 +1,8 @@
 //! Durable Eliot-mode Goals: revisioned definitions on one Agent
 //! generation plus the stale-round-safe conditional round commit.
 
+mod drain;
+
 mod audit;
 pub use audit::{
     GOAL_AUDIT_HISTORY_LIMIT, GoalAuditEvidence, GoalAuditHistoryEntry, GoalAuditStep,

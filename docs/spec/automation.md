@@ -1,5 +1,9 @@
 # Automation
 
+This document describes the retired Rule, timer, script and Run system for
+migration and historical readback. Current automation uses
+[accepted triggers](../swarm/implementation/config.md#триггеры-расписание-и-события).
+
 Rules and timers submit ordinary commands through the existing router. This contract
 does not add a second executor or a generic run/action graph.
 

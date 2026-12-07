@@ -519,6 +519,7 @@ impl CommitSink {
         params["runtime_source_frame"] = Value::from(frame);
         let mut daemon = source.daemon.clone();
         let wire_budget = deadline.saturating_duration_since(Instant::now());
+        let mut pending_child_gap_retries = 0;
         loop {
             // The Runtime's daemon-loss bound owns offline retirement. Keep
             // this frame pending and give its Store RPC a wire deadline only
@@ -536,6 +537,10 @@ impl CommitSink {
             {
                 Ok(ack) => return Ok((ack, frame, digest)),
                 Err(error) if store_writer_recovering(&error) => {
+                    crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
+                }
+                Err(error) if child_gap_pending(&error) && pending_child_gap_retries == 0 => {
+                    pending_child_gap_retries += 1;
                     crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
                 }
                 Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
@@ -668,6 +673,7 @@ impl CommitSink {
         let value = match self.client.call_prepared(prepared, deadline, permit).await {
             Ok(value) => value,
             Err(error) if store_writer_recovering(&error) => return Err(error),
+            Err(error) if child_gap_pending(&error) => return Err(error),
             Err(error) if is_definite_batch_rejection(error.code.as_str()) => {
                 return Err(error.with_where("plugin.events.put"));
             }
@@ -693,6 +699,14 @@ impl CommitSink {
 fn store_writer_recovering(error: &Error) -> bool {
     error.code == ErrorCode::Unavailable
         && error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING)
+}
+
+/// The child batch has no receipt and its secondary gap did not settle.
+/// The producer leaves the exact Runtime journal frame pending for replay.
+pub const CHILD_GAP_PENDING_LOCATION: &str = "plugin.events.put.child_gap_pending";
+
+fn child_gap_pending(error: &Error) -> bool {
+    error.failure_where.as_deref() == Some(CHILD_GAP_PENDING_LOCATION)
 }
 
 fn batch_params(batch: impl Serialize) -> Result<Value> {

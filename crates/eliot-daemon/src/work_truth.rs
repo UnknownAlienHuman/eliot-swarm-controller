@@ -21,6 +21,8 @@ pub(crate) use task_inputs::{
 
 const GIT_TIME: Duration = Duration::from_secs(30);
 const MAX_JOURNAL_BYTES: usize = 128 * 1024;
+const JOURNAL_LEDGER_HEADER: &str = "eliot agent journal v1";
+const LEGACY_JOURNAL_BYTES: &str = "legacy-bytes ";
 const MAX_FACT_BYTES: usize = 6 * 1024;
 const MAX_PATCH_BYTES: usize = 8 * 1024;
 const IDENTITY: [&str; 6] = [
@@ -247,19 +249,21 @@ async fn publish_task(
     task_ref: &str,
     tree: &str,
     old: &str,
+    message: Option<&str>,
     deadline: Instant,
 ) -> Result<()> {
-    // Task refs point to one parentless snapshot. 'old' is exclusively
-    // the compare-and-swap guard, so updates do not retain prior revisions.
+    // Compare-and-swap a parentless snapshot against the previous tip.
     let mut args = IDENTITY.to_vec();
-    args.extend([
-        "commit-tree",
-        tree,
-        "--no-gpg-sign",
-        "-m",
-        "eliot task record",
-    ]);
-    let commit = input_line(git, root, &args, &[], deadline).await?;
+    args.extend(["commit-tree", tree, "--no-gpg-sign", "-F", "-"]);
+    let previous = if message.is_none() && !old.is_empty() {
+        Some(task_message(git, root, old, deadline).await?)
+    } else {
+        None
+    };
+    let message = message
+        .or(previous.as_deref())
+        .unwrap_or("eliot task record");
+    let commit = input_line(git, root, &args, message.as_bytes(), deadline).await?;
     let updated = git
         .workspace_input_command(root, &["update-ref", task_ref, &commit, old], &[], deadline)
         .await?;
@@ -267,6 +271,16 @@ async fn publish_task(
         return Err(Error::new(ErrorCode::Unavailable, "task record ref moved"));
     }
     Ok(())
+}
+
+async fn task_message(git: &GitProbe, root: &Path, oid: &str, deadline: Instant) -> Result<String> {
+    let output = git
+        .workspace_command(root, &["show", "-s", "--format=format:%B", oid], deadline)
+        .await?;
+    String::from_utf8(output.stdout)
+        .ok()
+        .filter(|_| output.code == 0)
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "task record metadata is unreadable"))
 }
 
 async fn task_commit(
@@ -597,7 +611,7 @@ pub(crate) async fn ensure_task(
         ));
     }
     let tree = write_tree(&git, &root, &entries, deadline).await?;
-    publish_task(&git, &root, &record.task_ref, &tree, "", deadline).await
+    publish_task(&git, &root, &record.task_ref, &tree, "", None, deadline).await
 }
 
 fn encode_task_inputs(inputs: &TaskInputs) -> Result<Vec<u8>> {
@@ -958,32 +972,102 @@ pub(crate) async fn task_record_text(
     let root = crate::work_truth_repo::open(data_root, workspace)
         .await
         .ok()?;
-    let path = format!("{task_ref}:task.md");
-    let output = git
-        .workspace_command(
-            &root,
-            &["cat-file", "blob", &path],
-            Instant::now() + GIT_TIME,
-        )
+    let text = task_inputs::task_blob(&git, &root, task_ref, "task.md", Instant::now() + GIT_TIME)
         .await
         .ok()?;
-    if output.code != 0 {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Append terminal Agent turns to the registered work-truth task record.
-/// Replaying the same retained batch is a no-op after a lost Git response.
+fn journal_metadata<'a>(journal: &str, message: &'a str) -> Result<(Vec<&'a str>, usize)> {
+    let mut lines = message.trim_end().lines();
+    match lines.next() {
+        Some(JOURNAL_LEDGER_HEADER) => {
+            let legacy = lines
+                .clone()
+                .next()
+                .and_then(|line| line.strip_prefix(LEGACY_JOURNAL_BYTES));
+            let n = if let Some(legacy) = legacy {
+                lines.next();
+                legacy
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| journal.get(..*n).is_some())
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "legacy journal boundary is invalid",
+                        )
+                    })?
+            } else {
+                0
+            };
+            Ok((lines.collect(), n))
+        }
+        Some("eliot task record") => Ok((Vec::new(), journal.len())),
+        _ => Err(Error::new(
+            ErrorCode::Unavailable,
+            "task record metadata is unexpected",
+        )),
+    }
+}
+
+/// Match the legacy writer's exact text suffix, including later members of its batch.
+pub(crate) async fn legacy_journal_contains(
+    data_root: &Path,
+    references: &[String],
+    entries: &[String],
+) -> Result<bool> {
+    let mut batch = String::new();
+    let ends: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            batch.push_str(entry);
+            batch.len()
+        })
+        .take_while(|end| *end <= MAX_JOURNAL_BYTES)
+        .collect();
+    if ends.is_empty() {
+        return Ok(false);
+    }
+    let git = GitProbe::new()?;
+    let root = crate::work_truth_repo::existing(data_root).await?;
+    for reference in references {
+        let deadline = Instant::now() + GIT_TIME;
+        let _lane = crate::work_truth_repo::read_lane(deadline).await?;
+        let oid = match read_task_definition_ref(&git, &root, reference, deadline).await? {
+            TaskDefinitionRef::Absent => continue,
+            TaskDefinitionRef::Oid(oid) => oid,
+            TaskDefinitionRef::Unexpected => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "legacy journal ref is invalid",
+                ));
+            }
+        };
+        let journal = task_inputs::task_blob(&git, &root, &oid, "journal.md", deadline).await?;
+        let message = task_message(&git, &root, &oid, deadline).await?;
+        let (_, legacy_bytes) = journal_metadata(&journal, &message)?;
+        if ends
+            .iter()
+            .any(|&end| journal[..legacy_bytes].ends_with(&batch[..end]))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Publish one ordinary Agent turn and its readback key in the same Git ref update.
 pub(crate) async fn append_journal(
     data_root: &Path,
-    workspace: &str,
     task_ref: &str,
-    entries: &str,
+    entry: &str,
+    key: &str,
+    legacy_covered: bool,
 ) -> Result<()> {
+    const TRUNCATED: &str = "[older journal entries removed]\n";
     let git = GitProbe::new()?;
-    let root = crate::work_truth_repo::open(data_root, workspace).await?;
+    let root = crate::work_truth_repo::existing(data_root).await?;
     let _write_lane = crate::work_truth_repo::write_lane().await;
     let deadline = Instant::now() + GIT_TIME;
     let Some(parent) = task_commit(&git, &root, task_ref, deadline).await else {
@@ -992,63 +1076,71 @@ pub(crate) async fn append_journal(
             "bound Git task record is unreadable",
         ));
     };
-    let listed = git
-        .workspace_command(&root, &["ls-tree", "-z", &parent], deadline)
-        .await?;
-    if listed.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "task record tree is unreadable",
-        ));
-    }
-    let journal_path = format!("{parent}:journal.md");
-    let current = git
-        .workspace_command(&root, &["cat-file", "blob", &journal_path], deadline)
-        .await?;
-    let mut journal = if current.code == 0 {
-        String::from_utf8_lossy(&current.stdout).into_owned()
-    } else {
-        String::new()
-    };
-    let start = entries.ceil_char_boundary(entries.len().saturating_sub(MAX_JOURNAL_BYTES));
-    let entries = &entries[start..];
-    if journal.ends_with(entries) {
+    let mut journal = task_inputs::task_blob(&git, &root, &parent, "journal.md", deadline).await?;
+    let previous_message = task_message(&git, &root, &parent, deadline).await?;
+    let (mut keys, mut legacy_bytes) = journal_metadata(&journal, &previous_message)?;
+    if keys.contains(&key) {
         return Ok(());
     }
-    journal.push_str(entries);
-    if journal.len() > MAX_JOURNAL_BYTES {
+    // The old writer appended batches. Compare a complete entry inside its retained
+    // tail so any member of an acknowledged or unacknowledged batch can be adopted.
+    let legacy = &journal[..legacy_bytes];
+    let in_legacy = legacy.match_indices(entry).any(|(offset, _)| {
+        offset == 0
+            || offset == TRUNCATED.len() && legacy.starts_with(TRUNCATED)
+            || legacy[..offset].ends_with("\n\n")
+    }) || (legacy_covered
+        && legacy_heading_identity(entry).is_some_and(|identity| {
+            legacy
+                .lines()
+                .filter_map(legacy_heading_identity)
+                .any(|old| old == identity)
+        }));
+    if !in_legacy {
+        journal.push_str(entry);
+    }
+    if !in_legacy && journal.len() > MAX_JOURNAL_BYTES {
         let start = journal.ceil_char_boundary(journal.len() - MAX_JOURNAL_BYTES);
-        journal = format!("[older journal entries removed]\n{}", &journal[start..]);
-    }
-    let blob = write_blob(&git, &root, journal.as_bytes(), deadline).await?;
-    let mut tree_entries = Vec::new();
-    for entry in listed.stdout.split(|byte| *byte == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let text = std::str::from_utf8(entry)
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "task record tree is unreadable"))?;
-        let (meta, name) = text
-            .split_once('\t')
-            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "task record tree is unreadable"))?;
-        let mut fields = meta.split(' ');
-        let (Some(mode), Some(kind), Some(oid)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "task record tree is unreadable",
-            ));
+        legacy_bytes = if legacy_bytes > start {
+            TRUNCATED.len() + legacy_bytes - start
+        } else {
+            0
         };
-        let oid = if name == "journal.md" { &blob } else { oid };
-        tree_entries.push((
-            mode.to_owned(),
-            kind.to_owned(),
-            oid.to_owned(),
-            name.to_owned(),
-        ));
+        journal = format!("{TRUNCATED}{}", &journal[start..]);
     }
+    keys.push(key);
+    // Every rendered record is over 32 bytes. Keep enough keys for the bounded journal.
+    let first_key = keys.len().saturating_sub(MAX_JOURNAL_BYTES / 32 + 1);
+    let blob = write_blob(&git, &root, journal.as_bytes(), deadline).await?;
+    let mut tree_entries = task_inputs::entries(&git, &root, &parent, deadline).await?;
+    let journal = tree_entries
+        .iter_mut()
+        .find(|entry| entry.3 == "journal.md")
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "task journal is missing"))?;
+    journal.2 = blob;
     let tree = write_tree(&git, &root, &tree_entries, deadline).await?;
-    publish_task(&git, &root, task_ref, &tree, &parent, deadline).await
+    let message = format!(
+        "{JOURNAL_LEDGER_HEADER}\n{LEGACY_JOURNAL_BYTES}{legacy_bytes}\n{}\n",
+        keys[first_key..].join("\n")
+    );
+    publish_task(
+        &git,
+        &root,
+        task_ref,
+        &tree,
+        &parent,
+        Some(&message),
+        deadline,
+    )
+    .await
+}
+
+fn legacy_heading_identity(entry: &str) -> Option<&str> {
+    let heading = entry.lines().next()?.strip_prefix("## ")?;
+    let (_, identity) = heading.split_once(' ')?;
+    identity
+        .strip_suffix(')')
+        .and_then(|text| text.rsplit_once(" (").map(|(identity, _)| identity))
 }
 
 /// Redact before bounding, so a cut cannot leave part of a known secret.

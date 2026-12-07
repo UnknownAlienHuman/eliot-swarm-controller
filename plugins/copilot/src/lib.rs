@@ -291,14 +291,17 @@ impl StartRequest {
 struct PollRequest {
     binding: BoundRequest,
     task_id: String,
-    session_id: String,
+    session_id: Option<String>,
 }
 
 impl PollRequest {
     fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         validate_provider_id(&self.task_id)?;
-        validate_provider_id(&self.session_id)
+        if let Some(session_id) = &self.session_id {
+            validate_provider_id(session_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -508,7 +511,7 @@ async fn poll_exact(auth: &ProviderAuth, request: &PollRequest) -> Result<Value>
         &task,
         &request.binding.marker(),
         &request.task_id,
-        Some(&request.session_id),
+        request.session_id.as_deref(),
     )
     .await?;
     Ok(observation)

@@ -647,6 +647,22 @@ fn replay_task_batch(
     }))
 }
 
+fn is_workflow_child(event: &NativeEvent) -> bool {
+    event.kind == core::NATIVE_WARNING_EVENT && event.data["code"] == core::MUSE_WORKFLOW_CHILD_CODE
+}
+
+fn workflow_child_parent(event: &NativeEvent) -> Option<(String, String)> {
+    let observation = serde_json::from_str(event.data["message"].as_str()?).ok()?;
+    let (session, turn) = core::workflow_child_parent(&observation).ok()?;
+    core::NativeWarning::validate_data(&event.data, Some(session)).ok()?;
+    Some((session.to_owned(), turn.to_owned()))
+}
+
+fn unclassified_workflow_child(data: &mut Value) {
+    data["code"] = json!("muse_workflow_child_unclassified");
+    data["message"] = json!("Muse workflow child has no proven parent under this Runtime scope");
+}
+
 fn is_late_task_fact(event: &NativeEvent) -> bool {
     matches!(
         event.kind.as_str(),
@@ -656,16 +672,17 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
             | "turn.native_child_usage"
             | "tool.completed"
             | "session.usage"
-    ) || (event.kind == "turn.notice"
-        && matches!(
-            event.data["code"].as_str(),
-            Some(
-                "runtime_deadline"
-                    | "task_shutdown_interrupt"
-                    | "task_turn_control_receipt"
-                    | "task_correction_receipt"
-            )
-        ))
+    ) || is_workflow_child(event)
+        || (event.kind == "turn.notice"
+            && matches!(
+                event.data["code"].as_str(),
+                Some(
+                    "runtime_deadline"
+                        | "task_shutdown_interrupt"
+                        | "task_turn_control_receipt"
+                        | "task_correction_receipt"
+                )
+            ))
 }
 
 fn task_batch_ack(
@@ -1081,21 +1098,41 @@ impl Store {
                     ));
                 }
             }
-            if event.kind == "turn.native_child_usage" && refused.binary_search(&index).is_err() {
-                let child = task_attempts::native_child_usage_turn(&event.data)?;
-                let parent: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
+            let mut data = event.data.clone();
+            let workflow_child = is_workflow_child(event);
+            if (event.kind == "turn.native_child_usage" || workflow_child)
+                && refused.binary_search(&index).is_err()
+            {
+                let binding = if workflow_child {
+                    workflow_child_parent(event).map(|(session, turn)| (Some(session), turn))
+                } else {
+                    let child = task_attempts::native_child_usage_turn(&event.data)?;
+                    Some((None, child.parent_turn_id))
+                };
+                let parent = if let Some((session, turn)) = binding {
+                    db!(tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2
                          AND attempt_id=?3 AND runtime_id=?4 AND task_rev=?5 AND native_id IS NOT NULL
                          AND source='runtime' AND family='turn' AND kind IN ('turn.started','turn.completed')
-                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)",
-                    params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,child.parent_turn_id],
-                    |row| row.get(0)
-                ));
+                         AND json_extract(data,'$.scope.op_id')=?6 AND json_extract(data,'$.turn_id')=?7)
+                     AND (?8 IS NULL OR EXISTS(SELECT 1 FROM task_attempt_custody
+                       WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND native_ref=?8))",
+                        params![scope.task,scope.r#gen,scope.attempt_id,runtime.op_id,scope.rev,scope.op_id,turn,session],
+                        |row| row.get(0)
+                    ))
+                } else {
+                    false
+                };
                 if !parent {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Native child usage has no parent turn under the original Runtime scope",
-                    ));
+                    if !workflow_child {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Native child fact has no parent turn under the original Runtime scope",
+                        ));
+                    }
+                    // Retain an advisory receipt for the original payload.
+                    // A missing parent must not stall later Runtime facts.
+                    unclassified_workflow_child(&mut data);
                 }
             }
             let family = if refused.binary_search(&index).is_ok() {
@@ -1108,7 +1145,6 @@ impl Store {
             let cursor = (index + 1 == events.len())
                 .then_some(safe_batch.cursor.as_deref())
                 .flatten();
-            let mut data = event.data.clone();
             if stale
                 && event.kind == "turn.completed"
                 && let Some(fields) = data.as_object_mut()
@@ -2454,6 +2490,19 @@ impl Store {
                     data.remove("project_check");
                 }
                 enriched = Some(event);
+            }
+            if is_workflow_child(published) {
+                let parent = if let Some((session, turn)) = workflow_child_parent(published) {
+                    projection.native_ref.as_deref() == Some(session.as_str())
+                        && load_turn(tx, agent_num, batch.generation, &turn)?.is_some()
+                } else {
+                    false
+                };
+                if !parent {
+                    let mut event = published.as_ref().clone();
+                    unclassified_workflow_child(&mut event.data);
+                    enriched = Some(event);
+                }
             }
             let native_event = enriched.as_ref().unwrap_or_else(|| published.as_ref());
             if native_event.kind == "turn.usage" {

@@ -114,7 +114,7 @@ pub(crate) async fn run_project_checks(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     router.note_worker_task_running("project_checks");
-    let mut events = router.subscribe_events();
+    let mut events = router.inner.bus.subscribe();
     let mut driver = CheckDriver {
         pending: HashMap::new(),
         in_flight: HashSet::new(),

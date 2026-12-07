@@ -45,7 +45,6 @@ pub use http::run_http;
 use std::path::{Path, PathBuf};
 
 use eliot_core::api::discovery::is_mutation_id_method;
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -60,7 +59,6 @@ const SEARCH_TOOL: &str = "swarm_search";
 const RUN_TOOL: &str = "swarm_run";
 const READ_TOOL: &str = "swarm_read";
 const SEARCH_LIMIT: usize = 10;
-const SEARCH_HELP_CONCURRENCY: usize = 4;
 /// Leave room for the JSON-RPC result envelope when accepting a stdio frame.
 const MCP_RESPONSE_ENVELOPE_RESERVE_BYTES: usize = 16 * 1024;
 const MCP_RECEIPT_STATE_MAX_BYTES: usize = 512;
@@ -540,11 +538,8 @@ fn bounded_receipt_state(result: &Value) -> Option<Value> {
     Some(Value::Object(state))
 }
 
-/// Search only methods visible to this authenticated caller. `api.methods`
-/// and each `api.help` pass through the same local/Agent/remote client path as
-/// `swarm_run`; full schemas are fetched only for a bounded result page. Local
-/// Task Attempt stdio therefore uses the same Attempt principal for discovery
-/// and execution, rather than falling back to Owner authority.
+/// Fetch one bounded schema page through the same authenticated path as
+/// `swarm_run`. The daemon checks both discovery rights and target visibility.
 async fn search_methods(
     data_dir: &Path,
     query: &str,
@@ -553,7 +548,7 @@ async fn search_methods(
     let page = authenticated_tool_call(
         data_dir,
         "api.methods",
-        json!({ "query": query, "limit": SEARCH_LIMIT, "full": true }),
+        json!({ "query": query, "limit": SEARCH_LIMIT, "full": true, "include_schemas": true }),
         caller,
         true,
     )
@@ -561,25 +556,21 @@ async fn search_methods(
     let methods = page["methods"].as_array().ok_or_else(|| {
         eliot_core::Error::new(ErrorCode::Unknown, "method search response is invalid")
     })?;
-    let mut requests = Vec::with_capacity(methods.len().min(SEARCH_LIMIT));
-    for method in methods.iter().take(SEARCH_LIMIT) {
-        let Some(name) = method["method"].as_str() else {
-            continue;
-        };
-        requests.push(async move {
-            let args = json!({ "method": name, "full": true });
-            let help = authenticated_tool_call(data_dir, "api.help", args, caller, true).await?;
-            Ok::<_, eliot_core::Error>(json!({
-                "name": name,
-                "summary": help.get("summary").unwrap_or(&method["summary"]),
-                "arguments": help["request_schema"],
-            }))
-        });
-    }
-    let found: Vec<_> = stream::iter(requests)
-        .buffered(SEARCH_HELP_CONCURRENCY)
-        .try_collect()
-        .await?;
+    let found = methods
+        .iter()
+        .take(SEARCH_LIMIT)
+        .map(|method| {
+            let (Some(name), Some(arguments)) =
+                (method["method"].as_str(), method.get("request_schema"))
+            else {
+                return Err(eliot_core::Error::new(
+                    ErrorCode::Unknown,
+                    "method search response is invalid",
+                ));
+            };
+            Ok(json!({ "name": name, "summary": method["summary"], "arguments": arguments }))
+        })
+        .collect::<eliot_core::Result<Vec<_>>>()?;
     let result = json!({ "methods": found, "truncated": page["next"].is_string() });
     if serde_json::to_vec(&CallToolResult::structured(result.clone()))
         .is_ok_and(|bytes| bytes.len().saturating_add(4096) <= eliot_client::MAX_RPC_FRAME_BYTES)

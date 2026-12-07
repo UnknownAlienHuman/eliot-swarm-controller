@@ -9,14 +9,16 @@ const WIP_TIME: Duration = Duration::from_secs(60);
 pub(crate) async fn prepare_task_wip(
     scope: &CommandScope,
     input: &WorkspacePreparationInput,
+    expected_branch: &str,
     scan_base: &str,
     data_root: &Path,
     policy: Arc<SecretPolicy>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Option<eliot_store::TaskWip>> {
     scope.validate()?;
-    let expected_branch = scope.workspace_branch(eliot_core::AttemptRole::Executor);
-    let expected_path = data_root.join("worktrees").join(&expected_branch);
+    let expected_path = data_root
+        .join("worktrees")
+        .join(scope.workspace_branch(eliot_core::AttemptRole::Executor));
     if input.requested_branch != expected_branch
         || expected_path.to_str().is_none_or(|path| {
             eliot_core::workspace_path_key(path)
