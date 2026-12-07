@@ -24,6 +24,7 @@ use eliot_store::{WorkspaceGitReservation, WorkspaceLaunchCleanup};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -815,7 +816,7 @@ impl WorkspaceManager {
                     let verified =
                         crate::update_backup::prepare_runtime_temp(&self.inner.data_root, &binding)
                             .and_then(|temp| {
-                                setup::build_environment(
+                                build_setup_environment(
                                     &agent.profile_snapshot,
                                     &current.agent,
                                     current.target_generation,
@@ -1642,14 +1643,14 @@ impl WorkspaceManager {
             );
         }
         if early_reclaim {
-            if let Err(error) = git
-                .require_early_reclaim_merge(
-                    &self.inner.data_root,
-                    preparation,
-                    expected_tip,
-                    deadline,
-                )
-                .await
+            if let Err(error) = crate::git_actions::containment::require_early_reclaim_merge(
+                git,
+                &self.inner.data_root,
+                preparation,
+                expected_tip,
+                deadline,
+            )
+            .await
             {
                 return removal_preflight_error(&error, "merge_proof");
             }
@@ -3255,6 +3256,47 @@ fn stop_id(preparation: &WorkspacePreparation) -> Option<&str> {
 
 fn problem(code: ErrorCode, message: &str) -> Error {
     Error::new(code, message)
+}
+
+/// Execution-time values stay in memory; incomplete Agent identity prevents owner fallback.
+fn build_setup_environment(
+    profile: &Value,
+    agent: &str,
+    target_generation: i64,
+    stand_store_root: Option<&Path>,
+    runtime_temp: Option<&str>,
+) -> Result<Vec<(OsString, OsString)>> {
+    if eliot_core::parse_agent_id(agent).is_err() || target_generation <= 0 {
+        return Err(problem(
+            ErrorCode::ProfileError,
+            "setup requires an exact Agent and positive target generation",
+        ));
+    }
+    let mut environment = crate::router::build_process_environment(profile)?;
+    crate::config::verify_stand_native_route(
+        stand_store_root,
+        profile["harness"].as_str().unwrap_or_default(),
+        profile,
+        Some(&environment),
+    )?;
+    crate::update_backup::apply_runtime_temp_environment(&mut environment, runtime_temp);
+    environment.insert("ELIOT_AGENT_ID".to_owned(), Value::String(agent.to_owned()));
+    environment.insert(
+        "ELIOT_AGENT_GENERATION".to_owned(),
+        Value::String(target_generation.to_string()),
+    );
+    environment
+        .into_iter()
+        .map(|(name, value)| {
+            let value = value.as_str().ok_or_else(|| {
+                problem(
+                    ErrorCode::ProfileError,
+                    "setup environment values must be strings",
+                )
+            })?;
+            Ok((OsString::from(name), OsString::from(value)))
+        })
+        .collect()
 }
 
 fn frozen_scratch(profile: &Value) -> Result<Vec<String>> {

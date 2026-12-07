@@ -12,30 +12,36 @@ use std::path::{Path, PathBuf};
 
 pub use crate::daemon::require_local_store_owner;
 pub use crate::platform::binary_sha256;
-pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
+pub use crate::platform::data_dir::{
+    DaemonLock, OperatorLock, StandRemovalLock, create_stand_root, lock_stand_removal,
+    lock_transition, validate_stand_directory, write_stand_record,
+};
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
     StandExternalCleanupReport, StandMarker, StandRegistration, StandRegistryScan,
     StandWorktreeOutcome, UnusableStandRegistration, add_former_registrations,
     bind_stand_owner_token, check_directory_chain, check_nested_roots, cleanup_stand_chats,
     cleanup_stand_external_git, ensure_registry_is_external, list_stand_registrations,
-    locate_stand_registration, parse_stand_ttl_ms, read_stand_registration, registry_name,
-    remove_offline_stand_root, remove_stand_registration, settle_former_registration, stand_base,
-    stand_key_root, stand_now_ms, stand_registry, verify_stand_marker, verify_stand_owner_binding,
-    write_stand_registration,
+    locate_stand_registration, parse_stand_ttl_ms, read_stand_registration, refuse_issuing_root,
+    registry_name, remove_offline_stand_root, remove_stand_registration,
+    settle_former_registration, stand_base, stand_key_root, stand_now_ms, stand_registry,
+    target_is_protected_from_stand_owner_auth, verify_stand_marker, verify_stand_owner_binding,
+    verify_stand_target, verify_unpublished_stand, write_stand_registration,
 };
 pub use crate::update_backup::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, CONTROL_READER_VERSION,
     LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, StoreReplacementReplay, check_rollback_readers,
-    check_update_store_copy, complete_legacy_update_backup, copy_rollback_store_for_update_check,
-    copy_store_for_update_check, discard_update_backup, lock_update_publication,
-    restore_update_backup, update_backup_path, verify_update_backup, verify_update_unpublished,
+    STORE_REPLACEMENT_PROTOCOL, check_rollback_readers, check_update_store_copy,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
+use eliot_client::DaemonInfo;
+#[cfg(target_os = "linux")]
+use eliot_client::daemon_alive;
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
 use eliot_client::process::birth_time;
-use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
 pub use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
 pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = Store::RESTART_CONTINUATION_BRIEF_SCHEMA;
@@ -142,180 +148,22 @@ pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
     eliot_client::identity_data_dirs_equal(left, right)
 }
 
-fn same_root(target: &Path, candidate: &Path) -> bool {
-    let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    data_dirs_match(target, candidate)
-        || data_dirs_match(&canonical, candidate)
-        || std::fs::canonicalize(candidate)
-            .is_ok_and(|canon_candidate| data_dirs_match(&canonical, &canon_candidate))
-}
-
-/// Returns whether `target` is a daemon root this process could resolve as
-/// its own (`--data-dir`-less resolution, `ELIOT_HOME`, the durable selection
-/// and the default, from the environment and the account profile alike).
-/// The issuing parent comes only from the stand registration
-/// ([`refuse_issuing_root`]); live daemons need a full stand binding
-/// ([`verify_stand_target`]).
-pub fn target_is_protected_from_stand_owner_auth(target: &Path) -> bool {
-    crate::platform::data_dir::protected_daemon_roots()
-        .iter()
-        .any(|dir| same_root(target, dir))
-}
-
-/// Refuse a target that is the daemon `stand up` recorded as the stand's
-/// issuing parent. The persisted root is used, never inherited environment.
-pub fn refuse_issuing_root(
-    target: &Path,
-    registration: &crate::stand_cleanup::StandRegistration,
-) -> Result<()> {
-    if registration
-        .parent_data_dir
-        .as_deref()
-        .is_some_and(|parent| same_root(target, parent))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "a stand operation cannot target the stand's issuing daemon",
-        ));
-    }
-    Ok(())
-}
-
-/// Refuse any target that is not a stand bound by `stand up`: a protected
-/// daemon root, the recorded issuing daemon, or a root that is not the
-/// handle-identified directory `stand up` created with its marker and owner
-/// token. A root with a live (or undeterminable) daemon never qualifies
-/// without that full binding. Returns the owner token. During an interrupted
-/// removal (`removing_pid` recorded, no live daemon, no owner token left)
-/// only the root protections apply and no token is returned. A read-only
-/// Store copy likewise carries no owner token: it starts no daemon, so there
-/// is no credential to bind or return, and only the root protections apply.
-pub fn verify_stand_target(
-    root: &Path,
-    registration: &StandRegistration,
-) -> Result<Option<String>> {
-    verify_stand_root_protection(root, registration)?;
-    let live = match daemon_info(root) {
-        Ok(None) => false,
-        Ok(Some(info)) => daemon_alive(&info).unwrap_or(true),
-        Err(_) => true,
-    };
-    if !live
-        && registration.removing_pid.is_some()
-        && std::fs::symlink_metadata(root.join("owner.token"))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(None);
-    }
-    if !live && read_only_stand_exists(root)? {
-        return Ok(None);
-    }
-    match crate::stand_cleanup::verify_stand_owner_binding(root, registration) {
-        Ok(token) => Ok(Some(token)),
-        Err(error) if live => Err(Error::new(
-            ErrorCode::NotAllowed,
-            format!(
-                "target runs a live daemon that is not a stand created by this registry: {}",
-                error.message
-            ),
-        )),
-        Err(error) => Err(error),
-    }
-}
-
-/// Prove a registered stand never bound an owner token or published a daemon
-/// endpoint. This is teardown evidence only. The caller must also hold the
-/// offline daemon lock before removing the stand.
-pub fn verify_unpublished_stand(root: &Path, registration: &StandRegistration) -> Result<bool> {
-    if registration.owner_token_sha256.is_some()
-        || registration.removing_pid.is_some_and(|pid| pid != 0)
-    {
-        return Ok(false);
-    }
-    verify_stand_root_protection(root, registration)?;
-    if daemon_info(root)?.is_some() {
-        return Ok(false);
-    }
-    crate::stand_cleanup::verify_registered_stand(root, registration)?;
-    Ok(true)
-}
-
-fn verify_stand_root_protection(root: &Path, registration: &StandRegistration) -> Result<()> {
-    if target_is_protected_from_stand_owner_auth(root) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "a stand operation cannot target a daemon root this process resolves as its own",
-        ));
-    }
-    refuse_issuing_root(root, registration)
-}
-
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
     DataDir::open_existing(path)?.acquire_offline_daemon_lock()
 }
 
-pub fn lock_transition(path: &Path) -> Result<OperatorLock> {
-    DataDir::open_existing(path)?.acquire_operator_lock(true)
-}
-
-/// Hold the Windows fence across removal even after daemon.lock is closed.
-pub struct StandRemovalLock {
-    path: PathBuf,
-    #[cfg(windows)]
-    _start_removal: OperatorLock,
-}
-
-impl StandRemovalLock {
-    pub fn lock_offline(&self) -> Result<DaemonLock> {
-        DataDir::open_existing(&self.path)?.acquire_daemon_lock()
-    }
-}
-
-pub fn lock_stand_removal(path: &Path) -> Result<StandRemovalLock> {
-    Ok(StandRemovalLock {
-        path: path.to_owned(),
-        #[cfg(windows)]
-        _start_removal: crate::platform::windows::acquire_start_removal_event(path)?,
-    })
+/// Convert drained journal refs while the Store is offline, for preflight before deployment.
+pub async fn retire_legacy_agent_journals(path: &Path) -> Result<usize> {
+    require_local_store_owner("retire legacy Agent journals")?;
+    let data = DataDir::open_existing(path)?;
+    let _lock = data.acquire_offline_daemon_lock()?;
+    crate::platform::data_dir::validate_store_files(data.path())?;
+    Store::open_read_only(&data.path().join("eliot.db"))?.require_legacy_journal_drained()?;
+    crate::work_truth::retire_legacy_agent_journals(data.path()).await
 }
 
 #[cfg(windows)]
 pub use crate::stand_cleanup::resume_empty_stand_removal;
-
-pub fn create_stand_root(path: &Path) -> Result<()> {
-    eliot_client::data_dir::refuse_unverified_write(path)?;
-    #[cfg(windows)]
-    {
-        if !crate::platform::windows::create_private_directory(path)? {
-            return Err(Error::new(
-                ErrorCode::StandExists,
-                "stand root must be a fresh directory",
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(path)
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("create private stand: {error}"),
-                )
-            })
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(Error::new(
-            ErrorCode::PlatformUnsupported,
-            "private stands are unsupported on this platform",
-        ))
-    }
-}
 
 pub fn validate_stand_profiles(source: &[u8]) -> Result<()> {
     let format_error = || {
@@ -482,16 +330,6 @@ pub fn stand_copy_agents(stand: &Path, request: &AgentListRequest) -> Result<Age
     };
     request.validate_response(&result)?;
     Ok(result)
-}
-
-pub fn validate_stand_directory(path: &Path) -> Result<()> {
-    DataDir::open_existing(path)?;
-    Ok(())
-}
-
-pub fn write_stand_record(path: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    DataDir::open_existing(path)?;
-    crate::platform::data_dir::replace_file_atomically(path, name, bytes, true)
 }
 
 pub fn write_stand_config(root: &Path, bytes: &[u8]) -> Result<()> {

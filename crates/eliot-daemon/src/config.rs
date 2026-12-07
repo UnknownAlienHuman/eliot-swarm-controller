@@ -8,7 +8,10 @@
 //!
 //! Snapshots retain admitted environment names and declared native-store execution inputs. Private
 //! route selectors are bound by digest and resolved only in the process environment.
-use crate::harness_capabilities::ProfileCapabilities;
+use crate::harness_capabilities::{
+    ProfileCapabilities, native_subagents_default, profile_snapshot, validate_executable_name,
+};
+use crate::maintenance::RetentionConfig;
 use crate::platform::data_dir::MAX_CONFIG_BYTES;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
@@ -45,7 +48,6 @@ const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
 const MAX_MODEL_LEN: usize = 256;
 const MAX_EFFORT_LEN: usize = 128;
-const MAX_CMD_LEN: usize = 1024;
 const MAX_ENV_NAME_LEN: usize = 256;
 const MAX_PASS_ENV_ENTRIES: usize = 64;
 const MAX_CHILD_PROFILES: usize = 64;
@@ -343,7 +345,7 @@ pub(crate) fn verify_stand_native_route(
             path.is_absolute()
                 && path
                     .canonicalize()
-                    .is_ok_and(|path| crate::operator::data_dirs_match(&path, &home))
+                    .is_ok_and(|path| eliot_client::identity_data_dirs_equal(&path, &home))
         })
     };
     let adopted_proxy = profile["route_binding"].is_object();
@@ -1069,97 +1071,6 @@ struct RemoteManagerGrantSettings {
 }
 
 pub(crate) use crate::platform::data_dir::NEW_STORE_RETENTION_CONFIG;
-pub(crate) const DEFAULT_EVENT_RETENTION_DAYS: i64 = 30;
-const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
-const DEFAULT_RETENTION_INTERVAL_SECONDS: i64 = 5 * 60;
-const MAX_RETENTION_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
-
-/// Physical retention policy and SQLite space maintenance.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub(crate) struct RetentionConfig {
-    #[serde(default)]
-    pub(crate) events_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) events_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) processes_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) interval_seconds: Option<i64>,
-    #[serde(default)]
-    pub(crate) compact_on_start: bool,
-    #[serde(default)]
-    pub(crate) commands_days: Option<i64>,
-    #[serde(default)]
-    pub(crate) mail_days: Option<i64>,
-}
-
-impl RetentionConfig {
-    pub(crate) fn configured_event_retention_seconds(&self) -> Option<i64> {
-        self.events_seconds.or_else(|| {
-            self.events_days
-                .map(|days| days.saturating_mul(SECONDS_PER_DAY))
-        })
-    }
-
-    pub(crate) fn events_retention_seconds(&self) -> i64 {
-        self.configured_event_retention_seconds()
-            .unwrap_or(DEFAULT_EVENT_RETENTION_DAYS * SECONDS_PER_DAY)
-    }
-
-    pub(crate) fn maintenance_interval_seconds(&self) -> u64 {
-        self.interval_seconds
-            .unwrap_or(DEFAULT_RETENTION_INTERVAL_SECONDS) as u64
-    }
-
-    pub(crate) fn validate(self) -> core::Result<Self> {
-        if self.events_days.is_some() && self.events_seconds.is_some() {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: set only one of daemon.retention.events_days and events_seconds",
-            ));
-        }
-        if self.events_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.events_days must be a positive integer",
-            ));
-        }
-        if self.events_seconds.is_some_and(|seconds| seconds <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.events_seconds must be a positive integer",
-            ));
-        }
-        if self.processes_seconds.is_some_and(|seconds| seconds <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.processes_seconds must be a positive integer",
-            ));
-        }
-        if self
-            .interval_seconds
-            .is_some_and(|seconds| seconds <= 0 || seconds > MAX_RETENTION_INTERVAL_SECONDS)
-        {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.interval_seconds must be within 1..=86400",
-            ));
-        }
-        if self.commands_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.commands_days must be a positive integer",
-            ));
-        }
-        if self.mail_days.is_some_and(|days| days <= 0) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.retention.mail_days must be a positive integer",
-            ));
-        }
-        Ok(self)
-    }
-}
 
 /// Unread mailbox bounds consumed by `mail.send` admission. See
 /// docs/spec/configuration.md: mail. Unlike retention windows, these always
@@ -2046,12 +1957,6 @@ fn freeze_child_profiles(
     snapshot["child_profiles"] = Value::Array(frozen);
     Ok(snapshot)
 }
-/// Default native subagent policy for each supported harness.
-pub(crate) fn native_subagents_default(harness: &str) -> Option<&'static str> {
-    crate::harness_capabilities::native_subagents_policy(harness)
-        .map(|policy| policy.default_value())
-}
-
 /// Capabilities of a profile's `harness` field; a missing or unknown harness has none.
 fn profile_capabilities(profile: &Value) -> ProfileCapabilities {
     ProfileCapabilities::of(profile["harness"].as_str().unwrap_or_default())
@@ -3076,31 +2981,6 @@ fn validate_launch_models(
     Ok(())
 }
 
-/// Start the frozen profile with its validated shared selectors. The wire
-/// representation omits unselected model and effort on both launch paths.
-pub(crate) fn profile_snapshot(
-    harness: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
-) -> JsonMap<String, Value> {
-    #[derive(Serialize)]
-    struct Selectors<'a> {
-        harness: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effort: Option<&'a str>,
-    }
-    let Value::Object(fields) = json!(Selectors {
-        harness,
-        model,
-        effort
-    }) else {
-        unreachable!("profile selectors serialize as an object");
-    };
-    fields
-}
-
 /// Shared profile fields validated after the harness-specific fields.
 struct ProfileTail {
     pass_env: Vec<String>,
@@ -3627,36 +3507,6 @@ fn reject_script_wrapper(
             "must name one native executable path, not a .cmd/.bat/.ps1 wrapper",
             ErrorCode::ProfileError,
         ));
-    }
-    Ok(cmd)
-}
-
-pub(crate) fn validate_executable_name(cmd: &str) -> Result<&str, &'static str> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() || cmd.len() > MAX_CMD_LEN {
-        return Err("must be 1-1024 characters");
-    }
-    const BACKSLASH: char = '\\';
-    let file = cmd.rsplit(['/', BACKSLASH]).next().unwrap_or(cmd);
-    let lower = file.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    const SHELLS: &[&str] = &[
-        "sh",
-        "bash",
-        "dash",
-        "zsh",
-        "fish",
-        "cmd",
-        "powershell",
-        "pwsh",
-    ];
-    let has_path_separator = cmd.contains('/') || cmd.contains(BACKSLASH);
-    if SHELLS.contains(&stem)
-        || (cmd.chars().any(char::is_whitespace)
-            && (!has_path_separator || file.chars().any(char::is_whitespace)))
-        || cmd.chars().any(char::is_control)
-    {
-        return Err("must name one executable path, not a shell command");
     }
     Ok(cmd)
 }

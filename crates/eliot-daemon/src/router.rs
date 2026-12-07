@@ -40,6 +40,7 @@ mod owner_rules_doctor;
 mod patch_digest;
 mod project_assignment;
 mod project_broadcast;
+mod project_discovery;
 mod provider_resilience;
 mod quota;
 mod resolution;
@@ -63,7 +64,7 @@ mod work_truth;
 pub(in crate::router) mod plugin_host;
 
 pub(crate) use cleanup::{prune_check_cargo_target, remove_dir_all};
-pub(crate) use plugin_host::{SecretSet, build_process_environment, minimal_plugin_environment};
+pub(crate) use plugin_host::{SecretSet, build_process_environment};
 
 use crate::harness_capabilities::HarnessCapabilities;
 use agent_reads::FleetObservationCache;
@@ -2398,7 +2399,7 @@ impl Router {
         let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let response = crate::bootstrap::discover_project(
+        let response = project_discovery::discover_project(
             &self.inner.data_root,
             &self.inner.store,
             std::path::Path::new(&request.workspace),
@@ -3810,11 +3811,14 @@ impl Router {
                 Some(&error),
             );
         }
+        let now = now_ms();
+        let retention = crate::config::load_daemon_config(&self.inner.data_root)?.retention;
         let report = crate::maintenance::run_now(
             &self.inner.store,
             &self.inner.data_root,
+            &retention,
             &policy,
-            now_ms(),
+            now,
         )
         .await?;
         let response = MaintenanceRunResponse {

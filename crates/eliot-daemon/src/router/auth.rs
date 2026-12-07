@@ -486,6 +486,19 @@ pub(super) fn store_as<T>(
     }
 }
 
+pub(super) fn store_as_task_manager<T>(
+    store: &mut eliot_store::Store,
+    principal: &Principal,
+    mutate: impl FnOnce(&mut eliot_store::Store, &str) -> Result<T>,
+) -> Result<T> {
+    match principal {
+        Principal::Agent { .. } => {
+            store.as_project_task_manager(&super::principal_name(principal), mutate)
+        }
+        _ => store_as(store, principal, mutate),
+    }
+}
+
 pub(super) fn authorize_rpc_method(
     principal: &Principal,
     method: &str,

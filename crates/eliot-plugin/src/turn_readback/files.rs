@@ -9,8 +9,9 @@ use std::{
 };
 
 const MAX_HISTORY_ENTRIES: usize = 32_768;
-const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+/// A line carrying `\u` may decode an id the literal needle misses.
+const ESCAPE_PREFIX: &[u8] = b"\\u";
 
 type HistoryFailure = (&'static str, &'static str);
 
@@ -41,6 +42,13 @@ const CHANGED: HistoryFailure = (
 
 fn unavailable((location, cause): HistoryFailure) -> Error {
     Error::new(ErrorCode::NativeReadback, cause).with_where(location)
+}
+
+/// Budget failure for a reader whose own evidence walk exceeds the shared
+/// deadline. Fails visibly under the same `native.history.limit` location so
+/// the reconcile loop logs and retries it like any other budget trip.
+pub fn history_limit_exceeded() -> Error {
+    unavailable(LIMIT)
 }
 
 /// Reconstruct a fixed diagnostic from the reader's failure stage. A plugin
@@ -122,10 +130,21 @@ pub fn find_exact_history(
     Ok(result)
 }
 
+/// Stream every record of a native history file to `visit`, whatever the file
+/// size. Memory stays bounded by the per-record cap; the deadline still
+/// bounds a pathological read. Lines after the first that contain neither the
+/// requested subject (`needle`, the turn or session id every relevant record
+/// carries) nor a `\u` escape skip JSON parsing: a decoded id either appears
+/// literally or arrives via `\u` (the only JSON escape that yields UUID
+/// characters), so skipped lines cannot change the visitor's verdict, and
+/// parsing gigabytes to ignore them is what the old whole-file size gate was
+/// for. The first record always parses so header checks keep working, and the
+/// per-line size, newline and deadline checks still cover every line.
 pub fn read_history_records(
     path: &Path,
     canonical_root: &Path,
     deadline: Instant,
+    needle: &[u8],
     mut visit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let file = File::open(path).map_err(|_| unavailable(FILE))?;
@@ -134,11 +153,9 @@ pub fn read_history_records(
     if !metadata.is_file() || !final_path.starts_with(canonical_root) {
         return Err(unavailable(FILE));
     }
-    if metadata.len() > MAX_HISTORY_BYTES {
-        return Err(unavailable(LIMIT));
-    }
     let mut reader = BufReader::new((&file).take(metadata.len()));
     let mut bytes = Vec::new();
+    let mut first = true;
     loop {
         if Instant::now() >= deadline {
             return Err(unavailable(LIMIT));
@@ -164,6 +181,22 @@ pub fn read_history_records(
         if !bytes.ends_with(b"\n") {
             return Err(unavailable(RECORD));
         }
+        let relevant = first || contains(&bytes, needle) || contains(&bytes, ESCAPE_PREFIX);
+        first = false;
+        if !relevant {
+            continue;
+        }
         visit(serde_json::from_slice(&bytes).map_err(|_| unavailable(RECORD))?)?;
     }
+}
+
+/// Byte substring search without a new dependency. Short-circuits on the
+/// first byte like the scan it replaces; the 36-byte UUID needles make the
+/// rare full compare cheap.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack.len() >= needle.len()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
 }

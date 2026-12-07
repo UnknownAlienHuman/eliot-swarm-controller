@@ -286,11 +286,10 @@ impl Router {
                     definition: *task,
                 };
                 let scope = self.task_scope_admission(&request.definition).await;
-                let mut store = self.inner.store.lock().await;
+                let (mut store, _admission) = self.lock_after_task_controls(false).await?;
                 if !self.background_admission_open() {
                     return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                 }
-                self.flush_task_controls(&mut store)?;
                 let change =
                     store.create_task_from_trigger(trigger, &request, scope, &policy, now_ms())?;
                 self.publish_locked(&change.events);

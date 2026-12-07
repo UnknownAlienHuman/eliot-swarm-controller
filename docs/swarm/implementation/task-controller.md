@@ -58,8 +58,7 @@ transaction. Manual replay reads the original receipt before selecting a brief
 and preserves the scheduled cursor. Legacy source records remain admitted.
 Explicit owner inclusion can select an unadmitted brief below the legacy floor.
 Intake checks the existing stable-file or `.ready` evidence and limits active
-Tasks per assignment. Cutover waits for retained legacy timer outcomes and
-queued legacy folder launches. Fresh Agent launch requests with the old
+Tasks per assignment. Fresh Agent launch requests with the old
 `assignment` argument are refused after exact receipt lookup.
 
 The accepted Task template names the required workflow checks. Preserve the
@@ -172,7 +171,9 @@ Task с definition.mode=direct исполняется непосредствен
 
 Отмена ребёнка отзывает ещё не отправленные команды запуска и смены ревизии. Контроллер назначает нового менеджера после завершения Runtime-эффектов ребёнка и его текущих потомков. При изменении состава детей Store повторно проверяет их custody.
 
-The Owner can launch a local Project manager with `swarm project assignment launch <project> --profile <profile> --task-authority`. `project.assignment.get` shows the active delegation in `task_methods`. It covers `task.create`, `task.list` and `task.get` within the assigned Project. Create requires all dependencies to belong to that Project and preserves required review. The Store checks the live assignment before mutation or receipt replay. Release, reassignment or a new Agent generation ends the delegation. Launches without the flag and self-claims grant no Task methods through this delegation.
+The Owner can launch a local Project manager with `swarm project assignment launch <project> --profile <profile> --task-authority`. `project.assignment.get` shows the active delegation in `task_methods`. The manager can create, read, edit, pause, resume, cancel, steer and interrupt Tasks in the assigned Project, read Gate and turn-control receipts, and decide review, analysis and dependency Gates. Claim, merge and cleanup decisions require the Owner. Definitions and dependency edges must stay within the assigned Project. Delegated edits and Dependency Gate approvals preserve review required by the current Task or its workflow. The Store rechecks the live assignment and its epoch and revision before mutation or exact receipt replay. Release, reassignment or a new Agent generation ends the delegation. Launches without the flag and self-claims grant no Task methods through this delegation.
+
+Delegated controls use the same retained Owner receipt shapes as remote Grant controls so older releases can resolve pauses, corrections and dependency Gates. A companion Task admission records the Agent principal, Project, assignment epoch and revision in the same transaction. Exact local retries use that binding and the current assignment, even if the `task.manager_mutation` audit event was pruned during rollback. Owner replay rejects the operation ID of a delegated receipt. The create receipt keeps its original Agent principal.
 
 Manager получает определение текущей ревизии Task с исходным запросом и целью. Manager передаёт task.plan: полный следующий набор текущих детей (сохранённые id/rev и определения новых), связь с критериями владельца. Store сохраняет предложение под исходным id; children ещё не выпускаются. После подтверждённой остановки manager и терминальных квитанций controller повторно проверяет parent rev, полномочия, состояние затронутых детей и одной транзакцией применяет план через edit. Повтор id возвращает тот же набор child id; ошибка не оставляет половину плана. Неизменённые дети могут продолжать работать; изменение или исключение ребёнка требует отсутствия его живых/неподтверждённых эффектов. Для завершённого ребёнка parked Attempt с подтверждением остановки считается остановленным; открытые эффекты по-прежнему блокируют изменение. Старые результаты и связи остаются в истории.
 

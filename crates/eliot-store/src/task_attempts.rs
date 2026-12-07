@@ -1053,8 +1053,9 @@ fn task_turn_receipts(
              SELECT seq,kind,source,runtime_id,task_rev,data,
                     json_extract(data,'$.turn_id') AS turn_id,
                     json_extract(data,'$.scope.op_id') AS op_id
-             FROM events
-             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND family='turn'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+                AND family IN ('turn','message','tool','request') AND family='turn'
                AND ((source='runtime' AND native_id IS NOT NULL)
                     OR (source IN ('native_readback','runtime_exit') AND kind='turn.completed')
                     OR (source='daemon' AND kind='turn.unknown'
@@ -7328,7 +7329,7 @@ fn validate_deferred_task_edit_on(
 pub(super) fn decide_dependency_gate_tx(
     tx: &Transaction<'_>,
     decision: &TaskGateDecisionRequest,
-    fence: Option<&super::tasks::RemoteFence>,
+    fence: Option<&super::tasks::DelegatedTaskFence>,
     now: i64,
 ) -> Result<bool> {
     let task = &decision.task_id;
@@ -7381,11 +7382,7 @@ pub(super) fn decide_dependency_gate_tx(
                 "Pending Task edit could not be encoded",
             )
         })?;
-        let verified = fence.verify_tx(
-            tx,
-            super::tasks::TASK_GATE_DECIDE,
-            super::tasks::RemoteScope::Task(&payload),
-        )?;
+        let verified = fence.verify_tx(tx, super::tasks::TASK_GATE_DECIDE, &payload)?;
         if rejecting {
             verified.require_no_pending_transfer_tx(tx)?;
         } else {
@@ -9050,10 +9047,10 @@ impl Store {
             ));
         }
         let digest = canonical::digest(&payload)?;
-        let remote = self.remote_fence();
+        let delegation = self.delegated_task_fence();
         super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
-        if remote.is_none()
+        if delegation.is_none()
             && let Some(value) = super::tasks::replay::<TaskMutationResponse>(
                 &self.connection,
                 &request.id,
@@ -9068,17 +9065,11 @@ impl Store {
             });
         }
         self.task_write(|tx| {
-            let remote_project = remote
+            let verified_scope = delegation
                 .as_ref()
-                .map(|fence| {
-                    fence.verify_tx(
-                        tx,
-                        "task.cancel",
-                        super::tasks::RemoteScope::Task(&payload),
-                    )
-                })
+                .map(|fence| fence.verify_tx(tx, "task.cancel", &payload))
                 .transpose()?;
-            let replayed = if let Some(fence) = &remote {
+            let replayed = if let Some(fence) = &delegation {
                 fence.replay::<TaskMutationResponse>(tx, &request.id, "task.cancel", &digest)?
             } else {
                 super::tasks::replay::<TaskMutationResponse>(
@@ -9095,7 +9086,7 @@ impl Store {
                     events: Vec::new(),
                 });
             }
-            if let Some(verified) = &remote_project {
+            if let Some(verified) = &verified_scope {
                 verified.require_fresh_tx(tx)?;
             }
             if super::command_binding(tx, &request.id)?.is_some()
@@ -9112,32 +9103,32 @@ impl Store {
                 "Task operation id is bound to a completion digest",
             )?;
             validate_id_age(&request.id, now)?;
-            let receipt_principal = remote
+            let receipt_principal = delegation
                 .as_ref()
-                .map_or_else(|| principal.to_owned(), |fence| fence.receipt_principal());
-            let remote = remote.zip(remote_project.map(|verified| verified.primary_project));
+                .map_or(principal, |fence| fence.receipt_principal("task.cancel"));
+            let verified_delegation = delegation.as_ref().zip(verified_scope);
             // Like other Task operations, reserve the ID for every write path.
             super::insert_write_tx(
                 tx,
                 &request.id,
-                &receipt_principal,
+                receipt_principal,
                 "task.cancel",
                 &digest,
                 "null",
                 now,
             )?;
-            let control = match remote {
+            let control = match verified_delegation {
                 Some(_) => None,
                 None => {
                     super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?
                 }
             };
             let audit = |value: &TaskMutationResponse, pending: bool| {
-                remote
+                verified_delegation
                     .as_ref()
-                    .map(|(fence, project)| {
+                    .map(|(fence, scope)| {
                         let outcome = json!({"task_id": &value.task_id, "status": value.status, "pending": pending});
-                        fence.audit_tx(tx, now, &request.id, "task.cancel", project, outcome)
+                        fence.audit_tx(tx, now, &request.id, "task.cancel", &scope.primary_project, outcome)
                     })
                     .transpose()
             };
@@ -9174,7 +9165,7 @@ impl Store {
                 super::tasks::insert_task_admission_tx(
                     tx,
                     &request.id,
-                    &receipt_principal,
+                    receipt_principal,
                     "task.cancel",
                     &digest,
                     &request.task_id,
@@ -9241,7 +9232,7 @@ impl Store {
             super::tasks::insert_task_admission_tx(
                 tx,
                 &request.id,
-                &receipt_principal,
+                receipt_principal,
                 "task.cancel",
                 &digest,
                 &request.task_id,

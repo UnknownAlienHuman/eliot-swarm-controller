@@ -120,16 +120,6 @@ pub use workspace::{
     MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
 };
 
-/// A retained command whose legacy automation effect still needs reconciliation.
-/// The command ID is the original admission ID used for readback and settlement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LegacyAutomationBlocker {
-    pub command_id: String,
-    pub verb: String,
-    pub state: CommandState,
-    pub subject_state: Option<String>,
-}
-
 /// Server-derived immutable input metadata carried by a prepared launch or send.
 pub const LAUNCH_SOURCE_RULES_ARG: &str = "_launch_source_owner_rules";
 pub const SEND_SOURCE_BASE_BYTES_ARG: &str = "_owner_rules_base_bytes";
@@ -1244,8 +1234,8 @@ pub use task_integration::{
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
-    TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskLaunchBinding,
-    TaskLaunchCheckBinding, read_task_control_store,
+    TaskControlReader, TaskCyberPolicyRefusal, TaskExport, TaskExportNotice, TaskExportReadiness,
+    TaskLaunchBinding, TaskLaunchCheckBinding, read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};
@@ -1678,7 +1668,7 @@ pub struct Store {
     remote_manager_policy: Option<std::sync::Arc<remote_managers::PolicyLoader>>,
     remote_access_grant_policy: Option<std::sync::Arc<tasks::RemoteAccessGrantLoader>>,
     /// Armed only for one synchronous remote manager mutation.
-    remote_fence: Option<tasks::RemoteFence>,
+    delegated_task_fence: Option<tasks::DelegatedTaskFence>,
     /// Live readback watermark, including unchanged probes. This is not a
     /// durable heartbeat; committed Git views and HEAD transitions fence restart.
     git_observed_at: BTreeMap<String, i64>,
@@ -1722,86 +1712,6 @@ pub struct RestartSources<'a> {
     pub live: &'a [(String, i64)],
     /// Generations whose host read back the retained journal under the startup fence.
     pub exited: &'a [(String, i64)],
-}
-
-impl Store {
-    /// Return legacy Rule, timer, and Run commands whose effects are still
-    /// unresolved. Callers must reconcile each result by `command_id` before
-    /// removing the legacy admission authority.
-    pub fn pending_legacy_automation(&self) -> Result<Vec<LegacyAutomationBlocker>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id, verb, state FROM commands
-                 WHERE state IN ('accepted','queued','dispatched','unknown')
-                   AND (verb IN ('rule','rule.catch_up','timer.run','run')
-                        OR link_kind IN ('rule_action','run_output')
-                        OR (verb='launch' AND json_extract(args,'$.assignment.key') IS NOT NULL))
-                 ORDER BY created_at, id",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map([], |row| {
-                let state: String = row.get(2)?;
-                Ok(LegacyAutomationBlocker {
-                    command_id: row.get(0)?,
-                    verb: row.get(1)?,
-                    state: parse_command_state(&state),
-                    subject_state: None,
-                })
-            })
-            .map_err(sql_error!())?;
-        let mut blockers = rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(sql_error!())?;
-        drop(statement);
-
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT l.id, l.target, l.generation, a.state FROM commands l
-             JOIN agents a ON a.id=l.target
-             WHERE l.verb='launch' AND l.state='applied'
-               AND json_extract(l.args,'$.assignment.key') IS NOT NULL
-               AND l.target IS NOT NULL AND l.generation IS NOT NULL
-             ORDER BY l.created_at, l.id",
-            )
-            .map_err(sql_error!())?;
-        let launches = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        for launch in launches {
-            let (command_id, agent, generation, subject_state) = launch.map_err(sql_error!())?;
-            if !assignment::assignment_generation_drained(&self.connection, agent, generation)? {
-                blockers.push(LegacyAutomationBlocker {
-                    command_id,
-                    verb: "launch".to_owned(),
-                    state: CommandState::Applied,
-                    subject_state: Some(subject_state),
-                });
-            }
-        }
-        blockers.sort_by(|left, right| left.command_id.cmp(&right.command_id));
-        Ok(blockers)
-    }
-}
-
-fn parse_command_state(state: &str) -> CommandState {
-    match state {
-        "accepted" => CommandState::Accepted,
-        "queued" => CommandState::Queued,
-        "dispatched" => CommandState::Dispatched,
-        "unknown" => CommandState::Unknown,
-        _ => unreachable!("legacy automation query filters unresolved states"),
-    }
 }
 
 impl Store {
@@ -1862,7 +1772,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
             git_observed_at: BTreeMap::new(),
         })
     }
@@ -1960,7 +1870,7 @@ impl Store {
             capacity_policy: None,
             remote_manager_policy: None,
             remote_access_grant_policy: None,
-            remote_fence: None,
+            delegated_task_fence: None,
         };
         store.migrate()?;
         // These partial indexes support refusal of case collisions with
@@ -6323,23 +6233,6 @@ fn command_binding(connection: &Connection, id: &str) -> Result<Option<(String, 
         .map_err(sql_error!())
 }
 
-fn repo_git_write_blocked_tx(
-    tx: &Transaction<'_>,
-    command_id: &str,
-    common_dir: &str,
-) -> Result<bool> {
-    let restoring: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents WHERE common_dir = ?1)",
-            [common_dir],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    Ok(restoring || repo_git_write_conflicts_tx(tx, command_id, common_dir)?)
-}
-
-/// Different checkout restores may import immutable Git objects concurrently.
-/// Other repository writers still serialize with every restore.
 fn repo_git_write_conflicts_tx(
     tx: &Transaction<'_>,
     command_id: &str,
@@ -6364,7 +6257,7 @@ fn repo_git_write_conflicts_tx(
              ) OR EXISTS(
              SELECT 1
              FROM commands prior
-             WHERE prior.verb IN ('git.fetch','git.publish','git.integrate')
+             WHERE prior.verb IN ('git.fetch','git.integrate')
                AND prior.id <> ?1
                AND prior.state IN ('accepted','queued','dispatched','unknown')
                AND json_extract(prior.args, '$.common_dir') = ?2
@@ -6517,6 +6410,153 @@ fn insert_write_receipt_tx(
         params![id, principal, method, digest, result_json, now],
     ));
     Ok(())
+}
+
+struct AgentDeleteWriteResult<'a> {
+    id: &'a str,
+    digest: &'a [u8],
+    pending_json: &'a str,
+    result_json: &'a str,
+}
+
+fn settle_agent_delete_write(
+    tx: &Transaction<'_>,
+    receipt: AgentDeleteWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1
+                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
+                   AND payload_digest=?3 AND result=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.digest,
+            receipt.pending_json
+        ],
+    )
+}
+
+fn retain_deleted_command_write_tombstones(
+    tx: &Transaction<'_>,
+    created_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
+         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1
+         FROM deleted_commands d JOIN commands c ON c.id=d.id
+         WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
+        [created_at],
+    )
+}
+
+fn interrupt_running_bulk_cleanup_writes(
+    tx: &Transaction<'_>,
+    finished_at: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes
+             SET result=json_set(result, '$.state', 'interrupted',
+                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
+             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
+        [finished_at],
+    )
+}
+
+struct CleanupWriteResult<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    result_json: &'a str,
+}
+
+fn record_cleanup_write_result(
+    tx: &Transaction<'_>,
+    receipt: CleanupWriteResult<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
+        params![
+            receipt.result_json,
+            receipt.id,
+            receipt.principal,
+            receipt.method
+        ],
+    )
+}
+
+struct InferenceWriteReceipt<'a> {
+    id: &'a str,
+    principal: &'a str,
+    method: &'a str,
+    digest: &'a [u8],
+    result_json: &'a str,
+    created_at: i64,
+    sequence: Option<i64>,
+}
+
+fn insert_inference_write_receipt(
+    tx: &Connection,
+    receipt: InferenceWriteReceipt<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at,inference_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            receipt.id,
+            receipt.principal,
+            receipt.method,
+            receipt.digest,
+            receipt.result_json,
+            receipt.created_at,
+            receipt.sequence,
+        ],
+    )
+}
+
+struct ExpiredInferenceWrite<'a> {
+    id: &'a str,
+    principal: &'a str,
+    through_sequence: i64,
+}
+
+fn delete_expired_inference_write(
+    tx: &Transaction<'_>,
+    write: ExpiredInferenceWrite<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
+        params![write.id, write.principal, write.through_sequence],
+    )
+}
+
+fn record_launch_intent_write_result(
+    tx: &Transaction<'_>,
+    id: &str,
+    result_json: &str,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE writes SET result=?2 WHERE id=?1",
+        params![id, result_json],
+    )
+}
+
+struct WriteRetentionBatch {
+    cutoff: i64,
+    limit: i64,
+}
+
+fn delete_expired_writes(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<usize> {
+    tx.execute(
+        &format!(
+            "DELETE FROM writes WHERE id IN ({})",
+            retention::prune_write_select("cleanup_plans", true)
+        ),
+        rusqlite::named_params! {
+            ":write_cutoff": batch.cutoff,
+            ":write_limit": batch.limit,
+            ":running_goal": goals::goal_round_running_outcome_json()?,
+        },
+    )
+    .map_err(sql_error!())
 }
 
 /// Whether a remote manager admitted `id`: its `remote.mutation` Event is retained.
@@ -8608,6 +8648,64 @@ fn load_source_state(
         )
         .optional()
         .map_err(sql_error!())
+}
+
+fn delete_agent_tree_source_owners_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM source_owners WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+struct ManifestSourceOwner<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    mechanism: &'a str,
+}
+
+fn insert_manifest_source_owner_tx(
+    tx: &Transaction<'_>,
+    owner: ManifestSourceOwner<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO source_owners(agent, generation, family, source, mechanism)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            owner.agent,
+            owner.generation,
+            owner.family,
+            INITIAL_SOURCE,
+            owner.mechanism,
+        ],
+    )
+}
+
+struct SourceOwnerTransfer<'a> {
+    agent: i64,
+    generation: i64,
+    family: &'a str,
+    predecessor: &'a str,
+    successor: &'a str,
+    mechanism: &'a str,
+}
+
+fn transfer_source_owner_tx(
+    tx: &Transaction<'_>,
+    transfer: SourceOwnerTransfer<'_>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE source_owners SET source = ?1, mechanism = ?2
+                 WHERE agent = ?3 AND generation = ?4 AND family = ?5 AND source = ?6",
+        params![
+            transfer.successor,
+            transfer.mechanism,
+            transfer.agent,
+            transfer.generation,
+            transfer.family,
+            transfer.predecessor,
+        ],
+    )
 }
 
 fn install_initial_source_plan(
