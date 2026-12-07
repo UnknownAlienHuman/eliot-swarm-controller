@@ -1046,7 +1046,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let prepared = self.prepare_mail_send(sender, request)?;
         // Remote writes check their Grant and recipient scope in the transaction before ID bindings.
-        let local = self.remote_fence.is_none();
+        let local = self.remote_fence().is_none();
         if local && command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,

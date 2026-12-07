@@ -18,6 +18,7 @@ use std::{
 
 pub(crate) enum TaskControlCaller {
     Local(String),
+    ProjectManager(String),
     Remote {
         call: Box<RemoteCallContext>,
         grant_revision: u64,
@@ -47,6 +48,9 @@ impl TaskControlContext {
     ) -> Result<Change<TaskControlResponse>> {
         measure_admission(|| match &self.caller {
             TaskControlCaller::Local(principal) => mutate(store, principal),
+            TaskControlCaller::ProjectManager(actor) => {
+                store.as_project_task_manager(actor, mutate)
+            }
             TaskControlCaller::Remote {
                 call,
                 grant_revision,

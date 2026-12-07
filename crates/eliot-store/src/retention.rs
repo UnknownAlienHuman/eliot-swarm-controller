@@ -24,8 +24,8 @@ const DELIVERY_RETENTION_MS: i64 = EXTERNAL_CALL_RETENTION_MS + RETRY_CLOCK_SKEW
 /// Event retention amortizes commit overhead over one bounded sequence range.
 const RETENTION_EVENT_BATCH_ENTRIES: i64 = 512;
 // Task readers use these immutable decision facts even after the general
-// Event replay floor advances past them. `remote.mutation` binds a remote
-// manager's receipt to its identity for readback.
+// Event replay floor advances past them. Manager mutation Events bind
+// delegated receipts to their originating identities for readback.
 const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.stop','task.stop_confirmed','task.stop_unknown',
     'task.integration_stop_after_merge','task.integration_stop_applied',
@@ -35,7 +35,7 @@ const PRUNABLE_EVENT_KIND: &str = "kind NOT IN (
     'task.gate_superseded','task.budget_gate_opened','task.budget_gate_approved',
     'task.dependency_proposed','task.dependency_edit_rejected',
     'task.workspace_cleanup_wait','task.workspace_cleanup_approved','task.workspace_cleanup_rejected',
-    'remote.mutation'
+    'remote.mutation','task.manager_mutation'
 )";
 const PINNED_INTERRUPT_ACK: &str = "kind='command.interrupt_acknowledged' AND EXISTS (
     SELECT 1 FROM commands WHERE id=json_extract(events.data,'$.command_id')

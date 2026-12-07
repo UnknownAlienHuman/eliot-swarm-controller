@@ -3,7 +3,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const PROJECT_ASSIGNMENT_CLAIM_ACTION: &str = "project.assignment.claim";
-pub const PROJECT_MANAGER_TASK_METHODS: &[&str] = &["task.create", "task.list", "task.get"];
+pub const PROJECT_MANAGER_TASK_METHODS: &[&str] = &[
+    "task.create",
+    "task.list",
+    "task.get",
+    "task.edit",
+    "task.steer",
+    "task.interrupt",
+    "task.stop",
+    "task.resume",
+    "task.cancel",
+    "task.gate.get",
+    "task.gate.decide",
+    "task.turn_control.get",
+];
 pub const PROJECT_MANAGER_TASK_AUTHORITY_ARG: &str = "project_manager_task_authority";
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -87,7 +100,7 @@ pub struct ProjectAssignmentLaunchRequest {
     pub id: String,
     pub project: String,
     pub profile: String,
-    /// Delegate Task creation and readback within this Project to this launch.
+    /// Delegate Task management within this Project to this launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_authority: bool,
     /// Explicitly adopt an existing checkout of the project repository as the
