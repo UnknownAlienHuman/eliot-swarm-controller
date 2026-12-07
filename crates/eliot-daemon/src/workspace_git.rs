@@ -11,6 +11,8 @@ use eliot_core::{
     Error, Result, WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation,
     WorkspaceRemovalOutcome, workspace_path_key,
 };
+#[cfg(windows)]
+use eliot_store::WorktreeScratchBinding;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
@@ -326,7 +328,6 @@ fn is_generated_task_card(path: &[u8]) -> bool {
 pub(crate) struct ScratchReclaimScan {
     subject: Subject,
     pub(crate) git: std::sync::Arc<CacheGitCheck>,
-    pub(crate) creation_identity: String,
     pub(crate) directories: Vec<PathBuf>,
 }
 
@@ -339,6 +340,18 @@ pub(crate) struct CacheGitCheck {
 
 #[cfg(windows)]
 impl CacheGitCheck {
+    pub(crate) fn require_scratch_binding(&self, binding: &WorktreeScratchBinding) -> Result<()> {
+        match binding {
+            WorktreeScratchBinding::Creation(identity) => self.require_creation_identity(identity),
+            WorktreeScratchBinding::Registration {
+                artifact,
+                ready_at_ms,
+            } => self
+                .checkout
+                .require_scratch_registration(artifact, *ready_at_ms),
+        }
+    }
+
     pub(crate) fn require_creation_identity(&self, expected: &str) -> Result<()> {
         if self.checkout.root.creation_identity()? != expected {
             return Err(problem(
@@ -1844,7 +1857,7 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         scratch: &[String],
-        creation_identity: &str,
+        binding: &WorktreeScratchBinding,
         deadline: Instant,
     ) -> Result<ScratchReclaimScan> {
         let subject = self.subject_inner(preparation, deadline, true).await?;
@@ -1891,7 +1904,7 @@ impl WorkspaceGit {
                 deadline,
             )
             .await?;
-        git.require_creation_identity(creation_identity)?;
+        git.require_scratch_binding(binding)?;
         let mut selected: Vec<PathBuf> = Vec::new();
         for directory in directories {
             if !selected
@@ -1904,7 +1917,6 @@ impl WorkspaceGit {
         Ok(ScratchReclaimScan {
             subject,
             git: std::sync::Arc::new(git),
-            creation_identity: creation_identity.to_owned(),
             directories: selected,
         })
     }
@@ -1918,8 +1930,6 @@ impl WorkspaceGit {
     ) -> Result<()> {
         self.confirm_subject_mode(preparation, &scan.subject, deadline, true)
             .await?;
-        scan.git
-            .require_creation_identity(&scan.creation_identity)?;
         scan.git.confirm()
     }
 

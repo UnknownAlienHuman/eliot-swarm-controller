@@ -565,6 +565,7 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
+    store.require_legacy_checkpoint_restores_drained()?;
     store.require_legacy_publication_drained()?;
     store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
@@ -697,7 +698,6 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    workspaces.settle_legacy_reset_fences(None).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
@@ -892,20 +892,13 @@ async fn spawn_workers(
     ));
     let attention_router = router.clone();
     let attention_reporter = worker_reporter.clone();
-    let attention_workspaces = workspaces.clone();
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
-        let workspaces = attention_workspaces.clone();
         async move {
-            let result = crate::router::run_attention(
-                router,
-                workspaces,
-                attention_config,
-                shutdown.clone(),
-                reporter,
-            )
-            .await;
+            let result =
+                crate::router::run_attention(router, attention_config, shutdown.clone(), reporter)
+                    .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };

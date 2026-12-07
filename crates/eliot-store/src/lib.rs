@@ -70,7 +70,8 @@ pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
 pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
-    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, cleanup_worktree_command_id,
+    CleanupInventoryPage, CleanupJobReceipt, RegisteredBranches, WorktreeScratchBinding,
+    cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;
@@ -535,7 +536,7 @@ pub use tasks::{
     read_task_control_store,
 };
 mod work_truth;
-pub use work_truth::{CheckpointRestoreIntent, HandoffTaskBinding, JournalTurn};
+pub use work_truth::{HandoffTaskBinding, JournalTurn};
 mod turn_recovery;
 pub(crate) mod usage;
 mod wakes;
@@ -3990,6 +3991,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         coordination::close_released_runtime_waits_tx(&tx, now)?;
+        coordination::close_settled_analysis_route_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {

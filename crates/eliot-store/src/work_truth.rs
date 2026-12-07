@@ -17,18 +17,6 @@ use eliot_core::api::{
 
 const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
 
-pub struct CheckpointRestoreIntent {
-    pub id: String,
-    /// Canonical Workspace reserved by the original restore admission.
-    pub workspace: String,
-    /// Git common directory captured with that Workspace reservation.
-    pub common_dir: String,
-    pub writer_key: String,
-    pub writer_custody_bound: bool,
-    pub writer_boot: Option<String>,
-    pub writer_identity: Option<core::ProcessIdentity>,
-}
-
 pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {
     if checkpoint_restore_overlaps(conn, workspace)? {
         return Err(Error::new(
@@ -95,23 +83,6 @@ pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &st
         }
     }
     Ok(())
-}
-
-fn settle_restore_receipt(conn: &Connection, id: &str, outcome: &Result<Value>) -> Result<()> {
-    conn.execute(
-        "UPDATE writes SET result = ?1
-         WHERE id = ?2 AND method = ?3 AND principal = 'owner' AND result = 'null'",
-        params![encode_json(outcome)?, id, CHECKPOINT_RESTORE],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-fn interrupted_restore() -> Error {
-    Error::new(
-        ErrorCode::Unknown,
-        "checkpoint restore was interrupted; inspect the worktree",
-    )
 }
 
 #[derive(Clone, Debug)]
@@ -223,185 +194,55 @@ pub(super) fn inherit_work_task_generation_tx(
 }
 
 impl Store {
-    pub fn checkpoint_restore_intents(
-        &self,
-        settled_id: Option<&str>,
-    ) -> Result<Vec<CheckpointRestoreIntent>> {
-        self.read_checkpoint_restore_intents(
-            "WHERE ?1 IS NULL OR (r.id = ?1 AND w.result <> 'null')",
-            [settled_id],
-        )
-    }
-
-    pub fn pending_checkpoint_restore_writers(
-        &self,
-        after: &str,
-    ) -> Result<Vec<CheckpointRestoreIntent>> {
-        self.read_checkpoint_restore_intents(
-            "WHERE r.id > ?1 AND r.writer_boot IS NOT NULL AND w.result <> 'null'
-             ORDER BY r.id LIMIT 16",
-            [after],
-        )
-    }
-
-    fn read_checkpoint_restore_intents(
-        &self,
-        filter: &str,
-        bindings: impl rusqlite::Params,
-    ) -> Result<Vec<CheckpointRestoreIntent>> {
-        let mut statement = self
+    /// Older daemons still own unfinished checkpoint resets and their custody.
+    pub fn require_legacy_checkpoint_restores_drained(&self) -> Result<()> {
+        self.ensure_committed_reads()?;
+        let pending: Option<String> = self
             .connection
-            .prepare_cached(&format!(
-                "SELECT r.id, r.workspace, r.common_dir, r.writer_boot,
-                    r.writer_identity, r.writer_namespace,
-                    (SELECT namespace FROM custody_binding WHERE singleton = 1)
-             FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id {filter}"
-            ))
+            .query_row(
+                "SELECT id FROM checkpoint_restore_intents
+                 UNION ALL
+                 SELECT id FROM writes WHERE principal='owner' AND method=?1 AND result='null'
+                 LIMIT 1",
+                [CHECKPOINT_RESTORE],
+                |row| row.get(0),
+            )
+            .optional()
             .map_err(sql_error!())?;
-        statement
-            .query_map(bindings, |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(sql_error!())?
-            .map(|row| {
-                let (id, workspace, common_dir, writer_boot, identity, captured, namespace) =
-                    row.map_err(sql_error!())?;
-                Ok(CheckpointRestoreIntent {
-                    writer_key: format!("{namespace}-{id}"),
-                    writer_custody_bound: captured.as_deref() == Some(namespace.as_str()),
-                    id,
-                    workspace,
-                    common_dir,
-                    writer_boot,
-                    writer_identity: identity
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()
-                        .map_err(|_| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "restore writer identity is invalid",
-                            )
-                        })?,
-                })
-            })
-            .collect()
+        if let Some(id) = pending {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "legacy checkpoint restore {id} is unsettled. Use a compatible previous daemon to inspect and settle the original reset before retrying startup"
+                ),
+            ));
+        }
+        Ok(())
     }
 
-    /// Settle only the process custody fact. Applied restores keep their
-    /// original Workspace fence until an owner inspects and releases it.
-    pub fn recover_checkpoint_restore(
-        &mut self,
-        id: &str,
-        writer_closed: bool,
-        custody_error: Option<&str>,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if writer_closed {
-                tx.execute(
-                    "UPDATE checkpoint_restore_intents SET writer_boot = NULL, writer_identity = NULL,
-                        writer_namespace = NULL, custody_error = NULL
-                     WHERE id = ?1 AND applying = 1 AND writer_boot IS NOT NULL",
-                    [id],
-                ).map_err(sql_error!())?;
-                tx.execute(
-                    "DELETE FROM checkpoint_restore_intents WHERE id = ?1 AND applying = 0",
-                    [id],
-                )
-                .map_err(sql_error!())?;
-            } else {
-                tx.execute(
-                    "UPDATE checkpoint_restore_intents SET custody_error = ?2
-                            WHERE id = ?1 AND writer_boot IS NOT NULL AND custody_error IS NOT ?2",
-                    params![id, custody_error],
-                )
-                .map_err(sql_error!())?;
-            }
-            settle_restore_receipt(&tx, id, &Err(interrupted_restore()))?;
-            commit_transaction(tx, &self.write_faulted)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    pub fn release_checkpoint_restore(
-        &mut self,
+    pub fn retained_checkpoint_restore_release(
+        &self,
         action_id: &str,
         restore_id: &str,
-        writer_closed: bool,
-        now: i64,
     ) -> Result<Value> {
-        let method = "checkpoint.restore.release";
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let payload = json!({"restore_id": restore_id});
-            let digest = canonical::digest(&payload)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some((principal, saved_method, saved_digest, saved)) =
-                write_binding(&tx, action_id)?
-            {
-                if principal != "owner" || saved_method != method || saved_digest != digest {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "restore release id is already bound",
-                    ));
-                }
-                return decode_json(&saved);
-            }
-            validate_id_age(action_id, now)?;
-            if command_binding(&tx, action_id)?.is_some() || digest_id_bound(&tx, action_id)? {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "restore release id is already bound",
-                ));
-            }
-            if !writer_closed {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "checkpoint restore writer exit is unproven",
-                ));
-            }
-            let released = tx
-                .execute(
-                    "DELETE FROM checkpoint_restore_intents WHERE id = ?1
-                     AND EXISTS (
-                         SELECT 1 FROM writes
-                         WHERE id = ?1 AND principal = 'owner' AND method = ?2 AND result <> 'null'
-                     )",
-                    params![restore_id, CHECKPOINT_RESTORE],
-                )
-                .map_err(sql_error!())?;
-            if released != 1 {
-                return Err(Error::new(
-                    ErrorCode::StaleItem,
-                    "checkpoint restore no longer needs release",
-                ));
-            }
-            let response = json!({"restore_id": restore_id, "released": true});
-            coordination::retain_write_tx(
-                &tx, action_id, "owner", method, &digest, &response, now,
-            )?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(response)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        self.ensure_committed_reads()?;
+        let Some((principal, method, digest, result)) = write_binding(&self.connection, action_id)?
+        else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "fresh checkpoint restore releases are retired",
+            ));
+        };
+        if principal != "owner"
+            || method != "checkpoint.restore.release"
+            || digest != canonical::digest(&json!({"restore_id": restore_id}))?
+        {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "restore release id is already bound",
+            ));
+        }
+        decode_json(&result)
     }
 
     /// Read at most one outstanding event per Agent, in sequence order.
