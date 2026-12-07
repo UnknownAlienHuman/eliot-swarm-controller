@@ -314,7 +314,7 @@ callers = ["src/router.rs"]
 [[table]]
 name = "events"
 owner = "src/lib.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs", "src/source_batches.rs"]
+legacy_writers = []
 callers = [
     "src/automation.rs",
     "src/monitor.rs",
@@ -604,7 +604,7 @@ callers = []
 [[table]]
 name = "pending_requests"
 owner = "src/native_events.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/lib.rs"]
+legacy_writers = []
 callers = ["src/plugin_host/host/source_intake.rs"]
 
 [[table]]
@@ -653,7 +653,7 @@ callers = ["src/router/project_assignment.rs"]
 [[table]]
 name = "provider_holds"
 owner = "src/provider_holds.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/auth_login.rs", "src/provider_holds/admin.rs"]
+legacy_writers = []
 callers = ["src/daemon.rs", "src/router.rs", "src/router/provider_resilience.rs"]
 
 [[table]]

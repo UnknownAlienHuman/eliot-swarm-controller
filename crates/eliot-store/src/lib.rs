@@ -60,6 +60,7 @@ pub use definitions::{AcceptedWorkflowPolicy, is_definition_decode_failure};
 pub use event_coverage::CompactionGap;
 pub use folder_intake::FolderTaskInput;
 pub use trigger_checkpoints::{TriggerAdmission, TriggerSettlement, TriggerSlotSource};
+mod agent_custody;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
@@ -7512,6 +7513,31 @@ fn record_retired_task_control_boundary_tx(
     Ok(())
 }
 
+// Keep event-table mutations in the table owner. Callers retain their existing
+// transactions, coverage writes, and affected-row handling.
+fn delete_agent_tree_events_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM events WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+fn delete_events_where_tx(
+    tx: &Transaction<'_>,
+    filter: &str,
+    bindings: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings)
+}
+
+fn update_native_warning_event_tx(
+    tx: &Transaction<'_>,
+    data: &str,
+    seq: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE events SET data=?1 WHERE seq=?2", params![data, seq])
+}
+
 fn insert_daemon_command_event(
     tx: &Transaction<'_>,
     ts: i64,
@@ -9123,10 +9149,9 @@ fn decode_pending_request(
 }
 
 fn stale_generation_requests(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE pending_requests SET state = 'stale'
-         WHERE agent = ?1 AND generation = ?2 AND state = 'pending'",
-        params![agent, generation],
+    db!(native_events::stale_generation_requests_tx(
+        tx,
+        native_events::PendingRequestGeneration { agent, generation },
     ));
     Ok(())
 }

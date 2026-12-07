@@ -493,8 +493,9 @@ impl Store {
             &filter,
             params![pruned_through, last_deleted],
         ));
-        let deleted = db!(tx.execute(
-            &format!("DELETE FROM events WHERE {filter}"),
+        let deleted = db!(delete_events_where_tx(
+            &tx,
+            &filter,
             params![pruned_through, last_deleted],
         ));
         // The allocator row in sqlite_sequence is deliberately untouched: event
@@ -936,7 +937,7 @@ fn prune_released_interrupt_acks_tx(
     db!(crate::event_coverage::record_event_pruning_tx(
         tx, &filter, bindings,
     ));
-    let deleted = db!(tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings));
+    let deleted = db!(delete_events_where_tx(tx, &filter, bindings));
     Ok(deleted as i64)
 }
 
