@@ -10,7 +10,7 @@ use eliot_core::requests::{
     QuestionOption, QuestionRequest,
 };
 use eliot_core::{Error, PendingRequest, Result};
-use eliot_plugin::{MAX_EVENT_BYTES, protocol::MAX_COMMAND_ID_BYTES};
+use eliot_plugin::session::{decode_native_request, make_pending_request};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -40,7 +40,7 @@ pub(crate) fn describe_request(
     match method {
         COMMAND_APPROVAL => {
             let params: NativeCommandExecutionRequestApprovalParams =
-                decode_params(params, "command approval params are invalid")?;
+                decode_native_request(params, "command approval params are invalid")?;
             validate_thread_turn(
                 &params.thread_id,
                 &params.turn_id,
@@ -109,7 +109,7 @@ pub(crate) fn describe_request(
         }
         FILE_CHANGE_APPROVAL => {
             let params: NativeFileChangeRequestApprovalParams =
-                decode_params(params, "file-change approval params are invalid")?;
+                decode_native_request(params, "file-change approval params are invalid")?;
             validate_thread_turn(
                 &params.thread_id,
                 &params.turn_id,
@@ -139,7 +139,7 @@ pub(crate) fn describe_request(
         }
         USER_INPUT => {
             let params: NativeToolRequestUserInputParams =
-                decode_params(params, "user-input request params are invalid")?;
+                decode_native_request(params, "user-input request params are invalid")?;
             validate_thread_turn(
                 &params.thread_id,
                 &params.turn_id,
@@ -330,32 +330,10 @@ fn make_pending(
             )
         })?;
     let id = format!("codex-request:{encoded_identity}");
-    if id.len() > MAX_COMMAND_ID_BYTES {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native request identity exceeds the public id limit",
-        ));
-    }
-    details.insert("native_method".to_owned(), Value::String(method.to_owned()));
-    details.insert("transport_id".to_owned(), transport_id.clone());
-    let details = Value::Object(details);
-    let encoded_details = serde_json::to_vec(&details).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "native request details could not be encoded",
-        )
-    })?;
-    if encoded_details.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "native request details exceed the persisted-event limit",
-        ));
-    }
-    Ok(PendingRequest {
-        id,
-        turn_id: active_turn.to_owned(),
-        kind: kind.to_owned(),
-        details,
+    make_pending_request(id, active_turn, kind, || {
+        details.insert("native_method".to_owned(), Value::String(method.to_owned()));
+        details.insert("transport_id".to_owned(), transport_id.clone());
+        details
     })
 }
 
@@ -382,11 +360,6 @@ fn validate_thread_turn(
         ));
     }
     Ok(())
-}
-
-fn decode_params<T: for<'de> Deserialize<'de>>(params: &Value, message: &str) -> Result<T> {
-    serde_json::from_value(params.clone())
-        .map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
 }
 
 fn require_approval_args(args: &Value, approve: bool) -> Result<()> {

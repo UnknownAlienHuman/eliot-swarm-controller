@@ -29,7 +29,7 @@ use eliot_plugin::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
         attach_native_error as shared_attach_native_error, attach_provider_restriction,
         event_id as shared_event_id, native_no_write, next_input_outcomes, rejected_control,
-        request_reply_applied, unknown_control,
+        request_reply_applied, request_settlement_event, unknown_control,
     },
     usage::{FirstCallUsage, call_input_tokens},
 };
@@ -1997,23 +1997,11 @@ impl EventProcessor {
                 .record_gap("Codex request resolution arrived outside its active turn")
                 .await;
         }
-        let (kind, data) = match (entry.reply_state, entry.reply_command_id.as_ref()) {
-            (NativeReplyState::Written, Some(command_id)) => (
-                "request.resolved",
-                json!({
-                    "command_id": command_id,
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-            _ => (
-                "request.closed",
-                json!({
-                    "request_id": request_id,
-                    "turn_id": turn_id,
-                }),
-            ),
-        };
+        let command_id = entry
+            .reply_command_id
+            .as_deref()
+            .filter(|_| entry.reply_state == NativeReplyState::Written);
+        let (kind, data) = request_settlement_event(&request_id, &turn_id, command_id);
         let native_id = request_event_id(&request_id, kind)?;
         self.commit_event(kind, native_id, data).await?;
         self.pending_requests.remove(&request_id);
