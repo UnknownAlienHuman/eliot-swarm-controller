@@ -238,15 +238,6 @@ impl Store {
         Ok(change)
     }
 
-    /// Historical readback never grants permission to apply a native reply.
-    pub fn read_task_stop_callback(
-        &self,
-        callback: &TaskStopCallback,
-    ) -> Result<Option<TaskStopDecision>> {
-        self.ensure_committed_reads()?;
-        retained_stop_decision(&self.connection, callback, &stop_callback_digest(callback)?)
-    }
-
     /// Complete a callback whose decision needs no worktree evidence. The
     /// caller holds the writer from this check through the decision, so a
     /// CheckRun or a prior block cannot appear between them.
