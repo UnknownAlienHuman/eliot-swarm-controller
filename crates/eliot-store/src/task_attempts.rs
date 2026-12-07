@@ -238,6 +238,7 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
                 ELSE j.updated_at+30000 END AS deadline
     FROM task_attempt_custody c
     JOIN tasks t ON t.id=c.task_id
+    JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
     JOIN task_runtime_intents i ON i.op_id=(
         SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
@@ -245,8 +246,195 @@ pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
         ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
-    WHERE t.status IN ('done','cancelled') AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+    WHERE c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND (t.status IN ('done','cancelled') OR EXISTS (
+        SELECT 1 FROM task_attempts successor
+        JOIN task_runtime_intents next_start ON next_start.task_id=successor.task_id
+          AND next_start.gen=successor.gen AND next_start.attempt_id=successor.attempt_id
+          AND next_start.kind='start' AND next_start.state='planned' AND next_start.rev=t.rev
+        JOIN task_attempt_custody successor_c ON successor_c.task_id=successor.task_id
+          AND successor_c.gen=successor.gen AND successor_c.attempt_id=successor.attempt_id
+        JOIN task_admissions launch ON launch.id=t.id AND launch.task_id=t.id
+          AND launch.method='task.create_from_bound_launch'
+        WHERE successor.task_id=t.id AND successor.gen=t.gen
+          AND successor.attempt_id=t.current_attempt_id AND successor.role='executor'
+          AND successor.status='starting' AND successor.authorized_rev=t.rev
+          AND successor_c.workspace_json IS NULL
+          AND t.status IN ('claimed','running')
+          AND c.gen<successor.gen AND c.workspace_ready=1 AND c.workspace_state='ready'
+          AND json_extract(launch.receipt,'$.binding.branch') IS NOT NULL
+          AND json_extract(launch.receipt,'$.binding.base_oid') IS NOT NULL
+          AND json_extract(c.workspace_json,'$.requested_branch')=
+              json_extract(launch.receipt,'$.binding.branch')
+          AND json_extract(c.workspace_json,'$.base_oid')=
+              json_extract(launch.receipt,'$.binding.base_oid')
+          AND (a.status IN ('stopped','parked') OR
+               (a.status='lost' AND a.native_work='confirmed_absent'
+                AND json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'))
+          AND c.stop_proof_json IS NOT NULL
+          AND ((json_extract(c.stop_proof_json,'$.kind')='process_exited'
+                AND json_extract(c.stop_proof_json,'$.identity.host_boot_id')=json_extract(c.process_identity_json,'$.host_boot_id')
+                AND json_extract(c.stop_proof_json,'$.identity.pid')=json_extract(c.process_identity_json,'$.pid')
+                AND json_extract(c.stop_proof_json,'$.identity.start_time')=json_extract(c.process_identity_json,'$.start_time'))
+            OR (json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'
+                AND c.process_identity_json IS NULL))
+          AND EXISTS (SELECT 1 FROM task_analysis_subjects s
+            WHERE s.task_id=t.id AND s.gen>=c.gen AND s.gen<successor.gen
+              AND s.executor_attempt_id=c.attempt_id
+              AND s.closed_at IS NOT NULL
+              AND json_extract(s.verdict,'$.request.verdict')='restart_clean'
+              AND (json_extract(s.verdict,'$.restart_clean_applied')=1 OR EXISTS (
+                SELECT 1 FROM events e WHERE e.kind='task.analysis_resolved' AND e.ts=s.closed_at
+                  AND json_extract(e.data,'$.scope.task')=s.task_id
+                  AND json_extract(e.data,'$.scope.gen')=s.gen
+                  AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
+                  AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
+                  AND json_extract(e.data,'$.status')='ready')))
+          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+            WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
+              AND pending.kind IN ('start','stop','readback','revision_changed')
+              AND pending.state IN ('planned','sending','unknown'))
+      ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))";
+
+/// An active replacement may release its exact stopped predecessor only after
+/// the accepted restart_clean resolution, while the replacement Start remains
+/// planned. The ordinary cleanup journal still supplies the external-effect
+/// sender fence and its archive/worktree/branch readbacks.
+pub(crate) fn task_restart_clean_release_eligible_on(
+    conn: &Connection,
+    prior_scope: &CommandScope,
+    task_rev: i64,
+) -> Result<bool> {
+    prior_scope.validate()?;
+    let Some(prior) = runtime::load_task_runtime_intent_on(conn, prior_scope)? else {
+        return Ok(false);
+    };
+    let Some(workspace) = prior.workspace.as_ref() else {
+        return Ok(false);
+    };
+    if workspace.scope != *prior_scope
+        || prior.intent_kind != TaskIntentKind::Start
+        || workspace.attempt.role != AttemptRole::Executor
+        || !workspace.ready
+        || workspace.state != "ready"
+        || !(matches!(
+            prior.attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        ) || prior.attempt.status == AttemptStatus::Lost
+            && prior.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+    {
+        return Ok(false);
+    }
+    let stopped = match (&workspace.stop_proof, &prior.process_identity) {
+        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+            identity == recorded
+        }
+        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+        _ => false,
+    };
+    if !stopped {
+        return Ok(false);
+    }
+    let Some(input) = workspace.preparation.as_ref() else {
+        return Ok(false);
+    };
+    let binding = super::tasks::task_launch_binding_on(conn, &prior_scope.task)?;
+    let Some(binding) = binding else {
+        return Ok(false);
+    };
+    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
+    else {
+        // Old bound launches did not always retain their resolved base. They
+        // cannot safely recreate a clean successor from the pinned base.
+        return Ok(false);
+    };
+    if !core::api::is_git_oid(base_oid) {
+        return Ok(false);
+    }
+    if input.requested_branch != branch
+        || input.base_oid != base_oid
+        || !binding.matches_workspace(input, base_oid)
+        || prior.project_id != workspace.project_id
+    {
+        return Ok(false);
+    }
+
+    let current: Option<(i64, i64, String, String, Option<String>)> = db!(conn
+        .query_row(
+            "SELECT t.rev,t.gen,t.current_attempt_id,t.status,
+           (SELECT i.scope_json FROM task_runtime_intents i
+            WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
+              AND i.kind='start' AND i.state='planned' AND i.rev=t.rev
+            ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
+         FROM tasks t WHERE t.id=?1",
+            [&prior_scope.task],
+            |row| Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?
+            )),
+        )
+        .optional());
+    let Some((rev, generation, attempt_id, status, Some(scope_json))) = current else {
+        return Ok(false);
+    };
+    if rev != task_rev
+        || generation <= prior_scope.r#gen
+        || !matches!(status.as_str(), "claimed" | "running")
+    {
+        return Ok(false);
+    }
+    let replacement_scope: CommandScope = runtime::decode_runtime_json(&scope_json)?;
+    if replacement_scope.task != prior_scope.task
+        || replacement_scope.rev != rev
+        || replacement_scope.r#gen != generation
+        || replacement_scope.attempt_id != attempt_id
+    {
+        return Ok(false);
+    }
+    let Some(replacement) = runtime::load_task_runtime_intent_on(conn, &replacement_scope)? else {
+        return Ok(false);
+    };
+    if replacement.intent_kind != TaskIntentKind::Start
+        || replacement.dispatch_state != TaskDispatchState::Planned
+        || replacement.attempt.role != AttemptRole::Executor
+        || replacement.attempt.status != AttemptStatus::Starting
+        || replacement.attempt.authorized_rev != rev
+        || replacement.project_id != prior.project_id
+        || replacement.workspace.is_some()
+        || !analysis::restart_clean_applied_on(conn, &replacement_scope, prior_scope.r#gen)?
+    {
+        return Ok(false);
+    }
+    let exact_verdict: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects s
+         WHERE s.task_id=?1 AND s.gen>=?2 AND s.gen<?4 AND s.executor_attempt_id=?3
+           AND s.closed_at IS NOT NULL
+           AND json_extract(s.verdict,'$.request.verdict')='restart_clean')",
+        params![
+            prior_scope.task,
+            prior_scope.r#gen,
+            prior_scope.attempt_id,
+            replacement_scope.r#gen
+        ],
+        |row| row.get(0),
+    ));
+    if !exact_verdict {
+        return Ok(false);
+    }
+    let open_effect: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
+           AND i.kind IN ('start','stop','readback','revision_changed')
+           AND i.state IN ('planned','sending','unknown'))",
+        params![prior_scope.task, prior_scope.r#gen, prior_scope.attempt_id],
+        |row| row.get(0),
+    ));
+    Ok(!open_effect)
+}
 
 pub(super) fn record_task_source_cursor_tx(
     tx: &Transaction<'_>,
@@ -5202,13 +5390,19 @@ mod workspaces {
              FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
             params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ));
+        let terminal_status = matches!(
+            custody.attempt.status,
+            AttemptStatus::Stopped | AttemptStatus::Parked
+        ) || (custody.attempt.status == AttemptStatus::Lost
+            && custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+            && matches!(
+                custody.stop_proof.as_ref(),
+                Some(TaskStopProof::ConfirmedAbsent { .. })
+            ));
         let quiescent = custody.ready
             && custody.state == "ready"
             && custody.stop_proof.is_some()
-            && matches!(
-                custody.attempt.status,
-                AttemptStatus::Stopped | AttemptStatus::Parked
-            )
+            && terminal_status
             && !unresolved;
         Ok((custody, archive, quiescent))
     }
@@ -5315,10 +5509,17 @@ mod workspaces {
             .transpose()?
             .ok_or_else(unproven)?;
         if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
-            if bound_branch && !TASK_WORKSPACE_TRANSFER_WRITES_ENABLED {
+            if bound_branch {
+                let base_is_pinned = super::tasks::task_launch_binding_on(conn, &scope.task)?
+                    .and_then(|binding| binding.base_oid)
+                    .is_some();
                 return Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
-                    "Restart-clean Workspace release awaits reader-v3 deployment",
+                    if base_is_pinned {
+                        "Restart-clean Workspace release awaits journaled Workspace release"
+                    } else {
+                        "Restart-clean Workspace release requires a pinned Task base"
+                    },
                 ));
             }
             return Ok(None);

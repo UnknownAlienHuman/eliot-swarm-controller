@@ -2544,6 +2544,9 @@ mod cleanup {
                     return read_cleanup(tx, &id).map(Some);
                 }
                 let scope: CommandScope = decode_step(&scope)?;
+                if !cleanup_task_eligible_on(tx, &scope, rev)? {
+                    return Ok(None);
+                }
                 let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
                 let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
                 let id = ulid::Ulid::generate().to_string();
@@ -2591,6 +2594,12 @@ mod cleanup {
                         return Err(cleanup_integrity());
                     }
                     let (rev, workflow) = accepted_task_workflow(tx)?;
+                    let restart_clean_release = crate::task_attempts::
+                        task_restart_clean_release_eligible_on(
+                            tx,
+                            &step.workspace.scope,
+                            step.task_rev,
+                        )?;
                     if let Some(gate) = step.admission.gate.take() {
                         if workflow.gate.cleanup == "owner" && cleanup_gate_matches(tx, &step, &gate, rev)? {
                             step.admission.gate = Some(gate);
@@ -2598,7 +2607,10 @@ mod cleanup {
                             events.push(crate::tasks::task_gate_event(tx, &gate.view, "task.gate_superseded", now)?);
                         }
                     }
-                    if workflow.gate.cleanup == "owner" && !cleanup_approved(&step) {
+                    if workflow.gate.cleanup == "owner"
+                        && !restart_clean_release
+                        && !cleanup_approved(&step)
+                    {
                         if step.admission.gate.is_none() {
                             let gate = open_cleanup_gate(tx, &step, rev)?;
                             events.push(crate::tasks::task_gate_event(tx, &gate.view, "task.gate_opened", now)?);
@@ -2891,8 +2903,15 @@ mod cleanup {
         require_cleanup_writers_closed(conn, &step)?;
         if step.effect != TaskCleanupEffect::Archive {
             let (rev, workflow) = accepted_task_workflow(conn)?;
+            let restart_clean_release =
+                crate::task_attempts::task_restart_clean_release_eligible_on(
+                    conn,
+                    &step.workspace.scope,
+                    step.task_rev,
+                )?;
             let authorized = match workflow.gate.cleanup.as_str() {
                 "auto" => step.admission.gate.is_none(),
+                "owner" if restart_clean_release => true,
                 "owner" => match &step.admission.gate {
                     Some(gate) if cleanup_approved(&step) => {
                         cleanup_gate_matches(conn, &step, gate, rev)?
@@ -2913,11 +2932,7 @@ mod cleanup {
 
     fn require_cleanup_workspace_tx(conn: &Connection, step: &TaskCleanupStep) -> Result<()> {
         let scope = &step.workspace.scope;
-        let eligible: bool = db!(conn.query_row(
-            "SELECT status IN ('done','cancelled') AND rev=?2 FROM tasks WHERE id=?1",
-            params![scope.task, step.task_rev],
-            |row| row.get(0),
-        ));
+        let eligible = cleanup_task_eligible_on(conn, scope, step.task_rev)?;
         if !eligible || !step.quiescent {
             return Err(Error::new(
                 ErrorCode::AgentNotQuiescent,
@@ -2925,6 +2940,22 @@ mod cleanup {
             ));
         }
         Ok(())
+    }
+
+    fn cleanup_task_eligible_on(
+        conn: &Connection,
+        scope: &CommandScope,
+        task_rev: i64,
+    ) -> Result<bool> {
+        let terminal: bool = db!(conn.query_row(
+            "SELECT status IN ('done','cancelled') AND rev=?2 FROM tasks WHERE id=?1",
+            params![scope.task, task_rev],
+            |row| row.get(0),
+        ));
+        if terminal {
+            return Ok(true);
+        }
+        crate::task_attempts::task_restart_clean_release_eligible_on(conn, scope, task_rev)
     }
 
     fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) -> Result<()> {
