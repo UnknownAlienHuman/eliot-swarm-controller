@@ -7512,6 +7512,31 @@ fn record_retired_task_control_boundary_tx(
     Ok(())
 }
 
+// Keep event-table mutations in the table owner. Callers retain their existing
+// transactions, coverage writes, and affected-row handling.
+fn delete_agent_tree_events_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM events WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+fn delete_events_where_tx(
+    tx: &Transaction<'_>,
+    filter: &str,
+    bindings: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    tx.execute(&format!("DELETE FROM events WHERE {filter}"), bindings)
+}
+
+fn update_native_warning_event_tx(
+    tx: &Transaction<'_>,
+    data: &str,
+    seq: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute("UPDATE events SET data=?1 WHERE seq=?2", params![data, seq])
+}
+
 fn insert_daemon_command_event(
     tx: &Transaction<'_>,
     ts: i64,

@@ -1126,10 +1126,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         "agent IN (SELECT id FROM deleted_agents)",
         [],
     ));
-    delete_db!(tx.execute(
-        "DELETE FROM events WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(delete_agent_tree_events_tx(tx));
     // Keep every surviving child and its original ordinal. Readback must
     // report a gap for the parent whose admitted expansion is now incomplete.
     delete_db!(mark_deleted_children_pruned(tx));
