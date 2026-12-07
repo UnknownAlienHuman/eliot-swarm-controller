@@ -2,7 +2,7 @@
 //! asked, it is parked on purpose, it is stuck, or it has remained live in one
 //! state too long.
 
-use crate::api::{GoalStatus, LaunchIntentState, OwnerInboxKind};
+use crate::api::{LaunchIntentState, OwnerInboxKind};
 use crate::{AgentState, CommandState, ProviderHoldState, ProviderRestrictionKind, TurnState};
 
 const HOUR_MS: i64 = 60 * 60 * 1_000;
@@ -30,14 +30,6 @@ pub enum LivenessObject {
         since: i64,
         owner_item: bool,
         executor_active: bool,
-    },
-    Goal {
-        state: GoalStatus,
-        since: i64,
-        owner_item: bool,
-        round_active: bool,
-        turn_active: bool,
-        timer_due: Option<i64>,
     },
     Hold {
         state: ProviderHoldState,
@@ -285,52 +277,6 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
             }
             TurnState::Completed => Mover::Stuck {
                 reason: "terminal_turn_in_liveness_input",
-            },
-        },
-        LivenessObject::Goal {
-            state,
-            since,
-            owner_item,
-            round_active,
-            turn_active,
-            timer_due,
-        } => match state {
-            GoalStatus::Active => {
-                if *round_active {
-                    moving_or_long(*since, now, 7 * DAY_MS, "active_goal_round", None)
-                } else if *turn_active {
-                    moving_or_long(*since, now, 7 * DAY_MS, "goal_waiting_for_turn", None)
-                } else if let Some(due) = (*timer_due).filter(|due| *due > now) {
-                    moving_or_long(*since, now, 7 * DAY_MS, "goal_timer", Some(due))
-                } else if *owner_item {
-                    Mover::Asked {
-                        reason: "active_goal_owner_item",
-                        item: OwnerInboxKind::BlockedGoal,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "active_goal_without_round_or_timer",
-                    }
-                }
-            }
-            GoalStatus::Blocked => Mover::Asked {
-                reason: "blocked_goal_in_owner_inbox",
-                item: OwnerInboxKind::BlockedGoal,
-            },
-            GoalStatus::Paused => {
-                if *owner_item {
-                    Mover::Asked {
-                        reason: "paused_goal_owner_item",
-                        item: OwnerInboxKind::BlockedGoal,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "paused_goal_without_owner_item",
-                    }
-                }
-            }
-            GoalStatus::Cleared | GoalStatus::Completed => Mover::Stuck {
-                reason: "terminal_goal_in_liveness_input",
             },
         },
         LivenessObject::Hold {

@@ -800,8 +800,7 @@ Malformed fields return Core `Error` code `invalid`, with a bounded `details.fie
 path and a compact `details.expected` JSON Schema fragment. The safe `message` names
 the field once (for example, `invalid parameter: params.id`) and does not repeat the
 schema. DTO-owned validation retains its existing error code (including `unsupported`).
-Nested action DTO failures retain `params.args.<field>` for command submission and
-`rule[<index>].do[<index>].<field>` when loading authored rule files. Rejected values,
+Nested action DTO failures retain `params.args.<field>` for command submission. Rejected values,
 unknown user-supplied keys/variants and whole payloads are never echoed. Unknown keys
 are reported as `<unknown-field>` with `additionalProperties: false` and bounded
 `allowed_fields` and `required` lists for the owning DTO. `fields_truncated` marks
@@ -823,9 +822,7 @@ event and context response.
 | Nested observation/Git views | [monitor_views.rs](../../crates/eliot-core/src/api/monitor_views.rs) |
 | Command, turn and result queries | [reads.rs](../../crates/eliot-core/src/api/reads.rs) |
 | Command and turn owner resolution | [resolutions.rs](../../crates/eliot-core/src/api/resolutions.rs) |
-| Rule reads and history catch-up | [reads.rs](../../crates/eliot-core/src/api/reads.rs), [rules.rs](../../crates/eliot-core/src/api/rules.rs) |
 | Command submission and shutdown | [mutations.rs](../../crates/eliot-core/src/api/mutations.rs) and [Core `SubmitCommand`](../../crates/eliot-core/src/lib.rs) |
-| Timer schedules and requests | [timers.rs](../../crates/eliot-core/src/api/timers.rs) |
 | Goal definitions, views and rounds | [goals.rs](../../crates/eliot-core/src/api/goals.rs) |
 | Discovery/history queries and pages | [native_requests.rs](../../crates/eliot-core/src/api/native_requests.rs), [native_pages.rs](../../crates/eliot-core/src/api/native_pages.rs) |
 | Mail, variable, claim and `who` requests, deliveries and pages | [coordination.rs](../../crates/eliot-core/src/api/coordination.rs) |
@@ -1160,8 +1157,9 @@ time. Like `agent.list`, the response carries the required `total` ignoring the
 cursor, explicit `truncated`, and `next` at the last row of a nonempty page; `limit`
 defaults to 100 and must be 1–1,000. Settings › Worktrees pages it to the end.
 
-For a retained rule `send`, the retained Core `Command.turn_id` identifies the exact associated
-turn; read its result with `agent.result` or `turn.get`.
+For retained Rule and timer commands, use `command.get` with the original command ID.
+A retained `Command.turn_id` identifies the result to read with `agent.result` or `turn.get`.
+See [historical automation and migration](automation.md).
 
 `agent.get` includes the current generation's source rows and the managed workspace
 target generation's rows when it differs. If persisted state requires a live owner and
@@ -1296,9 +1294,7 @@ return `unavailable` before cleanup.
 The final delete transaction cancels undispatched Swarm note injections with
 `delivery: "withdrawn"` and `reason: "agent_deleted"` before pruning the tree's
 command history.
-After cleanup, Delete rechecks the cursor guard for a bounded interval. A refusal names
-the blocking legacy rule cursor. If the rule is obsolete, remove it with a compatible
-prior release so its cursor retires, then retry with a fresh mutation ID.
+If a retained legacy rule cursor pins the history, Delete returns `busy` and names the rule.
 Before removing the records, Delete uses the [cleanup ledger](coordination.md#registered-artifacts-and-cleanup-k69)
 to archive eligible Codex chats, delete eligible OpenCode chats and remove the tree's
 eligible Swarm-created worktrees. It uses the same worktree ownership and cleanliness

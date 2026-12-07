@@ -184,6 +184,22 @@ pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) ->
     Ok(())
 }
 
+/// Reconcile route Envelopes left open by older analysis subject writers.
+pub(super) fn close_settled_analysis_route_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'task-analysis-route:*'
+           AND EXISTS (
+             SELECT 1 FROM task_analysis_subjects s
+              WHERE s.packet_digest=substr(messages.thread,length('task-analysis-route:')+1)
+                AND s.closed_at IS NOT NULL
+           )",
+        [now],
+    ));
+    Ok(())
+}
+
 macro_rules! self_completion_mail {
     () => {
         "m.sender = 'swarm' AND EXISTS (
@@ -666,6 +682,34 @@ impl Store {
             _ => false,
         };
         if unchanged {
+            return Ok(());
+        }
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            sync_owner_wait_tx(&tx, &subject, wait, now)?;
+            commit_transaction(tx, &self.write_faulted)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    pub fn sync_project_check_cap_wait(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        parse_agent_id(agent)?;
+        if generation <= 0 {
+            return Err(Error::new(ErrorCode::Invalid, "invalid Agent generation"));
+        }
+        let subject = format!("project-check:agent:{agent}:{generation}");
+        if wait.is_none() && owner_wait_delivery_on(&self.connection, &subject)?.is_none() {
             return Ok(());
         }
         self.ensure_writer_healthy()?;

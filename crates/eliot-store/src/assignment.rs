@@ -279,12 +279,6 @@ pub(super) fn assignment_generation_drained(
 }
 
 impl Store {
-    pub fn assignment_task_cutover(&self, key: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        validate_key(key)?;
-        assignment_task_cutover_on(&self.connection, key)
-    }
-
     pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         validate_key(key)?;
@@ -325,11 +319,6 @@ impl Store {
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "assignment key vanished"))?;
         validate_key(&key)?;
         Ok(Some(key))
-    }
-
-    pub fn require_assignment_slot(&self, key: &str, max_busy: u64, now_ms: i64) -> Result<()> {
-        self.ensure_committed_reads()?;
-        require_slot(&self.connection, key, max_busy, now_ms)
     }
 
     pub fn unadmitted_briefs(
