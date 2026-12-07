@@ -1950,7 +1950,7 @@ pub(super) fn release_owned_exit_event_tx(
     } else {
         ("degraded", true)
     };
-    insert_daemon_event(
+    let event = insert_daemon_event(
         tx,
         now,
         "capacity.released",
@@ -1962,8 +1962,22 @@ pub(super) fn release_owned_exit_event_tx(
             "custody": custody,
             "orphan_possible": orphan_possible,
         }),
-    )
-    .map(Some)
+    )?;
+    if !orphan_possible {
+        // The release proof and its Owner-facing consequence are one Store
+        // transaction. A safe exact exit makes the old adoption refusal stale.
+        coordination::sync_owner_wait_tx(
+            tx,
+            &format!(
+                "runtime-adoption:agent:{}:{}",
+                format_agent_id(agent),
+                generation
+            ),
+            None,
+            now,
+        )?;
+    }
+    Ok(Some(event))
 }
 
 pub(super) fn migrate_reservations_tx(tx: &Transaction<'_>) -> Result<()> {
