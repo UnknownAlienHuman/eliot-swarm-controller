@@ -2650,7 +2650,6 @@ mod cleanup {
                 }
                 if !update_accepted
                     && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
-                    && step.admission.restart_clean_release.is_some()
                 {
                     let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
                     return Ok(Change { value: false, events });
@@ -3184,7 +3183,7 @@ mod cleanup {
                     reason: "task_cleanup_update_acceptance".to_owned(),
                     next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
                     next_at_ms: Some(now.saturating_add(30000)),
-                    owner_action: None,
+                    owner_action: Some("If this wait persists, inspect the update health decision and retained rollback backup.".to_owned()),
                 }),
                 now,
             )?;
@@ -3227,7 +3226,9 @@ mod cleanup {
             ),
             "update_acceptance" => (
                 "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
-                None,
+                Some(
+                    "If this wait persists, inspect the update health decision and retained rollback backup.",
+                ),
             ),
             _ if step.reconciling => (
                 "Swarm will read the Workspace and refs again before authorizing any further effect.",

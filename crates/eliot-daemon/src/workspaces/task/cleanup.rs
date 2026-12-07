@@ -45,7 +45,7 @@ impl WorkspaceManager {
         &self,
         task: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let update_accepted =
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
@@ -55,7 +55,7 @@ impl WorkspaceManager {
                 .lock()
                 .await
                 .plan_task_cleanup(task, now_ms(), update_accepted)?;
-        let Some(step) = step else { return Ok(()) };
+        let Some(step) = step else { return Ok(false) };
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         events.extend(match result {
@@ -78,7 +78,7 @@ impl WorkspaceManager {
             }
         });
         self.inner.bus.publish(&events);
-        Ok(())
+        Ok(true)
     }
 
     async fn drive_task_cleanup(
