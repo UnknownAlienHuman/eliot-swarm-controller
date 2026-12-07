@@ -605,11 +605,9 @@ impl Router {
                 after = Some(scope.op_id);
             }
         }
-        self.inner
-            .store
-            .lock()
-            .await
-            .rearm_task_planned_claims_on_boot(now_ms())?;
+        let mut store = self.inner.store.lock().await;
+        store.rearm_task_workspace_reader_v3_waits_on_boot(now_ms())?;
+        store.rearm_task_planned_claims_on_boot(now_ms())?;
         Ok(())
     }
 
@@ -1105,6 +1103,19 @@ impl Router {
         {
             Ok(workspace) => workspace,
             Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error)
+                if error.failure_where.as_deref()
+                    == Some(eliot_store::TASK_WORKSPACE_READER_V3_WAIT) =>
+            {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::ReleaseCapability,
+                        eliot_store::TASK_WORKSPACE_READER_V3_WAIT,
+                        &error,
+                    )
+                    .await;
+            }
             Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
                 return self
                     .defer_task_intent(

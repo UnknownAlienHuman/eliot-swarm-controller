@@ -733,6 +733,11 @@ pub(super) fn same_blocker(
 }
 
 pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
+    if blocker.reason == ClaimBlockerReason::Hold
+        && blocker.blocking_ids == [super::TASK_WORKSPACE_READER_V3_BLOCKER]
+    {
+        return "Swarm will claim this Task after a release with reader-v3 Workspace writes is deployed.".into();
+    }
     match blocker.retry_at_ms {
         Some(at) => format!("The scheduler will retry after the recorded wait at {at} ms."),
         None => match blocker.reason {

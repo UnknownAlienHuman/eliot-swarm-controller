@@ -1398,6 +1398,20 @@ impl Store {
             let Some(proposal) = replacement_context_on(tx, &task.task_id)? else {
                 return Ok(Vec::new());
             };
+            if super::bound_workspace_transfer_wait_on(tx, &task.task_id)? {
+                super::super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task:{}", task.task_id),
+                    Some(&core::api::OwnerWait {
+                        reason: super::TASK_WORKSPACE_READER_V3_WAIT.into(),
+                        next_step: "Swarm will resume the replacement after a release with reader-v3 Workspace writes is deployed.".into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    }),
+                    now,
+                )?;
+                return Ok(Vec::new());
+            }
             // The daemon supplies external QueuePressure for disk reserve.
             if task.held_reason.as_deref() == Some(REPLACE_WAIT)
                 && let Some(blocker) = input

@@ -1220,10 +1220,10 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
-    TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
-    TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
-    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TASK_WORKSPACE_READER_V3_WAIT,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
+    TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState,
+    TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
     TaskRemoteImportBinding, TaskRemoteRuntime, TaskRevisionOutcome, TaskRuntimeIntent,
     TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
     TaskTurnCapture, TaskWip, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,

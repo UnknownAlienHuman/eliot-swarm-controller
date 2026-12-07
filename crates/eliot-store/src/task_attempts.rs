@@ -11,6 +11,31 @@ use super::*;
 // Reader v2 cannot resume transferred custody or an active restart-clean
 // Workspace release. Keep both writes retryable until reader v3 is deployed.
 pub(crate) const TASK_WORKSPACE_READER_V3_WRITES_ENABLED: bool = false;
+pub const TASK_WORKSPACE_READER_V3_WAIT: &str = "task.workspace_reader_v3";
+const TASK_WORKSPACE_READER_V3_BLOCKER: &str = "release:workspace_reader_v3";
+
+fn bound_workspace_transfer_wait_on(conn: &Connection, task: &str) -> Result<bool> {
+    if TASK_WORKSPACE_READER_V3_WRITES_ENABLED
+        || super::tasks::task_launch_binding_on(conn, task)?
+            .and_then(|binding| binding.branch)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t
+         JOIN task_attempts a ON a.task_id=t.id AND a.gen<=t.gen AND a.role='executor'
+         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
+           AND c.attempt_id=a.attempt_id
+         WHERE t.id=?1 AND c.workspace_json IS NOT NULL AND c.workspace_state='ready'
+           AND c.workspace_ready=1
+           AND ((a.status IN ('stopped','parked') AND c.stop_proof_json IS NOT NULL)
+             OR (a.status='lost' AND a.native_work='confirmed_absent'
+               AND c.process_identity_json IS NULL)))",
+        [task],
+        |row| row.get(0),
+    )))
+}
 
 // A rollback-safe active release has no scheduler deadline until reader v3
 // writes are enabled. Terminal Task cleanup remains available on reader v2.
@@ -2406,7 +2431,7 @@ pub(super) mod runtime {
                 {
                     return Ok(Vec::new());
                 }
-                if work == TaskIntentWork::WorkspaceBase
+                if matches!(work, TaskIntentWork::WorkspaceBase | TaskIntentWork::ReleaseCapability)
                     && (kind != "start" || state != "planned"
                         || load_task_runtime_intent_on(tx, scope)?.is_none_or(|intent| {
                             intent.attempt.status != AttemptStatus::Starting
@@ -2421,15 +2446,23 @@ pub(super) mod runtime {
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
-                let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
+                let release_capability = work == TaskIntentWork::ReleaseCapability;
+                let retry_at_ms = if release_capability {
+                    i64::MAX
+                } else {
+                    now.saturating_add((2_000_i64 << failures.min(4)).min(30_000))
+                };
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
                     failures: failures.saturating_add(1),
                     retry_at_ms,
                     recover_start,
+                    release_capability,
                     workspace_base: work == TaskIntentWork::WorkspaceBase,
                     infra_probe_failures: None,
-                    expire_at_ms: if work == TaskIntentWork::ExpireClaim {
+                    expire_at_ms: if release_capability {
+                        Some(i64::MAX)
+                    } else if work == TaskIntentWork::ExpireClaim {
                         Some(retry_at_ms)
                     } else {
                         previous_expiry
@@ -2448,6 +2481,20 @@ pub(super) mod runtime {
                     super::super::coordination::sync_owner_wait_tx(
                         tx, &format!("task-workspace:{}", scope.task),
                         Some(&task_workspace_owner_wait(Some(retry_at_ms))), now,
+                    )?;
+                    return Ok(events);
+                }
+                if release_capability {
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx,
+                        &format!("task:{}", scope.task),
+                        Some(&core::api::OwnerWait {
+                            reason: TASK_WORKSPACE_READER_V3_WAIT.into(),
+                            next_step: "Swarm will resume this exact Task Attempt after a release with reader-v3 Workspace writes is deployed.".into(),
+                            next_at_ms: None,
+                            owner_action: None,
+                        }),
+                        now,
                     )?;
                     return Ok(events);
                 }
@@ -4574,6 +4621,20 @@ pub(super) mod runtime {
                         events: Vec::new(),
                     });
                 };
+                let waiting_for_release: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+                     WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
+                       AND i.kind='start' AND i.state='planned' AND json_valid(i.reason)
+                       AND json_extract(i.reason,'$.wait.release_capability')=1)",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| row.get(0),
+                ));
+                if waiting_for_release {
+                    return Ok(Change {
+                        value: false,
+                        events: Vec::new(),
+                    });
+                }
                 let event = match (state.status, attempt.role, attempt.status) {
                     (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting)
                     | (TaskStatus::Held, AttemptRole::Manager, AttemptStatus::Starting)
@@ -4646,6 +4707,103 @@ pub(super) mod runtime {
                     value: true,
                     events,
                 })
+            })
+        }
+
+        /// A release capability wait has no timer on the older binary. Only a
+        /// binary allowed to write reader-v3 Workspace rows may rearm it.
+        pub fn rearm_task_workspace_reader_v3_waits_on_boot(&mut self, now: i64) -> Result<usize> {
+            if !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
+                let mut query = self
+                    .connection
+                    .prepare_cached(
+                        "SELECT i.scope_json FROM task_runtime_intents i
+                     JOIN tasks t ON t.id=i.task_id AND t.current_attempt_id=i.attempt_id
+                     JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen
+                       AND a.attempt_id=i.attempt_id
+                     WHERE t.status='claimed' AND a.status='starting'
+                       AND i.kind='start' AND i.state='planned' AND json_valid(i.reason)
+                       AND json_extract(i.reason,'$.wait.detail')
+                         LIKE '%Bound Workspace transfer awaits reader-v3 deployment'
+                       AND COALESCE(json_extract(i.reason,'$.wait.release_capability'),0)=0",
+                    )
+                    .map_err(sql_error!())?;
+                let scopes = query
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(sql_error!())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_error!())?;
+                drop(query);
+                let mut parked = 0;
+                for raw in scopes {
+                    let scope: CommandScope = decode_runtime_json(&raw)?;
+                    self.defer_task_runtime_intent(
+                        &scope,
+                        TaskIntentWork::ReleaseCapability,
+                        "process_custody_unproven: Bound Workspace transfer awaits reader-v3 deployment",
+                        now,
+                    )?;
+                    parked += 1;
+                }
+                return Ok(parked);
+            }
+            self.task_write(|tx| {
+                let rows = tx
+                    .prepare_cached(
+                        "SELECT i.op_id,i.reason,t.workflow_rev FROM task_runtime_intents i
+                         JOIN tasks t ON t.id=i.task_id AND t.current_attempt_id=i.attempt_id
+                         JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen
+                           AND a.attempt_id=i.attempt_id
+                         WHERE t.status='claimed' AND a.status='starting'
+                           AND i.kind='start' AND i.state='planned'
+                           AND json_valid(i.reason)
+                           AND (json_extract(i.reason,'$.wait.release_capability')=1
+                             OR json_extract(i.reason,'$.wait.detail')
+                               LIKE '%Bound Workspace transfer awaits reader-v3 deployment')",
+                    )
+                    .map_err(sql_error!())?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(sql_error!())?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_error!())?;
+                let mut rearmed = 0;
+                for (op_id, raw, workflow_rev) in rows {
+                    let Some(workflow) = definitions::workflow_at_revision(tx, workflow_rev)?
+                    else {
+                        continue;
+                    };
+                    let mut reason = TaskIntentReason::read(Some(raw))?;
+                    let Some(wait) = reason.wait.as_mut() else {
+                        continue;
+                    };
+                    let ttl = i64::try_from(workflow.limits.claim_ttl_min)
+                        .map_err(|_| {
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task claim TTL exceeds Store range",
+                            )
+                        })?
+                        .saturating_mul(60_000);
+                    wait.retry_at_ms = now;
+                    wait.expire_at_ms = Some(now.saturating_add(ttl));
+                    wait.release_capability = false;
+                    wait.detail =
+                        "Reader-v3 Workspace capability deployed; retrying the retained start"
+                            .into();
+                    tx.execute(
+                        "UPDATE task_runtime_intents SET reason=?2,updated_at=?3 WHERE op_id=?1",
+                        params![op_id, encode_runtime_json(&reason)?, now],
+                    )
+                    .map_err(sql_error!())?;
+                    rearmed += 1;
+                }
+                Ok(rearmed)
             })
         }
 
@@ -5389,7 +5547,7 @@ mod workspaces {
                 return Err(Error::new(
                     ErrorCode::ProcessCustodyUnproven,
                     "Bound Workspace transfer awaits reader-v3 deployment",
-                ));
+                ).with_where(TASK_WORKSPACE_READER_V3_WAIT));
             }
             if let Some(source) = &predecessor {
                 let matches = handoff.is_some_and(|handoff| {
@@ -5857,7 +6015,8 @@ mod workspaces {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
                 "Bound Workspace transfer awaits reader-v3 deployment",
-            ));
+            )
+            .with_where(TASK_WORKSPACE_READER_V3_WAIT));
         }
         Ok(Some(workspace))
     }
@@ -6253,6 +6412,7 @@ pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
+    ReleaseCapability,
     WorkspaceBase,
     Readback,
     RecoverStart,
@@ -6422,6 +6582,8 @@ struct TaskIntentWait {
     #[serde(default)]
     recover_start: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    release_capability: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     workspace_base: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     infra_probe_failures: Option<u32>,
@@ -6489,6 +6651,11 @@ pub(super) fn owner_inbox_task_waits(
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
           COALESCE(i.updated_at,t.updated_at),i.reason,
           CASE WHEN json_extract(manager.text,'$.reason')='gate:manager_claim' THEN 'gate:manager_claim'
+            WHEN t.status='claimed' AND json_valid(i.reason)
+              AND json_extract(i.reason,'$.wait.release_capability')=1
+              THEN 'task.workspace_reader_v3'
+            WHEN t.status='held' AND json_extract(m.text,'$.reason')='task.workspace_reader_v3'
+              THEN 'task.workspace_reader_v3'
             WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
               THEN COALESCE(json_extract(m.text,'$.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
@@ -9276,6 +9443,20 @@ impl Store {
     /// project binding so they receive a durable Definition blocker.
     pub fn ready_direct_task(&self, task_id: &str) -> Result<Option<TaskClaimCandidate>> {
         self.ensure_committed_reads()?;
+        if bound_workspace_transfer_wait_on(&self.connection, task_id)? {
+            let waiting: bool = db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_admissions a JOIN tasks t ON t.id=a.task_id
+                 WHERE a.task_id=?1 AND a.method='task.claim'
+                   AND json_extract(a.receipt,'$.task.rev')=t.rev
+                   AND json_extract(a.receipt,'$.claim_blocker.reason')='hold'
+                   AND json_extract(a.receipt,'$.claim_blocker.blocking_ids[0]')=?2)",
+                params![task_id, TASK_WORKSPACE_READER_V3_BLOCKER],
+                |row| row.get(0),
+            ));
+            if waiting {
+                return Ok(None);
+            }
+        }
         self.connection
             .prepare_cached(
                 "SELECT id,project_id,rev FROM tasks
@@ -10145,6 +10326,15 @@ impl Store {
                 );
             }
         }
+        if bound_workspace_transfer_wait_on(tx, &input.task_id)? {
+            push_blocker(
+                &mut blockers,
+                ClaimBlockerReason::Hold,
+                vec![TASK_WORKSPACE_READER_V3_BLOCKER.into()],
+                "Bound Workspace transfer awaits reader-v3 deployment",
+                None,
+            );
+        }
         if let Some(route) = mismatched_adoption_route {
             push_blocker(
                 &mut blockers,
@@ -10380,7 +10570,15 @@ impl Store {
             blockers.push(blocker);
         }
         blockers.sort_by(|left, right| {
-            (left.reason as u8, &left.blocking_ids).cmp(&(right.reason as u8, &right.blocking_ids))
+            let priority = |blocker: &ClaimBlocker| {
+                blocker.reason != ClaimBlockerReason::Hold
+                    || blocker.blocking_ids != [TASK_WORKSPACE_READER_V3_BLOCKER]
+            };
+            (priority(left), left.reason as u8, &left.blocking_ids).cmp(&(
+                priority(right),
+                right.reason as u8,
+                &right.blocking_ids,
+            ))
         });
         blockers.dedup_by(|left, right| {
             left.reason == right.reason && left.blocking_ids == right.blocking_ids
