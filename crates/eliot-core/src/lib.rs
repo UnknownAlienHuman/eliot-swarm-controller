@@ -3644,10 +3644,7 @@ pub fn workflow_child_parent(data: &Value) -> Result<(&str, &str)> {
 }
 
 fn record_serving_model(agent: &mut Agent, model: String) {
-    if let Value::Object(effective) = agent
-        .effective
-        .get_or_insert_with(|| Value::Object(serde_json::Map::new()))
-    {
+    if let Value::Object(effective) = agent.effective.get_or_insert_with(empty_object) {
         effective.insert("model".to_owned(), Value::String(model));
         effective.insert("model_verified".to_owned(), Value::Bool(true));
         effective.remove("model_unverified_reason");

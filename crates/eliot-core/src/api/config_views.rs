@@ -419,17 +419,13 @@ pub fn section_name(section: SettingsSection) -> &'static str {
     }
 }
 
-fn empty_object() -> Value {
-    Value::Object(JsonMap::new())
-}
-
 /// One section of an already-parsed file as the settings reader shows it.
 pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
     let Some(value) = parsed.get(name) else {
         let mut value = match name {
             "routing" => serde_json::json!({"default": [], "auto_handoff": true}),
             "desktop" => desktop_default(),
-            _ => empty_object(),
+            _ => crate::empty_object(),
         };
         if name == "daemon" {
             add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
