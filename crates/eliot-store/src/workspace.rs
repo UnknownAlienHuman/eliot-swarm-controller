@@ -11,6 +11,13 @@ const WORKSPACE_COLUMNS: &str = "agent, target_generation, start_command_id, pro
 /// Leave room for the rest of the workspace row within its 900 KiB readback cap.
 pub const MAX_WORKTREE_ACL_JOURNAL_BYTES: usize = 768 * 1024;
 
+pub(super) fn delete_agent_tree_workspaces_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM workspaces WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 /// Find a retained undo journal that the selected rollback release cannot read.
 pub fn oversized_worktree_acl_journal(
     store_path: &std::path::Path,
