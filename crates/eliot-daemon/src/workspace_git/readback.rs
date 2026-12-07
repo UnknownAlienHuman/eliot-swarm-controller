@@ -480,6 +480,46 @@ impl DiffCheckout {
     }
 
     #[cfg(windows)]
+    pub(super) fn require_scratch_registration(
+        &self,
+        artifact: &eliot_core::api::ArtifactView,
+        ready_at_ms: i64,
+    ) -> Result<()> {
+        let changed = || {
+            problem(
+                ErrorCode::IdentityChanged,
+                "checkout or Git administration differs from its worktree registration",
+            )
+        };
+        let git = artifact.git.as_ref().ok_or_else(changed)?;
+        // The daemon minted this ID when it registered the linked checkout.
+        // The worktree's created_at is the Agent's admission time instead.
+        let registered = ulid::Ulid::from_string(&artifact.id).map_err(|_| changed())?;
+        // A later registration sweep must not bless a replacement that was
+        // created after the Store last settled this workspace.
+        let ready_at_ms = u64::try_from(ready_at_ms).map_err(|_| changed())?;
+        let cutoff_ms = u128::from(registered.timestamp_ms().min(ready_at_ms));
+        if !same_path(&self.root.path, Path::new(&artifact.path))
+            || !same_path(&self.git_dir.path, Path::new(&git.admin))
+            || !same_path(&self.common_dir.path, Path::new(&git.common))
+        {
+            return Err(changed());
+        }
+        for (directory, expected) in [
+            (&self.root, &artifact.identity),
+            (&self.git_dir, &git.admin_identity),
+        ] {
+            let current = directory.creation_identity()?;
+            let (identity, birth) = current.rsplit_once(':').ok_or_else(changed)?;
+            let birth = birth.parse::<u128>().map_err(|_| changed())?;
+            if identity != expected || birth == 0 || birth / 1_000_000 > cutoff_ms {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
     pub(super) fn pin_cache_index(&self) -> Result<(eliot_plugin::FileIdentity, fs::File)> {
         let index = self.git_dir.pinned_file("index")?;
         let identity = eliot_plugin::file_identity(&index)

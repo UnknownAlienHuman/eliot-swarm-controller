@@ -86,8 +86,12 @@ logs a persistent refusal for an Agent generation when it first sees that
 refusal or when the diagnosis changes. The
 worktree, Git refs, tracked files, and changes outside the declared scratch
 stay available. The sweep records removed scratch in `cleanup.automatic` as
-worktree cache reclamation. Stand expiry uses the registered stand identity,
-expiry, and custody evidence.
+worktree cache reclamation. Legacy checkouts without a creation witness can
+use their registered worktree and Git administration directory identities.
+Both pinned directories must match the ledger, link back to the same checkout,
+and predate its registration and last settled workspace record. This evidence
+authorizes only frozen-profile scratch. Stand expiry uses the registered stand
+identity, expiry, and custody evidence.
 
 On Windows, frozen Agent setup and newly spawned Agent and Task Attempt
 Runtimes receive their own `TEMP`, `TMP` and `TMPDIR` under the managed data
@@ -136,8 +140,8 @@ The bounded maintenance pass rechecks custody and the worktree identity
 recorded at creation, then reserves the worktree before opening exclusive
 handles. Resume carries the creation identity forward. If a previous Resume
 dropped it, the registered Agent checkout can use a retained verified creation
-event bound to the same worktree. A checkout with missing creation evidence or
-a different directory identity is ineligible.
+event bound to the same worktree. Tagged-cache discovery requires that creation
+evidence and a matching directory identity.
 The worker holds that reservation through cleanup while the Store remains available.
 An overlapping writer can retry after the reservation clears. Previews use
 read-only handles. The remover checks Git evidence and directory identity,
