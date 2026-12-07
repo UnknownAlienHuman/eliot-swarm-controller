@@ -1357,8 +1357,8 @@ fn live_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
     require_no_pending_request(tx, agent, num)
 }
 
-/// The Agent now holding this Agent's worktree, following each
-/// same-worktree handoff to the end of the chain.
+/// Last successor in the same-worktree handoff chain. A deleted terminal
+/// successor remains recorded so the source cannot regain its generation.
 pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<Option<String>> {
     let mut statement = connection
         .prepare_cached("SELECT successor FROM agent_successors WHERE agent = ?1")
@@ -1378,8 +1378,8 @@ pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<O
     Ok(current.map(format_agent_id))
 }
 
-/// New input to a handed-off Agent would write to a worktree its successor
-/// now owns, so it is refused with the Agent to use instead.
+/// New input to a handed-off Agent is refused. Suggest the destination only
+/// while it still exists; a deleted successor still fences the source.
 pub(crate) fn require_not_handed_off(connection: &Connection, agent: i64) -> Result<()> {
     match current_successor(connection, agent)? {
         Some(successor) => {
