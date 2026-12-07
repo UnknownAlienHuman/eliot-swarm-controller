@@ -1435,13 +1435,14 @@ fn confirm_inline_mail_tx(
     // A late exact terminal can establish delivery after an unknown was
     // recorded, as long as a later input has not claimed these same rows.
     ack_inline_mail_tx(tx, agent, generation, &command, now)?;
-    db!(tx.execute(
-        "INSERT OR IGNORE INTO attention_wakes(recipient, thread, woken_at)
-         SELECT DISTINCT recipient, thread, ?1 FROM messages
-         WHERE recipient = ?2 AND recipient_generation = ?3
-           AND presentation_command = ?4 AND presented_at IS NOT NULL AND wake = 1
-           AND thread LIKE 'attention-%' AND thread NOT LIKE 'attention-%-advisory'",
-        params![now, agent, generation, command],
+    db!(coordination::spend_inline_attention_wakes_tx(
+        tx,
+        coordination::InlineAttentionWake {
+            woken_at: now,
+            recipient: agent,
+            generation,
+            presentation_command: &command,
+        },
     ));
     db!(tx.execute(
         "UPDATE messages SET inline_ack_pending = 0

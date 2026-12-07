@@ -171,7 +171,7 @@ callers = []
 [[table]]
 name = "attention_wakes"
 owner = "src/coordination.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/native_events.rs", "src/retention.rs"]
+legacy_writers = []
 callers = ["src/router/coordination.rs"]
 
 [[table]]
