@@ -354,58 +354,83 @@ fn validate_control_journal(
     Ok(replay_from)
 }
 
-/// The live drainer serializes the witness and its Store acknowledgement.
-/// Boot has exclusive custody. A retry can witness the same pending frame.
-pub(crate) fn witness_task_control(
+/// The live drainer serializes a contiguous batch and its Store acknowledgement.
+/// Boot has exclusive custody. Every frame gets its own head before the next
+/// append, so older readers can still recover at most one unwitnessed suffix.
+pub(crate) fn witness_task_controls(
     root: &Path,
     watermark: &(i64, String),
-    seq: i64,
-    hash: &str,
-    raw: String,
+    pending: &[(i64, String, String)],
+    durable: &mut usize,
 ) -> Result<()> {
-    let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
-    if Some(seq) != watermark.0.checked_add(1)
-        || frame_seq != seq
-        || previous != watermark.1
-        || eliot_core::task_revision_digest(raw.as_bytes()) != hash
-    {
-        return Err(control_gap(format!(
-            "pending record {seq} is out of Store order"
-        )));
+    let mut position = (watermark.0, watermark.1.as_str());
+    let mut frames = Vec::with_capacity(pending.len());
+    for (seq, hash, raw) in pending {
+        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(raw)?;
+        if Some(*seq) != position.0.checked_add(1)
+            || frame_seq != *seq
+            || previous != position.1
+            || eliot_core::task_revision_digest(raw.as_bytes()) != *hash
+        {
+            return Err(control_gap(format!(
+                "pending record {seq} is out of Store order"
+            )));
+        }
+        position = (*seq, hash);
+        let mut frame = raw.as_bytes().to_vec();
+        frame.push(b'\n');
+        frames.push((*seq, hash, frame));
     }
-    let head = read_control_head(root)?
-        .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
+    let mut head = read_control_head(root)?
+        .ok_or_else(|| control_gap("control.head is missing before pending records"))?;
     let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
-    let mut frame = raw.into_bytes();
-    frame.push(b'\n');
-    if head.identifies(watermark) {
-        let written = check_control_suffix(&mut file, head.end, &frame)?;
-        file.write_all(&frame[written..]).map_err(journal_io)?;
-        file.sync_all().map_err(journal_io)?;
-        let end = file.stream_position().map_err(journal_io)?;
-        write_control_head(
-            root,
-            &ControlHead {
-                version: 1,
-                seq,
-                hash: hash.to_owned(),
-                end,
-            },
-        )?;
-    } else if head.seq == seq && head.hash == hash {
+    let witnessed = if head.identifies(watermark) {
+        0
+    } else {
+        let witnessed = frames
+            .iter()
+            .position(|(seq, hash, _)| head.seq == *seq && head.hash == **hash)
+            .map(|index| index + 1)
+            .ok_or_else(|| control_gap("control.head differs from the pending prefix"))?;
+        let bytes = frames[..witnessed]
+            .iter()
+            .map(|(_, _, frame)| frame.len() as u64)
+            .sum();
         let start = head
             .end
-            .checked_sub(frame.len() as u64)
-            .ok_or_else(|| control_gap(format!("invalid witnessed boundary at record {seq}")))?;
-        if check_control_suffix(&mut file, start, &frame)? != frame.len() {
-            return Err(control_gap(format!("witnessed record {seq} is incomplete")));
+            .checked_sub(bytes)
+            .ok_or_else(|| control_gap("invalid witnessed pending prefix boundary"))?;
+        file.seek(SeekFrom::Start(start)).map_err(journal_io)?;
+        let mut actual = Vec::new();
+        for (_, _, frame) in &frames[..witnessed] {
+            actual.resize(frame.len(), 0);
+            file.read_exact(&mut actual).map_err(journal_io)?;
+            if actual != *frame {
+                return Err(control_gap("witnessed pending prefix differs from Store"));
+            }
         }
+        // A cancelled or failed appender can leave a published head without
+        // its Store ACK, including a rename whose directory sync must be retried.
         file.sync_all().map_err(journal_io)?;
         sync_directory(root)?;
-    } else {
-        return Err(control_gap(format!(
-            "control.head and the Store disagree before record {seq}"
-        )));
+        witnessed
+    };
+    if witnessed == frames.len() {
+        check_control_suffix(&mut file, head.end, &[])?;
+    }
+    *durable = witnessed;
+    for (seq, hash, frame) in &frames[witnessed..] {
+        let written = check_control_suffix(&mut file, head.end, frame)?;
+        file.write_all(&frame[written..]).map_err(journal_io)?;
+        file.sync_all().map_err(journal_io)?;
+        head = ControlHead {
+            version: 1,
+            seq: *seq,
+            hash: (*hash).clone(),
+            end: file.stream_position().map_err(journal_io)?,
+        };
+        write_control_head(root, &head)?;
+        *durable += 1;
     }
     Ok(())
 }
@@ -479,8 +504,9 @@ pub(crate) fn recover_task_controls(
         }
     }
     while let Some((seq, hash, raw)) = store.next_task_control(0)? {
-        witness_task_control(root, &store.task_control_watermark()?, seq, &hash, raw)?;
-        store.acknowledge_task_control(seq, &hash)?;
+        let controls = [(seq, hash, raw)];
+        witness_task_controls(root, &store.task_control_watermark()?, &controls, &mut 0)?;
+        store.acknowledge_task_control(seq, &controls[0].1)?;
     }
     Ok(())
 }

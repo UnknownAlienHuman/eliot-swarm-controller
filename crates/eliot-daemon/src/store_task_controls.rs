@@ -157,8 +157,8 @@ impl StoreLock {
         Ok((store, admission))
     }
 
-    /// Drain through the captured receipt, even if newer controls commit during
-    /// I/O. No Store guard is held while waiting for the journal or its fsyncs.
+    /// Drain through the captured receipt. Pair it with an already committed
+    /// successor when available so both share one Store ACK commit.
     pub(crate) async fn flush_task_controls<'a>(
         &'a self,
         store: StoreGuard<'a>,
@@ -184,10 +184,15 @@ impl StoreLock {
             let pending = store.next_task_control(0).and_then(|pending| {
                 pending
                     .filter(|(seq, _, _)| *seq <= through)
-                    .map(|record| Ok((record, store.task_control_watermark()?)))
+                    .map(|record| {
+                        let next = store.next_task_control(record.0)?;
+                        let mut pending = vec![record];
+                        pending.extend(next);
+                        Ok((pending, store.task_control_watermark()?))
+                    })
                     .transpose()
             });
-            let ((seq, hash, raw), watermark) = match pending {
+            let (pending, watermark) = match pending {
                 Ok(Some(record)) => record,
                 Ok(None) => return (store, Ok(())),
                 Err(error) => {
@@ -200,17 +205,18 @@ impl StoreLock {
             // Transfer the guard so cancellation cannot let a new drain race
             // a blocking append that is still running.
             let written = tokio::task::spawn_blocking(move || {
-                let result =
-                    crate::update_backup::witness_task_control(&root, &watermark, seq, &hash, raw);
-                (append, hash, result)
+                let mut durable = 0;
+                let outcome = crate::update_backup::witness_task_controls(
+                    &root,
+                    &watermark,
+                    &pending,
+                    &mut durable,
+                );
+                (append, pending, durable, outcome)
             })
             .await;
-            let result = match written {
-                Ok((guard, hash, result)) => {
-                    append = guard;
-                    store = self.lock_task_control_ack().await;
-                    result.and_then(|()| store.acknowledge_task_control(seq, &hash))
-                }
+            let (guard, pending, durable, outcome) = match written {
+                Ok(written) => written,
                 Err(_) => {
                     let mut store = self.lock().await;
                     let error = Error::new(
@@ -221,14 +227,31 @@ impl StoreLock {
                     return (store, Err(error));
                 }
             };
+            append = guard;
+            store = self.lock_task_control_ack().await;
+            let mut reached = false;
+            let result = if durable == 0 {
+                outcome
+            } else {
+                store
+                    .acknowledge_task_controls(
+                        pending[..durable]
+                            .iter()
+                            .map(|(seq, hash, _)| (*seq, hash.as_str())),
+                    )
+                    .and_then(|()| {
+                        reached = pending[durable - 1].0 >= through;
+                        outcome
+                    })
+            };
             if let Err(error) = result {
                 let error = self.task_control_failure(&mut store, secrets, error);
-                return (store, Err(error));
+                return (store, if reached { Ok(()) } else { Err(error) });
             }
             self.task_control_journal
                 .failed
                 .store(false, Ordering::Relaxed);
-            if seq == through {
+            if reached {
                 if matches!(store.pending_task_control(None), Ok(None)) {
                     self.task_control_journal.progress.send_replace(());
                 }

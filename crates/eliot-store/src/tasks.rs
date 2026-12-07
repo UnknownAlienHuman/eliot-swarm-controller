@@ -1789,17 +1789,26 @@ impl Store {
     }
 
     pub fn acknowledge_task_control(&mut self, seq: i64, hash: &str) -> Result<()> {
+        self.acknowledge_task_controls([(seq, hash)])
+    }
+
+    pub fn acknowledge_task_controls<'a>(
+        &mut self,
+        controls: impl IntoIterator<Item = (i64, &'a str)>,
+    ) -> Result<()> {
         self.task_write(|tx| {
-            let changed = db!(tx.execute(
+            let mut acknowledge = db!(tx.prepare_cached(
                 "UPDATE task_admissions SET control_record=NULL
                  WHERE control_seq=?1 AND control_hash=?2 AND control_seq=(
-                    SELECT MIN(control_seq) FROM task_admissions WHERE control_record IS NOT NULL)",
-                params![seq, hash],
+                    SELECT MIN(control_seq) FROM task_admissions WHERE control_record IS NOT NULL)"
             ));
-            if changed != 1 {
-                return Err(control_error(
-                    "journal acknowledgment differs from the first pending record",
-                ));
+            for (seq, hash) in controls {
+                let changed = db!(acknowledge.execute(params![seq, hash]));
+                if changed != 1 {
+                    return Err(control_error(
+                        "journal acknowledgment differs from the first pending record",
+                    ));
+                }
             }
             Ok(())
         })
