@@ -52,6 +52,134 @@ pub enum StoreReplacementReplay {
     WithConfig,
 }
 const RUNTIME_RESTORE: &str = "runtime-restore";
+const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateCandidateAttempt {
+    schema: u8,
+    attempt_id: String,
+    executable_sha256: Option<String>,
+}
+
+/// Record the exact candidate before startup can launch workers. This evidence
+/// lives outside the replaceable Store and survives a daemon restart.
+pub(crate) fn record_update_candidate_attempt(
+    root: &Path,
+    attempt_id: &str,
+    executable_sha256: Option<&str>,
+) -> Result<()> {
+    update_backup_path(root, attempt_id)?;
+    let marker = UpdateCandidateAttempt {
+        schema: 1,
+        attempt_id: attempt_id.to_owned(),
+        executable_sha256: executable_sha256.map(str::to_owned),
+    };
+    let bytes = serde_json::to_vec(&marker)
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode update candidate marker"))?;
+    replace_file_atomically(root, UPDATE_CANDIDATE_ATTEMPT, &bytes, true)
+}
+
+/// True only after this exact update attempt has a durable ready decision and
+/// its rollback point is gone. Missing marker means a normal direct start,
+/// unless update evidence shows that an attempt is pending.
+pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
+    let marker_path = root.join(UPDATE_CANDIDATE_ATTEMPT);
+    if !existing_store_file(&marker_path)? {
+        let entries = fs::read_dir(root)
+            .map_err(|error| io_error("list data root for update evidence", error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error("read update evidence entry", error))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == STORE_REPLACEMENT
+                || name == RUNTIME_RESTORE
+                || update_backup_id(&name).is_some()
+                || update_backup_manifest_id(&name).is_some()
+                || config_backup_id(&name).is_some()
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    validate_private_file(&marker_path)?;
+    let bytes = read_private_bytes(&marker_path, 4096)?;
+    let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
+        .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
+    if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
+        return Err(restore_gap("invalid update candidate attempt marker"));
+    }
+    let Some(expected_sha) = marker.executable_sha256.as_deref() else {
+        return Ok(false);
+    };
+    if crate::build_identity::current()
+        .executable_sha256
+        .as_deref()
+        != Some(expected_sha)
+    {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for update health decisions", error))?;
+    let mut ready = false;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read update health decision entry", error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(restart) = name
+            .strip_prefix("update-health-")
+            .and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Ok(id) = restart.parse::<ulid::Ulid>() else {
+            continue;
+        };
+        if id.to_string() != restart {
+            continue;
+        }
+        let bytes = read_private_bytes(&entry.path(), eliot_client::MAX_RPC_FRAME_BYTES)?;
+        let decision: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid update health decision"))?;
+        let backup = decision
+            .get("backup")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Path::new(value).file_name())
+            .and_then(|value| value.to_str())
+            .and_then(update_backup_id);
+        if backup == Some(marker.attempt_id.as_str())
+            && decision.get("state").and_then(serde_json::Value::as_str) == Some("ready")
+            && decision
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|sha| marker.executable_sha256.as_deref() == Some(sha))
+        {
+            ready = true;
+        }
+    }
+    if !ready {
+        return Ok(false);
+    }
+    let backup = update_backup_path(root, &marker.attempt_id)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = backup.as_os_str().to_os_string();
+        path.push(suffix);
+        if existing_store_file(Path::new(&path))? {
+            return Ok(false);
+        }
+    }
+    for name in [
+        backup_manifest_name(&marker.attempt_id),
+        config_backup_name(&marker.attempt_id),
+    ] {
+        if existing_store_file(&root.join(name))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Every Task Runtime opens the journal for its original start before spawn.
 /// Restore and journal retirement preserve that evidence until a backup can
@@ -2201,6 +2329,19 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
     } else {
         None
     };
+    let candidate_marker = root.join(UPDATE_CANDIDATE_ATTEMPT);
+    let candidate_attempt = if existing_store_file(&candidate_marker)? {
+        validate_private_file(&candidate_marker)?;
+        let bytes = read_private_bytes(&candidate_marker, 4096)?;
+        let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
+        if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
+            return Err(restore_gap("invalid update candidate attempt marker"));
+        }
+        Some(marker.attempt_id)
+    } else {
+        None
+    };
     let health_retained = health_retained_backup_ids(root)?;
     let mut candidates = BTreeSet::new();
     let entries = fs::read_dir(root)
@@ -2226,6 +2367,7 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
         }
         if Some(id) == replacement.as_deref()
             || Some(id) == restoring.as_deref()
+            || Some(id) == candidate_attempt.as_deref()
             || health_retained.contains(id)
         {
             continue;

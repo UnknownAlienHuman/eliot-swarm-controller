@@ -140,6 +140,12 @@ drain. Archive, worktree removal, and branch removal retain their sender and
 readback fences. The old custody row becomes removed only when the final branch
 removal settles in Store; a successor then recreates the branch from the frozen
 base. An admitted cleanup step remains recoverable after a later Task edit.
+During the first deployment of v3 Workspace writes, nonterminal
+`restart_clean` cleanup waits before planning or sending an effect until the
+candidate's exact update has completed: a ready health assessment names its
+backup, and the rollback backup has been discarded. A retained attempt marker
+binds that decision to the candidate executable across restarts. The wait appears in
+the Owner Inbox; terminal Task cleanup remains available.
 
 Bound launch writes require control journal compatibility version 2. Versions 0
 and 1 reject bound controls during rollback preflight. A transferred Workspace

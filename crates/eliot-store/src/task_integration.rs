@@ -2532,6 +2532,7 @@ mod cleanup {
             &mut self,
             task: &str,
             now: i64,
+            update_accepted: bool,
         ) -> Result<Option<TaskCleanupStep>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
@@ -2544,6 +2545,12 @@ mod cleanup {
                 ).optional());
                 let Some((scope, id, state, rev)) = row else { return Ok(None) };
                 let scope: CommandScope = decode_step(&scope)?;
+                let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
+                if !terminal && !update_accepted {
+                    sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
+                    return Ok(None);
+                }
+                sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
                 if let Some(id) = id.as_deref()
                     && state.as_deref() != Some("failed")
                 {
@@ -2562,7 +2569,6 @@ mod cleanup {
                     return Ok(Some(step));
                 }
 
-                let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
                 let inherited_authorization = if let Some(id) = id.as_deref() {
                     let raw: String = db!(tx.query_row(
                         "SELECT admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
@@ -2632,6 +2638,7 @@ mod cleanup {
             tip: &str,
             boot: &str,
             now: i64,
+            update_accepted: bool,
         ) -> Result<Change<bool>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
@@ -2640,6 +2647,13 @@ mod cleanup {
                 };
                 if step.reconciling || step.effect != effect {
                     return Ok(Change { value: false, events: Vec::new() });
+                }
+                if !update_accepted
+                    && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+                    && step.admission.restart_clean_release.is_some()
+                {
+                    let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
+                    return Ok(Change { value: false, events });
                 }
                 if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                     return Err(cleanup_integrity());
@@ -3147,6 +3161,39 @@ mod cleanup {
         format!("task-cleanup:{}", step.workspace.scope.attempt_id)
     }
 
+    fn sync_cleanup_update_wait_tx(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        now: i64,
+        blocked: bool,
+    ) -> Result<()> {
+        let key = format!("task-cleanup:{}", scope.attempt_id);
+        let reason: Option<String> = db!(tx
+            .query_row(
+                "SELECT json_extract(text,'$.reason') FROM messages
+             WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional());
+        if blocked {
+            super::super::coordination::sync_owner_wait_tx(
+                tx,
+                &key,
+                Some(&OwnerWait {
+                    reason: "task_cleanup_update_acceptance".to_owned(),
+                    next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
+                    next_at_ms: Some(now.saturating_add(30000)),
+                    owner_action: None,
+                }),
+                now,
+            )?;
+        } else if reason.as_deref() == Some("task_cleanup_update_acceptance") {
+            super::super::coordination::sync_owner_wait_tx(tx, &key, None, now)?;
+        }
+        Ok(())
+    }
+
     fn wait_cleanup_tx(
         tx: &Transaction<'_>,
         step: &TaskCleanupStep,
@@ -3176,6 +3223,10 @@ mod cleanup {
             ),
             "effect_absent" => (
                 "Swarm will plan a fresh cleanup after confirming Workspace custody.",
+                None,
+            ),
+            "update_acceptance" => (
+                "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
                 None,
             ),
             _ if step.reconciling => (

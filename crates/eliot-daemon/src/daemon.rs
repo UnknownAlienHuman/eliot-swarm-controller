@@ -249,6 +249,12 @@ async fn run_with_update(
     drop(startup);
     if let Some(attempt) = attempt {
         crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
+        let identity = crate::build_identity::current();
+        crate::update_backup::record_update_candidate_attempt(
+            data_dir.path(),
+            attempt,
+            identity.executable_sha256.as_deref(),
+        )?;
     }
     removed.extend(crate::skill::materialize(data_dir.path())?);
     // The log must be initialized before the periodic checks can report.
