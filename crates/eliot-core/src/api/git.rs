@@ -300,37 +300,6 @@ pub struct GitFetchOutcome {
     pub tracking_oid: String,
 }
 
-/// Durable receipt emitted only after the exact final project check passed.
-/// The event envelope binds this data to one Agent generation and workspace.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectCheckPassed {
-    pub project: String,
-    pub turn_id: String,
-    pub fingerprint: String,
-    /// Deadline of the successful attempt. Absent on older receipts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_deadline_ms: Option<i64>,
-    /// The first line of the same retained final answer; used verbatim as the
-    /// automatic commit subject.
-    pub subject: String,
-}
-
-impl ProjectCheckPassed {
-    pub fn validate(&self) -> Result<()> {
-        validate_publish_literal(&self.project, "project", 128)?;
-        validate_publish_literal(&self.turn_id, "turn_id", 256)?;
-        validate_sha256(&self.fingerprint, "fingerprint")?;
-        if self.check_deadline_ms.is_some_and(|deadline| {
-            !(super::goals::MIN_GOAL_CHECK_TIMEOUT_MS..=super::goals::MAX_GOAL_CHECK_TIMEOUT_MS)
-                .contains(&deadline)
-        }) {
-            return Err(invalid("publication check deadline is out of bounds"));
-        }
-        validate_commit_subject(&self.subject)
-    }
-}
-
 impl GitFetchOutcome {
     pub fn validate(&self) -> Result<()> {
         validate_tracking_ref(&self.tracking_ref, "tracking_ref")?;
@@ -458,20 +427,7 @@ fn endpoint_has_userinfo(endpoint: &str) -> bool {
         .is_some_and(|authority| authority.contains('@'))
 }
 
-fn validate_publish_literal(value: &str, field: &str, max_bytes: usize) -> Result<()> {
-    if value.trim().is_empty()
-        || value.len() > max_bytes
-        || value.contains("${")
-        || value.chars().any(char::is_control)
-    {
-        return Err(invalid(format!(
-            "git.publish {field} is not bounded literal text"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_commit_subject(value: &str) -> Result<()> {
+pub fn validate_git_publish_subject(value: &str) -> Result<()> {
     if value.trim().is_empty()
         || value.trim() != value
         || value.len() > MAX_GIT_PUBLISH_SUBJECT_BYTES
@@ -483,19 +439,6 @@ fn validate_commit_subject(value: &str) -> Result<()> {
         return Err(invalid(
             "git.publish subject is not a bounded first answer line",
         ));
-    }
-    Ok(())
-}
-
-pub fn validate_git_publish_subject(value: &str) -> Result<()> {
-    validate_commit_subject(value)
-}
-
-fn validate_sha256(value: &str, field: &str) -> Result<()> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid(format!(
-            "git.publish {field} must be a SHA-256 digest"
-        )));
     }
     Ok(())
 }
