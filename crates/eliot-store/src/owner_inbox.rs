@@ -180,7 +180,6 @@ pub(super) fn project_into(
 
     project_requests(connection, now, items, &mut liveness, &[])?;
     project_unknown_commands(connection, now, items, &mut liveness, &[])?;
-    project_unknown_restores(connection, now, items, &mut liveness, &[])?;
     project_unknown_turns(connection, now, items, &mut liveness, &[])?;
     project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
@@ -287,10 +286,7 @@ pub(crate) fn project_item(
         }
         OwnerInboxKind::ProjectCheck => (project_unknown_project_checks, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
-        OwnerInboxKind::UnknownCommand => match subject.strip_prefix("checkpoint_restore:") {
-            Some(id) => (project_unknown_restores, id),
-            None => (project_unknown_commands, subject),
-        },
+        OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
         OwnerInboxKind::Hold => (project_holds, subject),
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
@@ -1470,82 +1466,6 @@ fn project_unknown_commands(
             now,
             "No action is required: these commands stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact outcome from retained history, resolve the individual receipt.",
         ));
-    }
-    Ok(())
-}
-
-fn project_unknown_restores(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut statement = projection_query(
-        db,
-        "SELECT r.id,r.workspace,r.common_dir,w.created_at,r.applying,
-                r.writer_boot IS NOT NULL,r.custody_error
-         FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id
-         WHERE w.result <> 'null'",
-        "r.id = ?1",
-        bindings,
-    )?;
-    let rows = statement
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, bool>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (id, workspace, common_dir, created_at, applying, armed, custody_error) =
-            row.map_err(sql_error!())?;
-        let reason = if custody_error.is_some() {
-            "checkpoint_restore_writer_custody_check_failed"
-        } else if armed {
-            "checkpoint_restore_writer_exit_unproven"
-        } else {
-            "checkpoint_restore_needs_owner_inspection"
-        };
-        let choices = vec![action(
-            "release_after_inspection",
-            "checkpoint.restore.release",
-            json!({"restore_id": id}),
-        )];
-        tally(stats, &Mover::Parked { reason });
-        let mut restore = item(
-            OwnerInboxKind::UnknownCommand,
-            format!("checkpoint_restore:{id}"),
-            format!("applying:{applying}:armed:{armed}:custody:{custody_error:?}"),
-            now,
-            created_at,
-            reason,
-            None,
-            choices,
-        );
-        let workspace = eliot_core::display_path(&workspace);
-        restore.detail = Some(match custody_error {
-            Some(code) => format!(
-                "{workspace}; Git common directory {} ({code})",
-                eliot_core::display_path(&common_dir)
-            ),
-            None => format!(
-                "{workspace}; Git common directory {}",
-                eliot_core::display_path(&common_dir)
-            ),
-        });
-        restore.instructions = Some(if armed {
-            "Inspect the original checkout and its Git common directory. Release the reservation only after the original restore writer is proven closed and the worktree and index have been inspected."
-        } else {
-            "Inspect the original checkout and its Git common directory, including the worktree and index, before releasing the restore reservation."
-        }.to_owned());
-        items.push(restore);
     }
     Ok(())
 }

@@ -45,7 +45,6 @@ use tokio::{
 };
 use ulid::Ulid;
 
-mod legacy_reset_settlement;
 mod task;
 
 const OUTPUT_BYTES: usize = 128 * 1024;
