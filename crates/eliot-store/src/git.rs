@@ -1610,3 +1610,527 @@ fn insert_git_event(
         },
     )
 }
+
+impl Store {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git commit carries the source and workspace checkpoint boundaries"
+    )]
+    pub fn record_git_observation(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        snapshot: &GitSnapshot,
+        hints: &[FileChangeHint],
+        through: u64,
+        now: i64,
+        checkpoint: bool,
+    ) -> Result<Vec<Event>> {
+        self.ensure_writer_healthy()?;
+        let result = self.record_git_observation_inner(
+            agent, generation, snapshot, hints, through, now, checkpoint,
+        );
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    pub fn git_baseline(&self, workspace: &str) -> Result<Option<GitBaseline>> {
+        require_nonempty(workspace, "Git workspace")?;
+        load_git_baseline(&self.connection, workspace)
+    }
+
+    pub fn git_cursor(&self, agent: &str, generation: i64) -> Result<u64> {
+        retained_git_workspace(&self.connection, agent, generation)?;
+        let source = require_git_source(&self.connection, parse_agent_id(agent)?, generation)?;
+        git_source_cursor(&source)
+    }
+
+    pub fn git_hint_page(
+        &self,
+        agent: &str,
+        generation: i64,
+        after: u64,
+        limit: usize,
+    ) -> Result<GitHintPage> {
+        retained_git_workspace(&self.connection, agent, generation)?;
+        require_git_source(&self.connection, parse_agent_id(agent)?, generation)?;
+        validate_limit(limit)?;
+        scan_git_hints(
+            &self.connection,
+            agent,
+            generation,
+            after,
+            self.high_water()?,
+            limit,
+        )
+    }
+
+    /// Cleanup candidates include retained provenance from every Agent generation.
+    pub fn git_edit_paths(&self, workspace: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        require_nonempty(workspace, "Git workspace")?;
+        validate_limit(limit)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT path FROM agent_edits WHERE workspace = ?1
+             ORDER BY path LIMIT ?2",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map(params![workspace, limit as i64 + 1], |row| row.get(0))
+            .map_err(sql_error!())?;
+        let mut paths = rows
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .map_err(sql_error!())?;
+        let complete = paths.len() <= limit;
+        paths.truncate(limit);
+        Ok((paths, complete))
+    }
+
+    pub fn list_agent_edits(
+        &self,
+        agent: &str,
+        generation: i64,
+        after_path: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentEdit>> {
+        let agent_num = parse_agent_id(agent)?;
+        validate_limit(limit)?;
+        if let Some(path) = after_path {
+            validate_git_path(path)?;
+        }
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT workspace, path, updated_at FROM agent_edits
+             WHERE agent = ?1 AND generation = ?2 AND (?3 IS NULL OR path > ?3)
+             ORDER BY path LIMIT ?4",
+            )
+            .map_err(sql_error!())?;
+        let rows = statement
+            .query_map(
+                params![agent_num, generation, after_path, limit as i64],
+                |row| {
+                    Ok(AgentEdit {
+                        agent: agent.to_owned(),
+                        generation,
+                        workspace: row.get(0)?,
+                        path: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(sql_error!())?;
+        let mut edits = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        enforce_page_bytes(&mut edits)?;
+        Ok(edits)
+    }
+
+    pub fn set_git_source_status(
+        &mut self,
+        agent: &str,
+        generation: i64,
+        health: &str,
+        closed: bool,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            if !matches!(health, "ok" | "slow" | "stale" | "error") {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "Git source health must be ok, slow, stale, or error",
+                ));
+            }
+            let agent_num = parse_agent_id(agent)?;
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!())?;
+            let current = load_agent_by_num(&tx, agent_num)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git source Agent was not found"))?;
+            if generation <= 0 || generation > current.generation {
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Git source generation is not committed",
+                ));
+            }
+            let source = require_git_source(&tx, agent_num, generation)?;
+            if closed && pending_git_hints(&tx, agent_num, generation, git_source_cursor(&source)?)?
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Git source still has unconsumed native file-change hints",
+                ));
+            }
+            let closing_workspace = closed
+                .then(|| retained_git_workspace(&tx, agent, generation))
+                .transpose()?;
+            let events = write_git_source_status_tx(
+                &tx, agent_num, generation, &source, health, closed, now,
+            )?
+            .into_iter()
+            .collect();
+            let retire_workspace = if let Some(workspace) = closing_workspace {
+                let shared: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM source_state s JOIN agents a ON a.id=s.agent
+                     WHERE s.source='git' AND s.state='open' AND COALESCE(
+                       (SELECT json_extract(e.data,'$.workspace') FROM events e
+                        WHERE e.agent=s.agent AND e.generation=s.generation AND e.kind='source.opened'
+                          AND json_extract(e.data,'$.source')='git' ORDER BY e.seq DESC LIMIT 1),
+                       CASE WHEN s.generation=a.generation THEN a.workspace END)=?1)",
+                    [&workspace], |row| row.get(0),
+                ).map_err(sql_error!())?;
+                (!shared).then_some(workspace)
+            } else {
+                None
+            };
+            commit_transaction(tx, &self.write_faulted)?;
+            if let Some(workspace) = retire_workspace {
+                self.git_observed_at.remove(&workspace);
+            }
+            Ok(events)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+fn retained_git_workspace(connection: &Connection, agent: &str, generation: i64) -> Result<String> {
+    let agent_num = parse_agent_id(agent)?;
+    let current = load_agent_by_num(connection, agent_num)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
+    if generation <= 0 || generation > current.generation {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Git generation is not committed",
+        ));
+    }
+    let opened: Option<String> = connection.query_row(
+        "SELECT data FROM events WHERE agent = ?1 AND generation = ?2 AND kind = 'source.opened'
+         AND json_extract(data, '$.source') = 'git' ORDER BY seq DESC LIMIT 1",
+        params![agent_num, generation], |row| row.get(0),
+    ).optional().map_err(sql_error!())?;
+    if let Some(opened) = opened {
+        return decode_json(&opened)?
+            .get("workspace")
+            .and_then(Value::as_str)
+            .filter(|workspace| !workspace.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Git source has no retained workspace",
+                )
+            });
+    }
+    if generation == current.generation {
+        return current
+            .workspace
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git workspace is missing"));
+    }
+    Err(Error::new(
+        ErrorCode::SourceIntegrity,
+        "historical Git workspace evidence is unavailable",
+    ))
+}
+
+fn git_interval_gap_covers(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    source: &SourceStateRecord,
+    cursor: u64,
+    through: u64,
+    family: &str,
+) -> Result<bool> {
+    if source.gap_from.as_deref() != Some(cursor.to_string().as_str())
+        || source.gap_to.as_deref() != Some(through.to_string().as_str())
+    {
+        return Ok(false);
+    }
+    let Some(seq) = source.gap_seq else {
+        return Ok(false);
+    };
+    let data: Option<String> = connection.query_row(
+        "SELECT data FROM events WHERE seq = ?1 AND agent = ?2 AND generation = ?3 AND kind = 'source.gap'",
+        params![seq, agent, generation], |row| row.get(0),
+    ).optional().map_err(sql_error!())?;
+    let Some(data) = data else {
+        return Ok(false);
+    };
+    let data = decode_json(&data)?;
+    Ok(
+        data.get("source").and_then(Value::as_str) == Some(GIT_SOURCE)
+            && data.get("gap_id").and_then(Value::as_str) == source.gap_id.as_deref()
+            && data
+                .get("families")
+                .and_then(Value::as_array)
+                .is_some_and(|families| {
+                    families.iter().any(|value| value.as_str() == Some(family))
+                })
+            && source.gap_digest.as_deref() == Some(canonical::digest(&data)?.as_slice()),
+    )
+}
+
+fn pending_git_hints(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    cursor: u64,
+) -> Result<bool> {
+    Ok(last_pending_git_hint(connection, agent, generation, cursor)?.is_some())
+}
+
+fn last_pending_git_hint(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    cursor: u64,
+) -> Result<Option<i64>> {
+    // Persisted native hints remain authoritative after their family changes owner.
+    connection
+        .query_row(
+            "SELECT MAX(e.seq) FROM events e
+            WHERE e.agent = ?1 AND e.generation = ?2 AND e.seq > ?3 AND e.family = 'tool'
+              AND e.kind = 'tool.completed' AND e.native_id IS NOT NULL
+              AND e.source NOT IN ('git', 'os', 'daemon')
+              AND json_extract(e.data, '$.tool') = 'fileChange'
+              AND json_extract(e.data, '$.status') = 'completed'
+              AND (CASE WHEN json_type(e.data, '$.changed_paths') = 'array'
+                        THEN json_array_length(e.data, '$.changed_paths') > 0 ELSE 0 END
+                   OR json_type(e.data, '$.changed_paths_truncated') = 'true'
+                   OR json_type(e.data, '$.redacted') = 'true')",
+            params![agent, generation, git_sequence(cursor)?],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())
+}
+
+pub(super) fn current_git_agent(
+    connection: &Connection,
+    agent: &str,
+    generation: i64,
+    workspace: Option<&str>,
+) -> Result<Agent> {
+    let current = load_agent_by_num(connection, parse_agent_id(agent)?)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
+    observer::require_controlled(&current)?;
+    if generation <= 0 || generation != current.generation {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Git observation generation is not current",
+        ));
+    }
+    let admitted = current.workspace.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Git observation requires an admitted workspace",
+        )
+    })?;
+    require_nonempty(admitted, "Git workspace")?;
+    if workspace.is_some_and(|value| value != admitted) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git workspace does not match the Agent",
+        ));
+    }
+    Ok(current)
+}
+
+fn require_git_source(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<SourceStateRecord> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM source_owners WHERE agent = ?1 AND generation = ?2
+         AND family IN ('git', 'file') AND source = 'git' AND mechanism = 'git'",
+            params![agent, generation],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if count != 2 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git/file ownership was not committed before observation",
+        ));
+    }
+    load_source_state(connection, agent, generation, GIT_SOURCE)?
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git source state is missing"))
+}
+
+fn git_source_cursor(source: &SourceStateRecord) -> Result<u64> {
+    source
+        .cursor
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| Error::new(ErrorCode::Internal, "invalid stored Git hint cursor"))
+}
+
+fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<GitBaseline>> {
+    connection
+        .prepare_cached("SELECT head, updated_at FROM git_workspaces WHERE workspace = ?1")
+        .map_err(sql_error!())?
+        .query_row([workspace], |row| {
+            Ok(GitBaseline {
+                head: row.get(0)?,
+                updated_at: row.get(1)?,
+            })
+        })
+        .optional()
+        .map_err(sql_error!())
+}
+
+fn git_sequence(seq: u64) -> Result<i64> {
+    i64::try_from(seq).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Git cursor exceeds signed 64-bit event sequence",
+        )
+    })
+}
+
+fn is_native_file_hint(event: &Event) -> bool {
+    event.kind == "tool.completed"
+        && event.native_id.is_some()
+        && event.data.get("tool").and_then(Value::as_str) == Some("fileChange")
+        && event.data.get("status").and_then(Value::as_str) == Some("completed")
+        && (event
+            .data
+            .get("changed_paths")
+            .and_then(Value::as_array)
+            .is_some_and(|paths| !paths.is_empty())
+            || event
+                .data
+                .get("changed_paths_truncated")
+                .and_then(Value::as_bool)
+                == Some(true)
+            || event.data.get("redacted").and_then(Value::as_bool) == Some(true))
+}
+
+fn scan_git_hints(
+    connection: &Connection,
+    agent: &str,
+    generation: i64,
+    after: u64,
+    through: i64,
+    limit: usize,
+) -> Result<GitHintPage> {
+    let after = git_sequence(after)?;
+    if after > through {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Git cursor exceeds committed high-water",
+        ));
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT seq, ts, kind, agent, generation, source, native_id, data, subject, cause
+         FROM events INDEXED BY events_git_hints WHERE seq > ?1 AND seq <= ?2
+           AND agent = ?4 AND generation = ?5 AND kind = 'tool.completed'
+           AND native_id IS NOT NULL AND source NOT IN ('git', 'os', 'daemon')
+           AND json_extract(data, '$.tool') = 'fileChange'
+           AND json_extract(data, '$.status') = 'completed'
+           AND (CASE WHEN json_type(data, '$.changed_paths') = 'array'
+                     THEN json_array_length(data, '$.changed_paths') > 0 ELSE 0 END
+                OR json_type(data, '$.changed_paths_truncated') = 'true'
+                OR json_type(data, '$.redacted') = 'true')
+         ORDER BY seq LIMIT ?3",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map(
+            params![
+                after,
+                through,
+                limit as i64,
+                parse_agent_id(agent)?,
+                generation
+            ],
+            event_record_from_row,
+        )
+        .map_err(sql_error!())?;
+    let mut scanned = Vec::new();
+    for row in rows {
+        scanned.push(event_from_record(row.map_err(sql_error!())?)?);
+    }
+    let rows_read = scanned.len();
+    enforce_page_bytes(&mut scanned)?;
+    // A short, untrimmed matching page proves the rest of this interval has
+    // no hints. A full or byte-trimmed page advances only through its tail.
+    let boundary = if rows_read < limit && scanned.len() == rows_read {
+        through
+    } else {
+        scanned.last().map_or(after, |event| event.seq)
+    };
+    scanned.retain(|event| {
+        event.agent.as_deref() == Some(agent)
+            && event.generation == Some(generation)
+            && event.source != GIT_SOURCE
+            && event.source != PROCESS_SOURCE
+            && event.source != "daemon"
+            && is_native_file_hint(event)
+    });
+    Ok(GitHintPage {
+        events: scanned,
+        through: boundary as u64,
+    })
+}
+
+fn load_native_git_hint(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    seq: u64,
+) -> Result<Event> {
+    let record = connection
+        .query_row(
+            "SELECT e.seq, e.ts, e.kind, e.agent, e.generation, e.source, e.native_id, e.data, e.subject, e.cause
+         FROM events e
+         WHERE e.seq = ?1 AND e.agent = ?2 AND e.generation = ?3 AND e.family = 'tool'
+           AND e.source NOT IN ('git', 'os', 'daemon') AND e.native_id IS NOT NULL",
+            params![git_sequence(seq)?, agent, generation],
+            event_record_from_row,
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "file hint has no exact authoritative native event",
+            )
+        })?;
+    let event = event_from_record(record)?;
+    if !is_native_file_hint(&event)
+        || event.data.get("redacted").and_then(Value::as_bool) == Some(true)
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "file hint is not a completed native file change",
+        ));
+    }
+    Ok(event)
+}
+
+fn validate_git_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.contains(':')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Git path must be normalized and workspace-relative",
+        ));
+    }
+    Ok(())
+}

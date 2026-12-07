@@ -53,6 +53,21 @@ fn lineage_for(
         .map_err(sql_error!())
 }
 
+pub(crate) fn require_untransferred_handoff_lineage(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<()> {
+    if lineage_for(connection, agent, generation)?.is_some_and(|(_, successor)| successor.is_some())
+    {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "a handed-off task cannot resume from its previous Agent",
+        ));
+    }
+    Ok(())
+}
+
 fn withheld_fresh_session_available(
     connection: &Connection,
     agent: &Agent,
@@ -479,15 +494,8 @@ impl Store {
         previous_generation: i64,
         next_generation: i64,
     ) -> Result<()> {
+        require_untransferred_handoff_lineage(tx, agent, previous_generation)?;
         let lineage_agent = ensure_lineage_tx(tx, agent, previous_generation)?;
-        if lineage_for(tx, agent, previous_generation)?
-            .is_some_and(|(_, successor)| successor.is_some())
-        {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "a handed-off task cannot resume from its previous Agent",
-            ));
-        }
         insert_lineage_generation_tx(tx, agent, next_generation, lineage_agent)
     }
 

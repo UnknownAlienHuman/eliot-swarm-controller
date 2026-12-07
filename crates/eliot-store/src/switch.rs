@@ -15,7 +15,10 @@ pub use automatic::{
     AutomaticHandoff, HANDOFF_QUEUED, HANDOFF_SETTLED, HANDOFF_WAITING,
     PROVIDER_CYBER_POLICY_REFUSED,
 };
-pub(super) use automatic::{handoff_resume_refusal, provider_response_restored_event_tx};
+pub(super) use automatic::{
+    handoff_resume_refusal, provider_response_restored_event_tx,
+    require_untransferred_handoff_lineage,
+};
 pub(super) use recovery::{
     has_releasable_switch_fence, owner_release_switch_fence_tx, release_rejected_switch_fence_tx,
 };
@@ -2479,6 +2482,11 @@ impl Store {
                         )?;
                     }
                     Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
+                    coordination::close_retired_workspace_resume_waits_tx(
+                        &tx,
+                        Some(source_num),
+                        now,
+                    )?;
                     let target_root = target_checkout_root.as_deref().ok_or_else(|| {
                         Error::new(
                             ErrorCode::SourceIntegrity,

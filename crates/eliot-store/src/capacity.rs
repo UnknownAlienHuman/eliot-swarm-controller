@@ -166,12 +166,28 @@ const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
       AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id)
 )";
 
+// An explicit handoff or a definitive pre-dispatch branch refusal leaves
+// no automatic Resume to try. Keep the refusal visible for Owner recovery.
+const RESTART_CHECKOUT_ELIGIBLE: &str = "NOT EXISTS (
+    SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id
+) AND NOT EXISTS (
+    SELECT 1 FROM commands refused
+    WHERE refused.target = a.id AND refused.generation = a.generation
+      AND refused.verb = 'resume' AND refused.state = 'rejected'
+      AND json_extract(refused.outcome, '$.stage') = 'workspace_resume_rejected'
+      AND json_extract(refused.outcome, '$.native_dispatched') = 0
+      AND json_extract(refused.outcome, '$.target_generation') = a.generation + 1
+      AND json_extract(refused.outcome, '$.reason') IN (
+          'workspace_branch_unattributed', 'workspace_branch_other_agent'
+      )
+)";
+
 // Both facts must come from the retained restart event, not a later Store read.
 fn restart_resume_base_eligibility() -> String {
     format!(
         r#"
     a.observe_only = 0 AND a.archived = 0
-    AND NOT EXISTS (SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id)
+    AND {RESTART_CHECKOUT_ELIGIBLE}
     AND json_extract(a.profile_snapshot, '$._provider_probe') IS NOT 1
     AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
     AND a.state IN ('lost', 'stopped') AND a.active_turn IS NULL
@@ -1062,9 +1078,10 @@ impl Store {
             "SELECT id FROM (
                SELECT id, row_number() OVER(PARTITION BY harness ORDER BY
                  (native_scope IS NOT NULL AND native_ref IS NOT NULL) DESC, updated_at DESC, id DESC) AS rank
-               FROM agents WHERE {MANAGED}
+                FROM agents a WHERE {MANAGED}
+                  AND {RESTART_CHECKOUT_ELIGIBLE}
                  AND NOT EXISTS (SELECT 1 FROM workspaces w
-                                 WHERE w.agent = agents.id AND w.phase = 'removed')
+                                  WHERE w.agent = a.id AND w.phase = 'removed')
              ) WHERE rank=1 ORDER BY id LIMIT ?1"
         );
         let read = |sql: &str, limit: usize| {
