@@ -380,12 +380,29 @@ impl Store {
                 {
                     return Ok(None);
                 }
-                workspace
-                    .outcome
-                    .as_ref()
+                let Some(artifact) = self.known_artifact_path(path)? else {
+                    return Ok(None);
+                };
+                if artifact.kind != ArtifactKind::Worktree
+                    || artifact.state != "registered"
+                    || artifact.agent != *agent_id
+                    || artifact.generation != *generation
+                {
+                    return Ok(None);
+                }
+                let outcome = workspace.outcome.as_ref();
+                let retained = outcome
                     .and_then(|value| value.get("worktree_identity"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                    .and_then(Value::as_str);
+                if let Some(retained) = retained {
+                    Some(retained.to_owned())
+                } else if agent.state.is_terminal()
+                    && outcome.is_some_and(|value| value["reuse"].as_bool() == Some(true))
+                {
+                    self.resumed_worktree_creation_identity(&workspace, &artifact.identity)?
+                } else {
+                    None
+                }
             }
             core::ExecutionScope::TaskAttempt {
                 task_id,
@@ -394,6 +411,48 @@ impl Store {
             } => self.task_workspace_cache_identity(task_id, *r#gen, attempt_id, path)?,
         };
         Ok(identity.filter(|identity| !identity.trim().is_empty()))
+    }
+
+    /// Older Resume rows can have dropped the creation witness. Only the
+    /// registered checkout and its original, verified Git creation can supply it.
+    fn resumed_worktree_creation_identity(
+        &self,
+        workspace: &core::WorkspacePreparation,
+        registered_file_id: &str,
+    ) -> Result<Option<String>> {
+        let recorded: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT json_extract(data,'$.outcome.result.worktree_identity')
+             FROM events WHERE agent=?1 AND generation < ?2 AND source='daemon'
+               AND kind IN ('workspace.ready','workspace.setup_ready')
+               AND json_extract(data,'$.outcome.stage')='creation'
+               AND json_extract(data,'$.outcome.reuse')=0
+               AND json_extract(data,'$.outcome.native_git_write_dispatched')=1
+               AND json_extract(data,'$.outcome.result.state')='verified'
+               AND json_extract(data,'$.outcome.result.worktree_path')=?3
+               AND json_extract(data,'$.outcome.result.repo_path')=?4
+               AND json_extract(data,'$.outcome.result.repo_common_dir')=?5
+               AND json_extract(data,'$.outcome.result.branch')=?6
+             ORDER BY seq DESC LIMIT 1",
+                params![
+                    parse_agent_id(&workspace.agent)?,
+                    workspace.target_generation,
+                    workspace.worktree_path,
+                    workspace.repo_path,
+                    workspace.repo_common_dir,
+                    workspace.requested_branch
+                ],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(sql_error!())?
+            .flatten();
+        Ok(recorded.filter(|identity| {
+            identity
+                .rsplit_once(':')
+                .is_some_and(|(file_id, _)| file_id == registered_file_id)
+        }))
     }
 
     /// Exact managed-worktree custody gate for scratch-only reclamation. This
@@ -598,6 +657,22 @@ impl Store {
             insert_daemon_event(&tx, now, "cleanup.automatic", "cleanup", None, None, data)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(event)
+    }
+
+    pub fn record_automatic_cache_cleanup(
+        &mut self,
+        items: &[CleanupWorktreeCache],
+        now: i64,
+    ) -> Result<Event> {
+        self.record_automatic_cleanup(
+            json!({
+                "plan_id": ulid::Ulid::generate().to_string(),
+                "worktree_caches": items,
+                "items": [],
+                "reclaimed_bytes": items.iter().filter_map(|item| item.bytes).sum::<u64>(),
+            }),
+            now,
+        )
     }
 
     pub fn record_cleanup_sweep_decisions(
