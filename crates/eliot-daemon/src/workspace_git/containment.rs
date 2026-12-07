@@ -42,6 +42,80 @@ pub(super) async fn prove_default_remote_ancestry(
     .await
 }
 
+/// Prove the exact worktree tip on the branch advertised by its upstream.
+pub(super) async fn prove_pushed_worktree_tip(
+    probe: &GitProbe,
+    data_root: &Path,
+    checkout: &str,
+    common: &Path,
+    branch: &str,
+    tip: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let local_ref = format!("refs/heads/{branch}");
+    let remote = branch_upstream_remote(probe, common, &local_ref, deadline).await?;
+    let url = branch_remote_url(probe, common, &remote, deadline).await?;
+    let upstream = proof_command(
+        probe,
+        common,
+        &["for-each-ref", "--format=%(upstream:remoteref)", &local_ref],
+        deadline,
+    )
+    .await?;
+    if upstream.code != 0 {
+        return Err(merge_check_failed());
+    }
+    let upstream = std::str::from_utf8(&upstream.stdout)
+        .map_err(|_| merge_check_failed())?
+        .trim();
+    let branch = match upstream {
+        "" => branch,
+        name => name
+            .strip_prefix("refs/heads/")
+            .ok_or_else(merge_check_failed)?,
+    };
+    if !crate::git_actions::valid_cleanup_branch(branch) {
+        return Err(merge_check_failed());
+    }
+    let remote_ref = format!("refs/heads/{branch}");
+    let heads = run_cleanup_transport(
+        data_root,
+        checkout,
+        &remote,
+        &url,
+        Some(branch),
+        CleanupTransportOp::ListHeads,
+        deadline,
+    )
+    .await?;
+    if heads.interrupted || !heads.quiescent || heads.exit_code != Some(0) {
+        return Err(merge_check_failed());
+    }
+    let output = std::str::from_utf8(&heads.stdout).map_err(|_| merge_check_failed())?;
+    let advertised = output
+        .lines()
+        .find_map(|line| {
+            let (oid, name) = line.split_once('\t')?;
+            (name == remote_ref && is_git_oid(oid)).then_some(oid)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Ahead,
+                "the stopped checkout has no matching advertised upstream branch",
+            )
+        })?;
+    crate::git_actions::prove_remote_cleanup_ancestry(
+        data_root,
+        checkout,
+        common,
+        &url,
+        (branch, advertised),
+        tip,
+        deadline,
+    )
+    .await
+}
+
 pub(crate) async fn prove_containment(
     probe: &GitProbe,
     repo: &Path,

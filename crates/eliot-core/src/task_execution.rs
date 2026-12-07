@@ -260,12 +260,6 @@ pub struct TaskSourceBatch {
     pub cursor: Option<String>,
 }
 
-/// The earned source identity fixes one local pending receipt per Runtime.
-pub fn task_source_pending_name(runtime_id: &str) -> String {
-    let key = crate::api::inference::sha256_hex(runtime_id.as_bytes());
-    format!("task-source-{key}.pending")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptRole {

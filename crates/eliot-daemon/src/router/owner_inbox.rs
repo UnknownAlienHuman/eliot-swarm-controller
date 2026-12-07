@@ -150,21 +150,6 @@ impl Router {
             }
         };
         let method = action.method.as_str();
-        if method == "checkpoint.restore.release" {
-            let restore_id = action.args["restore_id"].as_str().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "retained restore release has no restore ID",
-                )
-            })?;
-            let receipt = self
-                .inner
-                .store
-                .lock()
-                .await
-                .retained_checkpoint_restore_release(&id, restore_id)?;
-            return decision_reply(false, Some(receipt));
-        }
         let registered = registered_method(method);
         let read_only = registered.is_some_and(|entry| !entry.mutates)
             && matches!(

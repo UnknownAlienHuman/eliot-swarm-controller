@@ -952,14 +952,7 @@ callers = ["src/maintenance.rs", "src/router.rs", "src/router/config_ops.rs"]
 [[table]]
 name = "writes"
 owner = "src/lib.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/cleanup.rs",
-    "src/inference.rs",
-    "src/inference/continuity.rs",
-    "src/launch_queue.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = [
     "src/daemon.rs",
     "src/router.rs",
