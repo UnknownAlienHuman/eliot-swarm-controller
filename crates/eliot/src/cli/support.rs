@@ -445,8 +445,6 @@ pub(super) async fn call_mutation(
             | "cleanup.apply_all"
             | "swarm.handoff"
             | "swarm.switch"
-            | "rule.catch_up"
-            | "timer.run"
     );
     let attempt_deadline = if has_readback {
         deadline - (budget / 3).min(Duration::from_secs(5))
@@ -532,9 +530,6 @@ async fn read_mutation(
             let command: CoreCommand = serde_json::from_value(value)
                 .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid command readback"))?;
             request.validate_response(&command)?;
-            if matches!(name, "rule.catch_up" | "timer.run") {
-                return Ok((command.verb == name).then(|| json!(command)));
-            }
             if command.method != name {
                 return Ok(None);
             }
