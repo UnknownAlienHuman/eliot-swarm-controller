@@ -207,6 +207,12 @@ impl Router {
                     return Err(error);
                 }
                 ProcessOutcome::Failed {
+                    reason: ProcessFailure::Timeout,
+                    capture: Some(capture),
+                } if run.command.check_timeout_retry_safe && capture.custody_proven() => {
+                    return Ok(Some(TaskCheckOutcome::retryable_timeout()));
+                }
+                ProcessOutcome::Failed {
                     reason: ProcessFailure::Cancelled,
                     ..
                 } if *shutdown.borrow() => return Ok(None),

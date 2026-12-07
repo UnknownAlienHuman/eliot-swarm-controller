@@ -166,21 +166,26 @@ const RESTART_LINKED_LAUNCH_INPUT_VALID: &str = "EXISTS (
       AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.agent = a.id)
 )";
 
-// An explicit handoff or a definitive pre-dispatch branch refusal leaves
-// no automatic Resume to try. Keep the refusal visible for Owner recovery.
-const RESTART_CHECKOUT_ELIGIBLE: &str = "NOT EXISTS (
+// A handoff or a definitive pre-dispatch refusal visible in Owner Inbox
+// leaves no automatic Resume to try.
+const RESTART_CHECKOUT_ELIGIBLE: &str = concat!(
+    "NOT EXISTS (
     SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id
-) AND NOT EXISTS (
-    SELECT 1 FROM commands refused
-    WHERE refused.target = a.id AND refused.generation = a.generation
-      AND refused.verb = 'resume' AND refused.state = 'rejected'
-      AND json_extract(refused.outcome, '$.stage') = 'workspace_resume_rejected'
-      AND json_extract(refused.outcome, '$.native_dispatched') = 0
-      AND json_extract(refused.outcome, '$.target_generation') = a.generation + 1
-      AND json_extract(refused.outcome, '$.reason') IN (
+) AND ",
+    coordination::untransferred_resume_lineage_sql!(),
+    " AND NOT EXISTS (
+    SELECT 1 FROM commands c INDEXED BY owner_inbox_resume_tip
+    WHERE c.target = a.id AND c.generation = a.generation AND ",
+    coordination::owner_resume_failure_sql!(),
+    " AND c.state = 'rejected'
+      AND json_extract(c.outcome, '$.stage') = 'workspace_resume_rejected'
+      AND json_extract(c.outcome, '$.native_dispatched') = 0
+      AND json_extract(c.outcome, '$.target_generation') = a.generation + 1
+      AND json_extract(c.outcome, '$.reason') IN (
           'workspace_branch_unattributed', 'workspace_branch_other_agent'
       )
-)";
+)"
+);
 
 // Both facts must come from the retained restart event, not a later Store read.
 fn restart_resume_base_eligibility() -> String {
@@ -1504,12 +1509,10 @@ pub(super) fn migrate_account_bindings_tx(
             Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
             Err(error) if error.code == ErrorCode::ProfileError => {
                 if let Some(account) = agent.profile_snapshot["account"].as_str() {
-                    tx.execute(
-                        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
-                        params![
-                            definitions::legacy_account(routes, &agent.harness, account),
-                            id
-                        ],
+                    set_legacy_routing_account(
+                        tx,
+                        &definitions::legacy_account(routes, &agent.harness, account),
+                        id,
                     )
                     .map_err(sql_error!())?;
                 }
@@ -1526,13 +1529,7 @@ fn bind_agent_account_tx(
     binding: &AcceptedRouteBinding,
 ) -> Result<()> {
     let encoded = encode_json(binding)?;
-    tx.execute(
-        "UPDATE agents SET routing_account = ?1,
-             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
-         WHERE id = ?3",
-        params![binding.account_id, encoded, id],
-    )
-    .map_err(sql_error!())?;
+    set_accepted_routing_account(tx, &binding.account_id, &encoded, id).map_err(sql_error!())?;
     Ok(())
 }
 
@@ -2277,13 +2274,8 @@ fn set_reservation_generation_tx(
     expected: Option<i64>,
     generation: i64,
 ) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE agents SET capacity_generation = ?1
-             WHERE id = ?2 AND capacity_generation IS ?3",
-            params![generation, agent, expected],
-        )
-        .map_err(sql_error!())?;
+    let changed =
+        reserve_capacity_generation(tx, generation, agent, expected).map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::CapacityUnavailable,
@@ -2294,11 +2286,6 @@ fn set_reservation_generation_tx(
 }
 
 fn release_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
-    tx.execute(
-        "UPDATE agents SET capacity_generation = NULL
-         WHERE id = ?1 AND capacity_generation = ?2",
-        params![agent, generation],
-    )
-    .map_err(sql_error!())?;
+    release_capacity_generation(tx, agent, generation).map_err(sql_error!())?;
     Ok(())
 }

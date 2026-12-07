@@ -310,6 +310,7 @@ impl DesktopApp {
                         id,
                         project: project.clone(),
                         profile: profile.clone(),
+                        task_authority: false,
                         adopt_worktree: None,
                         no_policy: Some("Owner chose a plain project manager in Desktop".into()),
                         goal: None,

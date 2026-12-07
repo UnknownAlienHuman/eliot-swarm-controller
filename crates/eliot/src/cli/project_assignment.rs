@@ -77,6 +77,7 @@ pub(super) async fn run(
         ProjectAssignmentCommand::Launch {
             project,
             profile,
+            task_authority,
             adopt_worktree,
             no_policy,
             goal_json,
@@ -87,6 +88,7 @@ pub(super) async fn run(
                 id: mutation_id(id)?,
                 project,
                 profile,
+                task_authority,
                 adopt_worktree,
                 no_policy,
                 goal,

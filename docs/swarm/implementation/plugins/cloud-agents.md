@@ -12,7 +12,7 @@
 
 - Remote Runtime = {kind: remote, vendor, external_ref, poll_cursor, last_seen}. Плагин не держит состояние, необходимое после рестарта: всё для восстановления лежит в Store.
 - LaunchMarker = swarm:<task-id>:r<rev>:g<gen>:<role>:<attempt_id>. Он отличает Task, ревизию, поколение, роль и Attempt при поиске create после потерянного ответа; op_id команды хранится отдельно как scoped Store intent.
-- ProviderStateClass ∈ {active, waiting_input, terminal_ok, terminal_fail, terminal_cancel}. Нераспознанное значение считается active и создаёт Event provider_state_unmapped; оно не допускает Candidate.
+- ProviderStateClass ∈ {active, waiting_input, terminal_ok, terminal_fail, terminal_cancel, unknown}. Нераспознанное состояние с подтверждённой привязкой записывается как `unknown`. При неподтверждённой привязке меняется только позиция опроса. Candidate требует подтверждённого terminal state и закреплённого OID.
 - Для remote session также учитывается orphan = сессия ещё могла выполняться после нашего запроса отмены/потери связи.
 - Внешний результат — {vendor_ref, branch_or_pr, fetched_oid, base_oid, tree_oid}. Candidate фиксирует OID, source = vendor и base = merge-base с origin/main.
 

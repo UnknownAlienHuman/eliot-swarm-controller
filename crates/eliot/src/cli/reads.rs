@@ -62,7 +62,9 @@ pub(crate) async fn run_ls(
     validate_limit(limit)?;
     let params = list_params(after, limit, false, json_output, filter)?;
     if json_output {
-        read_and_print!(&data_dir, json_output, params)
+        let response = super::support::read_checked(&data_dir, &params).await?;
+        super::render::read_json(&response);
+        Ok(0)
     } else {
         let response = read_agent_list(&data_dir, &params).await?;
         print_agent_table(&response, false, 0, false);
