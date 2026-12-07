@@ -56,7 +56,7 @@ callers = []
 [[table]]
 name = "agent_successors"
 owner = "src/switch.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]
