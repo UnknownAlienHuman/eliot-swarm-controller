@@ -236,7 +236,8 @@ fn readback(
     {
         return Readback::Exited;
     }
-    if !matches!(state, Some("idle" | "terminal"))
+    // A session may await more native work after this exact turn ended.
+    if !matches!(state, Some("idle" | "waiting" | "terminal"))
         || snapshot.get("active_turn") != Some(&Value::Null)
         || turn["terminal"].as_bool() != Some(true)
     {

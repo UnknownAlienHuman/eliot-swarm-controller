@@ -62,6 +62,7 @@ const DENY_CHOICE_ID: &str = "deny";
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventStatus {
     pub native_drained: bool,
+    /// A background notification whose next native init has not been consumed.
     pub background_continuation: bool,
     pub ready: bool,
     pub session_id: Option<String>,
@@ -436,9 +437,6 @@ struct EventProcessor {
     /// At most one tool-coverage gap per turn; it does not invalidate the
     /// separately associated native terminal or future input.
     tool_coverage_gap_reported: bool,
-    /// A tracked background task ended, so Claude wakes its main loop without
-    /// a SEND: the next init with no input UUID is that self-started turn.
-    task_notification_pending: bool,
     /// Input UUID the active turn must answer before it can end. A native
     /// result that does not name it only ends the merged prefix.
     active_input: Option<String>,
@@ -1027,7 +1025,6 @@ impl EventProcessor {
             tools_completed: HashSet::new(),
             background_tools: HashMap::new(),
             tool_coverage_gap_reported: false,
-            task_notification_pending: false,
             active_input: None,
             last_input: None,
             manual_compaction_turn: None,
@@ -1179,7 +1176,7 @@ impl EventProcessor {
         self.pending_turn = Some(PendingTurn {
             command_id,
             turn_id,
-            overlaps_native: self.status.native_unbound || self.task_notification_pending,
+            overlaps_native: self.status.native_unbound || self.status.background_continuation,
             context: Vec::new(),
             outcome: Some(outcome),
         });
@@ -1546,19 +1543,18 @@ impl EventProcessor {
         Ok(())
     }
 
-    /// Claude announces a background task notification before its init.
-    /// An init without that signal cannot prove an autonomous start.
+    /// Claude can announce a background notification before the foreground
+    /// result. Only the next init consumes that notification and can prove an
+    /// autonomous start when it names no input.
     async fn observe_task_boundary(&mut self, record: &Value) -> Result<()> {
         let subtype = record.get("subtype").and_then(Value::as_str);
         if subtype == Some("task_notification") {
-            self.task_notification_pending = true;
             self.status.background_continuation = true;
             if let Some(pending) = self.pending_turn.as_mut() {
                 pending.overlaps_native = true;
             }
         } else if subtype == Some("init") {
-            self.status.background_continuation = false;
-            let notified = std::mem::take(&mut self.task_notification_pending);
+            let notified = std::mem::take(&mut self.status.background_continuation);
             let names_input = record
                 .get("user_message_uuids")
                 .and_then(Value::as_array)
@@ -3558,9 +3554,6 @@ impl EventProcessor {
         if let Some(session_id) = parsed.session_id.as_deref() {
             self.check_session(session_id)?;
         }
-        // A notification can announce the next turn before this result. Its
-        // init still has to prove whether Claude starts an autonomous turn.
-        self.status.background_continuation = false;
         let mut named_inputs: Vec<&str> = Vec::new();
         if let Some(uuid) = parsed.user_message_uuid.as_deref() {
             named_inputs.push(uuid);
@@ -3629,7 +3622,7 @@ impl EventProcessor {
                 .as_ref()
                 .is_some_and(|origin| origin.kind == "task-notification")
         {
-            self.task_notification_pending = false;
+            self.status.background_continuation = false;
             return self
                 .record_coverage_gap(
                     "Claude task-notification result had no observed native turn start",

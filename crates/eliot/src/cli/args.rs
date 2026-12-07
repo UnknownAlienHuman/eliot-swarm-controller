@@ -2491,6 +2491,9 @@ pub(crate) enum ProjectAssignmentCommand {
         project: String,
         #[arg(long)]
         profile: String,
+        /// Allow this manager to create and read Tasks in the assigned Project.
+        #[arg(long)]
+        task_authority: bool,
         /// Adopt an existing checkout of the project repository as the manager
         /// workspace instead of preparing a fresh managed worktree.
         #[arg(long)]

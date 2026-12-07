@@ -105,7 +105,7 @@ fn text_frame(text: &str, newline: bool, multiline: bool) -> Vec<u8> {
     frame
 }
 
-fn json_frame(value: &Value, limit: usize) -> io::Result<Vec<u8>> {
+fn json_frame(value: &impl serde::Serialize, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     if bytes.len() >= limit {
         return Err(io::Error::other("output record exceeds its byte limit"));
@@ -172,6 +172,10 @@ pub(crate) fn local_output(text: &[u8]) {
 pub(super) fn value(value: &Value, machine: bool) {
     observe(value);
     stdout(value_frame(value, machine));
+}
+
+pub(super) fn read_json(value: &impl serde::Serialize) {
+    stdout(json_frame(value, MAX_RPC_FRAME_BYTES));
 }
 
 fn value_frame(value: &Value, machine: bool) -> io::Result<Vec<u8>> {

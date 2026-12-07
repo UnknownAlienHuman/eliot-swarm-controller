@@ -1851,9 +1851,10 @@ pub(super) fn admit_workspace_preparation(
             // The admitted Agent row still carries the frozen placeholder;
             // rebind it to the finalized standard worktree so the dispatch
             // gate and `swarm show` readback agree with the workspace row.
-            db!(tx.execute(
-                "UPDATE agents SET workspace = ?1 WHERE id = ?2",
-                params![workspace.worktree_path, agent_num],
+            db!(assign_worktree_path(
+                tx,
+                &workspace.worktree_path,
+                agent_num
             ));
         }
         events.push(workspace_event(tx, &workspace, now)?);
@@ -2067,8 +2068,12 @@ pub(super) fn settle_preparation_command(
                 CommandState::Cancelled => AgentState::Stopped,
                 _ => AgentState::Created,
             };
-            db!(tx.execute("UPDATE agents SET state = ?1, updated_at = ?2 WHERE id = ?3 AND generation = 0 AND state = 'created'",
-                params![agent_state_name(next), now, parse_agent_id(&agent.id)?]));
+            db!(set_initial_workspace_state(
+                tx,
+                agent_state_name(next),
+                now,
+                parse_agent_id(&agent.id)?
+            ));
             if matches!(state, CommandState::Failed | CommandState::Cancelled) {
                 project_assignment::clear_failed_preparation(tx, &agent, &command.command.id)?;
             }

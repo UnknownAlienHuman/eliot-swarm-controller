@@ -725,7 +725,8 @@ The [`MailDelivery`](../../crates/eliot-core/src/api/coordination.rs) DTO owns t
 mailbox delivery field catalog.
 
 Standalone recipient deliveries use `<write-id>/<recipient-agent>` identifiers.
-Admitted [`mail.send` rule children](automation.md#actions-are-commands) use
+Retained [`mail.send` rule children](automation.md#actions-are-commands) admitted before the
+automation cutover use
 `rule:<ULID>/<recipient-agent>`: the ULID combines the child's persisted admission
 timestamp with deterministic child-identity entropy, outside the public write ID
 namespace. Both forms retain the timestamp needed to classify pruned deliveries
