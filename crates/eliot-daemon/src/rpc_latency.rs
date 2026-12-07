@@ -149,8 +149,8 @@ pub(crate) struct StoreLock {
 #[derive(Default)]
 pub(crate) struct TaskControlJournal {
     pub(crate) admission: AsyncMutex<()>,
-    /// Separate from the Store writer. Held across the file witness and its
-    /// matching acknowledgement, so only one frame can be ahead of Store.
+    /// Separate from the Store writer. Held through the file witnesses and
+    /// the matching Store acknowledgement of their exact prefix.
     pub(crate) append: Arc<AsyncMutex<()>>,
     pub(crate) failed: AtomicBool,
     pub(crate) progress: watch::Sender<()>,
