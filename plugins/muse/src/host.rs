@@ -3394,13 +3394,10 @@ impl MusePlugin {
                 ));
             }
             client.notify("initialized", None, deadline).await?;
-            let session = read_owned_session_at(&client, &request.native_ref, deadline).await?;
-            if session.history.unavailable_reason().is_some() {
-                return Err(Error::new(
-                    ErrorCode::NativeReadback,
-                    "Muse retained session history is unavailable",
-                ));
-            }
+            // The persisted view can be read without composing the session's
+            // retained permission profile. `session/read` can refuse an old
+            // auto-review profile on a credentialless history host even while
+            // the exact durable terminal remains available through `view/page`.
             let turn = read_owned_turn_history(
                 &client,
                 &request.native_ref,
@@ -3410,17 +3407,7 @@ impl MusePlugin {
                 false,
             )
             .await?;
-            let terminal = turn.and_then(|turn| turn.status).or_else(|| {
-                session
-                    .last_turn
-                    .filter(|last| last.turn_id == request.turn_id)
-                    .and_then(|last| match last.terminal {
-                        NativeTurnTerminal::Completed => Some("completed".to_owned()),
-                        NativeTurnTerminal::Failed => Some("failed".to_owned()),
-                        NativeTurnTerminal::Cancelled => Some("interrupted".to_owned()),
-                        NativeTurnTerminal::Other => None,
-                    })
-            });
+            let terminal = turn.and_then(|turn| turn.status);
             let outcome = match terminal.as_deref() {
                 Some("completed") => Some(TurnResolveStatus::Completed),
                 Some("failed") => Some(TurnResolveStatus::Failed),
