@@ -959,8 +959,9 @@ impl DelegatedTaskFence {
                 Ok(VerifiedProjectScope {
                     primary_project: lease.project.clone(),
                     projects: vec![lease.project.clone()],
+                    task_id: payload["task_id"].as_str().map(str::to_owned),
                     task_disables_review: disables_review,
-                    review_refusal: "A Project manager must preserve the workflow review requirement",
+                    review_refusal: "A Project manager must preserve required Task review",
                 })
             }
         }
@@ -1127,14 +1128,21 @@ pub(super) enum RemoteScope<'a> {
 pub(super) struct VerifiedProjectScope {
     pub(super) primary_project: String,
     projects: Vec<String>,
+    task_id: Option<String>,
     task_disables_review: bool,
     review_refusal: &'static str,
 }
 
 impl VerifiedProjectScope {
     pub(super) fn require_fresh_tx(&self, tx: &Transaction<'_>) -> Result<()> {
-        if self.task_disables_review && accepted_task_workflow(tx)?.1.review.enabled {
-            return Err(Error::new(ErrorCode::NotAllowed, self.review_refusal));
+        if self.task_disables_review {
+            let task_requires_review = match self.task_id.as_deref() {
+                Some(task_id) => task_summary(tx, task_id)?.review,
+                None => false,
+            };
+            if task_requires_review || accepted_task_workflow(tx)?.1.review.enabled {
+                return Err(Error::new(ErrorCode::NotAllowed, self.review_refusal));
+            }
         }
         self.require_no_pending_transfer_tx(tx)
     }
@@ -1361,6 +1369,10 @@ impl RemoteFence {
         scope: RemoteScope<'_>,
         grant: &core::RemoteAccessGrant,
     ) -> Result<VerifiedProjectScope> {
+        let task_id = match scope {
+            RemoteScope::Task(payload) => payload["task_id"].as_str().map(str::to_owned),
+            RemoteScope::Agents(_) => None,
+        };
         let (mut projects, task_disables_review) = match scope {
             RemoteScope::Task(payload) => {
                 task_projects_on(tx, method, payload, remote_scope_denial)?
@@ -1409,8 +1421,9 @@ impl RemoteFence {
         Ok(VerifiedProjectScope {
             primary_project,
             projects,
+            task_id,
             task_disables_review,
-            review_refusal: "A remote manager must preserve the workflow review requirement",
+            review_refusal: "A remote manager must preserve required Task review",
         })
     }
 
