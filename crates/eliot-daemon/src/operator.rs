@@ -835,6 +835,12 @@ pub fn record_update_health_decision(
 /// names sort in creation order. Best effort: the new decision is already
 /// recorded, so a stale file that cannot be removed must not fail the update.
 fn prune_update_health_decisions(dir: &DataDir) {
+    let pinned = match crate::update_backup::pinned_candidate_ready_health_decisions(dir.path()) {
+        Ok(pinned) => pinned,
+        // If the candidate evidence cannot be read, retain decisions until it
+        // can be repaired rather than deleting its only acceptance proof.
+        Err(_) => return,
+    };
     let Ok(entries) = fs::read_dir(dir.path()) else {
         return;
     };
@@ -857,9 +863,20 @@ fn prune_update_health_decisions(dir: &DataDir) {
         }
     }
     decisions.sort();
-    while decisions.len() > UPDATE_HEALTH_RETAINED {
-        let oldest = decisions.remove(0);
-        let _ = fs::remove_file(dir.path().join(&oldest));
+    let mut unpinned = decisions
+        .iter()
+        .filter(|name| !pinned.contains(name.as_str()))
+        .count();
+    for name in decisions {
+        if unpinned <= UPDATE_HEALTH_RETAINED {
+            break;
+        }
+        if pinned.contains(name.as_str()) {
+            continue;
+        }
+        if fs::remove_file(dir.path().join(name)).is_ok() {
+            unpinned -= 1;
+        }
     }
 }
 

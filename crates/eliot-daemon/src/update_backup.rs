@@ -48,6 +48,7 @@ pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
+const UPDATE_ACCEPTED_CANDIDATE: &str = "update-accepted-candidate.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +66,17 @@ pub(crate) fn record_update_candidate_attempt(
     executable_sha256: Option<&str>,
 ) -> Result<()> {
     update_backup_path(root, attempt_id)?;
+    // A failed successor restarts its predecessor without an upgrade attempt.
+    // Save that predecessor's accepted proof before replacing the singleton
+    // candidate marker, so its cleanup can resume after rollback.
+    if let Some(previous) = read_update_candidate_attempt(root)?
+        && previous.executable_sha256.is_some()
+        && candidate_update_accepted(root, &previous)?
+    {
+        let bytes = serde_json::to_vec(&previous)
+            .map_err(|_| Error::new(ErrorCode::Internal, "encode accepted update marker"))?;
+        replace_file_atomically(root, UPDATE_ACCEPTED_CANDIDATE, &bytes, true)?;
+    }
     let marker = UpdateCandidateAttempt {
         schema: 1,
         attempt_id: attempt_id.to_owned(),
@@ -75,13 +87,87 @@ pub(crate) fn record_update_candidate_attempt(
     replace_file_atomically(root, UPDATE_CANDIDATE_ATTEMPT, &bytes, true)
 }
 
-/// True only after this exact update attempt has a durable ready decision and
-/// its rollback point is gone. A direct start or a return to an older accepted
-/// image after rollback can proceed only without a retained update backup.
+/// True only after this image has a durable ready decision and its own rollback
+/// point is gone. A failed successor may have replaced the candidate marker;
+/// the predecessor's accepted marker survives that rollback.
 pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
-    let marker_path = root.join(UPDATE_CANDIDATE_ATTEMPT);
+    let current_sha = crate::build_identity::current().executable_sha256;
+    let candidate = read_update_candidate_attempt(root)?;
+    if let Some(marker) = candidate.as_ref() {
+        if marker.executable_sha256.as_deref() == current_sha.as_deref() {
+            if candidate_update_accepted(root, marker)? {
+                return Ok(true);
+            }
+        }
+        if marker.executable_sha256.is_none() {
+            return Ok(false);
+        }
+        // A failed later attempt can have the same executable bytes as its
+        // accepted predecessor. Its own rollback authority must settle before
+        // the predecessor's proof can release cleanup.
+        if !candidate_rollback_point_gone(root, &marker.attempt_id)? {
+            return Ok(false);
+        }
+    }
+    if let Some(accepted) = read_update_marker(root, UPDATE_ACCEPTED_CANDIDATE)?
+        && accepted.executable_sha256.as_deref() == current_sha.as_deref()
+    {
+        return candidate_update_accepted(root, &accepted);
+    }
+    // A direct start or return to a release without retained acceptance proof
+    // stays held while any update backup may still be its rollback point.
+    no_update_backup_pending(root)
+}
+
+fn candidate_update_accepted(root: &Path, marker: &UpdateCandidateAttempt) -> Result<bool> {
+    if marker.executable_sha256.is_none() {
+        return Ok(false);
+    }
+    if matching_candidate_ready_health_decision(root, marker)?.is_none() {
+        return Ok(false);
+    }
+    candidate_rollback_point_gone(root, &marker.attempt_id)
+}
+
+fn candidate_rollback_point_gone(root: &Path, attempt_id: &str) -> Result<bool> {
+    if read_store_replacement(root)?.is_some_and(|intent| intent.id == attempt_id) {
+        return Ok(false);
+    }
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    if existing_store_file(&runtime_marker)?
+        && read_runtime_restore_id(&runtime_marker)? == attempt_id
+    {
+        return Ok(false);
+    }
+    let backup = update_backup_path(root, attempt_id)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = backup.as_os_str().to_os_string();
+        path.push(suffix);
+        if existing_store_file(Path::new(&path))? {
+            return Ok(false);
+        }
+    }
+    for name in [
+        backup_manifest_name(attempt_id),
+        config_backup_name(attempt_id),
+    ] {
+        if existing_store_file(&root.join(name))? {
+            return Ok(false);
+        }
+    }
+    // This exact attempt can no longer restore its predecessor Store. Other
+    // retained backups have no authority to roll back this accepted image.
+    Ok(true)
+}
+
+fn read_update_candidate_attempt(root: &Path) -> Result<Option<UpdateCandidateAttempt>> {
+    read_update_marker(root, UPDATE_CANDIDATE_ATTEMPT)
+}
+
+fn read_update_marker(root: &Path, name: &str) -> Result<Option<UpdateCandidateAttempt>> {
+    let marker_path = root.join(name);
     if !existing_store_file(&marker_path)? {
-        return no_update_backup_pending(root);
+        return Ok(None);
     }
     validate_private_file(&marker_path)?;
     let bytes = read_private_bytes(&marker_path, 4096)?;
@@ -90,19 +176,31 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
     if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
         return Err(restore_gap("invalid update candidate attempt marker"));
     }
-    let Some(expected_sha) = marker.executable_sha256.as_deref() else {
-        return Ok(false);
-    };
-    if crate::build_identity::current()
-        .executable_sha256
-        .as_deref()
-        != Some(expected_sha)
-    {
-        return no_update_backup_pending(root);
+    Ok(Some(marker))
+}
+
+/// Keep every exact ready proof still named by either candidate marker.
+/// Pruning runs in the updater too, so this does not compare the current image.
+pub(crate) fn pinned_candidate_ready_health_decisions(root: &Path) -> Result<BTreeSet<String>> {
+    let mut pinned = BTreeSet::new();
+    for name in [UPDATE_CANDIDATE_ATTEMPT, UPDATE_ACCEPTED_CANDIDATE] {
+        if let Some(marker) = read_update_marker(root, name)?
+            && marker.executable_sha256.is_some()
+            && let Some(ready) = matching_candidate_ready_health_decision(root, &marker)?
+        {
+            pinned.insert(ready);
+        }
     }
+    Ok(pinned)
+}
+
+fn matching_candidate_ready_health_decision(
+    root: &Path,
+    marker: &UpdateCandidateAttempt,
+) -> Result<Option<String>> {
     let entries = fs::read_dir(root)
         .map_err(|error| io_error("list data root for update health decisions", error))?;
-    let mut ready = false;
+    let mut ready = None;
     for entry in entries {
         let entry = entry.map_err(|error| io_error("read update health decision entry", error))?;
         let name = entry.file_name();
@@ -135,31 +233,10 @@ pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(|sha| marker.executable_sha256.as_deref() == Some(sha))
         {
-            ready = true;
+            ready = Some(name.to_owned());
         }
     }
-    if !ready {
-        return Ok(false);
-    }
-    let backup = update_backup_path(root, &marker.attempt_id)?;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut path = backup.as_os_str().to_os_string();
-        path.push(suffix);
-        if existing_store_file(Path::new(&path))? {
-            return Ok(false);
-        }
-    }
-    for name in [
-        backup_manifest_name(&marker.attempt_id),
-        config_backup_name(&marker.attempt_id),
-    ] {
-        if existing_store_file(&root.join(name))? {
-            return Ok(false);
-        }
-    }
-    // A later update may already be draining this accepted image. Its older
-    // updater still owns rollback until that attempt's backup is gone too.
-    no_update_backup_pending(root)
+    Ok(ready)
 }
 
 fn no_update_backup_pending(root: &Path) -> Result<bool> {

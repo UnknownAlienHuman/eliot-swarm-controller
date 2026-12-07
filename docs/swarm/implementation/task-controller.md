@@ -143,9 +143,14 @@ base. An admitted cleanup step remains recoverable after a later Task edit.
 During the first deployment of v3 Workspace writes, nonterminal
 `restart_clean` cleanup waits before planning or sending an effect until the
 candidate's exact update has completed: a ready health assessment names its
-backup, and the rollback backup has been discarded. A retained attempt marker
-binds that decision to the candidate executable across restarts. The wait appears in
-the Owner Inbox; terminal Task cleanup remains available.
+backup, and that attempt's rollback backup has been discarded. Unrelated
+retained backups do not hold an accepted reader-5 image. A retained attempt
+marker binds that decision to the candidate executable across restarts. A
+later candidate saves its accepted predecessor's marker before replacing its
+own; both matching ready decisions survive health-record pruning, so rollback
+to the accepted predecessor resumes cleanup once the later attempt's exact
+rollback evidence has gone, including when both images have identical bytes.
+The wait appears in the Owner Inbox; terminal Task cleanup remains available.
 After a later update rolls back to this accepted image, cleanup resumes once
 the newer attempt's rollback backup is gone.
 
