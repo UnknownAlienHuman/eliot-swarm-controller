@@ -1827,6 +1827,7 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
+        self.state.monitoring.adopt_generation(&agent).await?;
         let child = self
             .state
             .agent_custodies
