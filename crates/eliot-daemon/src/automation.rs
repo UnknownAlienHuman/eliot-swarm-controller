@@ -47,6 +47,7 @@ pub(crate) async fn check_legacy_automation_cutover(
     data_root: &Path,
     store: &eliot_store::Store,
 ) -> Result<()> {
+    store.require_legacy_run_wakes_drained()?;
     let unresolved = store.pending_legacy_automation()?;
     if !unresolved.is_empty() {
         let examples = unresolved

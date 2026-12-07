@@ -466,7 +466,7 @@ enum SubmissionScope {
 }
 
 use eliot_core::api::discovery::{
-    Method, MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
+    MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
 };
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
@@ -701,6 +701,15 @@ macro_rules! dispatch_rpc {
             },)*
         }
     }};
+}
+
+enum DispatchTarget<'a> {
+    Registered(MethodHandler),
+    InboxLogin,
+    InboxSubmit,
+    InboxTaskGoal(&'a eliot_core::api::OwnerAction),
+    InboxReleaseCheckpoint,
+    InboxVerifyWorkCommit,
 }
 
 impl Router {
@@ -987,15 +996,31 @@ impl Router {
         RpcReply::from_stored(result?)
     }
 
-    async fn dispatch_registered(
+    async fn dispatch(
         &self,
-        operation: &Method,
+        target: DispatchTarget<'_>,
         params: &Value,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        let binding = operation.handler;
-        eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+        // Bound choices can have narrower inputs or authority than a public RPC.
+        // Only the Inbox can select these entry points.
+        match target {
+            DispatchTarget::Registered(binding) => {
+                eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+            }
+            DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
+            DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
+            DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
+            DispatchTarget::InboxReleaseCheckpoint => {
+                require_owner(principal)?;
+                self.inner
+                    .workspaces
+                    .release_legacy_reset_fence(params)
+                    .await
+            }
+            DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
+        }
     }
 
     async fn task_fact(
@@ -1119,14 +1144,17 @@ impl Router {
             invocation_id: request.id.clone(),
             deadline_ms: request.deadline_ms,
         };
-        let readback = self
-            .inner
-            .store
-            .lock()
-            .await
-            .read_live_task_stop_callback(&callback, live_until.into_std())?;
-        let decision = if let Some(retained) = readback {
-            retained
+        let without_capture = {
+            let mut store = self.inner.store.lock().await;
+            let change =
+                store.decide_task_stop_without_capture(&callback, live_until.into_std())?;
+            if let Some(change) = change.as_ref().filter(|change| !change.events.is_empty()) {
+                self.publish_locked(&change.events);
+            }
+            change.map(|change| change.value)
+        };
+        let decision = if let Some(decision) = without_capture {
+            decision
         } else {
             let capture = plugin_host::task_turn_capture(
                 &self.inner.store,
@@ -1240,9 +1268,8 @@ impl Router {
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let result = self
-            .dispatch_registered(operation, &params, &principal, context)
-            .await;
+        let target = DispatchTarget::Registered(operation.handler);
+        let result = self.dispatch(target, &params, &principal, context).await;
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && method == "agent.get" {
                 let id = match &principal {
@@ -7209,7 +7236,12 @@ impl Router {
         let blocker = if self.inner.restart_writes.try_write().is_err() {
             Some(RESTART_WRITES_BUSY.to_owned())
         } else if let Ok(store) = self.inner.store.try_lock() {
-            self.restart_blocker(&store, lossless)?
+            let exited = if lossless {
+                store.restart_exited_agents(&self.inner.plugin_host.restart_owned_generations())?
+            } else {
+                Vec::new()
+            };
+            self.restart_blocker(&store, lossless, &exited)?
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
@@ -7224,11 +7256,12 @@ impl Router {
         &self,
         store: &eliot_store::Store,
         lossless: bool,
+        exited: &[(String, i64)],
     ) -> Result<Option<String>> {
         if self.inner.cleanup_worker.lock_recover().is_some() {
             return Ok(Some("admitted cleanup is still running".to_owned()));
         }
-        if !store.has_restart_work(lossless)?
+        if !store.has_restart_work(lossless, exited)?
             && !self.inner.workspaces.has_owned_processes()
             && !self.inference_workers_active()
         {
@@ -7281,12 +7314,19 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<DaemonShutdownResponse>> {
         // Older updaters use bound restart attempts as their heartbeat.
-        if request.mode == ShutdownMode::Restart
-            && let Some(lease) = self.inner.restart_lease.lock_recover().as_mut()
-            && request.restart_id.as_deref() == Some(lease.id.as_str())
-        {
-            lease.refresh(tokio::time::Instant::now());
-        }
+        let lossless_commit = {
+            let mut lease = self.inner.restart_lease.lock_recover();
+            if request.mode == ShutdownMode::Restart
+                && let Some(lease) = lease.as_mut()
+                && request.restart_id.as_deref() == Some(lease.id.as_str())
+            {
+                let now = tokio::time::Instant::now();
+                lease.refresh(now);
+                lease.lossless && now < lease.expires
+            } else {
+                false
+            }
+        };
         // In-flight RPC mutations may write settings as well as the Store.
         // Keep the backup behind their completion boundary.
         let _write_barrier = if request.backup || request.drain_seconds.is_some() {
@@ -7299,6 +7339,23 @@ impl Router {
         } else {
             None
         };
+        // Freeze startup ownership through journal readback and seal. The
+        // Store writer is acquired only after the readback has finished.
+        let (_startup, exited) =
+            if lossless_commit {
+                let startup = self.inner.plugin_host.try_restart_startup_gate()?;
+                let exited =
+                    self.inner.store.lock().await.restart_exited_agents(
+                        &self.inner.plugin_host.restart_owned_generations(),
+                    )?;
+                self.inner
+                    .plugin_host
+                    .replay_exited_restart_sources(&exited)
+                    .await?;
+                (Some(startup), exited)
+            } else {
+                (None, Vec::new())
+            };
         let mut store = self.inner.store.lock().await;
         let mut lease = self.inner.restart_lease.lock_recover();
         let mode = self.inner.mode.load(Ordering::SeqCst);
@@ -7327,7 +7384,7 @@ impl Router {
         }
         let lossless = lease.as_ref().is_some_and(|lease| lease.lossless);
         if action == ShutdownMode::Restart
-            && let Some(blocker) = self.restart_blocker(&store, lossless)?
+            && let Some(blocker) = self.restart_blocker(&store, lossless, &exited)?
         {
             return Err(Error::new(ErrorCode::RestartBusy, blocker));
         }
@@ -7356,7 +7413,10 @@ impl Router {
                 &payload,
                 &result,
                 now_ms(),
-                &self.inner.plugin_host.live_source_generations(),
+                eliot_store::RestartSources {
+                    live: &self.inner.plugin_host.live_source_generations(),
+                    exited: &exited,
+                },
             )
         } else {
             store

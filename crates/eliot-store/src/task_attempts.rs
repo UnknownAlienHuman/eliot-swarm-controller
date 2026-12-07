@@ -1115,7 +1115,9 @@ fn task_source_scope_is_bound_on(
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM task_runtime_intents
-             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+             WHERE op_id=?1 AND kind='revision_changed'
+               AND (state='applied' OR (state IN ('sending','unknown') AND
+                    CASE WHEN json_valid(reason) THEN json_extract(reason,'$.revision_input') END=1))
                AND source_runtime_id=?2 AND scope_json=?3
          )",
         params![scope.op_id, runtime.op_id, encode_json(scope)?],
@@ -1123,14 +1125,8 @@ fn task_source_scope_is_bound_on(
     )))
 }
 
-/// Identify the last admitted native turn using the retained Runtime identity.
-/// A pending batch is evidence only under that exact source and Attempt.
-fn require_task_terminal_turn<'a>(
-    conn: &Connection,
-    scope: &CommandScope,
-    pending_source: Option<&CommandScope>,
-    pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
-) -> Result<()> {
+/// Identify the last admitted native turn from committed Runtime evidence.
+fn require_task_terminal_turn(conn: &Connection, scope: &CommandScope) -> Result<()> {
     let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
     let Some(turn) = turn else {
         return if matches!(
@@ -1143,25 +1139,7 @@ fn require_task_terminal_turn<'a>(
         };
     };
     let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-    let committed = task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some();
-    let mut pending_terminal = false;
-    if let Some(source) = pending_source {
-        if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
-            return Err(unproven_task_terminal_turn());
-        }
-        for batch in pending {
-            require_task_source_scope_on(conn, source, &batch.scope)?;
-            pending_terminal |= batch.events.iter().any(|event| {
-                event.kind == "turn.completed"
-                    && event.data["turn_id"].as_str() == Some(turn.as_str())
-                    && matches!(
-                        event.data["outcome"].as_str(),
-                        Some("success" | "failure" | "interrupted")
-                    )
-            });
-        }
-    }
-    if committed || pending_terminal {
+    if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
         Ok(())
     } else {
         Err(unproven_task_terminal_turn())
@@ -1189,6 +1167,25 @@ fn task_terminal_outcome(
             |row| row.get(0),
         )
         .optional()))
+}
+
+// Enable writes in a release whose previous deployable daemon can replay a
+// correction receipt before checking terminal custody. Until then the durable
+// edit remains planned and can still be applied through Stop and Resume.
+const TASK_LIVE_EDIT_WRITES_ENABLED: bool = false;
+
+fn task_revision_input_ready_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
+    if !TASK_LIVE_EDIT_WRITES_ENABLED {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Live edit delivery awaits a rollback-compatible daemon. Stop and resume the Task to use the revised definition.",
+        ));
+    }
+    match require_task_terminal_turn(conn, scope) {
+        Ok(()) => Ok(true),
+        Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn unproven_task_terminal_turn() -> Error {
@@ -1220,6 +1217,91 @@ fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result
         return Err(unproven_task_terminal_turn());
     }
     Ok((turn, state, runtime_id))
+}
+
+/// Return the exact terminal turn a live revision correction must follow.
+/// A confirmed-absent send can already have cleared the custody turn on older
+/// Stores, so recover it only from retained terminal evidence for this Attempt.
+fn task_previous_terminal_turn_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<Option<String>> {
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
+    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
+    if let Some(turn) = turn {
+        return if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
+            Ok(Some(turn))
+        } else {
+            Err(unproven_task_terminal_turn())
+        };
+    }
+    if state.as_deref() != Some("confirmed_absent") {
+        return Ok(None);
+    }
+    last_task_terminal_turn_on(conn, scope, &runtime_id)
+}
+
+fn last_task_terminal_turn_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    runtime_id: &str,
+) -> Result<Option<String>> {
+    let retained: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(e.data,'$.turn_id') FROM events e
+             JOIN task_attempt_custody c
+               ON c.task_id=e.task_id AND c.gen=e.task_gen AND c.attempt_id=e.attempt_id
+             WHERE e.task_id=?1 AND e.task_gen=?2 AND e.attempt_id=?3 AND e.kind='turn.completed'
+               AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
+               AND ((e.source IN ('runtime','native_readback') AND e.runtime_id IS NOT NULL)
+                    OR (e.source='runtime_exit' AND e.runtime_id=?4))
+               AND EXISTS (SELECT 1 FROM task_runtime_intents i
+                   WHERE i.op_id=e.runtime_id AND i.task_id=e.task_id AND i.gen=e.task_gen
+                     AND i.attempt_id=e.attempt_id AND i.kind='start')
+               AND json_extract(e.data,'$.outcome') IN ('success','failure','interrupted')
+             ORDER BY e.seq DESC LIMIT 1",
+            params![scope.task, scope.r#gen, scope.attempt_id, runtime_id],
+            |row| row.get(0),
+        )
+        .optional());
+    match retained {
+        Some(turn) => {
+            runtime::require_native_key(&turn, "turn_id")?;
+            Ok(Some(turn))
+        }
+        None => Ok(None),
+    }
+}
+
+fn pending_task_revision_input_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+) -> Result<Option<(CommandScope, String)>> {
+    runtime.validate()?;
+    let row: Option<(String, String)> = db!(conn
+        .query_row(
+            "SELECT i.scope_json,i.reason FROM task_runtime_intents i
+             JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+             WHERE i.source_runtime_id=?1 AND i.task_id=?2 AND i.gen=?3 AND i.attempt_id=?4
+               AND i.kind='revision_changed' AND i.state IN ('sending','unknown')
+               AND c.turn_start_op_id='task-turn-' || i.op_id AND c.turn_start_state IN ('sending','unknown')",
+            params![runtime.op_id, runtime.task, runtime.r#gen, runtime.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((scope, reason)) = row else {
+        return Ok(None);
+    };
+    let reason = TaskIntentReason::read(Some(reason))?;
+    if !reason.revision_input {
+        return Ok(None);
+    }
+    let scope: CommandScope = runtime::decode_runtime_json(&scope)?;
+    let operation = reason.retry_turn.map_or_else(
+        || format!("task-turn-{}", scope.op_id),
+        |retry| retry.dispatch_id,
+    );
+    Ok(Some((scope, operation)))
 }
 
 fn task_custody_wait_thread(scope: &CommandScope) -> String {
@@ -1310,8 +1392,6 @@ pub(super) mod runtime {
         api::TaskStatus, reduce_task_execution,
     };
     use rusqlite::{Connection, OptionalExtension, Transaction, params};
-
-    const REVISION_BOUNDARY_WAIT_MS: i64 = 30_000;
 
     const TASK_CLAIM_EXPIRATIONS: &str = "
         SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role IN ('reviewer','analyst') THEN a.deadline_ms
@@ -1456,8 +1536,6 @@ pub(super) mod runtime {
                                       ELSE i.reason END = 'owner_stop'
                                  AND si.state IN ('sending','unknown')))
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
-                    CASE WHEN i.kind='revision_changed' AND i.state='planned'
-                         AND t.status='running' AND a.status='running' THEN i.created_at END,
                     a.independence,
                     (i.kind='start' AND i.state IN ('planned','sending','refused')
                      AND c.process_identity_json IS NULL
@@ -1521,12 +1599,11 @@ pub(super) mod runtime {
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, Option<String>>(28)?,
                     row.get::<_, Option<String>>(29)?,
-                    row.get::<_, Option<i64>>(30)?,
-                    row.get::<_, Option<String>>(31)?,
-                    row.get::<_, bool>(32)?,
+                    row.get::<_, Option<String>>(30)?,
+                    row.get::<_, bool>(31)?,
+                    row.get::<_, Option<String>>(32)?,
                     row.get::<_, Option<String>>(33)?,
-                    row.get::<_, Option<String>>(34)?,
-                    row.get::<_, bool>(35)?,
+                    row.get::<_, bool>(34)?,
                 ))
             },
         )
@@ -1563,7 +1640,6 @@ pub(super) mod runtime {
             turn_start_state,
             original_start_scope_json,
             recovery_start_scope_json,
-            running_revision_created_at,
             independence,
             retained_resume,
             wip_json,
@@ -1638,27 +1714,28 @@ pub(super) mod runtime {
             .map(decode_runtime_json)
             .transpose()?;
         let reason = TaskIntentReason::read(reason)?;
-        let revision_digest = if intent_kind == TaskIntentKind::RevisionChanged {
-            match reason.reason {
-                Some(ref digest) => {
-                    eliot_core::TaskRevisionChangedParams {
-                        scope: scope.clone(),
-                        task_md_digest: digest.clone(),
+        let revision_digest =
+            if intent_kind == TaskIntentKind::RevisionChanged && !reason.revision_input {
+                match reason.reason {
+                    Some(ref digest) => {
+                        eliot_core::TaskRevisionChangedParams {
+                            scope: scope.clone(),
+                            task_md_digest: digest.clone(),
+                        }
+                        .validate()?;
+                        Some(digest.clone())
                     }
-                    .validate()?;
-                    Some(digest.clone())
+                    None if matches!(dispatch.as_str(), "planned" | "superseded") => None,
+                    None => {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task revision intent has no task.md digest",
+                        ));
+                    }
                 }
-                None if matches!(dispatch.as_str(), "planned" | "superseded") => None,
-                None => {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task revision intent has no task.md digest",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         Ok(Some(TaskRuntimeIntent {
             scope: scope.clone(),
             project_id,
@@ -1692,6 +1769,12 @@ pub(super) mod runtime {
                 .transpose()?,
             changed_at_ms: updated_at,
             revision_digest,
+            revision_input_operation: reason.revision_input.then(|| {
+                reason.retry_turn.as_ref().map_or_else(
+                    || format!("task-turn-{}", scope.op_id),
+                    |turn| turn.dispatch_id.clone(),
+                )
+            }),
             continuation: if intent_kind == TaskIntentKind::Start {
                 reason.reason
             } else {
@@ -1703,8 +1786,6 @@ pub(super) mod runtime {
                 .map(decode_runtime_json)
                 .transpose()?,
             recovery_exit: reason.recovery_exit,
-            revision_boundary_deadline_ms: running_revision_created_at
-                .map(|created_at| created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS)),
         }))
     }
 
@@ -1783,119 +1864,10 @@ pub(super) mod runtime {
                 .transpose()
         }
 
-        /// Commit a revision.changed dispatch only while the current Attempt
-        /// still owns the live Task revision. The digest is retained in the
-        /// intent reason so retries cannot silently change the native payload.
-        pub fn begin_task_revision(
-            &mut self,
-            request: &eliot_core::TaskRevisionChangedParams,
-            now: i64,
-        ) -> Result<bool> {
-            request.validate()?;
-            self.task_write(|tx| {
-                let scope_json = encode_runtime_json(&request.scope)?;
-                let row: Option<(String, String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT kind,state,reason FROM task_runtime_intents
-                         WHERE op_id=?1 AND scope_json=?2",
-                        params![request.scope.op_id, scope_json],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(sql_error!())?;
-                let Some((kind, dispatch, reason)) = row else {
-                    return Ok(false);
-                };
-                if kind != "revision_changed" {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task operation is not a revision.changed intent",
-                    ));
-                }
-                let mut reason = TaskIntentReason::read(reason)?;
-                if let Some(digest) = reason.reason.as_deref()
-                    && digest != request.task_md_digest
-                {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Task revision intent is bound to another task.md digest",
-                    ));
-                }
-                if dispatch != "planned" {
-                    return Ok(false);
-                }
-                let state = load_task_execution_state_on(tx, &request.scope.task)?;
-                let Some(attempt) = state.current_attempt.as_ref() else {
-                    return Ok(false);
-                };
-                let live = request.scope.rev == state.rev
-                    && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
-                    && scope_matches_attempt(&request.scope, attempt)
-                    && attempt.authorized_rev == request.scope.rev
-                    && (state.status == TaskStatus::Running
-                        || (state.status == TaskStatus::Claimed && now < attempt.deadline_ms))
-                    && matches!(
-                        attempt.status,
-                        AttemptStatus::Starting | AttemptStatus::Running
-                    );
-                if !live {
-                    return Ok(false);
-                }
-                let process_live: bool = tx
-                    .query_row(
-                        "SELECT process_identity_json IS NOT NULL FROM task_attempt_custody
-                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![
-                            request.scope.task,
-                            request.scope.r#gen,
-                            request.scope.attempt_id
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_error!())?
-                    .unwrap_or(false);
-                if !process_live {
-                    return Ok(false);
-                }
-                let old_unresolved: bool = tx
-                    .query_row(
-                        "SELECT EXISTS(
-                           SELECT 1 FROM task_runtime_intents old
-                           WHERE old.task_id=?1 AND old.gen=?2 AND old.attempt_id=?3
-                             AND old.rev<?4
-                             AND old.kind IN ('start','revision_changed','readback')
-                             AND old.state IN ('planned','sending','unknown')
-                         )",
-                        params![
-                            request.scope.task,
-                            request.scope.r#gen,
-                            request.scope.attempt_id,
-                            request.scope.rev
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(sql_error!())?;
-                if old_unresolved {
-                    return Ok(false);
-                }
-                reason.reason = Some(request.task_md_digest.clone());
-                let changed = tx
-                    .execute(
-                        "UPDATE task_runtime_intents
-                         SET state='sending',reason=?2,updated_at=?3
-                         WHERE op_id=?1 AND kind='revision_changed' AND state='planned'
-                           AND scope_json=?4",
-                        params![
-                            request.scope.op_id,
-                            encode_runtime_json(&reason)?,
-                            now,
-                            scope_json
-                        ],
-                    )
-                    .map_err(sql_error!())?;
-                Ok(changed == 1)
-            })
+        /// The old exact turn must settle before a new definition can be sent.
+        pub fn task_revision_input_ready(&self, scope: &CommandScope) -> Result<bool> {
+            self.ensure_committed_reads()?;
+            task_revision_input_ready_on(&self.connection, scope)
         }
 
         /// Settle an exact revision outcome. Only absence re-arms a current
@@ -2047,16 +2019,16 @@ pub(super) mod runtime {
             scope.validate()?;
             self.task_write(|tx| {
                 let scope_json = encode_runtime_json(scope)?;
-                let row: Option<(String, String, Option<String>, i64)> = tx
+                let row: Option<(String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT kind,state,reason,created_at FROM task_runtime_intents
+                        "SELECT kind,state,reason FROM task_runtime_intents
                          WHERE op_id=?1 AND scope_json=?2",
                         params![scope.op_id, scope_json],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()
                     .map_err(sql_error!())?;
-                let Some((kind, state, reason, created_at)) = row else {
+                let Some((kind, state, reason)) = row else {
                     return Ok(Vec::new());
                 };
                 if matches!(state.as_str(), "superseded" | "confirmed_absent" | "refused")
@@ -2076,36 +2048,10 @@ pub(super) mod runtime {
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
-                let mut boundary_deadline = None;
-                if work == TaskIntentWork::RevisionBoundary && kind == "revision_changed"
-                    && state == "planned"
-                {
-                    let current = load_task_execution_state_on(tx, &scope.task)?;
-                    if current.status == TaskStatus::Running && current.rev == scope.rev
-                        && current.current_attempt.as_ref().is_some_and(|attempt|
-                            attempt.status == AttemptStatus::Running && scope.validate_for(attempt).is_ok())
-                    {
-                        let deadline = created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS);
-                        boundary_deadline = Some(deadline);
-                        if now >= deadline {
-                            let stop_op_id = Ulid::generate().to_string();
-                            let mut recovery = reduce_task_execution(&current, &TaskExecutionEvent::Recover {
-                                scope: scope.clone(), now_ms: now, evidence: RecoveryEvidence::Found, stop_op_id,
-                            })?;
-                            for intent in &mut recovery.intents {
-                                if let TaskExecutionIntent::Stop { reason, .. } = intent {
-                                    *reason = "revision_boundary_timeout".to_owned();
-                                }
-                            }
-                            events.extend(persist_task_execution_transition_tx(tx, &recovery, None, now)?);
-                        }
-                    }
-                }
                 let recover_start = work == TaskIntentWork::RecoverStart
                     || reason.wait.as_ref().is_some_and(|wait| wait.recover_start);
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
                 let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
-                let retry_at_ms = boundary_deadline.map_or(retry_at_ms, |deadline| retry_at_ms.min(deadline));
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
                     failures: failures.saturating_add(1),
@@ -2155,11 +2101,7 @@ pub(super) mod runtime {
                 if failures != 0 {
                     return Ok(events);
                 }
-                let message = if boundary_deadline.is_some() {
-                    format!("{detail}. If the prior turn does not drain within 30 seconds of the edit, Swarm will stop its Runtime and resume this Attempt with the latest revision after confirming exit. No owner action is needed.")
-                } else {
-                    format!("{detail}. Swarm will recheck eligible operations and keep the Workspace reserved while custody is uncertain.")
-                };
+                let message = format!("{detail}. Swarm will recheck eligible operations and keep the Workspace reserved while custody is uncertain.");
                 events.push(insert_daemon_event(
                     tx,
                     now,
@@ -2543,6 +2485,7 @@ pub(super) mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             text: Result<String>,
+            revised_card: Option<&str>,
             now: i64,
         ) -> Result<Option<(String, core::TaskAttemptInitialSendParams)>> {
             scope.validate()?;
@@ -2562,6 +2505,11 @@ pub(super) mod runtime {
                 {
                     return Ok(None);
                 }
+                let revision_input = intent.intent_kind == TaskIntentKind::RevisionChanged
+                    && intent.dispatch_state == TaskDispatchState::Planned;
+                if revision_input && !task_revision_input_ready_on(tx, scope)? {
+                    return Ok(None);
+                }
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
                         intent.dispatch_state == TaskDispatchState::Sending
@@ -2572,7 +2520,7 @@ pub(super) mod runtime {
                             && intent.attempt.status == AttemptStatus::Starting
                     }
                     TaskIntentKind::RevisionChanged => {
-                        intent.dispatch_state == TaskDispatchState::Applied
+                        (revision_input || intent.dispatch_state == TaskDispatchState::Applied)
                             && turn_op_id == format!("task-turn-{}", scope.op_id)
                             && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                             && matches!(
@@ -2616,6 +2564,11 @@ pub(super) mod runtime {
                     ));
                 }
                 let config = super::config_overlay::task_send_config(tx, scope)?;
+                let previous_turn_id = if revision_input {
+                    task_previous_terminal_turn_on(tx, scope)?
+                } else {
+                    None
+                };
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -2633,7 +2586,7 @@ pub(super) mod runtime {
                     "UPDATE task_runtime_intents SET turn_config_revision=?2 WHERE op_id=?1",
                     params![scope.op_id, config.config_revision]
                 ));
-                let input = corrections::pick_task_corrections_tx(
+                let input = corrections::freeze_task_corrections_tx(
                     tx,
                     scope,
                     &dispatch_id,
@@ -2641,19 +2594,39 @@ pub(super) mod runtime {
                         scope: scope.clone(),
                         text: text?,
                         next_turn_op_id: None,
-                        previous_turn_id: None,
+                        previous_turn_id,
                         config,
                         corrections: None,
                         correction_texts: Vec::new(),
                     },
+                    revision_input,
                 )?;
-                if dispatch_id != turn_op_id {
+                if revision_input || dispatch_id != turn_op_id {
                     let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
-                    reason.retry_turn = Some(RetryInitialTurn {
-                        dispatch_id: dispatch_id.clone(),
-                        proof: initial_turn_proof_on(tx, &input)?,
-                        applied: false,
-                    });
+                    if dispatch_id != turn_op_id {
+                        reason.retry_turn = Some(RetryInitialTurn {
+                            dispatch_id: dispatch_id.clone(),
+                            proof: initial_turn_proof_on(tx, &input)?,
+                            applied: false,
+                        });
+                    }
+                    if revision_input {
+                        let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(|| {
+                            Error::new(ErrorCode::SourceIntegrity, "Task correction has no open Runtime")
+                        })?;
+                        let card = revised_card.ok_or_else(|| {
+                            Error::new(ErrorCode::SourceIntegrity, "Task correction has no revised card")
+                        })?;
+                        // Keep the card digest readable by older Store readers.
+                        reason.reason = Some(core::task_revision_digest(card.as_bytes()));
+                        reason.revision_input = true;
+                        reason.previous_turn_id.clone_from(&input.previous_turn_id);
+                        db!(tx.execute(
+                            "UPDATE task_runtime_intents SET state='sending',source_runtime_id=?2,updated_at=?3
+                             WHERE op_id=?1 AND kind='revision_changed' AND state='planned'",
+                            params![scope.op_id, runtime.op_id, now],
+                        ));
+                    }
                     write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
                 }
                 Ok(Some((dispatch_id, input)))
@@ -2687,13 +2660,25 @@ pub(super) mod runtime {
                     .execute(
                         "UPDATE task_attempt_custody
                          SET turn_start_state=CASE WHEN ?6 THEN 'confirmed_absent' ELSE 'unknown' END,
+                             turn_id=CASE WHEN ?6 AND turn_id IS NULL THEN ?7 ELSE turn_id END,
                              updated_at=?4
                          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_op_id=?5
                            AND (turn_start_state='sending' OR (?6 AND turn_start_state='unknown'))",
                         params![scope.task, scope.r#gen, scope.attempt_id, now, logical_id,
-                            not_dispatched],
+                            not_dispatched, input.previous_turn_id],
                     )
                     .map_err(sql_error!())?;
+                if changed == 1 && intent.revision_input_operation.is_some() {
+                    db!(tx.execute(
+                        "UPDATE task_runtime_intents SET state=CASE
+                            WHEN NOT ?2 THEN 'unknown'
+                            WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.id=task_runtime_intents.task_id AND t.rev=task_runtime_intents.rev
+                                        AND t.gen=task_runtime_intents.gen AND t.current_attempt_id=task_runtime_intents.attempt_id)
+                            THEN 'planned' ELSE 'superseded' END,updated_at=?3
+                         WHERE op_id=?1 AND state IN ('sending','unknown')",
+                        params![scope.op_id, not_dispatched, now],
+                    ));
+                }
                 if changed == 1 && not_dispatched {
                     corrections::release_unsent_task_corrections_tx(tx, scope, turn_op_id)?;
                     let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
@@ -2766,141 +2751,229 @@ pub(super) mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             require_native_key(turn_id, "turn_id")?;
             self.task_write(|tx| {
-                let state = load_task_execution_state_on(tx, &scope.task)?;
-                let superseded = state.rev != scope.rev || state.r#gen != scope.r#gen
-                    || state.current_attempt.as_ref().is_none_or(|attempt| attempt.id != scope.attempt_id);
-                let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
-                    Error::new(ErrorCode::NotFound, "Task turn scope was not found")
-                })?;
-                let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
-                let logical_id = if revision_turn {
-                    format!("task-turn-{}", scope.op_id)
-                } else {
-                    turn_op_id.to_owned()
-                };
-                let turn_authorized = if revision_turn {
-                    intent.dispatch_state == TaskDispatchState::Applied
-                        && matches_revision_turn_dispatch(tx, scope, &logical_id, turn_op_id)?
-                } else {
-                    intent.intent_kind == TaskIntentKind::Start && matches!(intent.dispatch_state,
-                        TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied)
-                };
-                if !turn_authorized {
-                    return Err(Error::new(ErrorCode::Conflict, "Task turn scope has no sent start or acknowledged revision"));
+                Self::record_task_turn_tx(tx, scope, turn_op_id, turn_id, stop_op_id, now)
+            })
+        }
+
+        pub(super) fn record_task_turn_tx(
+            tx: &Transaction<'_>,
+            scope: &CommandScope,
+            turn_op_id: &str,
+            turn_id: &str,
+            stop_op_id: &str,
+            now: i64,
+        ) -> Result<Change<bool>> {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let superseded = state.rev != scope.rev
+                || state.r#gen != scope.r#gen
+                || state
+                    .current_attempt
+                    .as_ref()
+                    .is_none_or(|attempt| attempt.id != scope.attempt_id);
+            let intent = load_task_runtime_intent_on(tx, scope)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task turn scope was not found"))?;
+            let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
+            let revision_input = intent.revision_input_operation.as_deref() == Some(turn_op_id);
+            let superseded = if revision_input && !superseded {
+                match require_current_task_scope_on(tx, scope) {
+                    Ok(()) => false,
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::StaleRevision | ErrorCode::StaleGeneration
+                        ) =>
+                    {
+                        true
+                    }
+                    Err(error) => return Err(error),
                 }
-                let receipt: Option<(Option<String>, Option<String>, Option<String>)> = tx
-                    .query_row(
-                        "SELECT turn_id,turn_start_op_id,turn_start_state FROM task_attempt_custody
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![scope.task, scope.r#gen, scope.attempt_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            } else {
+                superseded
+            };
+            let logical_id = if revision_turn {
+                format!("task-turn-{}", scope.op_id)
+            } else {
+                turn_op_id.to_owned()
+            };
+            let turn_authorized = if revision_turn {
+                (intent.dispatch_state == TaskDispatchState::Applied
+                    || (revision_input
+                        && matches!(
+                            intent.dispatch_state,
+                            TaskDispatchState::Sending | TaskDispatchState::Unknown
+                        )))
+                    && matches_revision_turn_dispatch(tx, scope, &logical_id, turn_op_id)?
+            } else {
+                intent.intent_kind == TaskIntentKind::Start
+                    && matches!(
+                        intent.dispatch_state,
+                        TaskDispatchState::Sending
+                            | TaskDispatchState::Unknown
+                            | TaskDispatchState::Applied
                     )
-                    .optional()
-                    .map_err(sql_error!())?;
-                let Some((prior, stored_op, turn_state)) = receipt else {
-                    return Err(Error::new(
-                        ErrorCode::NotFound,
-                        "Task Attempt custody was not found",
-                    ));
-                };
-                if stored_op.as_deref() != Some(logical_id.as_str()) {
-                    if superseded {
-                        return Ok(Change { value: false, events: Vec::new() });
-                    }
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task turn operation does not match its committed intent",
-                    ));
-                }
-                if let Some(prior) = prior {
-                    if prior != turn_id {
-                        return Err(Error::new(
-                            ErrorCode::IdConflict,
-                            "Task Attempt already has another native turn id",
-                        ));
-                    }
+            };
+            if !turn_authorized {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task turn scope has no sent start or acknowledged revision",
+                ));
+            }
+            let receipt: Option<(Option<String>, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT turn_id,turn_start_op_id,turn_start_state FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            let Some((prior, stored_op, turn_state)) = receipt else {
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "Task Attempt custody was not found",
+                ));
+            };
+            if stored_op.as_deref() != Some(logical_id.as_str()) {
+                if superseded {
                     return Ok(Change {
-                        value: !superseded,
+                        value: false,
                         events: Vec::new(),
                     });
                 }
-                if !matches!(turn_state.as_deref(), Some("sending" | "unknown")) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task turn operation does not match its committed intent",
+                ));
+            }
+            if let Some(prior) = prior {
+                if prior != turn_id {
                     return Err(Error::new(
-                        ErrorCode::Conflict,
-                        "Task initial turn is not awaiting a receipt",
+                        ErrorCode::IdConflict,
+                        "Task Attempt already has another native turn id",
                     ));
                 }
-                let (accepted, mut events) = if superseded {
-                    tx.execute(
-                        "UPDATE task_attempts SET native_work='observed',
-                             budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,
-                             updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![scope.task, scope.r#gen, scope.attempt_id, now],
-                    ).map_err(sql_error!())?;
-                    let mut events = vec![insert_daemon_event(tx, now, "task.turn_superseded", "task", None, None,
-                        json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}))?];
-                    if !revision_turn && let Some(attempt) = state.current_attempt.as_ref()
-                        && scope_matches_attempt(scope, attempt)
-                    {
-                        reconcile_edited_start_on(tx, &state, attempt, scope, now, &mut events)?;
-                    }
-                    (false, events)
-                } else if state.status == TaskStatus::Running {
-                    if revision_turn && intent.attempt.status == AttemptStatus::Running {
-                        (true, Vec::new())
-                    } else {
-                        let transition = reduce_task_execution(
-                            &state,
-                            &TaskExecutionEvent::ResumeApplied { scope: scope.clone() },
-                        )?;
-                        (true, persist_task_execution_transition_tx(tx, &transition, None, now)?)
-                    }
+                return Ok(Change {
+                    value: !superseded,
+                    events: Vec::new(),
+                });
+            }
+            if !matches!(turn_state.as_deref(), Some("sending" | "unknown")) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task initial turn is not awaiting a receipt",
+                ));
+            }
+            let (accepted, mut events) = if superseded {
+                tx.execute(
+                    "UPDATE task_attempts SET native_work='observed',
+                         budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,
+                         updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    params![scope.task, scope.r#gen, scope.attempt_id, now],
+                ).map_err(sql_error!())?;
+                let mut events = vec![insert_daemon_event(
+                    tx,
+                    now,
+                    "task.turn_superseded",
+                    "task",
+                    None,
+                    None,
+                    json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}),
+                )?];
+                if !revision_turn
+                    && let Some(attempt) = state.current_attempt.as_ref()
+                    && scope_matches_attempt(scope, attempt)
+                {
+                    reconcile_edited_start_on(tx, &state, attempt, scope, now, &mut events)?;
+                }
+                (false, events)
+            } else if state.status == TaskStatus::Running {
+                if revision_turn && intent.attempt.status == AttemptStatus::Running {
+                    (true, Vec::new())
                 } else {
                     let transition = reduce_task_execution(
                         &state,
-                        &TaskExecutionEvent::LaunchApplied {
+                        &TaskExecutionEvent::ResumeApplied {
                             scope: scope.clone(),
-                            native_work: NativeWorkEvidence::Observed,
-                            now_ms: now,
-                            stop_op_id: stop_op_id.to_owned(),
                         },
                     )?;
-                    let accepted = transition.facts.iter().any(|fact| matches!(fact,
-                        TaskExecutionFact::LaunchApplied { .. }));
-                    (accepted, persist_task_execution_transition_tx(tx, &transition, None, now)?)
-                };
-                tx.execute(
-                "UPDATE task_attempt_custody SET turn_id=?4,turn_start_state='applied',updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND turn_start_op_id=?6 AND turn_id IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, turn_id, now, logical_id],
-            ).map_err(sql_error!())?;
-                if revision_turn && turn_op_id != logical_id {
-                    let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
-                    if let Some(retry) = reason.retry_turn.as_mut() {
-                        retry.applied = true;
-                        write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
-                    }
+                    (
+                        true,
+                        persist_task_execution_transition_tx(tx, &transition, None, now)?,
+                    )
                 }
-                tx.execute(
-                    "UPDATE task_runtime_intents SET state='applied',updated_at=?2
-                 WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
-                    params![scope.op_id, now],
+            } else {
+                let transition = reduce_task_execution(
+                    &state,
+                    &TaskExecutionEvent::LaunchApplied {
+                        scope: scope.clone(),
+                        native_work: NativeWorkEvidence::Observed,
+                        now_ms: now,
+                        stop_op_id: stop_op_id.to_owned(),
+                    },
+                )?;
+                let accepted = transition
+                    .facts
+                    .iter()
+                    .any(|fact| matches!(fact, TaskExecutionFact::LaunchApplied { .. }));
+                (
+                    accepted,
+                    persist_task_execution_transition_tx(tx, &transition, None, now)?,
                 )
-                .map_err(sql_error!())?;
-                if accepted && revision_turn && state.status == TaskStatus::Running {
-                    events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
-                        json!({"scope":scope,"turn_id":turn_id}))?);
+            };
+            tx.execute(
+            "UPDATE task_attempt_custody SET turn_id=?4,turn_start_state='applied',updated_at=?5
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+               AND turn_start_op_id=?6 AND turn_id IS NULL",
+            params![scope.task, scope.r#gen, scope.attempt_id, turn_id, now, logical_id],
+        ).map_err(sql_error!())?;
+            if revision_turn && turn_op_id != logical_id {
+                let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
+                if let Some(retry) = reason.retry_turn.as_mut() {
+                    retry.applied = true;
+                    write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
                 }
-                if accepted {
-                    events.extend(detector::settle_projected_missing_submission_tx(
-                        tx, scope, turn_id, now,
-                    )?);
-                }
-                Ok(Change {
-                    value: accepted,
-                    events,
-                })
+            }
+            tx.execute(
+                "UPDATE task_runtime_intents SET state='applied',updated_at=?2
+             WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
+                params![scope.op_id, now],
+            )
+            .map_err(sql_error!())?;
+            if revision_input {
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET state='applied',updated_at=?2
+                     WHERE op_id=?1 AND state IN ('sending','unknown')",
+                    params![scope.op_id, now],
+                ));
+                events.push(insert_daemon_event(
+                    tx,
+                    now,
+                    "task.revision_acknowledged",
+                    "task",
+                    None,
+                    None,
+                    json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}),
+                )?);
+            }
+            if accepted && revision_turn && state.status == TaskStatus::Running {
+                events.push(insert_daemon_event(
+                    tx,
+                    now,
+                    "task.turn_started",
+                    "task",
+                    None,
+                    None,
+                    json!({"scope":scope,"turn_id":turn_id}),
+                )?);
+            }
+            if accepted {
+                events.extend(detector::settle_projected_missing_submission_tx(
+                    tx, scope, turn_id, now,
+                )?);
+            }
+            Ok(Change {
+                value: accepted,
+                events,
             })
         }
 
@@ -3265,7 +3338,7 @@ pub(super) mod runtime {
             };
             let encoded = encode_runtime_json(&canonical_proof)?;
             if existing.is_some() || matches!(proof, TaskStopProof::ProcessExited { .. }) {
-                require_task_terminal_turn(tx, scope, None, [])?;
+                require_task_terminal_turn(tx, scope)?;
             }
             let stop_reason = TaskIntentReason::read(
                 tx.query_row(
@@ -3513,7 +3586,7 @@ pub(super) mod runtime {
                     "Task WIP writer does not match its retained start",
                 ));
             }
-            require_task_terminal_turn(&self.connection, scope, None, [])?;
+            require_task_terminal_turn(&self.connection, scope)?;
             Ok((start, wip))
         }
 
@@ -3707,7 +3780,7 @@ pub(super) mod runtime {
                         "Task exit evidence does not match its retained Runtime readback",
                     ));
                 }
-                require_task_terminal_turn(tx, start, None, [])?;
+                require_task_terminal_turn(tx, start)?;
                 let mut reason = TaskIntentReason::read(db!(tx.query_row(
                     "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
                     [&readback.op_id],
@@ -3755,7 +3828,7 @@ pub(super) mod runtime {
                         "Task stop exit does not match the recorded process",
                     ));
                 }
-                require_task_terminal_turn(tx, scope, None, [])?;
+                require_task_terminal_turn(tx, scope)?;
                 let mut reason = TaskIntentReason::read(
                     tx.query_row(
                         "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
@@ -3882,7 +3955,7 @@ pub(super) mod runtime {
                 return self.mark_task_start_unknown(start, NativeWorkEvidence::Unknown, now);
             };
             self.task_write(|tx| {
-            require_task_terminal_turn(tx, start, None, [])?;
+            require_task_terminal_turn(tx, start)?;
             let intent = load_task_runtime_intent_on(tx, start)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
             let TaskStopProof::ProcessExited { identity, .. } = &proof else {
@@ -5608,12 +5681,14 @@ pub struct TaskRuntimeIntent {
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
     pub revision_digest: Option<String>,
+    /// An edit sent as ordinary input. Legacy revision RPCs have no input ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_input_operation: Option<String>,
     pub continuation: Option<String>,
     pub recovery_deferred: bool,
     pub recovery_start: Option<CommandScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_exit: Option<TaskStopProof>,
-    pub revision_boundary_deadline_ms: Option<i64>,
     pub changed_at_ms: i64,
 }
 
@@ -5681,7 +5756,6 @@ pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 pub enum TaskIntentWork {
     Dispatch,
     WorkspaceBase,
-    RevisionBoundary,
     Readback,
     RecoverStart,
     ExpireClaim,
@@ -5774,6 +5848,10 @@ pub(super) struct TaskOwnerWaitRow {
 struct TaskIntentReason {
     reason: Option<String>,
     wait: Option<TaskIntentWait>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    revision_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_exit: Option<TaskStopProof>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6235,6 +6313,8 @@ pub(crate) fn persist_task_execution_transition_tx(
         )?;
     }
     if let Some(attempt) = &transition.state.current_attempt {
+        // A replacement planned Start reuses this Attempt. Its original route
+        // and deadline stay here, and its prepared checkout stays in custody.
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
@@ -7009,6 +7089,14 @@ pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
         ));
     }
     Ok(())
+}
+
+fn task_fact_digest(
+    scope: &CommandScope,
+    method: &str,
+    request: &TaskFactRequest,
+) -> Result<Vec<u8>> {
+    canonical::digest(&json!({ "kind": method, "scope": scope, "request": request }))
 }
 
 fn validate_task_credential_digest(digest: &str) -> Result<()> {
@@ -7806,35 +7894,65 @@ impl Store {
         })
     }
 
-    /// Freeze the Runtime that will apply this revision and publish its facts.
-    pub fn bind_task_source_revision(&mut self, revision: &CommandScope) -> Result<()> {
-        self.task_write(|tx| {
-            require_current_task_scope_on(tx, revision)?;
-            let runtime = task_source_runtime_on(tx, revision)?.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Task revision has no opened runtime source",
-                )
-            })?;
-            let changed = db!(tx.execute(
-                "UPDATE task_runtime_intents SET source_runtime_id=?2
-                 WHERE op_id=?1 AND kind='revision_changed' AND scope_json=?3 AND state='sending'
-                   AND (source_runtime_id IS NULL OR source_runtime_id=?2)",
-                params![revision.op_id, runtime.op_id, encode_json(revision)?],
-            ));
-            if changed != 1 {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Task revision source could not be bound to its Runtime",
-                ));
-            }
-            Ok(())
-        })
-    }
-
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    pub fn pending_task_revision_input(
+        &self,
+        runtime: &CommandScope,
+    ) -> Result<Option<(CommandScope, String)>> {
+        self.ensure_committed_reads()?;
+        pending_task_revision_input_on(&self.connection, runtime)
+    }
+
+    /// The host proved that this exact Runtime journal never reserved the send.
+    pub fn settle_unsent_task_revision_input(
+        &mut self,
+        runtime: &CommandScope,
+        scope: &CommandScope,
+        operation: &str,
+        exited: bool,
+        now: i64,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            let Some((pending_scope, pending_operation)) = pending_task_revision_input_on(tx, runtime)? else {
+                return Ok(false);
+            };
+            if pending_scope != *scope || pending_operation != operation
+                || task_source_runtime_on(tx, scope)?.as_ref() != Some(runtime)
+            {
+                return Ok(false);
+            }
+            let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
+            let previous = match &reason.previous_turn_id {
+                Some(turn) => Some(turn.clone()),
+                None => last_task_terminal_turn_on(tx, scope, &runtime.op_id)?,
+            };
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let replan = !exited
+                && state.rev == scope.rev
+                && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                && state.current_attempt.as_ref().is_some_and(|attempt| {
+                    scope.validate_for(attempt).is_ok()
+                        && matches!(attempt.status, AttemptStatus::Starting | AttemptStatus::Running)
+                });
+            db!(tx.execute(
+                "UPDATE task_attempt_custody SET turn_start_state='confirmed_absent',turn_id=?4,updated_at=?5
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id, previous, now],
+            ));
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET state=CASE WHEN ?2 THEN 'planned' ELSE 'superseded' END,
+                     updated_at=?3 WHERE op_id=?1",
+                params![scope.op_id, replan, now],
+            ));
+            reason.wait = None;
+            write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
+            corrections::release_unsent_task_corrections_tx(tx, scope, operation)?;
+            Ok(true)
+        })
     }
 
     /// A frozen input uses the open start or a revision acknowledged by that same Runtime.
@@ -7845,15 +7963,10 @@ impl Store {
         task_source_scope_is_bound_on(&self.connection, &runtime, scope)
     }
 
-    pub fn prove_task_stop_turn<'a>(
-        &self,
-        scope: &CommandScope,
-        pending_source: Option<&CommandScope>,
-        pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
-    ) -> Result<()> {
+    pub fn prove_task_stop_turn(&self, scope: &CommandScope) -> Result<()> {
         self.ensure_committed_reads()?;
         scope.validate()?;
-        require_task_terminal_turn(&self.connection, scope, pending_source, pending)
+        require_task_terminal_turn(&self.connection, scope)
     }
 
     pub fn task_terminal_readback(
@@ -7882,7 +7995,7 @@ impl Store {
             {
                 return Err(unproven_task_terminal_turn());
             }
-            match require_task_terminal_turn(tx, scope, None, []) {
+            match require_task_terminal_turn(tx, scope) {
                 Ok(()) => return Ok(None),
                 Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {}
                 Err(error) => return Err(error),
@@ -7922,10 +8035,8 @@ impl Store {
         })
     }
 
-    /// Bind the digest of the runtime-only Task Attempt credential to the
-    /// already-dispatched start or revision intent.  The credential value is
-    /// deliberately not accepted here; only its caller-computed digest ever
-    /// crosses the Store boundary.
+    /// Bind the digest of the runtime-only Attempt credential to its dispatched start.
+    /// The credential value never crosses the Store boundary.
     pub fn bind_task_credential(&mut self, scope: &CommandScope, digest: &str) -> Result<()> {
         validate_task_credential_digest(digest)?;
         let scope_json = encode_json(scope)?;
@@ -7946,12 +8057,10 @@ impl Store {
                     "Task credential intent is missing",
                 ));
             };
-            if !matches!(kind.as_str(), "start" | "revision_changed")
-                || !matches!(state.as_str(), "sending" | "unknown" | "applied")
-            {
+            if kind != "start" || !matches!(state.as_str(), "sending" | "unknown" | "applied") {
                 return Err(Error::new(
                     ErrorCode::BadState,
-                    "Task credential requires a dispatched start or revision intent",
+                    "Task credential requires a dispatched start",
                 ));
             }
             if retained_scope != scope_json {
@@ -7969,9 +8078,7 @@ impl Store {
                     "Task intent already issued an Attempt credential",
                 ));
             }
-            // A rotated revision gets a fresh credential. Revoke the prior
-            // digest for this Attempt before binding the replacement; this
-            // also keeps an old runtime token from surviving rotation.
+            // A replacement Runtime must retire the previous Runtime's token.
             db!(tx.execute(
                 "UPDATE task_runtime_intents SET credential_digest=NULL
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
@@ -7987,10 +8094,8 @@ impl Store {
         })
     }
 
-    /// Authenticate a Task Attempt credential digest and return a scope fenced
-    /// to the current revision.  A credential is valid only for the exact
-    /// dispatched start/revision intent that issued it; a later revision must
-    /// issue a fresh digest.
+    /// Authenticate the stable Attempt credential, then resolve the currently
+    /// acknowledged input. A legacy rotated credential still names its own ACK.
     pub fn task_credential_scope(&self, digest: &str) -> Result<CommandScope> {
         validate_task_credential_digest(digest)?;
         self.ensure_committed_reads()?;
@@ -8000,25 +8105,31 @@ impl Store {
     fn task_credential_scope_on(connection: &Connection, digest: &str) -> Result<CommandScope> {
         let row: Option<(String, String, i64, i64, String)> = connection
             .query_row(
-                "SELECT i.op_id,i.task_id,i.rev,i.gen,i.attempt_id
-                 FROM task_runtime_intents i
-                 JOIN tasks t ON t.id=i.task_id
+                "SELECT acknowledged.op_id,t.id,t.rev,t.gen,a.attempt_id
+                 FROM task_runtime_intents credential
+                 JOIN tasks t ON t.id=credential.task_id AND t.gen=credential.gen
+                    AND t.current_attempt_id=credential.attempt_id
                  JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
                     AND a.attempt_id=t.current_attempt_id
-                 WHERE i.credential_digest=?1
-                   AND i.kind IN ('start','revision_changed')
-                   AND i.state IN ('sending','unknown','applied')
-                   AND (i.kind='start' OR i.state='applied')
-                   AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
-                   AND t.rev=i.rev
+                 JOIN task_runtime_intents acknowledged
+                    ON acknowledged.task_id=t.id AND acknowledged.gen=t.gen
+                    AND acknowledged.attempt_id=a.attempt_id AND acknowledged.rev=t.rev
+                 WHERE credential.credential_digest=?1
+                   AND (credential.kind='start' AND credential.state IN ('sending','unknown','applied')
+                        OR credential.kind='revision_changed' AND credential.state='applied')
+                   AND (acknowledged.op_id=credential.op_id OR
+                        acknowledged.kind='revision_changed' AND acknowledged.state='applied'
+                        AND CASE WHEN json_valid(acknowledged.reason)
+                            THEN json_extract(acknowledged.reason,'$.revision_input') END=1
+                        AND EXISTS(SELECT 1 FROM task_runtime_intents runtime
+                            WHERE runtime.op_id=acknowledged.source_runtime_id AND runtime.source_state='open'
+                              AND runtime.op_id=COALESCE(credential.source_runtime_id,credential.op_id)))
                    AND NOT EXISTS(
-                     SELECT 1 FROM task_runtime_intents newer
-                     WHERE newer.task_id=i.task_id AND newer.gen=i.gen
-                       AND newer.attempt_id=i.attempt_id
-                       AND newer.rev=i.rev
-                       AND newer.kind IN ('start','revision_changed')
-                       AND (newer.created_at,newer.op_id)>(i.created_at,i.op_id))
-                 ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+                       SELECT 1 FROM task_runtime_intents newer
+                       WHERE newer.task_id=t.id AND newer.gen=t.gen AND newer.attempt_id=a.attempt_id
+                         AND newer.rev=t.rev AND newer.kind IN ('start','revision_changed')
+                         AND (newer.created_at,newer.op_id)>(acknowledged.created_at,acknowledged.op_id))
+                 LIMIT 1",
                 [digest],
                 |row| {
                     Ok((
@@ -8049,6 +8160,47 @@ impl Store {
         Ok(scope)
     }
 
+    pub fn task_fact_replay_scope(
+        &self,
+        credential_digest: &str,
+        method: &str,
+        request: &TaskFactRequest,
+    ) -> Result<Option<CommandScope>> {
+        self.ensure_committed_reads()?;
+        Self::task_fact_replay_scope_on(&self.connection, credential_digest, method, request)
+    }
+
+    fn task_fact_replay_scope_on(
+        conn: &Connection,
+        credential_digest: &str,
+        method: &str,
+        request: &TaskFactRequest,
+    ) -> Result<Option<CommandScope>> {
+        let mut statement = db!(conn.prepare_cached(
+            "SELECT scope.scope_json,a.digest FROM task_admissions a
+             JOIN task_runtime_intents credential ON credential.task_id=a.task_id
+                  AND credential.gen=json_extract(a.receipt,'$.scope.gen')
+                  AND credential.attempt_id=json_extract(a.receipt,'$.scope.attempt_id')
+             JOIN task_runtime_intents scope ON scope.task_id=credential.task_id
+                  AND scope.gen=credential.gen AND scope.attempt_id=credential.attempt_id
+                  AND scope.rev=json_extract(a.receipt,'$.scope.rev')
+             WHERE a.id=?1 AND a.method=?2 AND a.principal='task-runtime'
+               AND credential.credential_digest=?3 AND scope.kind IN ('start','revision_changed')",
+        ));
+        let rows = db!(statement
+            .query_map(params![request.id, method, credential_digest], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            }));
+        for row in rows {
+            let (raw, digest) = db!(row);
+            let scope = runtime::decode_runtime_json::<CommandScope>(&raw)?;
+            if task_fact_digest(&scope, method, request)?.as_slice() == digest {
+                return Ok(Some(scope));
+            }
+        }
+        Ok(None)
+    }
+
     /// Admit one authenticated runtime fact and append its scoped Event in the
     /// same Store transaction as the idempotent receipt.
     pub fn submit_task_fact(
@@ -8063,21 +8215,33 @@ impl Store {
         request.validate(kind)?;
         validate_ulid(&request.id)?;
         let method = kind.method();
-        let payload = json!({
-            "kind": method,
-            "scope": scope,
-            "request": request,
-        });
-        let digest = canonical::digest(&payload)?;
+        let digest = task_fact_digest(scope, method, request)?;
         self.task_write(|tx| {
-            // Verify current fencing before replay as well as before insert:
-            // an old receipt must not be replayable after a revision/Attempt
-            // transition has revoked its scope.
-            if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
-                return Err(Error::new(
-                    ErrorCode::AuthenticationFailed,
-                    "Task Attempt credential changed before submission",
+            // A committed fact is read back under its original authenticated scope.
+            // Only a new fact must carry the presently acknowledged revision.
+            if Self::task_fact_replay_scope_on(tx, credential_digest, method, request)?.as_ref()
+                != Some(scope)
+            {
+                if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
+                    return Err(Error::new(
+                        ErrorCode::AuthenticationFailed,
+                        "Task Attempt credential changed before submission",
+                    ));
+                }
+                let revision_required: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND state='applied'
+                       AND kind='revision_changed' AND
+                       CASE WHEN json_valid(reason) THEN json_extract(reason,'$.revision_input') END=1)",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| row.get(0),
                 ));
+                if request.rev.is_some_and(|rev| rev != scope.rev)
+                    || (revision_required && request.rev.is_none())
+                {
+                    return Err(Error::new(ErrorCode::StaleRevision,
+                        format!("Task result must name acknowledged revision {}", scope.rev)));
+                }
             }
             if let Some(value) = super::tasks::replay::<TaskFactReceipt>(
                 tx,
@@ -8153,6 +8317,8 @@ impl Store {
                 op_id: request.id.clone(),
                 ..scope.clone()
             };
+            // Earlier daemons deserialize the nested request with a strict DTO.
+            let event_request = TaskFactRequest { rev: None, ..request.clone() };
             let event = insert_daemon_event(
                 tx,
                 now,
@@ -8160,7 +8326,7 @@ impl Store {
                 "task",
                 None,
                 None,
-                json!({"task_id": scope.task, "scope": receipt_scope, "request": request}),
+                json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev}),
             )?;
             let value = TaskFactReceipt {
                 scope: receipt_scope,

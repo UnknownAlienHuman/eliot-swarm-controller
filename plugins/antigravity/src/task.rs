@@ -5,8 +5,7 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
-    TaskSourceBatch,
+    TaskAttemptInitialSendParams, TaskNativeSession, TaskSourceBatch,
 };
 use eliot_plugin::{
     CommitSink, PeerClient,
@@ -16,12 +15,16 @@ use eliot_plugin::{
     },
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::{sync::watch, task::JoinHandle};
 
 #[derive(Clone)]
 pub(crate) struct TaskSource {
     scope: CommandScope,
+    input_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
+    turn_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
+    current_rev: Arc<Mutex<i64>>,
     journal: Journal,
     sink: Arc<CommitSink>,
     retained: watch::Sender<u64>,
@@ -50,7 +53,10 @@ impl TaskSource {
         let (retained, retained_rx) = watch::channel(0_u64);
         let (published, published_rx) = watch::channel(false);
         let source = Self {
+            current_rev: Arc::new(Mutex::new(scope.rev)),
             scope,
+            input_scopes: Arc::new(Mutex::new(HashMap::new())),
+            turn_scopes: Arc::new(Mutex::new(HashMap::new())),
             journal: journal.clone(),
             sink: Arc::new(CommitSink::new(peer, credential.clone())),
             retained,
@@ -87,10 +93,58 @@ impl TaskSource {
                 "Antigravity Task source contains a secret binding",
             ));
         }
+        let command_scope = if let Some(command_id) = data.get("command_id").and_then(Value::as_str)
+        {
+            self.input_scopes
+                .lock()
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Antigravity Task input scope is unavailable",
+                    )
+                })?
+                .get(command_id)
+                .cloned()
+        } else {
+            None
+        };
+        let turn_scope = if command_scope.is_none() {
+            if let Some(turn_id) = data.get("turn_id").and_then(Value::as_str) {
+                self.turn_scopes
+                    .lock()
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Antigravity Task turn scope is unavailable",
+                        )
+                    })?
+                    .get(turn_id)
+                    .cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let has_turn_binding = data.get("command_id").and_then(Value::as_str).is_some()
+            || data.get("turn_id").and_then(Value::as_str).is_some();
+        let scope = command_scope.or(turn_scope).map_or_else(
+            || {
+                if has_turn_binding {
+                    Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Antigravity Task event has no exact input scope binding",
+                    ))
+                } else {
+                    Ok(self.scope.clone())
+                }
+            },
+            Ok,
+        )?;
         let batch = TaskSourceBatch {
-            scope: self.scope.clone(),
+            scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(
-                format!("{}\0{native_id}", self.scope.op_id).as_bytes(),
+                format!("{}\0{native_id}", scope.op_id).as_bytes(),
             ),
             cursor: Some(native_id.clone()),
             events: vec![NativeEvent {
@@ -99,6 +153,107 @@ impl TaskSource {
                 data,
                 ts: None,
             }],
+        };
+        self.sink.retain_task(batch, &self.journal).await?;
+        self.retained
+            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
+        Ok(())
+    }
+
+    fn register_input(&self, operation_id: &str, scope: &CommandScope) -> Result<()> {
+        scope.validate()?;
+        if scope.task != self.scope.task
+            || scope.r#gen != self.scope.r#gen
+            || scope.attempt_id != self.scope.attempt_id
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Task input does not name this Attempt",
+            ));
+        }
+        self.input_scopes
+            .lock()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity Task input scope is unavailable",
+                )
+            })?
+            .insert(operation_id.to_owned(), scope.clone());
+        Ok(())
+    }
+
+    fn confirm_turn(&self, scope: &CommandScope, operation_id: &str, turn_id: &str) -> Result<()> {
+        let mut revision = self.current_rev.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity Task revision is unavailable",
+            )
+        })?;
+        if scope.rev < *revision {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Task input revision is older than the acknowledged revision",
+            ));
+        }
+        self.turn_scopes
+            .lock()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity Task turn scope is unavailable",
+                )
+            })?
+            .insert(turn_id.to_owned(), scope.clone());
+        self.input_scopes
+            .lock()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity Task input scope is unavailable",
+                )
+            })?
+            .insert(operation_id.to_owned(), scope.clone());
+        *revision = scope.rev;
+        Ok(())
+    }
+
+    async fn retain_correction(
+        &self,
+        corrections: &eliot_core::TaskInputCorrections,
+        turn_id: &str,
+    ) -> Result<()> {
+        let scope = self
+            .input_scopes
+            .lock()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity Task input scope is unavailable",
+                )
+            })?
+            .get(&corrections.operation_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Antigravity correction scope was not registered",
+                )
+            })?;
+        let native_id = corrections.native_id();
+        let event = NativeEvent {
+            kind: "turn.notice".to_owned(),
+            native_id: native_id.clone(),
+            data: json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
+            ts: None,
+        };
+        let batch = TaskSourceBatch {
+            scope: scope.clone(),
+            batch_id: eliot_core::task_revision_digest(
+                format!("{}\0{native_id}", scope.op_id).as_bytes(),
+            ),
+            cursor: Some(native_id),
+            events: vec![event],
         };
         self.sink.retain_task(batch, &self.journal).await?;
         self.retained
@@ -123,10 +278,17 @@ pub(crate) struct TaskRuntime {
     pub(crate) start_digest: [u8; 32],
     pub(crate) source: TaskSource,
     pub(crate) publisher: JoinHandle<Result<()>>,
-    pub(crate) initial_send: Option<([u8; 32], Option<String>)>,
-    pub(crate) revision: Option<eliot_core::TaskRevisionAck>,
+    pub(crate) initial_send: HashMap<String, TaskSendReceipt>,
+    pub(crate) current_turn: Option<String>,
     pub(crate) session: crate::session::Session,
-    pub(crate) workspace: std::path::PathBuf,
+}
+
+#[derive(Clone)]
+pub(crate) struct TaskSendReceipt {
+    digest: [u8; 32],
+    scope: CommandScope,
+    turn_id: Option<String>,
+    corrections: Option<eliot_core::TaskInputCorrections>,
 }
 
 impl Drop for TaskRuntime {
@@ -169,52 +331,113 @@ impl TaskRuntime {
         let params: TaskAttemptInitialSendParams = serde_json::from_value(raw.clone())
             .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task input"))?;
         params.validate()?;
-        if params.scope != self.scope {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Antigravity Task input differs from its Attempt scope",
-            ));
-        }
-        if params.corrections.is_some()
-            || params.next_turn_op_id.is_some()
-            || params.config.effort_override.is_some()
+        let current_rev = *self.source.current_rev.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity Task scope is unavailable",
+            )
+        })?;
+        if params.scope.task != self.scope.task
+            || params.scope.r#gen != self.scope.r#gen
+            || params.scope.attempt_id != self.scope.attempt_id
+            || (params.scope.rev > current_rev && params.corrections.is_none())
         {
             return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Antigravity Task input differs from its current Attempt revision",
+            ));
+        }
+        if params.config.effort_override.is_some() {
+            return Err(Error::new(
                 ErrorCode::Unsupported,
-                "Antigravity Task corrections and detector steer are unsupported",
+                "Antigravity Task detector steer is unsupported",
             ));
         }
         let digest = journal::digest(raw)?;
-        if let Some((previous, turn_id)) = &self.initial_send {
-            if previous != &digest {
+        let operation_id = params
+            .next_turn_op_id
+            .as_deref()
+            .or_else(|| {
+                params
+                    .corrections
+                    .as_ref()
+                    .map(|input| input.operation_id.as_str())
+            })
+            .unwrap_or(&params.scope.op_id)
+            .to_owned();
+        if let Some(previous) = self.initial_send.get(&operation_id).cloned() {
+            if previous.digest != digest || previous.scope != params.scope {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "Antigravity Task input ID was reused with different content",
                 ));
             }
-            let turn_id = turn_id
+            let turn_id = previous
+                .turn_id
                 .clone()
-                .or(self.session.task_read_turn(&self.scope.op_id).await)
+                .or(self.session.task_read_turn(&operation_id).await)
                 .ok_or_else(|| {
                     Error::new(
                         ErrorCode::Unknown,
                         "Antigravity Task input outcome is unresolved",
                     )
                 })?;
-            self.initial_send = Some((digest, Some(turn_id.clone())));
+            self.initial_send
+                .get_mut(&operation_id)
+                .expect("receipt was checked")
+                .turn_id = Some(turn_id.clone());
+            if let Some(corrections) = &previous.corrections {
+                self.source.retain_correction(corrections, &turn_id).await?;
+            }
+            self.source
+                .confirm_turn(&previous.scope, &operation_id, &turn_id)?;
+            self.current_turn = Some(turn_id.clone());
             return Ok(json!({"turn_id": turn_id}));
         }
+        if params.scope.rev < current_rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Antigravity Task input revision is older than the acknowledged revision",
+            ));
+        }
+        self.source
+            .require_settled()
+            .await
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         if !self.session.task_is_idle().await {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Antigravity Task session is not proven idle",
             ));
         }
-        self.initial_send = Some((digest, None));
-        let response = self
-            .session
-            .task_send(&self.scope.op_id, &params.text)
-            .await?;
+        if params.previous_turn_id.as_deref() != self.current_turn.as_deref() {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Antigravity Task input does not follow the exact retained turn boundary",
+            ));
+        }
+        self.initial_send.insert(
+            operation_id.clone(),
+            TaskSendReceipt {
+                digest,
+                scope: params.scope.clone(),
+                turn_id: None,
+                corrections: params.corrections.clone(),
+            },
+        );
+        self.source.register_input(&operation_id, &params.scope)?;
+        let text = std::iter::once(params.text.as_str())
+            .chain(params.correction_texts.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let response = match self.session.task_send(&operation_id, &text).await {
+            Ok(response) => response,
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                self.initial_send.remove(&operation_id);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let turn_id = response
             .get("turn_id")
             .and_then(Value::as_str)
@@ -226,7 +449,16 @@ impl TaskRuntime {
                 )
             })?
             .to_owned();
-        self.initial_send = Some((digest, Some(turn_id.clone())));
+        self.initial_send
+            .get_mut(&operation_id)
+            .expect("send receipt was retained")
+            .turn_id = Some(turn_id.clone());
+        if let Some(corrections) = &params.corrections {
+            self.source.retain_correction(corrections, &turn_id).await?;
+        }
+        self.source
+            .confirm_turn(&params.scope, &operation_id, &turn_id)?;
+        self.current_turn = Some(turn_id.clone());
         Ok(json!({"turn_id": turn_id}))
     }
 
@@ -234,10 +466,16 @@ impl TaskRuntime {
         let command: TaskTurnCommand = serde_json::from_value(raw.clone())
             .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task turn control"))?;
         command.validate()?;
+        let current_rev = *self.source.current_rev.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Antigravity Task revision is unavailable",
+            )
+        })?;
         if command.scope.task != self.scope.task
             || command.scope.r#gen != self.scope.r#gen
             || command.scope.attempt_id != self.scope.attempt_id
-            || command.scope.rev != self.scope.rev
+            || command.scope.rev != current_rev
             || command.runtime_id != self.scope.op_id
         {
             return Err(Error::new(
@@ -247,33 +485,41 @@ impl TaskRuntime {
         }
         let state = match command.action {
             TaskTurnAction::Steer { .. } => TaskTurnControlState::Unsupported,
-            TaskTurnAction::Interrupt
-                if self
-                    .session
-                    .task_read_turn(&self.scope.op_id)
-                    .await
-                    .as_deref()
-                    == Some(&command.turn_id) =>
-            {
-                match self
-                    .session
-                    .task_interrupt(&command.scope.op_id, &command.turn_id)
-                    .await
+            TaskTurnAction::Interrupt => {
+                let operation_id = self
+                    .initial_send
+                    .iter()
+                    .find(|(_, receipt)| receipt.turn_id.as_deref() == Some(&command.turn_id))
+                    .map(|(operation_id, _)| operation_id.as_str())
+                    .unwrap_or(&self.scope.op_id);
+                if self.session.task_read_turn(operation_id).await.as_deref()
+                    != Some(&command.turn_id)
                 {
-                    Ok(value) if value["state"] == "applied" || value["state"] == "interrupted" => {
-                        TaskTurnControlState::Applied
+                    TaskTurnControlState::Refused
+                } else {
+                    match self
+                        .session
+                        .task_interrupt(operation_id, &command.turn_id)
+                        .await
+                    {
+                        Ok(value)
+                            if value["state"] == "applied" || value["state"] == "interrupted" =>
+                        {
+                            TaskTurnControlState::Applied
+                        }
+                        Ok(value)
+                            if value["state"] == "refused" || value["state"] == "rejected" =>
+                        {
+                            TaskTurnControlState::Refused
+                        }
+                        Ok(_) => TaskTurnControlState::Unknown,
+                        Err(error) if error.code == ErrorCode::NativeRejected => {
+                            TaskTurnControlState::Refused
+                        }
+                        Err(_) => TaskTurnControlState::Unknown,
                     }
-                    Ok(value) if value["state"] == "refused" || value["state"] == "rejected" => {
-                        TaskTurnControlState::Refused
-                    }
-                    Ok(_) => TaskTurnControlState::Unknown,
-                    Err(error) if error.code == ErrorCode::NativeRejected => {
-                        TaskTurnControlState::Refused
-                    }
-                    Err(_) => TaskTurnControlState::Unknown,
                 }
             }
-            TaskTurnAction::Interrupt => TaskTurnControlState::Refused,
         };
         let receipt = TaskTurnControlReceipt {
             scope: command.scope,
@@ -292,104 +538,6 @@ impl TaskRuntime {
                 "Antigravity Task control receipt could not be encoded",
             )
         })
-    }
-
-    pub(crate) async fn revision_ready(&self, scope: &CommandScope) -> Result<Value> {
-        self.require_attempt(scope)?;
-        if scope.rev != self.scope.rev {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity Task revision update requires a new Attempt",
-            ));
-        }
-        self.source.require_settled().await?;
-        Ok(Value::Bool(self.session.task_is_idle().await))
-    }
-
-    pub(crate) async fn revision(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskRevisionChangedParams = serde_json::from_value(raw.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid Antigravity Task revision"))?;
-        params.validate()?;
-        self.require_attempt(&params.scope)?;
-        if params.scope != self.scope {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity Task revision update requires a new Attempt",
-            ));
-        }
-        if !self.session.task_is_idle().await {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Antigravity Task has no terminal turn boundary",
-            ));
-        }
-        let path = self.workspace.join(".swarm").join("task.md");
-        let expected = params.task_md_digest.clone();
-        let matches = tokio::task::spawn_blocking(move || {
-            use std::io::Read as _;
-            let file = std::fs::File::open(path)?;
-            let mut bytes = Vec::new();
-            file.take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            Ok::<_, std::io::Error>(
-                bytes.len() <= eliot_core::limits::MAX_FRAME_BYTES
-                    && eliot_core::task_revision_digest(&bytes) == expected,
-            )
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task card read did not finish"))?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Antigravity Task card could not be read",
-            )
-        })?;
-        if !matches {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Antigravity Task card differs from its authorized revision",
-            ));
-        }
-        let ack = TaskRevisionAck {
-            scope: params.scope,
-            task_md_digest: params.task_md_digest,
-        };
-        self.revision = Some(ack.clone());
-        serde_json::to_value(ack).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task revision ACK could not be encoded",
-            )
-        })
-    }
-
-    pub(crate) fn revision_readback(&self, request: &TaskRevisionChangedParams) -> Result<Value> {
-        if self.revision.as_ref().is_some_and(|ack| {
-            ack.scope == request.scope && ack.task_md_digest == request.task_md_digest
-        }) {
-            serde_json::to_value(self.revision.as_ref()).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Task revision ACK could not be encoded",
-                )
-            })
-        } else {
-            Ok(Value::Null)
-        }
-    }
-
-    fn require_attempt(&self, scope: &CommandScope) -> Result<()> {
-        scope.validate()?;
-        if scope.task != self.scope.task
-            || scope.r#gen != self.scope.r#gen
-            || scope.attempt_id != self.scope.attempt_id
-        {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Antigravity Task command names another Attempt",
-            ));
-        }
-        Ok(())
     }
 
     pub(crate) async fn initial_readback(&self, raw: &Value) -> Result<Value> {

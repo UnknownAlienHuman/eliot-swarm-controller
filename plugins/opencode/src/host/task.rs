@@ -6,14 +6,12 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, NativeEvent, RuntimeDeadlines, TaskAttemptInitialSendParams,
-    TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
-    TaskSourceBatch,
+    TaskAttemptStartParams, TaskNativeSession, TaskSourceBatch,
 };
 use eliot_plugin::{
     CommitSink,
     peer::task_source::{self, PublicationErrors},
 };
-use std::io::Read as _;
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -32,14 +30,20 @@ pub(crate) struct TaskSource {
 }
 
 impl TaskSource {
-    pub(crate) fn pulse_progress(&self, turn_id: &str) {
-        let scope = serde_json::to_value(&self.scope).ok();
+    pub(crate) fn pulse_progress(&self, turn_id: &str, scope: &CommandScope) {
+        let scope = serde_json::to_value(scope).ok();
         self.progress
             .pulse(Some(self.peer.clone()), turn_id, &self.credential, scope);
     }
 
-    pub(crate) async fn retain(
+    pub(crate) async fn retain(&self, kind: &str, native_id: String, data: Value) -> Result<()> {
+        self.retain_for_scope(&self.scope, kind, native_id, data)
+            .await
+    }
+
+    pub(crate) async fn retain_for_scope(
         &self,
+        scope: &CommandScope,
         kind: &str,
         native_id: String,
         mut data: Value,
@@ -60,9 +64,9 @@ impl TaskSource {
             ));
         }
         let batch = TaskSourceBatch {
-            scope: self.scope.clone(),
+            scope: scope.clone(),
             batch_id: eliot_core::task_revision_digest(
-                format!("{}\0{native_id}", self.scope.op_id).as_bytes(),
+                format!("{}\0{native_id}", scope.op_id).as_bytes(),
             ),
             cursor: Some(native_id.clone()),
             events: vec![NativeEvent {
@@ -164,16 +168,22 @@ async fn watch_runtime(
             let _guard = source.interrupt_guard.lock().await;
             let status = events.current_status().await?;
             let turn = status.active_turn_id.as_deref();
+            let scope = status
+                .turn_input
+                .as_ref()
+                .and_then(|input| input.scope.clone())
+                .unwrap_or_else(|| source.scope.clone());
             let notice = eliot_core::task_revision_digest(
                 format!(
                     "opencode-runtime\0{}\0{}\0{reason}",
-                    source.scope.op_id,
+                    scope.op_id,
                     turn.unwrap_or_default()
                 )
                 .as_bytes(),
             );
             source
-                .retain(
+                .retain_for_scope(
+                    &scope,
                     "turn.notice",
                     notice.clone(),
                     json!({
@@ -188,7 +198,7 @@ async fn watch_runtime(
                     .journal
                     .begin(
                         notice,
-                        Some(source.scope.rev),
+                        Some(scope.rev),
                         "turn/interrupt",
                         &json!({"threadId":session_id,"turnId":turn}),
                     )
@@ -217,19 +227,21 @@ async fn watch_runtime(
 struct TurnReceipt {
     digest: [u8; 32],
     turn_id: Option<String>,
+    command_id: String,
+    scope: CommandScope,
+    corrections: Option<eliot_core::TaskInputCorrections>,
 }
 
 pub(super) struct TaskSession {
     scope: CommandScope,
     native: TaskNativeSession,
-    workspace: PathBuf,
     pub(super) server: OwnedServer,
     pub(super) events: EventHandle,
     source: TaskSource,
     publisher: JoinHandle<Result<()>>,
     watchdog: JoinHandle<Result<()>>,
     turn: Option<TurnReceipt>,
-    revision: Option<TaskRevisionAck>,
+    prior_turns: std::collections::HashMap<String, TurnReceipt>,
 }
 
 impl Drop for TaskSession {
@@ -273,16 +285,23 @@ impl TaskSession {
         Ok(status.ready
             && status.failure.is_none()
             && status.active_turn_id.is_none()
-            && (self.turn.is_none() || status.last_turn.as_ref().is_some_and(|turn| turn.terminal)))
+            && self.turn.as_ref().is_none_or(|receipt| {
+                receipt.turn_id.as_ref().is_some_and(|turn_id| {
+                    status
+                        .last_turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.turn_id == *turn_id && turn.terminal)
+                })
+            }))
     }
 
     async fn send(&mut self, raw: &Value) -> Result<Value> {
         let params: TaskAttemptInitialSendParams = decode(raw, "invalid OpenCode Task input")?;
         params.validate()?;
-        if params.scope != self.scope {
+        if params.scope.execution_scope() != self.scope.execution_scope() {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "OpenCode Task input differs from the authorized start scope",
+                "OpenCode Task input differs from the authorized Attempt",
             ));
         }
         if params.next_turn_op_id.is_some() || params.config.effort_override.is_some() {
@@ -297,24 +316,57 @@ impl TaskSession {
                 "OpenCode Task input contains a Runtime credential",
             ));
         }
+        if params
+            .correction_texts
+            .iter()
+            .any(|text| self.source.secrets.contains_native_secret(text))
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "OpenCode Task correction contains a Runtime credential",
+            ));
+        }
+        let command_id = params.corrections.as_ref().map_or_else(
+            || params.scope.op_id.clone(),
+            |proof| proof.operation_id.clone(),
+        );
         let digest = journal::digest(raw)?;
-        if let Some(previous) = &self.turn {
+        if let Some(previous) = self.prior_turns.get(&command_id).or_else(|| {
+            self.turn
+                .as_ref()
+                .filter(|turn| turn.command_id == command_id)
+        }) {
             if previous.digest != digest {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "OpenCode Task input was already bound to different content",
                 ));
             }
-            return previous
-                .turn_id
-                .as_ref()
-                .map(|turn_id| json!({"turn_id":turn_id}))
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "OpenCode Task input has no proven native delivery",
-                    )
-                });
+            let Some(turn_id) = &previous.turn_id else {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "OpenCode Task input has no proven native delivery",
+                ));
+            };
+            if let Some(corrections) = &previous.corrections {
+                self.source.retain_for_scope(
+                    &previous.scope,
+                    "turn.notice",
+                    corrections.native_id(),
+                    json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
+                ).await?;
+            }
+            return Ok(json!({"turn_id":turn_id}));
+        }
+        let correction = params.corrections.is_some();
+        if params.scope.rev < self.scope.rev
+            || (params.scope.rev == self.scope.rev && params.scope != self.scope)
+            || (params.scope.rev > self.scope.rev && !correction)
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "OpenCode Task input revision is stale or lacks its correction proof",
+            ));
         }
         if !self.is_idle().await? || self.publisher.is_finished() {
             return Err(Error::new(
@@ -322,21 +374,58 @@ impl TaskSession {
                 "OpenCode Task source or execution lane is unavailable",
             ));
         }
+        if params.scope.rev > self.scope.rev
+            && let Some(previous) = &self.turn
+            && params.previous_turn_id != previous.turn_id
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "OpenCode Task correction does not follow the exact retained terminal turn",
+            ));
+        }
         let until = Instant::now() + RPC_TIMEOUT;
         let started = ActiveInstant::now()?;
         self.source
             .activity
             .send_modify(|activity| activity.turn = Some(started));
+        let scope = params.scope.clone();
+        let previous_command = self.turn.take().map(|previous| {
+            let id = previous.command_id.clone();
+            self.prior_turns.insert(id.clone(), previous);
+            id
+        });
         self.turn = Some(TurnReceipt {
             digest,
             turn_id: None,
+            command_id: command_id.clone(),
+            scope: scope.clone(),
+            corrections: params.corrections.clone(),
         });
-        let inbox = self
+        let native_text = if params.correction_texts.is_empty() {
+            params.text.clone()
+        } else {
+            format!(
+                "{}\n\n{}",
+                params.text,
+                params.correction_texts.join("\n\n")
+            )
+        };
+        let inbox_result = self
             .server
             .http()
-            .prompt_with_delivery(&self.native.native_ref, &params.text, Some("queue"), until)
-            .await
-            .map_err(native_effect_error)?;
+            .prompt_with_delivery(&self.native.native_ref, &native_text, Some("queue"), until)
+            .await;
+        let inbox = match inbox_result {
+            Ok(inbox) => inbox,
+            Err(outcome) => {
+                let error = native_effect_error(outcome);
+                if error.code == ErrorCode::NativeNotDispatched {
+                    self.turn = previous_command.and_then(|id| self.prior_turns.remove(&id));
+                    self.source.activity.send_replace(TaskActivity::default());
+                }
+                return Err(error);
+            }
+        };
         if inbox.session_id != self.native.native_ref {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -344,86 +433,24 @@ impl TaskSession {
             ));
         }
         self.events
-            .associate_inbox(self.scope.op_id.clone(), inbox.id, Vec::new())
+            .associate_task_inbox(scope.clone(), command_id.clone(), inbox.id, Vec::new())
             .await?;
-        let turn_id = self
-            .events
-            .await_association(&self.scope.op_id, until)
-            .await?;
+        let turn_id = self.events.await_association(&command_id, until).await?;
         self.turn.as_mut().expect("original input retained").turn_id = Some(turn_id.clone());
+        if let Some(corrections) = &params.corrections {
+            self.source.retain_for_scope(&scope, "turn.notice", corrections.native_id(), json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id})).await?;
+        }
+        if scope.rev > self.scope.rev {
+            self.scope = scope.clone();
+        }
         Ok(json!({"turn_id":turn_id}))
-    }
-
-    async fn revision(&mut self, raw: &Value) -> Result<Value> {
-        let params: TaskRevisionChangedParams = decode(raw, "invalid OpenCode Task revision")?;
-        params.validate()?;
-        self.require_owner(&params.scope)?;
-        if let Some(ack) = &self.revision
-            && ack.scope.op_id == params.scope.op_id
-        {
-            if ack.scope != params.scope || ack.task_md_digest != params.task_md_digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "OpenCode Task revision differs from its retained ACK",
-                ));
-            }
-            return encode(ack);
-        }
-        if params.scope != self.scope {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "OpenCode Task in-place revision and credential rotation are unsupported",
-            ));
-        }
-        if !self.is_idle().await? {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "OpenCode Task has no proven terminal turn boundary",
-            ));
-        }
-        let path = self.workspace.join(".swarm").join("task.md");
-        let card = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(path)?;
-            let mut card = Vec::new();
-            file.take(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1)
-                .read_to_end(&mut card)?;
-            Ok::<_, std::io::Error>(card)
-        })
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "OpenCode Task card read did not finish",
-            )
-        })?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "OpenCode Task card could not be read",
-            )
-        })?;
-        if card.len() > eliot_core::limits::MAX_FRAME_BYTES
-            || eliot_core::task_revision_digest(&card) != params.task_md_digest
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "OpenCode Task card differs from its authorized revision",
-            ));
-        }
-        let ack = TaskRevisionAck {
-            scope: params.scope,
-            task_md_digest: params.task_md_digest,
-        };
-        let response = encode(&ack)?;
-        self.revision = Some(ack);
-        Ok(response)
     }
 
     async fn control(&self, raw: &Value) -> Result<Value> {
         let command: TaskTurnCommand = decode(raw, "invalid OpenCode Task turn control")?;
         command.validate()?;
         self.require_owner(&command.scope)?;
-        if command.scope.rev != self.scope.rev || command.runtime_id != self.scope.op_id {
+        if command.scope.rev != self.scope.rev || command.runtime_id != self.source.scope.op_id {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "OpenCode Task turn control does not match its Runtime revision",
@@ -457,7 +484,12 @@ impl TaskSession {
         };
         if state != TaskTurnControlState::Unknown {
             self.source
-                .retain("turn.notice", receipt.native_id(), receipt.source_data()?)
+                .retain_for_scope(
+                    &self.scope,
+                    "turn.notice",
+                    receipt.native_id(),
+                    receipt.source_data()?,
+                )
                 .await?;
         }
         encode(&receipt)
@@ -516,43 +548,11 @@ impl OpenCodePlugin {
         match method {
             "task.start_readback" => {
                 let scope: CommandScope = decode(raw, "invalid OpenCode Task start readback")?;
-                if scope == task.scope {
+                if scope == task.source.scope {
                     encode(&task.native)
                 } else {
                     Ok(Value::Null)
                 }
-            }
-            "task.revision_ready" => {
-                let scope: CommandScope = decode(raw, "invalid OpenCode Task revision readiness")?;
-                task.require_owner(&scope)?;
-                if scope.rev == task.scope.rev {
-                    Ok(json!(task.is_idle().await?))
-                } else {
-                    Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "OpenCode Task in-place revision is unsupported",
-                    ))
-                }
-            }
-            "task.revision_readback" => {
-                let request: TaskRevisionChangedParams =
-                    decode(raw, "invalid OpenCode Task revision readback")?;
-                task.require_owner(&request.scope)?;
-                if let Some(receipt) = &task.revision
-                    && receipt.scope == request.scope
-                    && receipt.task_md_digest == request.task_md_digest
-                {
-                    return encode(receipt);
-                }
-                Ok(Value::Null)
-            }
-            "task.revision_changed" => {
-                // The daemon carries the optional credential beside the revision.
-                let mut params = raw.clone();
-                if let Some(fields) = params.as_object_mut() {
-                    fields.remove("task_credential");
-                }
-                task.revision(&params).await
             }
             "task.initial_send" => task.send(raw).await,
             "task.initial_readback" => Ok(Value::Null),
@@ -875,14 +875,13 @@ impl OpenCodePlugin {
         let task = TaskSession {
             scope: params.scope,
             native,
-            workspace,
             server,
             events,
             source,
             publisher,
             watchdog,
             turn: None,
-            revision: None,
+            prior_turns: std::collections::HashMap::new(),
         };
         if resumed {
             task.events

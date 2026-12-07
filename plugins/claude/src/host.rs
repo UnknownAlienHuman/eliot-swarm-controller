@@ -2554,6 +2554,7 @@ fn claude_manifest() -> PluginManifest {
             native_children: false,
             discover: false,
             observe: false,
+            task_live_edits: false,
         },
         BTreeMap::from([(
             "controlled".to_owned(),

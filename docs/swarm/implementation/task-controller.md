@@ -12,7 +12,9 @@
 
 **Инварианты.**
 - Агенту не верим: «готово» принимается только от аутентифицированной команды текущего Attempt и только вместе с проверками, которые запускает демон.
-- Правка задачи (rev+1) снимает допуски кандидата прежней ревизии.
+- Правка задачи (rev+1) снимает допуски кандидата прежней ревизии. Running executor получает её через существующий correction input после доказанного terminal boundary. Если точный Runtime journal не содержит записи dispatch, controller восстанавливает предыдущий terminal turn и возвращает актуальную правку в `planned`; после доказанного exit такая отправка снимается до проверки terminal custody. При наличии записи dispatch исход разрешается по исходной квитанции. Edit во время интеграции ждёт publication reconcile и существующего follow-up/cancel решения.
+- Первый выпуск восстанавливает сохранённые квитанции correction до проверки terminal custody. Новые отправки остаются в `planned`, пока предыдущий выпуск, на который возможен откат, не получит то же восстановление. Stop и Resume применяют новую редакцию в переходный период.
+- Attached adapters compare the correction predecessor with the exact terminal turn they retain. An idle or source preflight that refuses a fresh operation before native input returns `NativeNotDispatched`; the previous turn stays bound for the next eligible send. A resumed OpenCode session proves native idle at attachment and uses the Store predecessor until it observes its first locally bound turn.
 - Качество и повторное ложное «готово» требуют вердикта разбора перед заменой. Проверенный отказ маршрута допускает явно настроенный fallback через тот же gate replace_executor; смерть процесса сначала восстанавливает то же исполнение.
 - Разбор всегда через held(analysis): во время разбора в worktree нет второго писателя.
 - done ставят интегратор по доказательству опубликованного дерева/OID либо приёмка report/no_change по gate accept_review. Завершение всех дочерних запускает проверку исходной цели по report, а не подменяет её.
@@ -40,7 +42,12 @@ Stage 8 callback and committed continuation evidence — [existing false-done co
 - Attempt: ревизия Task, роль, номер (у роли executor номер и есть поколение), Runtime, worktree, id команды запуска, привязка нативной сессии. Команды и нативные ходы остаются своими фактами, внутрь Task не копируются.
 - В строке Task в Store хранятся поля автомата (automata.md), исходный запрос владельца и область записи (нужна условию claim); полный снимок определения сохраняется транзакционно для экспорта, затем доступен как task.md в work-truth.git ([store.md](store.md)). Сбой до экспорта не теряет критерии.
 
-Проверяются замороженные критерии, scope и входы проверок. Правка повышает ревизию, снимает допуски и требует нового результата. Изменения, внесённые check runner, не считаются прогрессом агента. Таймер периодического Goal не переносится в Task: controller реагирует на события и ближайшие дедлайны.
+Проверяются замороженные критерии, scope и входы проверок. Правка повышает ревизию, снимает допуски и требует нового результата. Если текущий executor может продолжить, обновлённое определение становится следующим ordinary correction input ????? ?????????? ???????. Attempt, generation, credential ? native session ???????????. ?????? committed receipt
+????? input ?????????? acknowledged rev. ????? ??????? ??????????????? edit executor ???? ????????? ?? ? result,
+? Store ????????? ?????????? ??? ??????????? rev. ???? manifest ??????????? Runtime ?? ????????? ????????? live edits,
+controller ????????? input ? planned ? ???????? ?????????, ??? ??? ????? definition ????????? stop ? resume.
+?????????, ????????? check runner, ?? ????????? ?????????? ??????. ?????? ?????????????? Goal ?? ??????????? ? Task:
+controller ????????? ?? ??????? ? ????????? ????????.
 
 ### Folder intake
 
