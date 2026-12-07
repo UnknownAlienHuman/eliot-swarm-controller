@@ -94,6 +94,7 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
         args.remove("instruction_sources");
         args.remove(LAUNCH_SOURCE_RULES_ARG);
+        args.remove(STAND_CHAT_PARENT_IDENTITY_ARG);
         if args.get("admission_mode").and_then(Value::as_str) == Some("arbitrated_direct") {
             args.remove("admission_mode");
         }

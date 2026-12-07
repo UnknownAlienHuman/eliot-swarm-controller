@@ -9,7 +9,7 @@ pub mod rpc;
 pub use api::{
     DEFAULT_GIT_FETCH_TIMEOUT_MS, DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitFetch,
     FrozenGitIntegrate, GitFetchDefinitionArgs, GitFetchOutcome, GitIntegrateDefinitionArgs,
-    GitIntegrateOutcome, ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
+    GitIntegrateOutcome,
 };
 
 mod agent_start;
@@ -3613,6 +3613,34 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
 
     next.updated_at = now;
     Ok((next, effects))
+}
+
+/// Advisory code carried by the existing rollback-compatible native warning.
+pub const MUSE_WORKFLOW_CHILD_CODE: &str = "muse_workflow_child";
+
+/// Parent binding of an observational workflow revision. A child has no
+/// independent control, turn, or session identity in Swarm.
+pub fn workflow_child_parent(data: &Value) -> Result<(&str, &str)> {
+    let text = |key: &str| {
+        data[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid native workflow child fact"))
+    };
+    for key in ["workflow_run_id", "item_id", "child_id", "status"] {
+        text(key)?;
+    }
+    if data["revision"]
+        .as_i64()
+        .is_none_or(|revision| revision <= 0)
+        || data["attempt"].as_i64().is_none()
+    {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid native workflow child revision",
+        ));
+    }
+    Ok((text("session_id")?, text("turn_id")?))
 }
 
 fn record_serving_model(agent: &mut Agent, model: String) {

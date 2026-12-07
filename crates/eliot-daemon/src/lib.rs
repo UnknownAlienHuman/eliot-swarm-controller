@@ -35,6 +35,7 @@ pub(crate) mod scripts;
 mod setup;
 mod skill;
 mod stand_cleanup;
+mod store_task_controls;
 mod turn_preview;
 mod update_backup;
 mod work_truth;

@@ -162,7 +162,7 @@ pub use update_health::{
 };
 
 pub use goals::{
-    AssignmentGoal, CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GOAL_CHECK_HISTORY_LIMIT,
+    CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GOAL_CHECK_HISTORY_LIMIT,
     GOAL_CHECK_HISTORY_MIN_SAMPLES, GoalCheckDeadlineSource, GoalCheckDeadlineStatus,
     GoalClearRequest, GoalContinuationStage, GoalCostLimit, GoalCounters, GoalDefinition,
     GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode, GoalPauseRequest, GoalResumeRequest,
@@ -291,7 +291,6 @@ pub use wakes::{
     AgentWakeCondition, AgentWakeRequest, AgentWakeResponse, DEFAULT_AGENT_WAKE_TIMEOUT_SECS,
     MAX_AGENT_WAKE_ID_BYTES, MAX_AGENT_WAKE_PATH_BYTES, MAX_AGENT_WAKE_PATH_COMPONENTS,
     MAX_AGENT_WAKE_RUN_ID_BYTES, MAX_AGENT_WAKE_TIMEOUT_SECS, MAX_AGENT_WAKE_TURN_ID_BYTES,
-    ScriptCustody, ScriptDirectExit, ScriptProcessResult, ScriptRunApplied,
 };
 pub use workspaces::{ManagedWorkspaceView, WorkspaceListRequest, WorkspaceListResponse};
 

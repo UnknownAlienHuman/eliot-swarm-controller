@@ -261,7 +261,9 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.note_unknown_id(id, "store_command_read_unknown");
+        self.inner
+            .bus
+            .note_unknown_id(id, "store_command_read_unknown");
         self.signal_progress();
     }
 
@@ -277,7 +279,9 @@ impl Router {
             &[("command", id)],
             Some(&error),
         );
-        self.note_unknown_id(id, "store_dispatch_busy_unknown");
+        self.inner
+            .bus
+            .note_unknown_id(id, "store_dispatch_busy_unknown");
         self.signal_progress();
     }
 
@@ -1141,8 +1145,6 @@ impl Router {
             force_mode: MODE_FORCE,
             secrets: Arc::clone(&self.inner.secrets),
             bus: self.inner.bus.clone(),
-            unknown_commands: Arc::clone(&self.inner.unknown_commands),
-            unknown_causes: Arc::clone(&self.inner.unknown_causes),
         };
         let receipt = self
             .inner

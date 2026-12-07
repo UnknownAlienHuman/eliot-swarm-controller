@@ -1494,7 +1494,11 @@ impl Store {
                         "handoff",
                         Some(num),
                         Some(agent.generation),
-                        json!({"reason": candidate.reason, "message": message}),
+                        json!({
+                            "reason": candidate.reason,
+                            "message": message,
+                            "refusal_event_seq": candidate.refusal_event_seq,
+                        }),
                     )?);
                 }
                 Self::record_automatic_handoff_refusal_tx(&tx, &agent, now)?;
@@ -1667,6 +1671,19 @@ impl Store {
                 };
                 super::super::coordination::sync_owner_wait_tx(&tx, &blocker, Some(&wait), now)?;
             }
+            let mut data = json!({
+                "reason": candidate.reason,
+                "kind": candidate.kind,
+                "message": core::bound_chars(message, 512),
+                "withheld_routes_blocked": withheld_routes_blocked,
+                "waiting_turn": waiting_turn,
+                "resume_blocker": resume_blocker,
+            });
+            if candidate.reason == HandoffReason::CyberPolicy
+                && let Some(seq) = candidate.refusal_event_seq
+            {
+                data["refusal_event_seq"] = json!(seq);
+            }
             let event = insert_daemon_event(
                 &tx,
                 now,
@@ -1674,14 +1691,7 @@ impl Store {
                 "handoff",
                 Some(source),
                 Some(candidate.agent.generation),
-                json!({
-                    "reason": candidate.reason,
-                    "kind": candidate.kind,
-                    "message": core::bound_chars(message, 512),
-                    "withheld_routes_blocked": withheld_routes_blocked,
-                    "waiting_turn": waiting_turn,
-                    "resume_blocker": resume_blocker,
-                }),
+                data,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(vec![event])

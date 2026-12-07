@@ -27,11 +27,108 @@ fn io(error: std::io::Error) -> Error {
     Error::new(ErrorCode::Unavailable, format!("script file I/O: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn stand_chat_cleanup_identity(file: &File) -> Result<Option<String>> {
+    let Some(handle) = native::chat_file_handle(file).map_err(io)? else {
+        return Ok(None);
+    };
+    let identity = serde_json::to_string(&eliot_plugin::file_identity(file).map_err(io)?)
+        .map_err(|_| refused())?;
+    Ok(Some(format!("stand-chat-v2:{handle}:{identity}")))
+}
+
 pub(crate) struct Directory {
     // Retain every ancestor, including the root. Windows denies directory
     // delete sharing, preventing ancestor rename/removal while held.
     chain: Vec<File>,
     pub(crate) path: PathBuf,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) struct StagedChatDirectory {
+    #[cfg(target_os = "linux")]
+    name: String,
+    directory: File,
+    #[cfg(target_os = "linux")]
+    container: File,
+}
+
+#[cfg(target_os = "linux")]
+const CHAT_STAGE_ENTRY: &str = "chat";
+
+#[cfg(any(windows, target_os = "linux"))]
+fn optional_chat_directory(opened: std::io::Result<File>) -> Result<Option<File>> {
+    match opened {
+        Ok(file) => {
+            check(&file, true)?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(error)),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl StagedChatDirectory {
+    pub(crate) fn identity(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            stand_chat_cleanup_identity(&self.directory)
+        }
+        #[cfg(windows)]
+        {
+            serde_json::to_string(&eliot_plugin::file_identity(&self.directory).map_err(io)?)
+                .map(Some)
+                .map_err(|_| refused())
+        }
+    }
+
+    pub(crate) fn publish(self, parent: &Directory, name: &str) -> Result<Option<Directory>> {
+        plain(name)?;
+        #[cfg(windows)]
+        let result = native::publish_new(parent.handle(), &self.directory, name);
+        #[cfg(target_os = "linux")]
+        let result = native::move_cleanup_entry(
+            &self.container,
+            CHAT_STAGE_ENTRY.as_ref(),
+            parent.handle(),
+            name.as_ref(),
+        );
+        match result {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(io(error)),
+        }
+        #[cfg(target_os = "linux")]
+        {
+            native::sync(&self.container).map_err(io)?;
+            native::sync(parent.handle()).map_err(io)?;
+            native::remove_stage_dir(parent.handle(), &self.container, &self.name);
+            // This readback checks the public name. The stored identity still
+            // comes from the staged handle, never from the readback.
+            let public = Directory::open(&parent.path.join(name))?;
+            if !native::same(&self.directory, public.handle()).map_err(io)? {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "private chat directory changed at publication",
+                ));
+            }
+        }
+        parent.with_child_directory(name, self.directory).map(Some)
+    }
+
+    pub(crate) fn discard(self, _parent: &Directory) -> Result<()> {
+        #[cfg(windows)]
+        {
+            native::delete_handle(&self.directory).map_err(io)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            native::remove_empty_directory(&self.container, CHAT_STAGE_ENTRY).map_err(io)?;
+            native::remove_stage_dir(_parent.handle(), &self.container, &self.name);
+            Ok(())
+        }
+    }
 }
 
 /// An exclusively created lockfile relative to a verified directory.
@@ -198,6 +295,8 @@ fn unsafe_cleanup_root() -> Error {
 
 #[cfg(unix)]
 const STAGED_FILE: &str = "data";
+#[cfg(target_os = "linux")]
+const STAGED_CLEANUP_DIRECTORY: &str = "directory";
 
 struct StagedFile {
     #[cfg(unix)]
@@ -221,6 +320,15 @@ impl Directory {
 
     #[cfg(windows)]
     pub(crate) fn remove_empty(self) -> Result<()> {
+        if self.try_remove_empty()? {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorCode::Unknown, "directory is not empty"))
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn try_remove_empty(self) -> Result<bool> {
         let expected = eliot_plugin::file_identity(self.handle()).map_err(io)?;
         let (parent, path) = self.into_parent()?;
         let name = path.file_name().ok_or_else(refused)?;
@@ -233,12 +341,14 @@ impl Directory {
             ));
         }
         // Directory disposition fails if any entry is still present.
-        native::delete_handle(&file).map_err(|error| {
-            Error::new(
+        match native::delete_handle(&file) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(error) => Err(Error::new(
                 ErrorCode::Unknown,
                 format!("remove empty directory: {error}"),
-            )
-        })
+            )),
+        }
     }
 
     #[cfg(windows)]
@@ -290,6 +400,155 @@ impl Directory {
         {
             Ok(self.path.join(name))
         }
+    }
+
+    /// POSIX cannot unlink a directory by inode. Move the public name into
+    /// private staging, then verify the captured directory before removal.
+    /// The caller persists the rollback fence before the move can take effect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cleanup_staged_directory(
+        &self,
+        name: &std::ffi::OsStr,
+        expected: &str,
+        mut journal: impl FnMut(&Self, &std::ffi::OsStr, Option<&Self>) -> Result<()>,
+        remove: impl FnOnce(&Self, &Path) -> std::io::Result<bool>,
+    ) -> Result<()> {
+        if !self.cleanup_child_matches(name, expected)? {
+            return Ok(());
+        }
+        let stage_name = cleanup_stage_name(name);
+        let stage = self
+            .open_cleanup_stage(&stage_name, true)?
+            .ok_or_else(refused)?;
+        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
+        let path = stage.path.join(entry);
+        match std::fs::symlink_metadata(stage.direct_child_path(&path).map_err(io)?) {
+            Ok(_) => return Err(refused()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+        native::sync(self.handle()).map_err(io)?;
+        journal(self, name, Some(&stage))?;
+        let mut failure = None;
+        match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
+            Ok(()) => {
+                let removed = if stage.cleanup_child_matches(entry, expected)? {
+                    remove(&stage, &path)
+                } else {
+                    Ok(false)
+                };
+                if !matches!(removed, Ok(true)) {
+                    // A refused or failed removal returns what remains to its
+                    // public name now; only a failed restore keeps the fence.
+                    native::move_cleanup_entry(stage.handle(), entry, self.handle(), name)
+                        .map_err(io)?;
+                }
+                failure = removed.err();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+        }
+        native::sync(stage.handle()).map_err(io)?;
+        native::sync(self.handle()).map_err(io)?;
+        journal(self, name, None)?;
+        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+        failure.map_or(Ok(()), |error| {
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "stand chat directory {} was kept: {error}",
+                    self.path.join(name).display()
+                ),
+            ))
+        })
+    }
+
+    /// Restore the public entry captured by the journal, without overwriting a
+    /// replacement. Persist the restored name before the fence can be cleared.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_staged_cleanup(
+        &self,
+        name: &std::ffi::OsStr,
+        expected_stage: &str,
+        empty_root_identity: Option<&str>,
+        settle: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let stage_name = cleanup_stage_name(name);
+        let changed = || {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "stand chat staging directory changed",
+            )
+        };
+        let stage = self
+            .open_cleanup_stage(&stage_name, false)?
+            .ok_or_else(changed)?;
+        if stage.identity()? != expected_stage {
+            return Err(changed());
+        }
+        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
+        match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Some(expected) = empty_root_identity
+                    && stage.cleanup_child_matches(entry, expected)?
+                {
+                    let staged = stage
+                        .direct_child_path(&stage.path.join(entry))
+                        .map_err(io)?;
+                    // The kernel checks emptiness at removal. The replacement at
+                    // the public name is outside this operation.
+                    std::fs::remove_dir(staged).map_err(io)?;
+                } else {
+                    return Err(io(error));
+                }
+            }
+            Err(error) => return Err(io(error)),
+        }
+        native::sync(stage.handle()).map_err(io)?;
+        native::sync(self.handle()).map_err(io)?;
+        settle()?;
+        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_cleanup_stage(&self, name: &str, create: bool) -> Result<Option<Self>> {
+        let stage = match native::open(self.handle(), name.as_ref(), true, create) {
+            Ok(stage) => stage,
+            Err(error) if create && error.kind() == std::io::ErrorKind::AlreadyExists => {
+                native::open(self.handle(), name.as_ref(), true, false).map_err(io)?
+            }
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(io(error)),
+        };
+        if !native::stage_is_private(&stage).map_err(io)? {
+            return Err(refused());
+        }
+        Ok(Some(Self {
+            chain: vec![stage],
+            path: self.path.join(name),
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cleanup_child_matches(&self, name: &std::ffi::OsStr, expected: &str) -> Result<bool> {
+        let child = match native::open(self.handle(), name, true, false) {
+            Ok(child) => child,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(io(error)),
+        };
+        Ok(stand_chat_cleanup_identity(&child)?.as_deref() == Some(expected))
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -548,6 +807,76 @@ impl Directory {
         plain(name)?;
         let file = native::open(self.handle(), name.as_ref(), true, true).map_err(io)?;
         check(&file, true)?;
+        self.with_child_directory(name, file)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn open_chat_child(&self, name: &str) -> Result<Option<Self>> {
+        plain(name)?;
+        optional_chat_directory(native::open(self.handle(), name.as_ref(), true, false))?
+            .map(|file| self.with_child_directory(name, file))
+            .transpose()
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn chat_stage(
+        &self,
+        name: &str,
+        create: bool,
+    ) -> Result<Option<StagedChatDirectory>> {
+        let valid_name = name
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".chat-stage"))
+            .is_some_and(|id| id.parse::<ulid::Ulid>().is_ok());
+        if !valid_name {
+            return Err(refused());
+        }
+        #[cfg(target_os = "linux")]
+        let (directory, container) = {
+            let Some(container) =
+                optional_chat_directory(native::open(self.handle(), name.as_ref(), true, create))?
+            else {
+                return Ok(None);
+            };
+            if !native::stage_is_private(&container).map_err(io)? {
+                return Err(refused());
+            }
+            let Some(directory) = optional_chat_directory(native::open(
+                &container,
+                CHAT_STAGE_ENTRY.as_ref(),
+                true,
+                create,
+            ))?
+            else {
+                native::remove_stage_dir(self.handle(), &container, name);
+                return Ok(None);
+            };
+            if create {
+                native::sync(&directory).map_err(io)?;
+                native::sync(&container).map_err(io)?;
+                native::sync(self.handle()).map_err(io)?;
+            }
+            (directory, container)
+        };
+        #[cfg(windows)]
+        let Some(directory) = optional_chat_directory(native::open_chat_stage(
+            self.handle(),
+            name.as_ref(),
+            create,
+        ))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(StagedChatDirectory {
+            #[cfg(target_os = "linux")]
+            name: name.to_owned(),
+            directory,
+            #[cfg(target_os = "linux")]
+            container,
+        }))
+    }
+
+    fn with_child_directory(&self, name: &str, file: File) -> Result<Self> {
         let mut chain = self
             .chain
             .iter()
@@ -564,6 +893,17 @@ impl Directory {
     pub(crate) fn identity(&self) -> Result<String> {
         serde_json::to_string(&eliot_plugin::file_identity(self.handle()).map_err(io)?)
             .map_err(|_| refused())
+    }
+
+    pub(crate) fn stand_chat_identity(&self) -> Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            stand_chat_cleanup_identity(self.handle())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.identity().map(Some)
+        }
     }
 
     /// Durable authorization identity for a newly created directory. The
@@ -878,6 +1218,12 @@ impl Directory {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cleanup_stage_name(name: &std::ffi::OsStr) -> String {
+    let hash = eliot_core::api::inference::sha256_hex(name.as_encoded_bytes());
+    format!(".eliot-stand-cleanup-{hash}")
+}
+
 fn conflict() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -959,6 +1305,25 @@ impl CleanupTree {
             None,
             false,
             CleanupTreeAccess::Exclusive,
+            None,
+        )
+    }
+
+    pub(crate) fn open_recorded_chat(
+        parent: std::sync::Arc<Directory>,
+        path: &Path,
+        deadline: std::time::Instant,
+        identity: &str,
+    ) -> Result<Self> {
+        Self::open_tree(
+            parent,
+            path,
+            deadline,
+            false,
+            None,
+            false,
+            CleanupTreeAccess::Exclusive,
+            Some(identity),
         )
     }
 
@@ -975,6 +1340,7 @@ impl CleanupTree {
             None,
             true,
             CleanupTreeAccess::Exclusive,
+            None,
         )
     }
 
@@ -993,6 +1359,7 @@ impl CleanupTree {
             None,
             true,
             CleanupTreeAccess::Guarded,
+            None,
         )
     }
 
@@ -1021,6 +1388,7 @@ impl CleanupTree {
             Some(&mut stand),
             false,
             CleanupTreeAccess::Exclusive,
+            None,
         )
     }
 
@@ -1038,6 +1406,7 @@ impl CleanupTree {
             None,
             true,
             CleanupTreeAccess::Measure,
+            None,
         )?;
         if tree.identity != expected_identity {
             return Err(Error::new(
@@ -1054,6 +1423,10 @@ impl CleanupTree {
         Ok(tree.bytes)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One private scanner shared by plain, cache, stand and recorded-chat trees."
+    )]
     fn open_tree(
         parent: std::sync::Arc<Directory>,
         path: &Path,
@@ -1062,6 +1435,7 @@ impl CleanupTree {
         mut stand: Option<&mut StandTreeScan<'_>>,
         cache: bool,
         access: CleanupTreeAccess,
+        chat_identity: Option<&str>,
     ) -> Result<Self> {
         if stand.is_none()
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
@@ -1076,11 +1450,25 @@ impl CleanupTree {
             if stand.is_some() && error.kind() == std::io::ErrorKind::NotFound {
                 return stand_identity_changed();
             }
+            if chat_identity.is_some()
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            {
+                return Error::new(ErrorCode::NotFound, "recorded chat directory is absent");
+            }
             cleanup_open_error(error)
         })?;
-        check(&root, true)?;
         let identity = serde_json::to_string(&eliot_plugin::file_identity(&root).map_err(io)?)
             .map_err(|_| refused())?;
+        if chat_identity.is_some_and(|expected| expected != identity) {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "recorded chat directory changed",
+            ));
+        }
+        check(&root, true)?;
         if stand
             .as_ref()
             .is_some_and(|stand| stand.identity != identity)
@@ -1838,6 +2226,26 @@ mod native {
         )
     }
 
+    pub(super) fn open_chat_stage(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+        let descriptor = create
+            .then(|| eliot_client::platform::windows::private_security_descriptor(true))
+            .transpose()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        // The held handle is the source of the rename and denies other
+        // handles permission to delete or rename the staged directory.
+        open_relative_with_security(
+            parent,
+            name,
+            FILE_READ_ATTRIBUTES | FILE_TRAVERSE | DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            if create { FILE_CREATE } else { FILE_OPEN },
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+            descriptor
+                .as_ref()
+                .map_or(std::ptr::null(), |sd| sd.raw().cast()),
+        )
+    }
+
     fn open_mode(
         parent: &File,
         name: &OsStr,
@@ -1898,6 +2306,26 @@ mod native {
         disposition: u32,
         options: u32,
     ) -> io::Result<File> {
+        open_relative_with_security(
+            parent,
+            name,
+            access,
+            share,
+            disposition,
+            options,
+            std::ptr::null(),
+        )
+    }
+
+    fn open_relative_with_security(
+        parent: &File,
+        name: &OsStr,
+        access: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        descriptor: *const windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+    ) -> io::Result<File> {
         let mut wide: Vec<u16> = name.encode_wide().collect();
         let length =
             u16::try_from(wide.len() * 2).map_err(|_| io::Error::other("name too long"))?;
@@ -1911,7 +2339,7 @@ mod native {
             RootDirectory: parent.as_raw_handle(),
             ObjectName: &mut string,
             Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-            SecurityDescriptor: std::ptr::null_mut(),
+            SecurityDescriptor: descriptor,
             SecurityQualityOfService: std::ptr::null_mut(),
         };
         let mut handle = std::ptr::null_mut();
@@ -1935,9 +2363,12 @@ mod native {
         };
         if status < 0 {
             use windows_sys::Win32::Foundation::{
-                STATUS_FILE_LOCK_CONFLICT, STATUS_LOCK_NOT_GRANTED, STATUS_OBJECT_NAME_NOT_FOUND,
-                STATUS_OBJECT_PATH_NOT_FOUND,
+                STATUS_FILE_LOCK_CONFLICT, STATUS_LOCK_NOT_GRANTED, STATUS_OBJECT_NAME_COLLISION,
+                STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
             };
+            if status == STATUS_OBJECT_NAME_COLLISION {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
             if matches!(
                 status,
                 STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
@@ -2012,6 +2443,9 @@ mod native {
                 length as u32,
                 FileRenameInformationEx,
             );
+            if status == windows_sys::Win32::Foundation::STATUS_OBJECT_NAME_COLLISION {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
             if status < 0 {
                 return Err(io::Error::other(format!(
                     "NtSetInformationFile status {status:#x}"
@@ -2228,6 +2662,96 @@ mod native {
         let a = a.metadata()?;
         let b = b.metadata()?;
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn chat_file_handle(directory: &File) -> io::Result<Option<String>> {
+        // The flags select an object identity, independent of its name or its
+        // parent. The older call covers export-capable filesystems on pre-6.5
+        // kernels. No use of open_by_handle_at or extra capabilities is needed.
+        const AT_HANDLE_FID: libc::c_int = 0x200;
+        const MAX_HANDLE_BYTES: usize = 128;
+        #[repr(C)]
+        struct FileHandle {
+            length: libc::c_uint,
+            kind: libc::c_int,
+            bytes: [u8; MAX_HANDLE_BYTES],
+        }
+        for flags in [libc::AT_EMPTY_PATH | AT_HANDLE_FID, libc::AT_EMPTY_PATH] {
+            let mut handle = FileHandle {
+                length: MAX_HANDLE_BYTES as libc::c_uint,
+                kind: 0,
+                bytes: [0; MAX_HANDLE_BYTES],
+            };
+            let mut mount = 0 as libc::c_int;
+            // SAFETY: all pointers are to bounded storage matching the Linux
+            // ABI. The empty path selects the live directory fd.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_name_to_handle_at,
+                    directory.as_raw_fd(),
+                    c"".as_ptr(),
+                    &mut handle as *mut FileHandle,
+                    &mut mount as *mut libc::c_int,
+                    flags,
+                )
+            };
+            if result == 0 {
+                let length = handle.length as usize;
+                if length == 0 || length > handle.bytes.len() {
+                    return Ok(None);
+                }
+                let mut proof = handle.kind.to_le_bytes().to_vec();
+                proof.extend_from_slice(&handle.bytes[..length]);
+                return Ok(Some(eliot_core::api::inference::sha256_hex(&proof)));
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(
+                error.raw_os_error(),
+                Some(
+                    libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EOVERFLOW | libc::EPERM
+                )
+            ) {
+                return Err(error);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn remove_empty_directory(parent: &File, target: &str) -> io::Result<()> {
+        let target = name(OsStr::new(target))?;
+        // SAFETY: the directory fd and leaf name remain live through unlinkat.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), target.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn move_cleanup_entry(
+        source: &File,
+        source_name: &OsStr,
+        target: &File,
+        target_name: &OsStr,
+    ) -> io::Result<()> {
+        let source_name = name(source_name)?;
+        let target_name = name(target_name)?;
+        // Both descriptors and names stay live for the syscall. A concurrent
+        // entry at the destination must survive even during restoration.
+        if unsafe {
+            libc::renameat2(
+                source.as_raw_fd(),
+                source_name.as_ptr(),
+                target.as_raw_fd(),
+                target_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
     /// Rename a staged replacement out of its private staging directory into
     /// the parent. Both directories live on the same filesystem (the stage

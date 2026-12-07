@@ -6,7 +6,7 @@ use eliot_plugin::sync::LockExt;
 use eliot_store::{Admission, Store, SubmissionContext};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -80,8 +80,6 @@ pub(crate) struct CommandBatchContext {
     pub(crate) mode: Arc<AtomicU8>,
     pub(crate) restart_lease: Arc<Mutex<Option<RestartLease>>>,
     pub(crate) bus: Bus,
-    pub(crate) unknown_commands: Arc<Mutex<HashSet<String>>>,
-    pub(crate) unknown_causes: Arc<Mutex<HashMap<String, String>>>,
 }
 
 pub(crate) struct CommandSubmitDelivery {
@@ -391,13 +389,7 @@ impl StoreLock {
             if let Ok(receipt) = reply
                 && !receipt.admission.events.is_empty()
             {
-                let events = &receipt.admission.events;
-                context.bus.publish(events);
-                crate::bus::note_unknown_commands(
-                    events,
-                    &context.unknown_commands,
-                    &context.unknown_causes,
-                );
+                context.bus.publish_commands(&receipt.admission.events);
             }
         }
         drop(store);

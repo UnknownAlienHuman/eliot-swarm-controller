@@ -1,9 +1,9 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
-use crate::common::now_ms;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
-use crate::router::{Principal, Router};
+use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::workspaces::WorkspaceManager;
+use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
     ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
     RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
@@ -103,9 +103,10 @@ impl Router {
     pub(crate) async fn run_task_controller(
         &self,
         workspaces: &WorkspaceManager,
+        bus: &Bus,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut events = self.subscribe_events();
+        let mut events = bus.subscribe();
         let mut configuration = self.launch_arbitration_receiver();
         let mut deferred = HashSet::new();
         self.recover_task_starts(&mut deferred).await?;
@@ -154,7 +155,10 @@ impl Router {
                         // A missing final broadcast has no later event to signal the gap.
                         // Probe Store at one controller-wide deadline, even when idle.
                         let pending_control = self.inner.store.lock().await.next_task_control(0)?.is_some();
-                        if pending_control || !deferred.is_empty() || self.event_high_water().await? != cursor {
+                        if pending_control || !deferred.is_empty() || {
+                            let store = self.inner.store.lock().await;
+                            store.high_water()? != cursor
+                        } {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
@@ -201,7 +205,7 @@ impl Router {
                         continue;
                     }
                     let admit = work_capacity && !in_flight.contains_key(&key);
-                    match self.reconcile_task(&key, admit).await {
+                    match self.reconcile_task(&key, admit, bus).await {
                         Ok(Some(dispatch)) => {
                             let available = if dispatch.control() {
                                 control_capacity && !in_flight.get(&key).copied().unwrap_or_default()
@@ -223,7 +227,11 @@ impl Router {
                                     TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Cleanup => workspaces.cleanup_task_workspace(&task, check_shutdown).await,
                                     TaskDispatch::InfraProbe => workspaces.probe_task_infra(&task, check_shutdown).await,
-                                    TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
+                                    TaskDispatch::Steer(steer) => {
+                                        let blocker = router.task_steer_disk_blocker(&steer).await?;
+                                        let runtime = &router.inner.plugin_host;
+                                        runtime.dispatch_task_detector_steer(&steer, blocker).await
+                                    }
                                 }
                             });
                             dispatches.insert(worker.id(), (key, dispatch));
@@ -294,7 +302,12 @@ impl Router {
         Ok(())
     }
 
-    async fn reconcile_task(&self, task_id: &str, admit: bool) -> Result<Option<TaskDispatch>> {
+    async fn reconcile_task(
+        &self,
+        task_id: &str,
+        admit: bool,
+        bus: &Bus,
+    ) -> Result<Option<TaskDispatch>> {
         {
             let mut store = self.inner.store.lock().await;
             if let Err(error) = store.ensure_task_control_durable() {
@@ -306,15 +319,15 @@ impl Router {
                 return Err(error);
             }
             let events = store.apply_drained_task_plan(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             let events = store.replan_after_child_cancellation(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             // Receipts can wake the controller before the dispatch worker
             // returns. Settle recorded custody even when its slot is busy.
             let events = store.advance_task_infra_retry(task_id, now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
             let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
-            self.publish_locked(&events);
+            bus.publish(&events);
         }
         self.expire_task_claim(task_id).await?;
         if admit {
@@ -513,69 +526,18 @@ impl Router {
             .collect())
     }
 
-    async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
-        let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
-            let (_, definition) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_definition(&steer.scope.task)?;
-            let disk_blocker = self
-                .project_disk_reserve_blocker(&definition.project_id)
-                .await?;
-            let input = {
-                let mut store = self.inner.store.lock().await;
-                let text = self.inner.plugin_host.prepare_task_input_context(
-                    &store,
-                    &steer.scope,
-                    "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
-                );
-                // Store can still supersede a stale steer if no context was renderable.
-                let change =
-                    store.begin_task_detector_steer(steer, text, disk_blocker, now_ms())?;
-                self.publish_locked(&change.events);
-                change.value
-            };
-            let Some(input) = input else {
-                return Ok(());
-            };
-            match self
-                .inner
-                .plugin_host
-                .send_task_input(&steer.op_id, &input)
-                .await
-            {
-                Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
-                Err(error) if error.code == ErrorCode::NativeNotDispatched => {
-                    (TaskDispatchState::Refused, None)
-                }
-                Err(_) => (TaskDispatchState::Unknown, None),
-            }
-        } else if self
+    async fn task_steer_disk_blocker(&self, steer: &TaskDetectorSteer) -> Result<Option<String>> {
+        if steer.state != TaskDispatchState::Planned {
+            return Ok(None);
+        }
+        let (_, definition) = self
             .inner
-            .plugin_host
-            .prove_task_detector_steer_unsent(steer)
+            .store
+            .lock()
             .await
-            .unwrap_or(false)
-        {
-            (TaskDispatchState::Refused, None)
-        } else {
-            match self
-                .inner
-                .plugin_host
-                .read_task_detector_steer(&steer.scope, &steer.op_id, &steer.previous_turn_id)
-                .await
-            {
-                Ok(Some(turn_id)) => (TaskDispatchState::Applied, Some(turn_id)),
-                _ => (TaskDispatchState::Unknown, None),
-            }
-        };
-        let mut store = self.inner.store.lock().await;
-        let events =
-            store.settle_task_detector_steer(steer, outcome, turn_id.as_deref(), now_ms())?;
-        self.publish_locked(&events);
-        Ok(())
+            .task_definition(&steer.scope.task)?;
+        self.project_disk_reserve_blocker(&definition.project_id)
+            .await
     }
 
     async fn defer_task_reconcile(
@@ -1804,14 +1766,13 @@ impl Router {
         )?;
         let handoff = handoff.filter(|_| intent.continuation.is_none() && resume_session.is_none());
         let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
-            let (subject, artifact) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_review_packet(&intent.scope)?;
-            self.build_task_review_input(&workspace, &subject, artifact.as_deref())
-                .await?
+            task_review_input(
+                &self.inner.store,
+                &self.inner.secrets,
+                &workspace,
+                &intent.scope,
+            )
+            .await?
         } else if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
             let context = self

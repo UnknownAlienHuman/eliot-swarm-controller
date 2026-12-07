@@ -36,6 +36,7 @@ const CONFIG_PAIRS: usize = 256;
 const CONFIG_BYTES: usize = 16 * 1024;
 const HISTORY_COMMITS: usize = 64;
 const WORK_DIFF_MAX_FILES: usize = 1_000;
+const WORK_TRACKED_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const WORK_UNTRACKED_MAX_BYTES_PER_FILE: u64 = 512 * 1024;
 const WORK_UNTRACKED_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const WORK_MAX_COMMITS_AHEAD: u64 = 10_000;
@@ -2613,15 +2614,31 @@ fn dirty_worktree_digest(
     }
     let mut hasher = Sha256::new();
     let mut untracked_lines = BTreeMap::new();
-    let mut total_bytes = 0_u64;
+    let mut tracked_bytes = 0_u64;
+    let mut untracked_bytes = 0_u64;
     for entry in dirty {
         hash_dirty_entry(&mut hasher, entry);
+        let (max_file_bytes, max_total_bytes, total_bytes) = if entry.status == "??" {
+            (
+                WORK_UNTRACKED_MAX_BYTES_PER_FILE,
+                WORK_UNTRACKED_MAX_TOTAL_BYTES,
+                &mut untracked_bytes,
+            )
+        } else {
+            // Tracked edits have their own bounded budget; do not charge
+            // them against the smaller untracked-content budget.
+            (
+                WORK_TRACKED_MAX_BYTES,
+                WORK_TRACKED_MAX_BYTES,
+                &mut tracked_bytes,
+            )
+        };
         match read_path_content(
             root,
             &entry.path,
-            WORK_UNTRACKED_MAX_BYTES_PER_FILE,
-            WORK_UNTRACKED_MAX_TOTAL_BYTES,
-            &mut total_bytes,
+            max_file_bytes,
+            max_total_bytes,
+            total_bytes,
         )? {
             PathContent::Link(target) => {
                 hash_digest_part(&mut hasher, b"symlink");

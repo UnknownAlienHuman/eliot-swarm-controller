@@ -18,7 +18,9 @@ use eliot_core::{
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission};
+use eliot_store::{
+    Store, TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskTurnAdmission,
+};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -578,7 +580,56 @@ impl PluginHost {
             })
     }
 
-    pub(crate) async fn prove_task_detector_steer_unsent(
+    pub(crate) async fn dispatch_task_detector_steer(
+        &self,
+        steer: &TaskDetectorSteer,
+        disk_blocker: Option<String>,
+    ) -> Result<()> {
+        let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
+            let input = {
+                let mut store = self.state.store.lock().await;
+                let text = self.prepare_task_input_context(
+                    &store,
+                    &steer.scope,
+                    "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
+                );
+                // Store can still supersede a stale steer if no context was renderable.
+                let change =
+                    store.begin_task_detector_steer(steer, text, disk_blocker, now_ms())?;
+                self.state.bus.publish(&change.events);
+                change.value
+            };
+            let Some(input) = input else { return Ok(()) };
+            match self.send_task_input(&steer.op_id, &input).await {
+                Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
+                Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                    (TaskDispatchState::Refused, None)
+                }
+                Err(_) => (TaskDispatchState::Unknown, None),
+            }
+        } else if self
+            .prove_task_detector_steer_unsent(steer)
+            .await
+            .unwrap_or(false)
+        {
+            (TaskDispatchState::Refused, None)
+        } else {
+            match self
+                .read_task_detector_steer(&steer.scope, &steer.op_id, &steer.previous_turn_id)
+                .await
+            {
+                Ok(Some(turn_id)) => (TaskDispatchState::Applied, Some(turn_id)),
+                _ => (TaskDispatchState::Unknown, None),
+            }
+        };
+        let mut store = self.state.store.lock().await;
+        let events =
+            store.settle_task_detector_steer(steer, outcome, turn_id.as_deref(), now_ms())?;
+        self.state.bus.publish(&events);
+        Ok(())
+    }
+
+    async fn prove_task_detector_steer_unsent(
         &self,
         steer: &eliot_store::TaskDetectorSteer,
     ) -> Result<bool> {
@@ -600,7 +651,7 @@ impl PluginHost {
     }
 
     /// Read back a detector steer without reissuing its native effect.
-    pub(crate) async fn read_task_detector_steer(
+    async fn read_task_detector_steer(
         &self,
         scope: &CommandScope,
         op_id: &str,

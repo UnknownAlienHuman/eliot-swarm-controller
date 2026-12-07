@@ -1084,7 +1084,7 @@ impl Router {
             self.publish_locked(&admission.events);
             admission
         };
-        self.note_unknown_command(&admission.command);
+        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new && command_needs_worker(&admission.command) {
             self.schedule_admission(&admission);
         }

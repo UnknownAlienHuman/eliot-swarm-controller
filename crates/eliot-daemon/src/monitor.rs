@@ -136,6 +136,8 @@ pub(crate) struct Monitoring {
     inner: Arc<State>,
 }
 
+mod patch_reads;
+
 struct State {
     store: crate::rpc_latency::StoreHandle,
     bus: Bus,
@@ -146,6 +148,7 @@ struct State {
     git_workspaces: Mutex<HashMap<String, Arc<GitWorkspace>>>,
     git_unavailable: Mutex<Option<String>>,
     project_readbacks: crate::workspace_git::ProjectReadCache,
+    patch_reads: patch_reads::PatchReadCache,
     git_base_notices: Mutex<GitBaseNoticeConfig>,
     heavy_thresholds: Mutex<eliot_core::HeavyThresholds>,
 }
@@ -322,7 +325,7 @@ struct GitGroup {
 }
 
 impl Monitoring {
-    pub(crate) fn git_watch_revision(
+    fn git_watch_revision(
         &self,
         workspace: &str,
     ) -> Option<crate::fs_invalidation::FilesystemRevision> {
@@ -355,6 +358,7 @@ impl Monitoring {
                 git_workspaces: Mutex::new(HashMap::new()),
                 git_unavailable: Mutex::new(None),
                 project_readbacks: Default::default(),
+                patch_reads: Default::default(),
                 git_base_notices: Mutex::new(GitBaseNoticeConfig::default()),
                 heavy_thresholds: Mutex::new(eliot_core::HeavyThresholds::default()),
             }),
@@ -700,17 +704,13 @@ impl Monitoring {
         }
     }
 
-    /// Close the OS source even if the reader has retired and there is no
-    /// final complete process sample. A drained reader and exited process
-    /// records still need independent readback of the exact local Job.
+    /// Close the OS source after independent readback of the exact local
+    /// Job and its exited process records. The reader may still be draining.
     #[cfg(windows)]
-    pub(crate) async fn close_drained_generation_job(&self, agent: &Agent) -> Result<bool> {
+    pub(crate) async fn close_exited_generation_job(&self, agent: &Agent) -> Result<bool> {
         let namespace = {
             let store = self.inner.store.lock().await;
             let proof = store.owned_exit_proof(&agent.id, agent.generation)?;
-            if !proof.native_source_drained {
-                return Ok(false);
-            }
             if proof.process_custody_exited {
                 return Ok(true);
             }
@@ -736,9 +736,6 @@ impl Monitoring {
             .exited_agent_job_namespace(&agent.id, agent.generation)?
             .as_deref()
             != Some(namespace.as_str())
-            || !store
-                .owned_exit_proof(&agent.id, agent.generation)?
-                .native_source_drained
         {
             return Ok(false);
         }
