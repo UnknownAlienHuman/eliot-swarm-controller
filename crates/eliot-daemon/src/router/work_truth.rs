@@ -441,17 +441,22 @@ impl Router {
             (row, turn, command, reference)
         };
         let policy = self.secret_policy_snapshot();
+        let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
+        let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
         let legacy = self.inner.store.lock().await.legacy_journal_readback(
             event,
             turn_id,
             task_ref.as_deref(),
+            entry.lines().next().expect("journal entry has a heading"),
         )?;
-        if let Some(legacy) = legacy {
-            let profile = event
-                .subject
-                .as_ref()
-                .filter(|_| row.generation != generation)
-                .map_or(&row.profile, |subject| &subject.profile);
+        if let Some(legacy) = &legacy
+            && !legacy.references.is_empty()
+        {
+            let profile = if row.generation == generation {
+                &row.profile
+            } else {
+                profile
+            };
             let entries = legacy
                 .turns
                 .iter()
@@ -461,6 +466,8 @@ impl Router {
                 &self.inner.data_root,
                 &legacy.references,
                 &entries,
+                &entry,
+                legacy.heading_may_be_report_text,
             )
             .await?
             {
@@ -482,8 +489,6 @@ impl Router {
         } else {
             return Ok(Some("turn_without_generation_journal"));
         };
-        let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
-        let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
         let key = eliot_core::api::inference::sha256_hex(
             format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
         );
@@ -493,6 +498,7 @@ impl Router {
             &entry,
             &key,
             turn.legacy_covered,
+            legacy.map(|readback| readback.heading_may_be_report_text),
         )
         .await;
         if publication.is_err() && row.generation > generation {
