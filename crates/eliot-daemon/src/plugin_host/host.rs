@@ -5004,8 +5004,16 @@ async fn commit_roots_for(
             "managed workspace commit roots could not be resolved because its branch is not ready",
         )
     })?;
+    let branch_owner = store
+        .worktree_commit_namespace_owner(workspace, &agent.id, agent.generation)?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "managed workspace commit roots could not be resolved because checkout custody is unproven",
+            )
+        })?;
     drop(store);
-    crate::work_truth::commit_roots(workspace, &branch, &original_branch, &agent.id)
+    crate::work_truth::commit_roots(workspace, &branch, &original_branch, &branch_owner)
         .await
         .ok_or_else(|| {
             Error::new(
