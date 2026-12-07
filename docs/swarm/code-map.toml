@@ -5992,6 +5992,7 @@ why = "реестр генерирует диспетчер, роли и MCP, н
 src = "reuse-map"
 edits = [
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits.", refs = ["crates/eliot/src/cli/support.rs:3", "crates/eliot/src/cli/support.rs:5", "crates/eliot/src/cli/support.rs:574", "crates/eliot/src/cli/support.rs:589", "crates/eliot/src/cli/support.rs:675", "crates/eliot/src/cli/support.rs:696"], symbols = ["super::waits::WaitClient", "super::waits::WaitClient::Caller", "super::waits::pause", "super::waits::retryable_wait_read", "super::waits::wait_read"] },
+  { stage = 12, what = "Remove CLI retry branches for retired Rule catch-up and timer run methods. Keep historical command readback through command.get.", symbols = ["call_mutation", "read_mutation"] },
 ]
 
 [[entry]]
