@@ -2,8 +2,8 @@
 //!
 //! This module holds `process_command_inner` with its private preparation,
 //! dispatch-wait and settlement helpers as plain `impl Router`
-//! blocks. Shared admission, read and progress helpers stay in the parent
-//! module; per-verb executors live in `command_verbs`. Native I/O still runs
+//! blocks. Admission lives in `command_admission`. Read and progress helpers
+//! stay in the parent module, and per-verb executors live in `command_verbs`. Native I/O still runs
 //! outside the Store lock exactly as before.
 use super::{MODE_FORCE, Router, validate_retained_resume_agent};
 use crate::router::plugin_host::PendingCommand;

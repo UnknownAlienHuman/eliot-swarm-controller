@@ -338,7 +338,11 @@ impl Router {
         }
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let selection = LaunchCommandArgs::read(&launch.args)?;
-        super::check_named_launch_selectors(&launch.args, &selection, principal)?;
+        super::command_admission::check_named_launch_selectors(
+            &launch.args,
+            &selection,
+            principal,
+        )?;
         if ["auth", "access", "cmd", "owner_override"]
             .iter()
             .any(|key| launch.args.get(key).is_some())
