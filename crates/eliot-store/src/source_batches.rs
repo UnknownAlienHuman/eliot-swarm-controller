@@ -2341,11 +2341,11 @@ impl Store {
                 "the last batch id was reused with different content or cursor",
             ));
         }
-        // A live Muse view can replay an old retry fact after its key leaves
+        // A live native view can replay an old retry fact after its key leaves
         // the adapter's bounded cursor cache. The native id is deterministic,
         // but the last-batch receipt has since advanced. Prove the exact fact
         // against retained Store content before treating it as a replay.
-        if projection.harness == "muse"
+        if core::api::HarnessCapabilities::of(&projection.harness).replay_active_retry_notice
             && !projection.is_terminal()
             && source.state == "open"
             && batch.source == "stream"
