@@ -181,43 +181,6 @@ pub(crate) fn verify_command(
     Ok(command)
 }
 
-/// Execution-time values stay in memory; incomplete Agent identity prevents owner fallback.
-pub(crate) fn build_environment(
-    profile: &Value,
-    agent: &str,
-    target_generation: i64,
-    stand_store_root: Option<&Path>,
-    runtime_temp: Option<&str>,
-) -> Result<Vec<(OsString, OsString)>> {
-    if eliot_core::parse_agent_id(agent).is_err() || target_generation <= 0 {
-        return Err(invalid(
-            "setup requires an exact Agent and positive target generation",
-        ));
-    }
-    let mut environment = crate::router::build_process_environment(profile)?;
-    crate::config::verify_stand_native_route(
-        stand_store_root,
-        profile["harness"].as_str().unwrap_or_default(),
-        profile,
-        Some(&environment),
-    )?;
-    crate::update_backup::apply_runtime_temp_environment(&mut environment, runtime_temp);
-    environment.insert("ELIOT_AGENT_ID".to_owned(), Value::String(agent.to_owned()));
-    environment.insert(
-        "ELIOT_AGENT_GENERATION".to_owned(),
-        Value::String(target_generation.to_string()),
-    );
-    environment
-        .into_iter()
-        .map(|(name, value)| {
-            let value = value
-                .as_str()
-                .ok_or_else(|| invalid("setup environment values must be strings"))?;
-            Ok((OsString::from(name), OsString::from(value)))
-        })
-        .collect()
-}
-
 fn check_environment(environment: &[(OsString, OsString)]) -> Result<()> {
     let mut agent = false;
     let mut generation = false;
