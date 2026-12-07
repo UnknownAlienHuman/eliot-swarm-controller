@@ -1,22 +1,6 @@
-//! Folder assignment admissions and slots on ordinary launch commands.
+//! Folder Task source admission and retained legacy launch custody.
 use super::*;
 use eliot_core::ErrorCode;
-use serde::Deserialize;
-
-const UNKNOWN_ASSIGNMENT_HOLD_MS: i64 = 60_000;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AssignmentLaunch {
-    key: String,
-    brief: String,
-    #[serde(default)]
-    include: Option<String>,
-    max_busy: u64,
-    /// The brief's frozen Goal for Goal-owned work.
-    #[serde(default)]
-    goal: Option<core::api::GoalDefinition>,
-}
 
 fn assignment_legacy_floor(connection: &Connection, key: &str) -> Result<Option<String>> {
     connection
@@ -26,19 +10,6 @@ fn assignment_legacy_floor(connection: &Connection, key: &str) -> Result<Option<
             |row| row.get(0),
         )
         .optional()
-        .map_err(sql_error!())
-}
-
-pub(super) fn assignment_task_cutover_on(connection: &Connection, key: &str) -> Result<bool> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM assignment_legacy_floors
-                  WHERE assignment_key=?1 AND task_cutover_at IS NOT NULL
-             )",
-            [key],
-            |row| row.get(0),
-        )
         .map_err(sql_error!())
 }
 
@@ -177,79 +148,6 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) -> Result<()> {
-    validate_key(key)?;
-    if max_busy == 0 || max_busy > 1_000 {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid assignment capacity bound",
-        ));
-    }
-    // Consider only the indexed unresolved launches. The expensive custody
-    // check applies only when every remaining reservation is an aged unknown
-    // turn on the exact lost generation.
-    let mut slots = connection
-        .prepare_cached(
-            "SELECT l.target, l.generation, (
-                l.state IN ('accepted','queued','dispatched','unknown')
-                OR NOT EXISTS (
-                    SELECT 1 FROM agents a WHERE a.id=l.target
-                      AND (a.generation>l.generation
-                           OR (a.generation=l.generation AND a.state='lost'))
-                )
-                OR EXISTS (
-                    SELECT 1 FROM commands s
-                    LEFT JOIN turns t ON t.agent=s.target AND t.generation=s.generation
-                                     AND t.turn_id=s.turn_id
-                    WHERE s.parent_command=l.id AND s.link_kind='send'
-                      AND (
-                        s.state IN ('accepted','queued','dispatched','unknown')
-                        OR (s.state='applied' AND (
-                            s.turn_id IS NULL
-                            OR t.state IN ('starting','running')
-                            OR (t.state='unknown' AND (
-                                t.completed_at IS NULL OR t.completed_at>?2
-                                OR s.target IS NOT l.target OR s.generation IS NOT l.generation
-                            ))
-                        ))
-                      )
-                )
-             )
-             FROM commands l INDEXED BY commands_assignment_busy
-             WHERE l.verb='launch' AND l.assignment_busy=1
-               AND json_extract(l.args,'$.assignment.key')=?1",
-        )
-        .map_err(sql_error!())?;
-    let cutoff = now_ms.saturating_sub(UNKNOWN_ASSIGNMENT_HOLD_MS);
-    let candidates = slots
-        .query_map(params![key, cutoff], |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, bool>(2)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    let mut busy = 0;
-    for candidate in candidates {
-        let (agent, generation, still_reserved) = candidate.map_err(sql_error!())?;
-        if !still_reserved
-            && let (Some(agent), Some(generation)) = (agent, generation)
-            && assignment_generation_drained(connection, agent, generation)?
-        {
-            continue;
-        }
-        busy += 1;
-        if busy >= max_busy {
-            return Err(Error::new(
-                ErrorCode::CapacityUnavailable,
-                format!("configured capacity bound assignment:{key} max_busy={max_busy}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn assignment_generation_drained(
     connection: &Connection,
     agent: i64,
@@ -278,6 +176,30 @@ pub(super) fn assignment_generation_drained(
 }
 
 impl Store {
+    pub fn require_legacy_folder_intents_drained(&self) -> Result<()> {
+        self.ensure_committed_reads()?;
+        let pending: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT id FROM launch_intents
+                 WHERE json_type(request,'$.args.assignment') IS NOT NULL
+                 ORDER BY id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some(id) = pending {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "legacy folder launch intent {id} is still queued. Settle it under its original id on a compatible previous daemon before retrying startup"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         validate_key(key)?;
@@ -352,95 +274,4 @@ impl Store {
         }
         Ok((unadmitted, floor_blocked))
     }
-}
-
-pub(super) fn launch_goal(request: &SubmitCommand) -> Result<Option<core::api::GoalDefinition>> {
-    let Some(value) = request.args.get(core::PROJECT_CHECK_GOAL_ARG) else {
-        return Ok(None);
-    };
-    let definition: core::api::GoalDefinition = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "frozen launch Goal is invalid"))?;
-    definition.validate()?;
-    definition.require_auto_bound()?;
-    Ok(Some(definition))
-}
-
-/// Record the name inside ordinary launch admission. The insert rolls back with
-/// any later admission failure and is visible only after commit. Returns the
-/// selected Goal and its launch cause for Goal-owned work.
-pub(super) fn record_admission_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    now_ms: i64,
-) -> Result<Option<(core::api::GoalDefinition, core::EventCause)>> {
-    let Some(value) = request.args.get("assignment") else {
-        return Ok(None);
-    };
-    if principal != "owner" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "folder assignment requires Owner automation",
-        ));
-    }
-    let launch: AssignmentLaunch = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid assignment launch"))?;
-    validate_key(&launch.key)?;
-    if launch.max_busy == 0
-        || launch.max_busy > 1_000
-        || launch
-            .include
-            .as_deref()
-            .is_some_and(|include| include != launch.brief.as_str())
-        || request
-            .args
-            .get("text")
-            .and_then(Value::as_str)
-            .is_none_or(|text| text.trim().is_empty())
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid assignment brief or concurrency",
-        ));
-    }
-    validate_brief(&launch.brief)?;
-    if assignment_task_cutover_on(tx, &launch.key)? {
-        return Err(Error::new(
-            ErrorCode::TransitionNotAllowed,
-            "folder assignment has switched to Task admission",
-        ));
-    }
-    if assignment_legacy_floor(tx, &launch.key)?.is_some_and(|floor| launch.brief <= floor)
-        && launch.include.as_deref() != Some(launch.brief.as_str())
-    {
-        return Err(Error::new(
-            ErrorCode::BriefRequiresInclude,
-            "an older brief requires explicit Owner inclusion",
-        ));
-    }
-    require_slot(tx, &launch.key, launch.max_busy, now_ms)?;
-    let inserted = tx
-        .execute(
-            "INSERT INTO assignment_admissions (assignment_key, brief) VALUES (?1,?2)
-             ON CONFLICT (assignment_key, brief) DO NOTHING",
-            params![launch.key, launch.brief],
-        )
-        .map_err(sql_error!())?;
-    if inserted == 0 {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "assignment brief was already admitted",
-        ));
-    }
-    // New admissions provide the resolved Goal separately. Older retained
-    // admissions can still carry a complete Goal in the folder assignment.
-    Ok(launch_goal(request)?.or(launch.goal).map(|goal| {
-        let cause = core::EventCause {
-            command_id: request.id.clone(),
-            rule: Some(format!("assignment-{}", launch.key)),
-            depth: 1,
-            remote_call: None,
-        };
-        (goal, cause)
-    }))
 }
