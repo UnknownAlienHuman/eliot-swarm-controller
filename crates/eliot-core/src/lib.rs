@@ -291,7 +291,7 @@ pub use task_execution::{
     TaskExecutionState, TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest,
     TaskResultTransition, TaskRouteWait, TaskSourceBatch, TaskStopCallbackRequest,
     TaskStopCallbackResponse, TaskTurnSnapshot, is_task_stop_secret, reduce_task_execution,
-    task_execution_transition_table, task_source_pending_name,
+    task_execution_transition_table,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 

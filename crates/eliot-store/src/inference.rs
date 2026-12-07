@@ -73,8 +73,18 @@ fn write(
     } else {
         None
     };
-    db!(tx.execute("INSERT INTO writes(id,principal,method,payload_digest,result,created_at,inference_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![id, principal, method, canonical::digest(payload)?, encode_json(result)?, now, sequence]));
+    db!(insert_inference_write_receipt(
+        tx,
+        InferenceWriteReceipt {
+            id,
+            principal,
+            method,
+            digest: &canonical::digest(payload)?,
+            result_json: &encode_json(result)?,
+            created_at: now,
+            sequence,
+        },
+    ));
     Ok(())
 }
 

@@ -21,6 +21,76 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_CONFIG_BYTES: usize = 128 * 1024;
 
+pub fn lock_transition(path: &Path) -> Result<OperatorLock> {
+    DataDir::open_existing(path)?.acquire_operator_lock(true)
+}
+
+/// Hold the Windows fence across removal even after daemon.lock is closed.
+pub struct StandRemovalLock {
+    path: PathBuf,
+    #[cfg(windows)]
+    _start_removal: OperatorLock,
+}
+
+impl StandRemovalLock {
+    pub fn lock_offline(&self) -> Result<DaemonLock> {
+        DataDir::open_existing(&self.path)?.acquire_daemon_lock()
+    }
+}
+
+pub fn lock_stand_removal(path: &Path) -> Result<StandRemovalLock> {
+    Ok(StandRemovalLock {
+        path: path.to_owned(),
+        #[cfg(windows)]
+        _start_removal: crate::platform::windows::acquire_start_removal_event(path)?,
+    })
+}
+
+pub fn create_stand_root(path: &Path) -> Result<()> {
+    eliot_client::data_dir::refuse_unverified_write(path)?;
+    #[cfg(windows)]
+    {
+        if !crate::platform::windows::create_private_directory(path)? {
+            return Err(Error::new(
+                ErrorCode::StandExists,
+                "stand root must be a fresh directory",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("create private stand: {error}"),
+                )
+            })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Err(Error::new(
+            ErrorCode::PlatformUnsupported,
+            "private stands are unsupported on this platform",
+        ))
+    }
+}
+
+pub fn validate_stand_directory(path: &Path) -> Result<()> {
+    DataDir::open_existing(path)?;
+    Ok(())
+}
+
+pub fn write_stand_record(path: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    DataDir::open_existing(path)?;
+    crate::platform::data_dir::replace_file_atomically(path, name, bytes, true)
+}
+
 pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
     matches!(
         error.failure_where.as_deref(),

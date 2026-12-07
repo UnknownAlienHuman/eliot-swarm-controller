@@ -435,6 +435,40 @@ impl Monitoring {
         let events = store.ensure_git_source(&agent.id, agent.generation, workspace, now_ms())?;
         self.inner.bus.publish(&events);
         drop(store);
+        self.bind_git_workspace(agent, workspace);
+        Ok(())
+    }
+
+    /// Rebuild the volatile Git binding for a surviving native generation.
+    /// Its process source was admitted before the prior daemon stopped, so
+    /// controlled-start validation in `prepare_generation` does not apply.
+    pub(crate) async fn adopt_generation(&self, agent: &Agent) -> Result<()> {
+        let workspace = agent.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Git observation requires an admitted workspace",
+            )
+        })?;
+        let mut store = self.inner.store.lock().await;
+        let events = store.ensure_git_source(&agent.id, agent.generation, workspace, now_ms())?;
+        self.inner.bus.publish(&events);
+        if store
+            .read_source_state(&agent.id, agent.generation, "git")?
+            .get("state")
+            .and_then(Value::as_str)
+            != Some("open")
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "adopted Git source is not open",
+            ));
+        }
+        drop(store);
+        self.bind_git_workspace(agent, workspace);
+        Ok(())
+    }
+
+    fn bind_git_workspace(&self, agent: &Agent, workspace: &str) {
         // Registration and retirement take these locks in the same order. Keep
         // the binding visible until its cache slot is installed as one operation.
         let mut bindings = self.inner.git_bindings.lock_recover();
@@ -444,7 +478,6 @@ impl Monitoring {
             .lock_recover()
             .entry(workspace.to_owned())
             .or_insert_with(|| Arc::new(GitWorkspace::default()));
-        Ok(())
     }
 
     pub(crate) async fn attach(&self, agent: &Agent, observer: CustodyObserver) -> Result<()> {
