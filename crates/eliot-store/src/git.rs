@@ -1012,6 +1012,8 @@ impl Store {
     }
 }
 
+const MAX_PERSISTED_GIT_PATH_PREVIEW: usize = 16;
+
 /// The canonical persisted `git.changed` representation: the full snapshot
 /// identity plus the dirty content digest, path coverage and completion
 /// flags. Including the content digest makes a new write to an already
@@ -1051,8 +1053,18 @@ fn git_changed_data(
 /// paths to fit, marked, so a giant single commit cannot roll back the whole
 /// observation. Mirrors the file-change `changed_paths_truncated` marker.
 fn bound_git_committed_data(snapshot: &GitSnapshot, commit: &GitCommit) -> Result<Value> {
-    let mut paths = commit.paths.clone();
-    let mut data = git_committed_data(snapshot, &commit.oid, &paths, false);
+    let mut paths: Vec<_> = commit
+        .paths
+        .iter()
+        .take(MAX_PERSISTED_GIT_PATH_PREVIEW)
+        .cloned()
+        .collect();
+    let mut data = git_committed_data(
+        snapshot,
+        &commit.oid,
+        &paths,
+        commit.paths.len() > paths.len(),
+    );
     while encode_json(&data)?.len() > MAX_EVENT_BYTES {
         if paths.len() > 1 {
             paths.truncate(paths.len() / 2);
@@ -1189,6 +1201,13 @@ fn compute_git_view(
     .collect();
     let mut complete = snapshot.complete;
     let mut base_complete = snapshot.base_complete;
+    // The live Git view still carries full base coverage. The event is a
+    // bounded preview: in-tree event readers only test whether any base
+    // path changed, while view_digest commits to the complete sorted set.
+    if committed_paths.len() > MAX_PERSISTED_GIT_PATH_PREVIEW {
+        committed_paths.truncate(MAX_PERSISTED_GIT_PATH_PREVIEW);
+        base_complete = false;
+    }
     let mut data = git_changed_data(
         snapshot,
         &dirty,
