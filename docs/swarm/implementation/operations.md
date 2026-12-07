@@ -85,8 +85,9 @@ change in the checkout can trigger a recheck. During a daemon boot, the sweep
 logs a persistent refusal for an Agent generation when it first sees that
 refusal or when the diagnosis changes. The
 worktree, Git refs, tracked files, and changes outside the declared scratch
-stay available. Stand expiry uses the registered stand identity, expiry, and
-custody evidence.
+stay available. The sweep records removed scratch in `cleanup.automatic` as
+worktree cache reclamation. Stand expiry uses the registered stand identity,
+expiry, and custody evidence.
 
 On Windows, frozen Agent setup and newly spawned Agent and Task Attempt
 Runtimes receive their own `TEMP`, `TMP` and `TMPDIR` under the managed data
@@ -133,8 +134,10 @@ The locks stay held through removal. Configured Windows scratch directories
 use the same Git proof as tagged caches.
 The bounded maintenance pass rechecks custody and the worktree identity
 recorded at creation, then reserves the worktree before opening exclusive
-handles. A checkout with missing creation evidence or a different directory
-identity is ineligible.
+handles. Resume carries the creation identity forward. If a previous Resume
+dropped it, the registered Agent checkout can use a retained verified creation
+event bound to the same worktree. A checkout with missing creation evidence or
+a different directory identity is ineligible.
 The worker holds that reservation through cleanup while the Store remains available.
 An overlapping writer can retry after the reservation clears. Previews use
 read-only handles. The remover checks Git evidence and directory identity,

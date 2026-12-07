@@ -143,7 +143,7 @@ pub use git::{
     AgentDiffRequest, AgentDiffResponse, DEFAULT_GIT_FETCH_TIMEOUT_MS, FrozenGitFetch, GitDiffFile,
     GitDiffSource, GitFetchDefinitionArgs, GitFetchOutcome, HardenedGitHubBinding,
     MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, MAX_GIT_PUBLISH_SUBJECT_BYTES,
-    ProjectCheckPassed, is_git_oid, valid_diff_path, validate_git_publish_subject,
+    is_git_oid, valid_diff_path, validate_git_publish_subject,
 };
 pub use git_integrate::{
     DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitIntegrate, GitIntegrateBranchPin,
@@ -160,11 +160,10 @@ pub use update_health::{
 };
 
 pub use goals::{
-    CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GOAL_CHECK_HISTORY_LIMIT,
-    GOAL_CHECK_HISTORY_MIN_SAMPLES, GoalCheckDeadlineSource, GoalCheckDeadlineStatus,
-    GoalClearRequest, GoalContinuationStage, GoalCostLimit, GoalCounters, GoalDefinition,
-    GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode, GoalPauseRequest, GoalResumeRequest,
-    GoalRetirementStatus, GoalRetirementStatusRequest, GoalRoundCloseRequest,
+    CHECK_SPAWN_RETRYABLE, DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCheckDeadlineSource,
+    GoalCheckDeadlineStatus, GoalClearRequest, GoalContinuationStage, GoalCostLimit, GoalCounters,
+    GoalDefinition, GoalEscalation, GoalGetRequest, GoalMarkerState, GoalMode, GoalPauseRequest,
+    GoalResumeRequest, GoalRetirementStatus, GoalRetirementStatusRequest, GoalRoundCloseRequest,
     GoalRoundCloseResponse, GoalRoundEvent, GoalRoundEventOutcome, GoalRoundMarker,
     GoalRoundOutcome, GoalRoundRequest, GoalRoundResponse, GoalScopeBase, GoalScopeCheckFile,
     GoalScopeCheckIdentity, GoalScopeCheckResolution, GoalScopeStart, GoalSetRequest, GoalStatus,
@@ -172,7 +171,7 @@ pub use goals::{
     MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_LIMIT,
     MAX_GOAL_OBSERVATION_BYTES, MAX_GOAL_SCOPE_BASE_PATHS, MAX_GOAL_SCOPE_GLOBS,
     MAX_GOAL_TEXT_BYTES, MIN_GOAL_CADENCE_MS, MIN_GOAL_CHECK_TIMEOUT_MS, UNSUCCESSFUL_TURN_NO_WORK,
-    UNSUCCESSFUL_TURN_WORK_UNVERIFIED, derive_goal_check_deadline_ms, goal_check_digest,
+    UNSUCCESSFUL_TURN_WORK_UNVERIFIED,
 };
 pub use handoff::{
     CommandCancelRequest, CommandCancelResponse, HandoffRequest, HandoffResponse,

@@ -56,11 +56,11 @@ committable lifecycle state and are explicitly ignored: `item/delta` (stable-sur
 streaming deltas; deltas never bump the item revision and the authoritative terminal
 `item/completed` carries every committed tool fact) and `turn/toolBatchSubmitted`
 (experimental-surface scheduling signal; the submitted calls arrive as `item/started`).
-Session snapshots without a
-bus fact — `session/todoListChanged`, `session/statusChanged`, `session/branchChanged`
-— and the corroborating `turn/foregroundCompleted` terminal keep the
-`session.native_unclassified` record above: unknown-safe, no lifecycle folded, with
-the method tag preserved for a future mapping. A normalization failure names the
+Session snapshots without a bus fact (`session/todoListChanged`,
+`session/statusChanged`, `session/branchChanged`) are explicitly ignored.
+`turn/foregroundCompleted` is a nonterminal foreground-work signal; the
+authoritative terminal is `turn/completed`, so it is also explicitly ignored.
+A normalization failure names the
 method and the error code (`Muse {method} notification could not be normalized
 ({code})`, buffered frames likewise), so the rejection diagnostics and the retained
 failure snapshot name the failing frame instead of an empty snapshot.

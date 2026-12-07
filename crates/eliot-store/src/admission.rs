@@ -157,16 +157,9 @@ fn submit_selector_tx(
     request: SubmitCommand,
     payload_digest: &[u8],
     now: i64,
-    derived_rule: bool,
     limits: core::api::HierarchyLimits,
 ) -> Result<Admission> {
     let selector = request.selector.as_deref().unwrap_or_default();
-    if derived_rule {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "rule actions do not support selectors",
-        ));
-    }
     if request.target.is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -536,21 +529,19 @@ fn submit_head_tx(
     principal: &str,
     request: &SubmitCommand,
     now: i64,
-    derived_rule: bool,
 ) -> Result<(Vec<u8>, Option<Admission>)> {
     require_nonempty(principal, "principal")?;
-    if request.verb == "run" && !derived_rule {
+    if request.verb == "run" {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "run commands must be admitted by an event-rule firing",
         ));
     }
-    if !derived_rule
-        && request
-            .args
-            .get("assignment")
-            .and_then(|assignment| assignment.get("include"))
-            .is_some()
+    if request
+        .args
+        .get("assignment")
+        .and_then(|assignment| assignment.get("include"))
+        .is_some()
     {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -594,13 +585,15 @@ fn submit_head_tx(
             "command id is already used by a completion digest",
         ));
     }
-    if matches!(request.verb.as_str(), "launch" | "attach")
+    if request.verb == "attach" {
+        return Err(observer::retired_attach());
+    }
+    if request.verb == "launch"
         && request
             .args
             .get("profile_snapshot")
             .is_some_and(|snapshot| snapshot.get("native_store_binding").is_some())
-        && !(request.verb == "launch"
-            && hierarchy::admission_allows_carried_parent_binding(tx, principal, &request.args)?)
+        && !hierarchy::admission_allows_carried_parent_binding(tx, principal, &request.args)?
     {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -608,10 +601,10 @@ fn submit_head_tx(
         ));
     }
     // The internal attention verb carries deterministic mutation ids derived
-    // from the retained loss evidence (like rule-derived ids), so its age is
+    // from the retained loss evidence, so its age is
     // the evidence's age, not a replay signal. Retained bindings still replay
     // before this check; see `commit_attention_event_applied`.
-    if !derived_rule && request.verb != "attention.emit" {
+    if request.verb != "attention.emit" {
         validate_external_call_id(tx, &request.id, now)?;
     }
     Ok((payload_digest, None))
@@ -726,68 +719,6 @@ fn admit_git_integrate_tx(
     projects::validate_git_integrate_intent_tx(tx, principal, &frozen)?;
     admit_targetless_tx(tx, principal, request, payload_digest, now, events)
 }
-/// Admit one rule-derived `mail.send`/`var.set` definition.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The operation's distinct inputs remain explicit at its established call boundary."
-)]
-fn admit_rule_action_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    payload_digest: &[u8],
-    preparation: &Option<WorkspacePreparationInput>,
-    now: i64,
-    derived_rule: bool,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    if !derived_rule {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "mail.send/var.set commands must be admitted by an event-rule firing",
-        ));
-    }
-    require_no_agent_bindings(
-        request,
-        preparation,
-        "mail.send/var.set are targetless commands without Agent bindings",
-    )?;
-    if request.verb == "mail.send" {
-        let definition =
-            serde_json::from_value::<core::api::MailDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new(ErrorCode::Invalid, "mail.send definition is malformed"))?;
-        definition.validate().map_err(|error| {
-            Error::new(
-                error.code.clone(),
-                format!("mail.send definition invalid: {}", error.message),
-            )
-        })?;
-        Store::validate_rule_mail_definition_tx(tx, principal, &definition).map_err(|error| {
-            Error::new(
-                error.code.clone(),
-                format!("mail.send {}: {}", error.code, error.message),
-            )
-        })?;
-    } else {
-        let definition =
-            serde_json::from_value::<core::api::VarDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new(ErrorCode::Invalid, "var.set definition is malformed"))?;
-        definition.validate().map_err(|error| {
-            Error::new(
-                error.code.clone(),
-                format!("var.set definition invalid: {}", error.message),
-            )
-        })?;
-        Store::validate_rule_var_definition_tx(principal, &definition).map_err(|error| {
-            Error::new(
-                error.code.clone(),
-                format!("var.set {}: {}", error.code, error.message),
-            )
-        })?;
-    }
-    admit_targetless_tx(tx, principal, request, payload_digest, now, events)
-}
-
 /// Admit one `launch`: new Agent row, creation events, and optional linked
 /// first input. Returns the linked send id, if any.
 #[allow(
@@ -2267,17 +2198,12 @@ fn admit_start_postlude_tx(
     Ok((command, linked_command))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The operation's distinct inputs remain explicit at its established call boundary."
-)]
 pub(super) fn submit_tx(
     tx: &Transaction<'_>,
     principal: &str,
     request: impl Into<CommandSubmission>,
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
-    derived_rule: bool,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
 ) -> Result<Admission> {
@@ -2287,7 +2213,6 @@ pub(super) fn submit_tx(
         request.into(),
         preparation,
         now,
-        derived_rule,
         limits,
         policy,
         StartAdmission::Ordinary,
@@ -2319,7 +2244,6 @@ pub(super) fn submit_switch_launch_tx(
         request.into(),
         preparation,
         now,
-        false,
         limits,
         policy,
         StartAdmission::SwitchLaunch { replacement },
@@ -2341,7 +2265,6 @@ pub(super) fn submit_restart_resume_tx(
         request.into(),
         None,
         now,
-        false,
         limits,
         policy,
         StartAdmission::RestartResume,
@@ -2368,7 +2291,6 @@ fn submit_tx_mode(
     submission: CommandSubmission,
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
-    derived_rule: bool,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
     start: StartAdmission,
@@ -2386,13 +2308,13 @@ fn submit_tx_mode(
             "switch launch admission requires a launch command",
         ));
     }
-    if request.trusted_review_labels.is_some() && !derived_rule {
+    if request.trusted_review_labels.is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "trusted review labels are reserved for linked rule results",
         ));
     }
-    let (payload_digest, replay) = submit_head_tx(tx, principal, &request, now, derived_rule)?;
+    let (payload_digest, replay) = submit_head_tx(tx, principal, &request, now)?;
     if let Some(admission) = replay {
         return Ok(admission);
     }
@@ -2419,23 +2341,9 @@ fn submit_tx_mode(
         capacity::require_restart_resume_candidate_tx(tx, target, generation, resume_text)?;
     }
     if request.selector.is_some() {
-        return submit_selector_tx(
-            tx,
-            principal,
-            request,
-            &payload_digest,
-            now,
-            derived_rule,
-            limits,
-        );
+        return submit_selector_tx(tx, principal, request, &payload_digest, now, limits);
     }
     submit_target_guards_tx(tx, &request, &preparation)?;
-    if derived_rule
-        && let Some(id) = &request.target
-        && let Some(target) = load_agent_by_num(tx, parse_agent_id(id)?)?
-    {
-        project_transfer::check_automation_target(tx, &target)?;
-    }
 
     // Recheck live identity and target scope in the transaction that persists
     // the command. Launch and selector admission check the same caller in
@@ -2455,15 +2363,9 @@ fn submit_tx_mode(
     let mut events = Vec::new();
     use eliot_core::CommandVerb::*;
     let linked = match request.kind() {
-        Attach | Detach => {
-            observer::admit(tx, principal, &request, &payload_digest, now, &mut events)?;
+        Detach => {
+            observer::admit_detach(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
-        }
-        Run => {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Run execution has been retired",
-            ));
         }
         GitFetch => admit_git_fetch_tx(
             tx,
@@ -2504,16 +2406,12 @@ fn submit_tx_mode(
             }
             admit_targetless_tx(tx, principal, &request, &payload_digest, now, &mut events)?
         }
-        MailSend | VarSet => admit_rule_action_tx(
-            tx,
-            principal,
-            &request,
-            &payload_digest,
-            &preparation,
-            now,
-            derived_rule,
-            &mut events,
-        )?,
+        MailSend | VarSet => {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "mail.send/var.set commands must be admitted by an event-rule firing",
+            ));
+        }
         Inject => {
             events.push(context::admit_tx(
                 tx,
@@ -2568,7 +2466,7 @@ fn submit_tx_mode(
             &request,
             &payload_digest,
             continuation_text.as_deref(),
-            principal == "owner" && !derived_rule && !restart_resume && !implicit_resume,
+            principal == "owner" && !restart_resume && !implicit_resume,
             now,
             &mut events,
         )
@@ -2621,7 +2519,6 @@ fn submit_tx_mode(
 
     let interactive_owner_launch = request.verb == "launch"
         && principal == "owner"
-        && !derived_rule
         && !linked_switch_launch
         && request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_none()
         && request
@@ -2652,7 +2549,7 @@ fn submit_tx_mode(
             error
         }
     })?;
-    if principal == "owner" && !derived_rule && !restart_resume {
+    if principal == "owner" && !restart_resume {
         let first_message = match request.kind() {
             Launch | Send => Some(&command),
             Resume => linked_command.as_ref(),
@@ -2723,7 +2620,7 @@ pub(super) fn submit_manager_worktree_cleanup_tx(
     binding: (&str, &str),
     now: i64,
 ) -> Result<Admission> {
-    let (digest, replay) = submit_head_tx(tx, principal, request, now, false)?;
+    let (digest, replay) = submit_head_tx(tx, principal, request, now)?;
     if let Some(admission) = replay {
         return Ok(admission);
     }

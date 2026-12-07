@@ -373,7 +373,6 @@ impl Store {
                 request,
                 preparation,
                 now,
-                false,
                 self.hierarchy_limits,
                 self.capacity_policy.as_deref(),
             )?;

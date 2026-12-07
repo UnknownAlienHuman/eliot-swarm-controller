@@ -1654,10 +1654,14 @@ impl Router {
                     continue;
                 };
                 if preparation.start_command_id != id
-                    || !matches!(
+                    || !(matches!(
                         preparation.phase,
                         WorkspacePhase::Ready | WorkspacePhase::SetupReady
-                    )
+                    ) || (command.verb == "resume"
+                        && preparation.phase == WorkspacePhase::Creating
+                        && eliot_store::Store::resume_workspace_preflight_unperformed(
+                            &preparation,
+                        )))
                 {
                     continue;
                 }

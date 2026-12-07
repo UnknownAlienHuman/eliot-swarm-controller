@@ -1,10 +1,6 @@
-//! Scope and write-bound findings used by Task verification and retained
-//! Agent Goal observations.
+//! Scope and write-bound findings used by Task verification.
 
-use eliot_core::api::{
-    GoalDefinition, claim_glob_matches_normalized, normalize_claim_glob, truncate_bytes,
-};
-use std::collections::BTreeSet;
+use eliot_core::api::{claim_glob_matches_normalized, normalize_claim_glob, truncate_bytes};
 
 /// Most paths one scope finding names; the rest are counted.
 const LISTED_PATHS: usize = 20;
@@ -14,31 +10,6 @@ const FINDING_BYTES: usize = 1536;
 const TASK_SCOPE_PATH_BYTES: usize = 8 * 1024;
 /// Leave room in the persisted event for JSON escaping and submission metadata.
 const TASK_SCOPE_FINDING_BYTES: usize = 10 * 1024;
-
-pub(super) fn outside_scope<'a>(
-    definition: &GoalDefinition,
-    changed: &'a BTreeSet<String>,
-) -> Vec<&'a str> {
-    if definition.scope.is_empty() && definition.policy_scope.is_empty() {
-        return Vec::new();
-    }
-    let scopes = [&definition.scope, &definition.policy_scope]
-        .into_iter()
-        .filter(|scope| !scope.is_empty())
-        .map(|scope| normalized(scope))
-        .collect::<Vec<_>>();
-    changed
-        .iter()
-        .map(String::as_str)
-        .filter(|path| {
-            scopes.iter().any(|scope| {
-                !scope
-                    .iter()
-                    .any(|glob| claim_glob_matches_normalized(glob, path))
-            })
-        })
-        .collect()
-}
 
 pub(super) fn task_result_finding(
     paths: &[String],
