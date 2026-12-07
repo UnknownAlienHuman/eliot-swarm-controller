@@ -8278,6 +8278,307 @@ fn insert_turn(tx: &Transaction<'_>, turn: TurnInsert<'_>) -> Result<()> {
     Ok(())
 }
 
+fn delete_agent_tree_turns(c: &Connection) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM turns WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
+fn mark_active_turn_unknown(
+    c: &Connection,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown', completed_at = ?1
+                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
+        params![completed_at, agent, generation, turn_id],
+    )
+}
+
+fn mark_running_native_child_turn_unknown(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2
+                 AND turn_id = ?3 AND state = 'running'",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn complete_owner_interrupted_turn(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+    completed_at: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'completed', status = 'interrupted_by_owner',
+           outcome = 'interrupted', completed_at = COALESCE(completed_at, ?4),
+           resolution_source = 'owner'
+         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        params![agent, generation, turn_id, completed_at],
+    )
+}
+
+fn mark_stopped_turn_unknown(
+    c: &Connection,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
+         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",
+        params![completed_at, agent, generation, turn_id],
+    )
+}
+
+fn clear_native_followup_pending(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET native_followup_pending = 0
+             WHERE agent = ?1 AND generation = ?2 AND native_followup_pending = 1",
+        params![agent, generation],
+    )
+}
+
+fn increment_turn_tool_calls(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET tool_calls = tool_calls + 1
+             WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3
+               AND state IN ('running', 'unknown')",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn merge_completed_turn_usage(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+    usage: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET usage=?4
+          WHERE agent=?1 AND generation=?2 AND turn_id=?3 AND state='completed'",
+        params![agent, generation, turn_id, usage],
+    )
+}
+
+fn bind_native_turn_command(
+    c: &Connection,
+    command_id: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET start_command_id = ?1
+                 WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state = 'running'
+                   AND native_trigger IS NOT NULL AND start_command_id IS NULL
+                   AND native_wake_cancel_reason IS NULL",
+        params![command_id, agent, generation, turn_id],
+    )
+}
+
+fn record_native_wake_cancel_reason(
+    c: &Connection,
+    reason: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET native_wake_cancel_reason = ?1
+             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4",
+        params![reason, agent, generation, turn_id],
+    )
+}
+
+fn record_turn_message(
+    c: &Connection,
+    text: &str,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET final_text = ?1, messages = messages + 1
+             WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4
+               AND state IN ('running', 'unknown')",
+        params![text, agent, generation, turn_id],
+    )
+}
+
+fn clear_unknown_turn_placeholder(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET outcome = NULL, preceded_by = NULL
+                 WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'unknown'",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn clear_turn_effective_model(
+    c: &Connection,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET effective_model = NULL
+         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
+        params![agent, generation, turn_id],
+    )
+}
+
+fn resolve_owner_unknown_turn(
+    c: &Connection,
+    status: &str,
+    outcome: &str,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = ?2, outcome = ?3, completed_at = ?4, resolution_source = 'owner'
+             WHERE agent = ?5 AND generation = ?6 AND turn_id = ?7 AND state = 'unknown'",
+        params![turn_state_name(TurnState::Completed), status, outcome, completed_at, agent, generation, turn_id],
+    )
+}
+
+fn resolve_historical_unknown_turn(
+    c: &Connection,
+    status: &str,
+    outcome: &str,
+    completed_at: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &str,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state='completed',status=?1,outcome=?2,
+                     completed_at=COALESCE(completed_at,?3),resolution_source=NULL
+                 WHERE agent=?4 AND generation=?5 AND turn_id=?6 AND state='unknown'",
+        params![status, outcome, completed_at, agent, generation, turn_id],
+    )
+}
+
+struct NativeTerminalTurnWrite<'a> {
+    state: TurnState,
+    status: Option<&'a str>,
+    outcome: Option<&'a str>,
+    native_status: Option<&'a str>,
+    final_text: Option<&'a str>,
+    completed_at: i64,
+    usage: Option<&'a str>,
+    preceded_by: Option<&'a str>,
+    native_error_message: Option<&'a str>,
+    effective_model: Option<&'a str>,
+    native_followup_pending: bool,
+    agent: i64,
+    generation: i64,
+    turn_id: &'a str,
+}
+
+fn apply_native_terminal_turn(
+    c: &Connection,
+    write: NativeTerminalTurnWrite<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = COALESCE(?2, status),
+                              outcome = COALESCE(?3, outcome),
+                              native_status = COALESCE(?4, native_status),
+                              final_text = COALESCE(?5, final_text), completed_at = ?6,
+                              usage = COALESCE(?7, usage),
+                              preceded_by = COALESCE(?8, preceded_by),
+                              native_error_message = COALESCE(?9, native_error_message),
+                              effective_model = COALESCE(?10, effective_model),
+                              native_followup_pending = ?11
+             WHERE agent = ?12 AND generation = ?13 AND turn_id = ?14",
+        params![
+            turn_state_name(write.state),
+            write.status,
+            write.outcome,
+            write.native_status,
+            write.final_text,
+            write.completed_at,
+            write.usage,
+            write.preceded_by,
+            write.native_error_message,
+            write.effective_model,
+            write.native_followup_pending,
+            write.agent,
+            write.generation,
+            write.turn_id,
+        ],
+    )
+}
+
+struct ObserverTurnFactWrite<'a> {
+    state: TurnState,
+    status: Option<&'a str>,
+    outcome: Option<&'a str>,
+    native_status: Option<&'a str>,
+    final_text: Option<&'a str>,
+    started_at: Option<i64>,
+    completed_at: Option<i64>,
+    usage: Option<&'a str>,
+    message_increment: i64,
+    agent: i64,
+    generation: i64,
+    turn_id: &'a str,
+}
+
+fn update_observer_turn_fact(
+    c: &Connection,
+    write: ObserverTurnFactWrite<'_>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE turns SET state = ?1, status = ?2, outcome = COALESCE(?3, outcome),
+                              native_status = COALESCE(?4, native_status),
+                              final_text = ?5, started_at = ?6, completed_at = ?7,
+                              usage = COALESCE(?8, usage), messages = messages + ?9
+             WHERE agent = ?10 AND generation = ?11 AND turn_id = ?12",
+        params![
+            turn_state_name(write.state),
+            write.status,
+            write.outcome,
+            write.native_status,
+            write.final_text,
+            write.started_at,
+            write.completed_at,
+            write.usage,
+            write.message_increment,
+            write.agent,
+            write.generation,
+            write.turn_id,
+        ],
+    )
+}
+
 fn load_source_state(
     connection: &Connection,
     agent: i64,
