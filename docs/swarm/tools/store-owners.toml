@@ -21,7 +21,7 @@ callers = ["src/router/catalog.rs"]
 [[table]]
 name = "agent_config"
 owner = "src/config_overlay.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/native_events.rs"]
+legacy_writers = []
 callers = [
     "src/plugin_host/host.rs",
     "src/plugin_host/host/native_queries.rs",

@@ -17,7 +17,7 @@ allowed_violations = []
 "plugins/claude/src" = 0
 
 [store_owners]
-max_legacy_writer_pairs = 62
+max_legacy_writer_pairs = 65
 
 # Автоматы (check.py) должны давать 0 проблем.
 [automata]

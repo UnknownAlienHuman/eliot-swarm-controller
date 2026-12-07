@@ -995,8 +995,10 @@ macro_rules! agent_record_columns {
 const AGENT_RECORD_COLUMNS: &str = agent_record_columns!();
 const LIST_NONTERMINAL_AGENTS_COLUMNS: &str =
     concat!("SELECT ", agent_record_columns!(), " FROM agents");
-// A rebound SEND was admitted before its generation's applied Resume. A
-// later SEND can have a sealed marker from a separate drain of that generation.
+// Startup scans after Runtime adoption and loss reconciliation. A live Agent
+// can recover a planned-update SEND for its exact native binding even when
+// adoption kept its generation. A process-loss SEND still needs an applied
+// Resume admitted after it.
 const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
     "state IN ('accepted', 'queued', 'dispatched', 'unknown') AND (((
        (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
@@ -1019,10 +1021,12 @@ const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
                JOIN agents a ON a.id=commands.target AND a.generation=commands.generation
                  AND a.state IN ('idle','busy','waiting') AND a.archived=0 AND a.observe_only=0
                  AND a.native_scope=d.native_scope AND a.native_ref=d.native_ref
-               JOIN commands resumed ON resumed.target=a.id AND resumed.generation=a.generation
-                 AND resumed.verb='resume' AND resumed.state='applied'
-                 AND resumed.rowid>commands.rowid
-               WHERE d.command_id=commands.id AND d.sealed=1)))";
+               WHERE d.command_id=commands.id AND d.sealed=1
+                 AND (d.restart_id NOT GLOB 'process-loss:*' OR EXISTS (
+                     SELECT 1 FROM commands resumed
+                     WHERE resumed.target=a.id AND resumed.generation=a.generation
+                       AND resumed.verb='resume' AND resumed.state='applied'
+                       AND resumed.rowid>commands.rowid)))))";
 
 // The local event and Applied receipt commit together. A targetless user
 // event still in Dispatched has no committed effect and can finish at startup.

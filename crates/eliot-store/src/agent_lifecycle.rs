@@ -1082,8 +1082,8 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
              OR successor IN (SELECT id FROM deleted_agents)",
         []
     ));
+    delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     for (table, column) in [
-        ("agent_config", "agent"),
         ("agent_edits", "agent"),
         ("workspaces", "agent"),
         ("agent_wakes", "agent"),
