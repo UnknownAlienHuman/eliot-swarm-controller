@@ -363,10 +363,8 @@ impl Router {
         if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
             return Ok(Some(TaskDispatch::Steer(steer)));
         }
-        if admit {
-            if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
-                return Ok(Some(TaskDispatch::InfraProbe));
-            }
+        if admit && store.due_task_infra_probe(task_id, now_ms())?.is_some() {
+            return Ok(Some(TaskDispatch::InfraProbe));
         }
         Ok(None)
     }
