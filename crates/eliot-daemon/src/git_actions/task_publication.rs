@@ -34,14 +34,10 @@ const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
+const PUBLIC_GOAL_MAX_BYTES: usize = 280;
 
-fn publication_text(
-    goal: &str,
-    checks: &[String],
-    files: usize,
-    policy: &SecretPolicy,
-) -> TaskPublicationText {
-    let local_identity: Vec<String> = [
+fn local_identity() -> Vec<String> {
+    [
         "COMPUTERNAME",
         "HOSTNAME",
         "USERDOMAIN",
@@ -56,18 +52,46 @@ fn publication_text(
             .and_then(|home| Path::new(&home).file_name()?.to_str().map(str::to_owned)),
     )
     .filter(|value| !value.trim().is_empty())
-    .collect();
+    .collect()
+}
+
+fn goal_sentence(goal: &str) -> &str {
     let goal = goal
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     let goal = goal.trim_start_matches(['#', '-', '*', ' ']);
-    let goal = goal
-        .split_once(". ")
+    goal.split_once(". ")
         .map_or(goal, |(first, _)| first)
-        .trim_end_matches('.');
-    let goal = public_prose(goal, &local_identity, policy).filter(|value| value.len() <= 280);
+        .trim_end_matches('.')
+}
+
+/// Default for a newly admitted managed launch. Screen the complete sentence
+/// before bounding it, since a truncated credential may miss the privacy check.
+pub(crate) fn launch_goal_from_prompt(prompt: &str, policy: &SecretPolicy) -> Option<String> {
+    let sentence = goal_sentence(prompt);
+    if sentence.contains(['\\', '/']) {
+        // Prompts are private input. Leave paths and URLs out of inferred Goals.
+        return None;
+    }
+    let mut goal = public_prose(sentence, &local_identity(), policy)?;
+    if goal.len() > PUBLIC_GOAL_MAX_BYTES {
+        let end = goal.floor_char_boundary(PUBLIC_GOAL_MAX_BYTES);
+        goal.truncate(goal[..end].rfind(' ').unwrap_or(end));
+    }
+    Some(goal)
+}
+
+fn publication_text(
+    goal: &str,
+    checks: &[String],
+    files: usize,
+    policy: &SecretPolicy,
+) -> TaskPublicationText {
+    let local_identity = local_identity();
+    let goal = public_prose(goal_sentence(goal), &local_identity, policy)
+        .filter(|value| value.len() <= PUBLIC_GOAL_MAX_BYTES);
     let file_summary = if files == 1 {
         "Changed 1 repository file.".to_owned()
     } else {
