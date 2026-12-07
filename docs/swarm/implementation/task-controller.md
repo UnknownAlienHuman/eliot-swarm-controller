@@ -115,6 +115,9 @@ commit identities for retry and Start readback.
 Deploy bound launch writes only after a release with control journal compatibility version 2.
 Readers 0 and 1 reject bound controls during rollback preflight. A transferred
 Workspace requires compatibility version 3 until its successor releases custody.
+The release that introduces reader version 3 keeps transferred Workspace writes
+disabled. Enable them only after that reader is deployed, so rollback to the
+previous release can still read every committed Workspace custody row.
 
 ### Запуск Task
 

@@ -1087,6 +1087,16 @@ impl Router {
         {
             Ok(workspace) => workspace,
             Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::Dispatch,
+                        "task.workspace_custody_unproven",
+                        &error,
+                    )
+                    .await;
+            }
             Err(error)
                 if error.failure_where.as_deref()
                     == Some(crate::git_actions::task_publication::WORKSPACE_BASE_FAILURE) =>
