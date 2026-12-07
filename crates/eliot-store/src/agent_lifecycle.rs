@@ -999,26 +999,14 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     // A deleted holder passes the worktree on to its own successor, so an
     // earlier source in the chain never regains a worktree someone else holds.
     for _ in 0..64 {
-        let moved = delete_db!(tx.execute(
-            "UPDATE agent_successors SET successor =
-                 (SELECT next.successor FROM agent_successors next
-                  WHERE next.agent = agent_successors.successor)
-             WHERE successor IN (SELECT id FROM deleted_agents)
-               AND agent NOT IN (SELECT id FROM deleted_agents)
-               AND EXISTS (SELECT 1 FROM agent_successors next
-                           WHERE next.agent = agent_successors.successor)",
-            []
-        ));
+        let moved = delete_db!(switch::advance_deleted_successor_chain_tx(tx));
         if moved == 0 {
             break;
         }
     }
     // A deleted terminal successor still proves that a surviving source
     // generation handed off. Keep that no-FK row as its durable fence.
-    delete_db!(tx.execute(
-        "DELETE FROM agent_successors WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(switch::delete_agent_tree_successors_tx(tx));
     delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     delete_db!(agent_edits::delete_agent_tree_edits_tx(tx));
     delete_db!(tx.execute(
