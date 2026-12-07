@@ -179,11 +179,10 @@ impl Router {
             Principal::RemoteAccess(..) => "owner".to_owned(),
             _ => principal_name(principal),
         };
-        // An Agent reads its own mailbox (it may omit `agent`); the owner
-        // names it. The long-poll wakes on bodyless deliveries to it and the
-        // page itself applies the `thread`/`reply_to` selection.
+        // The Store checks a named predecessor against the caller's exact
+        // handoff chain. Wake on the mailbox whose page it serves.
         let mailbox = match principal {
-            Principal::Agent { id, .. } => Some(id.clone()),
+            Principal::Agent { id, .. } => request.agent.clone().or_else(|| Some(id.clone())),
             _ => request.agent.clone(),
         };
         let mut poll = self.long_poll(request.wait_ms);
