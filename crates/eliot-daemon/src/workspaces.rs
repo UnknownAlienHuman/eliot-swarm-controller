@@ -7,7 +7,7 @@ use crate::{
     git_monitor::{canonical_root, reject_links},
     monitor::{Monitoring, WorkspaceProcessContext},
     platform::{CustodyObserver, OwnedChild, worktree_guard::WorktreeWriteGuard},
-    router::SecretSet,
+    redaction::SecretSet,
     setup,
     workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, WorktreeRetirement},
 };

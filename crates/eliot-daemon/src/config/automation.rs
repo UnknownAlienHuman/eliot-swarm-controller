@@ -1,6 +1,7 @@
 //! Retained operational settings and legacy automation migration markers.
 
 use super::read_config;
+use crate::monitor::GitBaseNoticeConfig;
 use eliot_core as core;
 use eliot_core::ErrorCode;
 use serde::Deserialize;
@@ -32,22 +33,6 @@ pub(crate) struct AutomationConfig {
     pub(crate) run: RunGrantConfig,
     #[serde(default)]
     pub(crate) assignments: BTreeMap<String, AssignmentConfig>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub(crate) struct GitBaseNoticeConfig {
-    pub(crate) enabled: bool,
-    pub(crate) wake: bool,
-}
-
-impl Default for GitBaseNoticeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            wake: true,
-        }
-    }
 }
 
 /// Flags for legacy folder cutover and cleanup of already-admitted Agents.
