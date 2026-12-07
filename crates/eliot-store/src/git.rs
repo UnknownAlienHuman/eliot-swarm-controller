@@ -295,6 +295,10 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git commit carries the source and workspace checkpoint boundaries"
+    )]
     pub(super) fn record_git_observation_inner(
         &mut self,
         agent: &str,
@@ -303,6 +307,7 @@ impl Store {
         hints: &[FileChangeHint],
         through: u64,
         now: i64,
+        checkpoint: bool,
     ) -> Result<Vec<Event>> {
         validate_git_snapshot(snapshot)?;
         if hints.len() > MAX_PAGE_ENTRIES || encode_json(&hints)?.len() > MAX_PAGE_BYTES {
@@ -375,6 +380,7 @@ impl Store {
             &tx,
             snapshot,
             baseline.as_ref(),
+            view.head_already_seen,
             &view.undelivered,
             &attributed,
         )?;
@@ -407,10 +413,13 @@ impl Store {
                     ));
                 }
             }
-            // The baseline moves only on a HEAD transition; unchanged probes write nothing here.
-            if baseline
-                .as_ref()
-                .is_none_or(|old| old.head != snapshot.head)
+            // Fast-forward pages may be retried (including after a daemon
+            // restart). Keep the old HEAD until all bindings have the range.
+            if checkpoint
+                && (snapshot.history_complete || snapshot.history_gap)
+                && baseline
+                    .as_ref()
+                    .is_none_or(|old| old.head != snapshot.head)
             {
                 db!(tx.execute(
                     "INSERT INTO git_workspaces(workspace, head, updated_at) VALUES (?1, ?2, ?3)
@@ -589,6 +598,7 @@ fn validate_git_hint_batch<'a>(
 struct GitView {
     data: Value,
     changed: bool,
+    head_already_seen: bool,
     undelivered: Vec<GitCommit>,
     upstream_moved: Option<core::GitUpstreamMoved>,
 }
@@ -695,6 +705,7 @@ fn update_git_work_state(
     tx: &Transaction<'_>,
     snapshot: &GitSnapshot,
     baseline: Option<&GitBaseline>,
+    head_already_seen: bool,
     undelivered: &[GitCommit],
     attributed: &[&FileChangeHint],
 ) -> Result<bool> {
@@ -742,7 +753,7 @@ fn update_git_work_state(
         (prev, curr) => curr.or(prev),
     };
 
-    let head_moved = baseline.is_some_and(|old| old.head != snapshot.head);
+    let head_moved = !head_already_seen && baseline.is_some_and(|old| old.head != snapshot.head);
     let commit_landed = !undelivered.is_empty()
         || (head_moved && commits_ahead.is_some_and(|count| count > 0))
         || (baseline.is_none() && commits_ahead.is_some_and(|count| count > 0))
@@ -1258,6 +1269,9 @@ fn compute_git_view(
             base_deleted: refs.dependency.clone().filter(|_| base_deleted),
         })
     });
+    let head_already_seen = previous
+        .as_ref()
+        .is_some_and(|previous| previous["head"].as_str() == snapshot.head.as_deref());
     let changed = match previous {
         Some(previous) => canonical::digest(&previous)? != canonical::digest(&data)?,
         None => true,
@@ -1265,6 +1279,7 @@ fn compute_git_view(
     Ok(GitView {
         data,
         changed,
+        head_already_seen,
         undelivered,
         upstream_moved,
     })
