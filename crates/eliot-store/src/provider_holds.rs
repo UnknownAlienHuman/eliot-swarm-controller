@@ -2477,41 +2477,13 @@ pub(super) fn release_removed_route_holds_tx(
     Ok(events)
 }
 
-/// A stopped Attempt may have been the last user of an already-removed route.
-pub(super) fn release_retired_task_route_hold_tx(
-    tx: &Transaction<'_>,
-    route: &core::AcceptedRouteBinding,
-    now: i64,
-) -> Result<Option<core::Event>> {
-    let scope = route.scope()?;
-    let has_hold: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 AND task_only=1)",
-            [&scope],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if !has_hold
-        || super::definitions::routes(tx)?
-            .definition
-            .is_none_or(|routes| {
-                routes
-                    .route
-                    .iter()
-                    .any(|accepted| accepted.id == route.route_id)
-            })
-    {
-        return Ok(None);
-    }
-    release_unused_route_hold_tx(tx, route, &scope, now)
-}
-
 fn release_unused_route_hold_tx(
     tx: &Transaction<'_>,
     route: &core::AcceptedRouteBinding,
     scope: &str,
     now: i64,
 ) -> Result<Option<core::Event>> {
+    // A Stop proof settles custody. The Attempt still retains its route binding.
     if tx
         .execute(
             "DELETE FROM provider_holds WHERE scope=?1 AND task_only=1 AND mapped_scope IS NULL
@@ -2521,11 +2493,8 @@ fn release_unused_route_hold_tx(
                AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.observe_only=0
                    AND (a.capacity_generation IS NOT NULL OR a.state NOT IN ('failed','stopped','lost'))
                    AND json_extract(a.profile_snapshot,'$.accepted_route_binding.route_id')=?2)
-               AND NOT EXISTS (SELECT 1 FROM task_attempts a
-                   LEFT JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
-                   WHERE json_extract(a.route_binding_json,'$.route_id')=?2
-                     AND a.status<>'stopped'
-                     AND (a.status<>'parked' OR c.stop_proof_json IS NULL))",
+               AND NOT EXISTS (SELECT 1 FROM task_attempts
+                   WHERE json_extract(route_binding_json,'$.route_id')=?2)",
             params![scope, route.route_id],
         )
         .map_err(sql_error!())?
