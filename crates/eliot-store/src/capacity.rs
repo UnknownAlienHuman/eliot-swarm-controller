@@ -370,35 +370,88 @@ pub(super) fn restart_resume_blocked_on(
 
 /// Check in the admission transaction, after the parent batch has settled.
 /// Filtering the page itself would skip children across cursor boundaries
-/// before their parents can leave the terminal generation.
-pub(super) fn restart_ancestor_fences_resume_tx(
+/// before their parents can leave the terminal generation. A child deferred
+/// solely by eligible ancestors whose latest restart intent was definitively
+/// rejected by a Provider Hold has retryable coverage. Any other ancestor
+/// fence still makes the scan incomplete.
+fn restart_ancestor_fence_code_tx(
     connection: &Connection,
     agent: i64,
-) -> Result<bool> {
+) -> Result<Option<ErrorCode>> {
     let query = format!(
         "WITH RECURSIVE ancestors(id, parent) AS (
              SELECT p.id, p.parent FROM agents child JOIN agents p ON p.id = child.parent
              WHERE child.id = ?1
              UNION ALL
              SELECT p.id, p.parent FROM ancestors child JOIN agents p ON p.id = child.parent
-         )
-         SELECT EXISTS (
-             SELECT 1 FROM ancestors p JOIN agents a ON a.id = p.id
+         ), eligible(id, generation) AS (
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
+             {RESTART_RESUME_EVENT}
+             WHERE {eligibility}
+         ), blocked(id, generation) AS (
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              {RESTART_RESUME_EVENT}
              WHERE a.state IN ('lost', 'stopped') AND a.archived = 0
                  AND (({RESTART_INTERRUPTED_WORK}) OR ({RESTART_CLEAN_IDLE_SESSION})
                       OR ({RESTART_UNDELIVERED_INPUT}))
-             UNION ALL
-             SELECT 1 FROM ancestors p JOIN agents a ON a.id = p.id
+             UNION
+             SELECT a.id, a.generation FROM ancestors p JOIN agents a ON a.id = p.id
              JOIN commands c ON c.target = a.id AND c.generation = a.generation
              JOIN restart_resume_intents r ON r.command_id = c.id
              WHERE a.archived = 0
                  AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown', 'failed', 'rejected')
-         )"
+         )
+         SELECT EXISTS (SELECT 1 FROM blocked),
+                NOT EXISTS (
+                    SELECT 1 FROM blocked b
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM eligible e
+                        WHERE e.id = b.id AND e.generation = b.generation
+                    )
+                    OR NOT EXISTS (
+                        SELECT 1 FROM commands c
+                        JOIN restart_resume_intents r ON r.command_id = c.id
+                        WHERE c.target = b.id AND c.generation = b.generation
+                          AND c.id = (
+                              SELECT latest.id FROM commands latest
+                              JOIN restart_resume_intents intent ON intent.command_id = latest.id
+                              WHERE latest.target = b.id AND latest.generation = b.generation
+                              ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1
+                          )
+                          AND c.verb = 'resume' AND c.principal = 'owner'
+                          AND c.state = 'rejected'
+                          AND COALESCE(json_extract(c.outcome, '$.code'),
+                                       json_extract(c.outcome, '$.reason')) IS 'provider_held'
+                          AND json_extract(c.outcome, '$.native_dispatched') IS NOT 1
+                    )
+         )",
+        eligibility = restart_resume_base_eligibility(),
     );
-    connection
-        .query_row(&query, [agent], |row| row.get(0))
-        .map_err(sql_error!())
+    let (blocked, held_only): (bool, bool) = connection
+        .query_row(
+            &query,
+            params![
+                agent,
+                Option::<i64>::None,
+                encode_json(&json!(core::api::SUPPORTED_HARNESSES))?
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql_error!())?;
+    Ok(if !blocked {
+        None
+    } else if held_only {
+        Some(ErrorCode::ProviderHeld)
+    } else {
+        Some(ErrorCode::Busy)
+    })
+}
+
+pub(super) fn restart_ancestor_fences_resume_tx(
+    connection: &Connection,
+    agent: i64,
+) -> Result<bool> {
+    Ok(restart_ancestor_fence_code_tx(connection, agent)?.is_some())
 }
 
 pub(super) fn require_restart_resume_candidate_tx(
@@ -440,9 +493,9 @@ pub(super) fn require_restart_resume_candidate_tx(
             ),
         ));
     }
-    if restart_ancestor_fences_resume_tx(connection, agent_num)? {
+    if let Some(code) = restart_ancestor_fence_code_tx(connection, agent_num)? {
         return Err(Error::new(
-            ErrorCode::Busy,
+            code,
             format!("restart Resume for {agent} is waiting for a restart-affected ancestor"),
         ));
     }
