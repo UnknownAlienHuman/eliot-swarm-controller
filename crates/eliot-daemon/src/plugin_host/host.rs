@@ -4983,60 +4983,43 @@ async fn resolve_send_config(
 /// overlay inheritance, so the caller fails startup before any native I/O.
 /// Git roots for a sandboxed harness on a managed worktree, including the
 /// managed branch's ref and reflog parents needed by native Git.
-async fn resolve_commit_roots(actor: &AgentActorConfig) -> Result<Vec<String>> {
+async fn resolve_commit_roots(actor: &AgentActorConfig) -> Vec<String> {
     if !crate::work_truth::needs_commit_roots(&actor.agent.harness, &actor.agent.profile_snapshot) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     if actor.agent.workspace.is_none() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let Some(state) = actor.state.upgrade() else {
-        return Err(Error::new(
-            ErrorCode::NativeNotDispatched,
-            "managed workspace commit roots could not be resolved because the plugin host stopped",
-        ));
+        return Vec::new();
     };
     commit_roots_for(&actor.agent, &state.store).await
 }
 
-async fn commit_roots_for(
-    agent: &Agent,
-    store: &crate::rpc_latency::StoreHandle,
-) -> Result<Vec<String>> {
+async fn commit_roots_for(agent: &Agent, store: &crate::rpc_latency::StoreHandle) -> Vec<String> {
     if !crate::work_truth::needs_commit_roots(&agent.harness, &agent.profile_snapshot) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let Some(workspace) = agent.workspace.as_deref() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let store = store.lock().await;
-    let branch_base = store.worktree_branch_base(workspace)?;
-    let Some((original_branch, _base_oid)) = branch_base else {
-        return Ok(Vec::new());
+    let Ok(Some((original_branch, _base_oid))) = store.worktree_branch_base(workspace) else {
+        return Vec::new();
     };
-    let branch = store.worktree_ready_branch(workspace)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NativeNotDispatched,
-            "managed workspace commit roots could not be resolved because its branch is not ready",
-        )
-    })?;
-    let branch_owner = store
-        .worktree_commit_namespace_owner(workspace, &agent.id, agent.generation)?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeNotDispatched,
-                "managed workspace commit roots could not be resolved because checkout custody is unproven",
-            )
-        })?;
+    let Ok(Some(branch)) = store.worktree_ready_branch(workspace) else {
+        return Vec::new();
+    };
+    if !matches!(
+        store.worktree_commit_namespace_owner(workspace, &agent.id, agent.generation),
+        Ok(Some(_))
+    ) {
+        return Vec::new();
+    }
     drop(store);
-    crate::work_truth::commit_roots(workspace, &branch, &original_branch, &branch_owner)
+    crate::work_truth::commit_roots(workspace, &branch, &original_branch)
         .await
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeNotDispatched,
-                "managed workspace commit roots could not be confined; refusing to start Codex",
-            )
-        })
+        .unwrap_or_default()
 }
 
 async fn resolve_resume_config(

@@ -632,22 +632,16 @@ pub(crate) fn needs_commit_roots(harness: &str, profile: &Value) -> bool {
 
 /// Git metadata roots needed by a sandboxed Codex Agent in a managed worktree.
 /// Native Git needs the ref and reflog parent to create sibling lock files.
-/// Never expand that directory grant after a checkout change: exact-file
-/// grants cannot admit Git's lock files, so a changed branch needs a broker.
+/// A changed branch may use only the original parent namespace after its
+/// actual ref and reflog parent are proven exclusive. Exact-file grants cannot
+/// admit Git's lock files.
 /// Hooks, repository config and packed-refs stay out.
 pub(crate) async fn commit_roots(
     workspace: &str,
     branch: &str,
     original_branch: &str,
-    agent_id: &str,
 ) -> Option<Vec<String>> {
-    if branch != original_branch {
-        return None;
-    }
-    let (parent, leaf) = exclusive_agent_ref_parent(branch)?;
-    if parent.rsplit_once('/')?.1 != agent_id {
-        return None;
-    }
+    let (parent, leaf) = confined_ref_parent(branch, original_branch)?;
     let git = GitProbe::new().ok()?;
     let root = canonical_root(workspace).ok()?;
     let deadline = Instant::now() + GIT_TIME;
@@ -736,24 +730,16 @@ pub(crate) async fn commit_roots(
     )
 }
 
-fn exclusive_agent_ref_parent(branch: &str) -> Option<(&str, &str)> {
-    let mut components = branch.split('/');
-    components.next()?;
-    if !is_agent_id_component(components.next()?) {
+fn confined_ref_parent<'a>(branch: &'a str, original_branch: &str) -> Option<(&'a str, &'a str)> {
+    let (parent, leaf) = branch.rsplit_once('/')?;
+    let (original_parent, _) = original_branch.rsplit_once('/')?;
+    if parent.is_empty()
+        || leaf.is_empty()
+        || workspace_path_key(parent) != workspace_path_key(original_parent)
+    {
         return None;
     }
-    let leaf = components.next()?;
-    if components.next().is_some() {
-        return None;
-    }
-    let (parent, _) = branch.rsplit_once('/')?;
     Some((parent, leaf))
-}
-
-fn is_agent_id_component(agent: &str) -> bool {
-    agent.strip_prefix('a').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
 }
 
 async fn branch_ref_parent_is_exclusive(
