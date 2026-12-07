@@ -6,7 +6,7 @@ use crate::{
     common::now_ms,
     config::GitBaseNoticeConfig,
     fs_invalidation::WorkspaceInvalidation,
-    git_monitor::{GitProbe, normalize_hint},
+    git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
     router::SecretSet,
     workspace_git::DiffCheckout,
@@ -287,6 +287,7 @@ struct GitCache {
     backoff: Duration,
     watched: bool,
     observed_bindings: HashSet<Key>,
+    history_cursor: Option<GitHistoryCursor>,
 }
 
 impl Default for GitCache {
@@ -299,6 +300,7 @@ impl Default for GitCache {
             backoff: SAMPLE_INTERVAL,
             watched: false,
             observed_bindings: HashSet::new(),
+            history_cursor: None,
         }
     }
 }
@@ -1908,7 +1910,7 @@ impl Monitoring {
                 group.common_dir.as_deref(),
                 live_workspaces.contains(&workspace),
             );
-            let (due, earliest, quiet) = {
+            let (due, earliest, quiet, history_cursor) = {
                 let mut cache = target.cache.lock_recover();
                 let earliest = cache.last_attempt.map(|at| at + SAMPLE_INTERVAL);
                 if dirty && cache.error.is_none() {
@@ -1925,7 +1927,13 @@ impl Monitoring {
                     && group.inputs.iter().all(|input| {
                         input.page.events.is_empty() && cache.observed_bindings.contains(&input.key)
                     });
-                (cache.next_attempt, earliest, quiet)
+                let same_bindings = cache.observed_bindings.len() == group.inputs.len()
+                    && group
+                        .inputs
+                        .iter()
+                        .all(|input| cache.observed_bindings.contains(&input.key));
+                let history_cursor = cache.history_cursor.clone().filter(|_| same_bindings);
+                (cache.next_attempt, earliest, quiet, history_cursor)
             };
             // A binding's final read (terminal generation, native stream
             // closed) is what closes its Git source. Like the shutdown flush
@@ -1960,15 +1968,16 @@ impl Monitoring {
                 if probe.is_none() {
                     *probe = Some(GitProbe::new()?);
                 }
-                let mut snapshot = probe
+                let (mut snapshot, next_history) = probe
                     .as_ref()
                     .expect("initialized Git probe")
-                    .probe(
+                    .probe_history_page(
                         &workspace,
                         group.baseline.as_ref(),
                         group.base_oid.as_deref(),
                         &edited_paths,
                         now_ms(),
+                        history_cursor.as_ref(),
                     )
                     .await?;
                 if !paths_complete {
@@ -2002,19 +2011,21 @@ impl Monitoring {
                 self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
                     Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
                 })?)?;
-                Ok::<_, Error>(snapshot)
+                Ok::<_, Error>((snapshot, next_history))
             }
             .await;
             let slow = started.elapsed() >= SAMPLE_INTERVAL;
             match result {
-                Ok(snapshot) => {
+                Ok((snapshot, next_history)) => {
                     let mut failed = None;
                     let mut observed_bindings = HashSet::new();
-                    for input in group.inputs {
+                    let binding_count = group.inputs.len();
+                    for (index, input) in group.inputs.into_iter().enumerate() {
                         let final_binding = (input.terminal || final_flush) && input.native_closed;
                         let key = input.key.clone();
+                        let checkpoint = index + 1 == binding_count && failed.is_none();
                         if let Err(error) = self
-                            .commit_git_pages(&snapshot, input, final_binding, slow)
+                            .commit_git_pages(&snapshot, input, final_binding, slow, checkpoint)
                             .await
                         {
                             let _ = self.git_source_status(&key, "error", false).await;
@@ -2043,6 +2054,8 @@ impl Monitoring {
                         && snapshot.complete
                         && snapshot.history_complete;
                     cache.observed_bindings = observed_bindings;
+                    cache.history_cursor = next_history
+                        .filter(|_| failed.is_none() && snapshot.complete && !cache_rejected);
                     cache.backoff = if slow || failed.is_some() {
                         cache.backoff.saturating_mul(2).min(GIT_MAX_BACKOFF)
                     } else {
@@ -2105,6 +2118,7 @@ impl Monitoring {
         mut input: GitBindingInput,
         final_binding: bool,
         slow_probe: bool,
+        checkpoint: bool,
     ) -> Result<()> {
         loop {
             let (hints, metadata_gap) = verified_file_hints(&snapshot.workspace, &input);
@@ -2148,6 +2162,7 @@ impl Monitoring {
                     &hints,
                     input.page.through,
                     now_ms(),
+                    checkpoint && (!final_binding || input.page.through >= input.barrier),
                 )?;
                 self.inner.bus.publish(&events);
             }
@@ -2229,6 +2244,7 @@ impl Monitoring {
                 &[],
                 input.page.through,
                 now_ms(),
+                false,
             )?;
             self.inner.bus.publish(&events);
             if input.page.through >= input.barrier {
