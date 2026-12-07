@@ -65,6 +65,7 @@ pub(crate) async fn check_legacy_automation_cutover(
         ));
     }
 
+    store.require_legacy_timer_waits_drained()?;
     crate::config::load_automation_config(data_root)?;
 
     if let Some(file) = legacy_rule_file(&data_root.join("rules"), "owner")? {

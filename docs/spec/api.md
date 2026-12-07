@@ -528,7 +528,7 @@ readback](automation.md#historical-agent-goals) and the
 | `project.list/get` | owner-only read of registered project authority |
 | `launch.enqueue` | Owner or Agent submits an explicit durable launch intent |
 | `launch.intent.get` | Read the exact intent and its current state |
-| `launch.queue` | Read one page of scoped interactive intents and assignment waits |
+| `launch.queue` | Read one page of scoped interactive launch intents and their wait reasons |
 | `project.budget.set` | Current manager adjusts free budget or priority within the Owner's grant |
 | `project.overview` | Owner or Agent read of project teams with workspace Git status, token usage, queue, capacity and whole-fleet totals; a manager sees its own team in full and aggregates for other projects |
 | `rule.list/get/catch_up` | Owner-only paged rule state and definition list, one loaded rule state, and finite committed-history catch-up |
