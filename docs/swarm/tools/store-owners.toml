@@ -407,7 +407,7 @@ callers = ["src/router/task_records.rs"]
 [[table]]
 name = "git_work_tasks"
 owner = "src/work_truth.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/context_notes.rs", "src/router/task_card.rs", "src/router/work_truth.rs"]
 
 [[table]]
