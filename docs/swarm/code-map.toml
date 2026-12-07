@@ -4059,7 +4059,7 @@ why = "The Agent attention observer and child-run readback consume these facts; 
 src = "checked"
 take = "Reuse committed Git observation and source identity for detector readback."
 edits = [
-  { stage = 3, what = "Feed Task observations from verified Git state and retain existing Agent/child-run callers; treat a watcher hint or partial read as insufficient.", refs = ["crates/eliot-store/src/git.rs:271", "crates/eliot-store/src/git.rs:298", "crates/eliot-store/src/git.rs:603", "crates/eliot-store/src/git.rs:945"], symbols = ["record_git_observation_inner", "observed_git_commits", "code_progress_state"] },
+  { stage = 3, what = "Feed Task observations from verified Git state and retain existing Agent/child-run callers; treat a watcher hint or partial read as insufficient.", refs = ["crates/eliot-store/src/git.rs:271", "crates/eliot-store/src/git.rs:298", "crates/eliot-store/src/git.rs:611", "crates/eliot-store/src/git.rs:954"], symbols = ["record_git_observation_inner", "observed_git_commits", "code_progress_state"] },
 ]
 
 [[entry]]

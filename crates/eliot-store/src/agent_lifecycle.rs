@@ -571,19 +571,16 @@ impl Store {
             archived: None,
             deleted: true,
         };
-        let changed = tx
-            .execute(
-                "UPDATE writes SET result=?1
-                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
-                   AND payload_digest=?3 AND result=?4",
-                params![
-                    encode_json(&result)?,
-                    id,
-                    digest,
-                    encode_json(&agent_delete_pending_value())?
-                ],
-            )
-            .map_err(delete_sql_error!())?;
+        let changed = settle_agent_delete_write(
+            &tx,
+            AgentDeleteWriteResult {
+                result_json: &encode_json(&result)?,
+                id,
+                digest: &digest,
+                pending_json: &encode_json(&agent_delete_pending_value())?,
+            },
+        )
+        .map_err(delete_sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -661,19 +658,16 @@ impl Store {
                 "Agent deletion is reserved but its Agent row is absent",
             ));
         }
-        let changed = tx
-            .execute(
-                "UPDATE writes SET result=?1
-                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
-                   AND payload_digest=?3 AND result=?4",
-                params![
-                    encode_json(&agent_delete_error_value(error))?,
-                    id,
-                    digest,
-                    encode_json(&agent_delete_pending_value())?
-                ],
-            )
-            .map_err(sql_error!())?;
+        let changed = settle_agent_delete_write(
+            &tx,
+            AgentDeleteWriteResult {
+                result_json: &encode_json(&agent_delete_error_value(error))?,
+                id,
+                digest: &digest,
+                pending_json: &encode_json(&agent_delete_pending_value())?,
+            },
+        )
+        .map_err(sql_error!())?;
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1045,13 +1039,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     delete_db!(tx.execute("DELETE FROM child_process_counts WHERE EXISTS(SELECT 1 FROM deleted_agents d WHERE child_process_counts.owner GLOB 'agent:a'||d.id||'#*' OR child_process_counts.owner GLOB 'workspace:a'||d.id||'#*')",[]));
     // Preserve existing mutation receipts. Create retry tombstones only
     // for commands whose identities would otherwise disappear.
-    delete_db!(tx.execute(
-        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
-         SELECT c.id,c.principal,c.method,c.payload_digest,'{}',?1
-         FROM deleted_commands d JOIN commands c ON c.id=d.id
-         WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
-        [now],
-    ));
+    delete_db!(retain_deleted_command_write_tombstones(tx, now));
     // A deleted probe binding is proven settled (the tree guard above admits
     // no live or unknown command), so its claim falls back to the
     // conservative held restriction instead of violating the held/probing
@@ -1095,12 +1083,11 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
         ));
     }
     delete_db!(delete_agent_tree_turns(tx));
-    for (table, column) in [("pending_requests", "agent"), ("source_owners", "agent")] {
-        delete_db!(tx.execute(
-            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
-            []
-        ));
-    }
+    delete_db!(tx.execute(
+        "DELETE FROM pending_requests WHERE agent IN (SELECT id FROM deleted_agents)",
+        []
+    ));
+    delete_db!(delete_agent_tree_source_owners_tx(tx));
     delete_db!(crate::source_state::delete_agent_tree_rows(tx));
     for (table, column) in [
         ("session_usage", "agent"),

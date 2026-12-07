@@ -1973,6 +1973,25 @@ impl Router {
                 CleanupPlanRequest::validate,
             )
         })?;
+        if let Some(cutoff) = request.stopped_older_than {
+            require_owner(principal)?;
+            return cleanup_reply(self.stopped_retirement_plan(&request, cutoff).await?);
+        }
+        if request.stopped_worktree_holds {
+            if !matches!(principal, Principal::Owner) {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "stopped worktree diagnostics require the Owner",
+                ));
+            }
+            #[cfg(windows)]
+            return cleanup_reply(self.stopped_worktree_holds_page(&request).await?);
+            #[cfg(not(windows))]
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "tagged worktree cache diagnostics require Windows",
+            ));
+        }
         if let Some(agent) = &request.retire_native_store {
             if !matches!(principal, Principal::Owner) {
                 return Err(Error::new(
@@ -2052,6 +2071,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,
@@ -2309,6 +2329,7 @@ impl Router {
         } else {
             for item in artifacts {
                 let mut candidate = CleanupCandidate {
+                    stopped_retirement: None,
                     artifact: item.artifact,
                     bytes: None,
                     verdict: "keep".to_owned(),
@@ -2547,6 +2568,7 @@ impl Router {
         deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
+            stopped_retirement: None,
             artifact,
             bytes: None,
             verdict: "keep".to_owned(),
@@ -2810,6 +2832,124 @@ impl Router {
         .await
         .ok()
         .flatten()
+    }
+
+    async fn stopped_retirement_plan(
+        &self,
+        request: &CleanupPlanRequest,
+        cutoff: i64,
+    ) -> Result<CleanupPlan> {
+        let (binding, after) = stopped_worktree_cursor(request)?;
+        let (rows, more) = {
+            let store = self.inner.store.lock().await;
+            let (rows, more) = store.stopped_workspaces_page(
+                after.as_deref(),
+                request.project.as_deref(),
+                Some(cutoff),
+                2,
+            )?;
+            let rows = rows
+                .into_iter()
+                .map(|workspace| {
+                    let artifact = store.known_artifact_path(&workspace.worktree_path)?;
+                    Ok((workspace, artifact))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (rows, more)
+        };
+        let continuation = stopped_worktree_continuation(
+            binding,
+            rows.last().map(|(workspace, _)| workspace.agent.as_str()),
+            more,
+        )?;
+        let mut plan = CleanupPlan {
+            plan_id: ulid::Ulid::generate().to_string(),
+            created_at: now_ms(),
+            items: Vec::new(),
+            worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
+            inventory_issues: Vec::new(),
+            truncated: more,
+            continuation,
+        };
+        let policy = self.secret_policy_snapshot();
+        for (workspace, artifact) in rows {
+            let Some(artifact) = artifact.filter(|artifact| {
+                artifact.kind == ArtifactKind::Worktree && artifact.agent == workspace.agent
+            }) else {
+                plan.inventory_issues.push(CleanupInventoryIssue {
+                    agent: workspace.agent,
+                    generation: workspace.target_generation,
+                    path: Some(policy.redact_bounded(&workspace.worktree_path, 4096)),
+                    reason: "checkout_custody_unverified".to_owned(),
+                    detail: "The registered checkout does not belong to this stopped Agent."
+                        .to_owned(),
+                });
+                continue;
+            };
+            let mut candidate = CleanupCandidate {
+                stopped_retirement: None,
+                artifact,
+                bytes: None,
+                verdict: "keep".to_owned(),
+                reason: "unverified_retirement".to_owned(),
+                detail: None,
+            };
+            if let Some(git) = candidate.artifact.git.as_mut() {
+                git.planned_tip = None;
+            }
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let outcome = timeout_at(deadline, async {
+                let tip = self
+                    .worktree_cleanup_preflight(&candidate.artifact, false, deadline)
+                    .await?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "checkout is absent"))?;
+                self.verify_stopped_retirement(&workspace, &tip, deadline)
+                    .await?;
+                let retirement = StoppedWorktreeRetirement {
+                    generation: workspace.target_generation,
+                    tip,
+                };
+                let store = self.inner.store.lock().await;
+                let current = store.workspace_removal_eligibility(&workspace.agent, now_ms())?;
+                require_stopped_retirement(&store, &candidate.artifact, &current, &retirement)?;
+                Ok::<_, Error>(retirement)
+            })
+            .await;
+            match outcome {
+                Ok(Ok(retirement)) => {
+                    candidate.verdict = "safe".to_owned();
+                    candidate.reason = "stopped_worktree_retirement".to_owned();
+                    candidate.stopped_retirement = Some(retirement);
+                }
+                Ok(Err(error)) => {
+                    candidate.detail = Some(policy.redact_bounded(&error.message, 512));
+                    cleanup_plan_refusal(&mut candidate, false, error);
+                }
+                Err(_) => candidate.reason = PREFLIGHT_UNMEASURED.to_owned(),
+            }
+            plan.items.push(candidate);
+        }
+        if !plan.items.is_empty() {
+            self.inner.store.lock().await.retain_cleanup_plan_page(
+                "owner",
+                &plan,
+                None,
+                now_ms(),
+            )?;
+        }
+        Ok(plan)
+    }
+
+    async fn verify_stopped_retirement(
+        &self,
+        workspace: &eliot_core::WorkspacePreparation,
+        tip: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        crate::workspace_git::WorkspaceGit::new()?
+            .require_stopped_worktree_retirement(&self.inner.data_root, workspace, tip, deadline)
+            .await
     }
 
     /// Reclaiming a worktree before its retention period still requires a
@@ -3152,6 +3292,7 @@ impl Router {
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: inventory_issue.into_iter().collect(),
             continuation: None,
         };
@@ -4264,6 +4405,26 @@ impl Router {
         automatic: bool,
     ) -> Result<u64> {
         let artifact = &item.artifact;
+        let retired = if let Some(retirement) = &item.stopped_retirement {
+            if principal != "owner" {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "stopped retirement requires the Owner",
+                ));
+            }
+            let workspace = {
+                let store = self.inner.store.lock().await;
+                let workspace = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
+                require_stopped_retirement(&store, artifact, &workspace, retirement)?;
+                workspace
+            };
+            let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+            self.verify_stopped_retirement(&workspace, &retirement.tip, deadline)
+                .await?;
+            Some(workspace)
+        } else {
+            None
+        };
         let mut progress = self.progress_receiver();
         let admission = {
             let mut store = self.inner.store.lock().await;
@@ -4276,6 +4437,15 @@ impl Router {
                 ));
             }
             let preparation = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
+            if let Some(retirement) = &item.stopped_retirement {
+                require_stopped_retirement(&store, artifact, &preparation, retirement)?;
+                if retired.as_ref() != Some(&preparation) {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "checkout custody changed during retirement proof",
+                    ));
+                }
+            }
             let id = eliot_store::cleanup_worktree_command_id(apply_id, &artifact.id)?;
             let mut request = SubmitCommand::new(id, "worktree.remove");
             request.target = Some(artifact.agent.clone());
@@ -4304,10 +4474,16 @@ impl Router {
                 json!({"observe_missing": true})
             } else {
                 check_worktree_artifact(artifact, &preparation)?;
-                let tip = artifact
-                    .git
+                let tip = item
+                    .stopped_retirement
                     .as_ref()
-                    .and_then(|git| git.planned_tip.as_ref())
+                    .map(|proof| &proof.tip)
+                    .or_else(|| {
+                        artifact
+                            .git
+                            .as_ref()
+                            .and_then(|git| git.planned_tip.as_ref())
+                    })
                     .ok_or_else(|| {
                         Error::new(
                             ErrorCode::SourceIntegrity,
@@ -5018,6 +5194,63 @@ fn project_ids(candidates: &[CleanupCandidate]) -> Vec<String> {
         .collect()
 }
 
+fn require_stopped_retirement(
+    store: &eliot_store::Store,
+    artifact: &ArtifactView,
+    workspace: &eliot_core::WorkspacePreparation,
+    retirement: &StoppedWorktreeRetirement,
+) -> Result<()> {
+    if workspace.target_generation != retirement.generation
+        || !store.get_agent(&artifact.agent)?.is_some_and(|agent| {
+            agent.generation == retirement.generation && agent.state == AgentState::Stopped
+        })
+    {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "retirement no longer owns the stopped generation",
+        ));
+    }
+    check_worktree_artifact(artifact, workspace)
+}
+
+fn stopped_worktree_cursor(request: &CleanupPlanRequest) -> Result<(String, Option<String>)> {
+    let binding = cleanup_plan_request_binding("owner", request, false, false)?;
+    let Some(token) = request.continuation.as_deref() else {
+        return Ok((binding, None));
+    };
+    let page = PlanContinuation::decode(token)?;
+    if page.request_binding.as_ref() != Some(&binding) || page.backfill_after.is_none() {
+        return Err(Error::invalid_field(
+            "continuation",
+            "stopped worktree cursor",
+        ));
+    }
+    Ok((binding, page.backfill_after))
+}
+
+fn stopped_worktree_continuation(
+    binding: String,
+    last: Option<&str>,
+    more: bool,
+) -> Result<Option<String>> {
+    if !more {
+        return Ok(None);
+    }
+    let last = last.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stopped worktree page has no cursor",
+        )
+    })?;
+    PlanContinuation {
+        backfill_after: Some(last.to_owned()),
+        request_binding: Some(binding),
+        ..Default::default()
+    }
+    .encode()
+    .map(Some)
+}
+
 fn cleanup_plan_request_binding(
     principal: &str,
     request: &CleanupPlanRequest,
@@ -5036,6 +5269,10 @@ fn cleanup_plan_request_binding(
         age_order: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         worktree_cache_boot: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped_worktree_holds: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stopped_older_than: Option<i64>,
     }
     let value = serde_json::to_value(PlanBinding {
         principal,
@@ -5045,6 +5282,8 @@ fn cleanup_plan_request_binding(
         bulk,
         age_order,
         worktree_cache_boot: request.worktree_cache_boot.as_deref(),
+        stopped_worktree_holds: request.stopped_worktree_holds,
+        stopped_older_than: request.stopped_older_than,
     })
     .map_err(|_| {
         Error::new(
@@ -5278,6 +5517,7 @@ impl Router {
     /// `cleanup_remove` stays as the second gate.
     async fn classify_retirement_artifact(&self, artifact: ArtifactView) -> CleanupCandidate {
         let mut candidate = CleanupCandidate {
+            stopped_retirement: None,
             artifact,
             bytes: None,
             verdict: "keep".to_owned(),
@@ -5380,6 +5620,7 @@ impl Router {
             created_at: now_ms(),
             items: Vec::new(),
             worktree_caches: Vec::new(),
+            held_worktrees: Vec::new(),
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,

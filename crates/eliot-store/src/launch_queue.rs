@@ -235,6 +235,7 @@ impl Store {
         ) && owner == "owner"
             && principal == owner
         {
+            self.ensure_task_control_receipt_durable(id)?;
             let project = self
                 .connection
                 .query_row("SELECT project_id FROM tasks WHERE id=?1", [id], |row| {
@@ -525,11 +526,7 @@ fn write_intent_state(
             "launch intent is no longer queued",
         ));
     }
-    tx.execute(
-        "UPDATE writes SET result=?2 WHERE id=?1",
-        params![view.id, encode_json(view)?],
-    )
-    .map_err(sql_error!())?;
+    record_launch_intent_write_result(tx, &view.id, &encode_json(view)?).map_err(sql_error!())?;
     Ok(())
 }
 

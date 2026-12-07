@@ -1742,6 +1742,12 @@ async fn shutdown_supervision(
         );
     }
     monitoring.finish_git().await;
+    // RPC and worker producers are gone, but a cancelled control request may
+    // have detached its blocking witness (or its successor ACK). The append
+    // guard stays with that work through control.head publication and ACK.
+    // Join it before run_owned returns and releases the daemon lock: a new
+    // daemon must never recover while the old writer can still replace head.
+    let _control_journal = store.task_control_journal.append.lock().await;
     outcome
 }
 

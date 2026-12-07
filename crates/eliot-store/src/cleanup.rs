@@ -532,12 +532,20 @@ impl Store {
         &self,
         preparation: &core::WorkspacePreparation,
     ) -> Result<bool> {
+        Ok(self.agent_cache_workspace_hold(preparation)?.is_none())
+    }
+
+    /// The first failed custody check for the cache cleanup gate.
+    pub fn agent_cache_workspace_hold(
+        &self,
+        preparation: &core::WorkspacePreparation,
+    ) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         let Some(workspace) = self.get_workspace(&preparation.agent)? else {
-            return Ok(false);
+            return Ok(Some("workspace_binding_unverified".to_owned()));
         };
         let Some(agent) = self.get_agent(&preparation.agent)? else {
-            return Ok(false);
+            return Ok(Some("workspace_binding_unverified".to_owned()));
         };
         if workspace != *preparation
             || workspace.target_generation != agent.generation
@@ -550,36 +558,43 @@ impl Store {
                 AgentState::Stopped | AgentState::Failed | AgentState::Lost
             )
             || agent.observe_only
-            || agent.active_turn.is_some()
         {
-            return Ok(false);
+            return Ok(Some("workspace_binding_unverified".to_owned()));
+        }
+        if agent.active_turn.is_some() {
+            return Ok(Some("active_turn".to_owned()));
         }
         let agent_num = parse_agent_id(&agent.id)?;
-        let held: bool = self.connection.query_row(
-            "SELECT capacity_generation IS NOT NULL
-                 OR EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
+        let held: Option<String> = self.connection.query_row(
+            "SELECT CASE
+                 WHEN EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner WHERE
                            (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*')
-                           AND state IN ('running','unknown'))
-                 OR EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
-                 OR EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
-                           AND source NOT IN ('daemon','os','git','workspace_process'))
-                 OR EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
-                 OR EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running')
+                           AND state IN ('running','unknown')) THEN 'unproven_process'
+                 WHEN EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open'
+                           AND source NOT IN ('daemon','os','git','workspace_process')) THEN 'open_source'
+                 WHEN EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
+                     THEN 'unresolved_command'
+                 WHEN EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running') THEN 'active_turn'
+                 WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
+                     THEN 'unsettled_goal'
+                 WHEN capacity_generation IS NOT NULL THEN 'capacity_held' END
              FROM agents WHERE id=?1",
             params![agent_num],
             |row| row.get(0),
         ).map_err(sql_error!())?;
-        Ok(!held
-            && !workspace::assignment_overlaps_workspace(
-                &self.connection,
-                &workspace.worktree_path,
-            )?
-            && !workspace::workspace_has_writers(
-                &self.connection,
-                Some(&agent.id),
-                &workspace.worktree_path,
-                workspace::workspace_paths_overlap,
-            )?)
+        if held.is_some() {
+            return Ok(held);
+        }
+        if workspace::assignment_overlaps_workspace(&self.connection, &workspace.worktree_path)? {
+            return Ok(Some("overlapping_assignment".to_owned()));
+        }
+        Ok(workspace::workspace_has_writers(
+            &self.connection,
+            Some(&agent.id),
+            &workspace.worktree_path,
+            workspace::workspace_paths_overlap,
+        )?
+        .then(|| "overlapping_writer".to_owned()))
     }
 
     /// Workspace helpers have a separate process owner from the Agent Runtime.
@@ -2044,14 +2059,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        tx.execute(
-            "UPDATE writes
-             SET result=json_set(result, '$.state', 'interrupted',
-                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1)
-             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
-            [now],
-        )
-        .map_err(sql_error!())?;
+        interrupt_running_bulk_cleanup_writes(&tx, now).map_err(sql_error!())?;
         commit_transaction(tx, &self.write_faulted)
     }
 
@@ -2497,6 +2505,7 @@ impl Store {
                     created_at: 0,
                     items: Vec::new(),
                     worktree_caches: Vec::new(),
+                    held_worktrees: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,
@@ -3517,12 +3526,16 @@ fn update_cleanup_result(
     method: &str,
     response: &impl serde::Serialize,
 ) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE writes SET result=?1 WHERE id=?2 AND principal=?3 AND method=?4",
-            params![encode_json(response)?, id, principal, method],
-        )
-        .map_err(sql_error!())?;
+    let changed = record_cleanup_write_result(
+        tx,
+        CleanupWriteResult {
+            result_json: &encode_json(response)?,
+            id,
+            principal,
+            method,
+        },
+    )
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

@@ -47,6 +47,7 @@ impl NativeStdioConfig for MuseStdioConfig {
     const OVERSIZED_KNOWN_METHODS: &'static [&'static str] = &[
         "turn/started",
         "turn/modelAttemptStarted",
+        "turn/modelRetryScheduled",
         "turn/completed",
         "turn/toolBatchSubmitted",
         "turn/foregroundCompleted",
