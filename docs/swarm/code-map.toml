@@ -1723,9 +1723,8 @@ take = "Reuse shutdown-aware supervision, bounded backoff, sanitized failure evi
 why = "In daemon startup replace Task scheduler registration with the controller and remove its superseded tool-failure worker; keep workers for ordinary Agents and legacy folder drain."
 src = "checked"
 edits = [
-  { stage = 3, what = "Update registered worker names with daemon startup. Preserve supervision and failure reporting for retained workers.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:12-36", "crates/eliot-daemon/src/daemon/workers.rs:81-132", "crates/eliot-daemon/src/daemon/workers.rs:134-231"], symbols = ["WORKER_NAMES", "supervise_with"] },
-  { stage = 6, what = "Keep daemon worker restart/backoff and degraded reporting. Restarting a Runtime-facing actor reattaches to existing custody and does not recreate the native writer.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:81", "crates/eliot-daemon/src/daemon/workers.rs:134", "crates/eliot-daemon/src/daemon/workers.rs:146", "crates/eliot-daemon/src/daemon/workers.rs:231"] },
-  { stage = 5, what = "Keep the worker status projection aligned with the relocated check worker.", refs = ["crates/eliot-daemon/src/daemon/workers.rs:10"], symbols = ["WORKER_NAMES"] },
+  { stage = 3, what = "Update registered worker names with daemon startup. Preserve supervision and failure reporting for retained workers.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:11", "crates/eliot-daemon/src/router/worker_status.rs:83", "crates/eliot-daemon/src/daemon/workers.rs:28"], symbols = ["WORKER_NAMES", "supervise_with"] },
+  { stage = 6, what = "Keep daemon worker restart/backoff and degraded reporting. Restarting a Runtime-facing actor reattaches to existing custody and does not recreate the native writer.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:83", "crates/eliot-daemon/src/daemon/workers.rs:16", "crates/eliot-daemon/src/daemon/workers.rs:28", "crates/eliot-daemon/src/daemon/workers.rs:127"] },
 ]
 
 [[entry]]
@@ -3290,6 +3289,18 @@ edits = [
   { stage = 2, what = "Drain committed Task exports while preserving legacy Agent bindings and checkpoints.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:100", "crates/eliot-daemon/src/router/work_truth.rs:158"] },
   { stage = 4, what = "Use committed Task definitions and frozen source/check evidence for folder Task cards and continuation. Keep launch Goal and Agent binding/checkpoint readback for pre-cutover Agents. The Agent work-truth worker and command/handoff callers still consume launch Goal and checkpoint evidence.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:778", "crates/eliot-daemon/src/router/work_truth.rs:808", "crates/eliot-daemon/src/router/work_truth.rs:900", "crates/eliot-daemon/src/router/work_truth.rs:914"], symbols = ["launch_goal_definition"] },
   { stage = 7, what = "Project work-truth diagnostics as a redacted owner Envelope deduplicated by the original evidence identity.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:205-206"], symbols = ["crate::router::attention::delivery::report_daemon_attention_with_id"] },
+]
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/worker_status.rs"
+fate = "keep"
+stage = 5
+target = "daemon.md"
+take = "Keep worker names, status updates, and redacted failure reporting alongside the Router status projection."
+why = "The Router owns worker status and owner attention; daemon supervision publishes observations through this interface."
+src = "checked"
+edits = [
+  { stage = 5, what = "Keep the worker status projection aligned with the relocated check worker.", refs = ["crates/eliot-daemon/src/router/worker_status.rs:11"], symbols = ["WORKER_NAMES"] },
 ]
 
 [[entry]]

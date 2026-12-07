@@ -59,6 +59,7 @@ mod update_health;
 mod update_probe;
 mod wake;
 mod work_truth;
+mod worker_status;
 
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
@@ -84,6 +85,7 @@ pub(crate) use goals::run_project_checks;
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
+pub(crate) use worker_status::WorkerReporter;
 
 use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions};
 use crate::{
@@ -768,7 +770,7 @@ impl Router {
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
                 previous_crash: Mutex::new(None),
                 worker_tasks: Mutex::new(
-                    crate::daemon::workers::WORKER_NAMES
+                    worker_status::WORKER_NAMES
                         .iter()
                         .map(|name| WorkerTaskStatus {
                             name: (*name).to_owned(),
@@ -2341,10 +2343,7 @@ impl Router {
         single: bool,
         include_git_state: bool,
     ) {
-        let reporter = crate::daemon::workers::WorkerReporter::new(
-            self.clone(),
-            self.secret_policy_snapshot(),
-        );
+        let reporter = WorkerReporter::new(self.clone(), self.secret_policy_snapshot());
         self.inner
             .monitoring
             .project_readbacks(registrations, single, include_git_state, &|event| {

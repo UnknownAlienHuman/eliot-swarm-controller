@@ -464,7 +464,7 @@ pub(crate) async fn run_attention(
     router: Router,
     attention_config: crate::config::AttentionConfig,
     mut shutdown: watch::Receiver<bool>,
-    reporter: crate::daemon::workers::WorkerReporter,
+    reporter: super::WorkerReporter,
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
     let mut ticks = interval(SWEEP_INTERVAL);

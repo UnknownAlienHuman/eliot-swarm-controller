@@ -623,7 +623,7 @@ impl MailReofferScan {
 pub(crate) async fn run_mail_reoffer(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
-    reporter: crate::daemon::workers::WorkerReporter,
+    reporter: super::WorkerReporter,
 ) -> Result<()> {
     let mut ticks = interval(MAIL_REOFFER_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
