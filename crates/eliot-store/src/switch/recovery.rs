@@ -527,7 +527,7 @@ fn release_tx(
         None,
         &parent.id,
         json!({"command_id": parent.id, "resolution_source": evidence, "reason": owner_reason,
-            "state": command_state_name(value.state)}),
+            "state": value.state.as_str()}),
     )?);
     Ok(value.state)
 }
