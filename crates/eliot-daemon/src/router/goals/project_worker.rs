@@ -48,7 +48,6 @@ struct PendingEdit {
     deadline: Instant,
     workspace: String,
     review: Vec<Event>,
-    resume: Option<CheckResume>,
 }
 
 #[derive(Default)]
@@ -69,7 +68,7 @@ struct WorkCompletion {
     review_event_count: usize,
     review_events: Vec<Event>,
     unknown_fingerprints: Vec<String>,
-    retry: CheckRetry,
+    retry: bool,
     workspace: String,
 }
 
@@ -85,21 +84,10 @@ struct CheckDisposition {
     uncertain: bool,
     fingerprint: Option<String>,
     passed: Option<ProjectCheckPass>,
-    retry: CheckRetry,
-}
-
-/// How the driver must retry a check whose fingerprint tripped its
-/// deadline before the checker started. A resume re-enters at the dispatch
-/// gate with the recorded post-format fingerprint instead of repeating the
-/// formatter's side effects.
-enum CheckRetry {
-    No,
-    Restart,
-    Resume(CheckResume),
-}
-
-struct CheckResume {
-    before_check: String,
+    /// A fingerprint deadline trip: the check never finished, so the driver
+    /// must requeue it from scratch instead of recording anything terminal.
+    /// The formatter is idempotent, so repeating it is always safe.
+    retry: bool,
 }
 
 struct ProjectWork {
@@ -188,7 +176,7 @@ pub(crate) async fn run_project_checks(
                     driver.in_flight.remove(&completion.key);
                     if !is_live_generation(&*router.inner.store.lock().await, &completion.key) {
                         settle_project_check_obligations(&router, &completion.review_events, "stale").await;
-                        sync_fingerprint_deadline_wait(&router, &completion.key, false).await;
+                        sync_fingerprint_wait(&router, &completion.key, FingerprintWait::Clear).await;
                         driver.review_event_count = driver
                             .review_event_count
                             .saturating_sub(completion.review_event_count);
@@ -199,7 +187,7 @@ pub(crate) async fn run_project_checks(
                     }
                     driver.review_event_count = driver.review_event_count.saturating_sub(completion.review_event_count);
                     let state = driver.check_states.entry(completion.key.clone()).or_default();
-                    if matches!(completion.retry, CheckRetry::No) {
+                    if !completion.retry {
                         state.checked_seq = state.checked_seq.max(completion.event_seq);
                     }
                     state.uncertain = completion.uncertain;
@@ -211,14 +199,10 @@ pub(crate) async fn run_project_checks(
                     {
                         driver.review_event_count = driver.review_event_count.saturating_sub(pending.review.len());
                     }
-                    if !matches!(completion.retry, CheckRetry::No) {
+                    if completion.retry {
                         // The fingerprint tripped its deadline before the
-                        // checker started: nothing was recorded, so keep the
+                        // check finished: nothing was recorded, so keep the
                         // check pending and retry it instead of refusing it.
-                        let resume = match completion.retry {
-                            CheckRetry::Resume(resume) => Some(resume),
-                            _ => None,
-                        };
                         match driver.pending.entry(completion.key.clone()) {
                             Entry::Vacant(slot) => {
                                 driver.review_event_count = driver
@@ -229,7 +213,6 @@ pub(crate) async fn run_project_checks(
                                     deadline: Instant::now() + FINGERPRINT_RETRY_DEBOUNCE,
                                     workspace: completion.workspace,
                                     review: completion.review_events,
-                                    resume,
                                 });
                             }
                             Entry::Occupied(mut slot) => {
@@ -471,7 +454,6 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
         deadline,
         workspace: workspace.clone(),
         review: Vec::new(),
-        resume: None,
     });
     pending.seq = pending.seq.max(event.seq);
     pending.deadline = deadline;
@@ -655,7 +637,7 @@ async fn check_after_edit(
                 uncertain: false,
                 fingerprint: None,
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
         permit = lock.lock_owned() => permit,
@@ -663,8 +645,7 @@ async fn check_after_edit(
     // A fresh attempt supersedes any wait a previous attempt left behind;
     // the attempt below sets a retry or refused wait of its own when the
     // fingerprint needs one.
-    sync_fingerprint_deadline_wait(router, key, false).await;
-    let resume = edit.resume.take();
+    sync_fingerprint_wait(router, key, FingerprintWait::Clear).await;
     let mut claimed = Vec::new();
     if !edit.review.is_empty() {
         let mut store = router.inner.store.lock().await;
@@ -686,7 +667,7 @@ async fn check_after_edit(
                 uncertain: false,
                 fingerprint: None,
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
         edit = PendingEdit {
@@ -702,7 +683,7 @@ async fn check_after_edit(
                 uncertain: false,
                 fingerprint: None,
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
         Err(error) => {
@@ -718,65 +699,23 @@ async fn check_after_edit(
                 uncertain: false,
                 fingerprint: None,
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
     };
-    let before = if let Some(resume) = resume.as_ref() {
-        // Resuming after a dispatch-fingerprint deadline trip: the formatter
-        // already ran, so re-enter at the dispatch gate with the recorded
-        // post-format fingerprint instead of repeating its side effects.
-        resume.before_check.clone()
-    } else {
-        match work_fingerprint(&work.workspace).await {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                if fingerprint_deadline_elapsed(&error) {
-                    // The content walk ran out of time before the checker
-                    // started: leave the check pending and retry it instead
-                    // of recording a refusal for work that was never examined.
-                    // A failed release keeps checker_started rows a retry
-                    // could never claim, so say so instead of promising one.
-                    if !release_project_check_obligations(router, &edit.review).await {
-                        sync_fingerprint_stuck_wait(router, key).await;
-                        return CheckDisposition {
-                            uncertain: false,
-                            fingerprint: None,
-                            passed: None,
-                            retry: CheckRetry::No,
-                        };
-                    }
-                    sync_fingerprint_deadline_wait(router, key, true).await;
-                    log_error(
-                        router,
-                        "daemon.project_check_fingerprint_retry",
-                        key,
-                        event_seq,
-                        &error,
-                    );
-                    return CheckDisposition {
-                        uncertain: false,
-                        fingerprint: None,
-                        passed: None,
-                        retry: CheckRetry::Restart,
-                    };
-                }
-                settle_project_check_obligations(router, &edit.review, "refused").await;
-                sync_fingerprint_refused_wait(router, key, &error).await;
-                log_error(
-                    router,
-                    "daemon.project_check_fingerprint_failed",
-                    key,
-                    event_seq,
-                    &error,
-                );
-                return CheckDisposition {
-                    uncertain: false,
-                    fingerprint: None,
-                    passed: None,
-                    retry: CheckRetry::No,
-                };
-            }
+    let before = match work_fingerprint(&work.workspace).await {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            return handle_fingerprint_error(
+                router,
+                key,
+                &edit.review,
+                event_seq,
+                &error,
+                None,
+                None,
+            )
+            .await;
         }
     };
     let blocked_unknown = router
@@ -792,7 +731,7 @@ async fn check_after_edit(
                 uncertain: true,
                 fingerprint: Some(before),
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
         Err(error) => {
@@ -808,7 +747,7 @@ async fn check_after_edit(
                 uncertain: true,
                 fingerprint: Some(before),
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         }
         Ok(false) => {}
@@ -831,7 +770,7 @@ async fn check_after_edit(
             uncertain: false,
             fingerprint: Some(before),
             passed: None,
-            retry: CheckRetry::No,
+            retry: false,
         };
     }
     let prior_pass = prior_pass
@@ -868,17 +807,17 @@ async fn check_after_edit(
             uncertain: false,
             fingerprint: Some(before),
             passed: prior_pass,
-            retry: CheckRetry::No,
+            retry: false,
         };
     }
 
     let policy = router.secret_policy_snapshot();
     let mut failure = None;
-    let mut checked_fingerprint = resume.as_ref().map(|resume| resume.before_check.clone());
+    let mut checked_fingerprint = None;
     let mut fast_check_exit = None;
     let mut passed = None;
     let mut check_changed_worktree = false;
-    if !work.config.format.is_empty() && resume.is_none() {
+    if !work.config.format.is_empty() {
         if let Err(disposition) = pre_dispatch_fingerprint(
             router,
             key,
@@ -886,11 +825,10 @@ async fn check_after_edit(
             &work.config.id,
             &work.workspace,
             &before,
-            None,
         )
         .await
         {
-            return *disposition;
+            return disposition;
         }
         match run_retained_check(
             &work.config.format,
@@ -909,18 +847,35 @@ async fn check_after_edit(
             Ok(CheckOutcome::Passed) => match work_fingerprint(&work.workspace).await {
                 Ok(fingerprint) => checked_fingerprint = Some(fingerprint),
                 Err(error) => {
-                    log_error(
+                    return handle_fingerprint_error(
                         router,
-                        "daemon.project_check_fingerprint_failed",
                         key,
+                        &edit.review,
                         event_seq,
                         &error,
-                    );
+                        None,
+                        None,
+                    )
+                    .await;
                 }
             },
             Ok(CheckOutcome::Failed { exit_code, output }) => {
                 failure = Some(format_failure("formatter", exit_code, &output, &policy));
-                checked_fingerprint = work_fingerprint(&work.workspace).await.ok();
+                match work_fingerprint(&work.workspace).await {
+                    Ok(fingerprint) => checked_fingerprint = Some(fingerprint),
+                    Err(error) => {
+                        return handle_fingerprint_error(
+                            router,
+                            key,
+                            &edit.review,
+                            event_seq,
+                            &error,
+                            failure,
+                            None,
+                        )
+                        .await;
+                    }
+                }
             }
             Ok(CheckOutcome::Unknown(reason)) => {
                 settle_project_check_obligations(router, &edit.review, "unknown").await;
@@ -934,7 +889,7 @@ async fn check_after_edit(
                     uncertain: true,
                     fingerprint: Some(before.clone()),
                     passed: None,
-                    retry: CheckRetry::No,
+                    retry: false,
                 };
             }
             Err(error) => {
@@ -950,7 +905,7 @@ async fn check_after_edit(
                     uncertain: false,
                     fingerprint: None,
                     passed: None,
-                    retry: CheckRetry::No,
+                    retry: false,
                 };
             }
         }
@@ -967,7 +922,7 @@ async fn check_after_edit(
                 uncertain: true,
                 fingerprint: None,
                 passed: None,
-                retry: CheckRetry::No,
+                retry: false,
             };
         };
         let dispatch_fingerprint = match pre_dispatch_fingerprint(
@@ -977,14 +932,11 @@ async fn check_after_edit(
             &work.config.id,
             &work.workspace,
             &before_check,
-            Some(CheckResume {
-                before_check: before_check.clone(),
-            }),
         )
         .await
         {
             Ok(fingerprint) => fingerprint,
-            Err(disposition) => return *disposition,
+            Err(disposition) => return disposition,
         };
         match run_retained_check(
             &check.argv,
@@ -1004,7 +956,28 @@ async fn check_after_edit(
                 // Remember the worktree left by this invocation, including
                 // any reports the checker wrote. Its own Git hints can then
                 // be suppressed just as formatter hints are.
-                checked_fingerprint = work_fingerprint(&work.workspace).await.ok();
+                match work_fingerprint(&work.workspace).await {
+                    Ok(fingerprint) => checked_fingerprint = Some(fingerprint),
+                    Err(error) => {
+                        let (failure, fast_check) = match &outcome {
+                            CheckOutcome::Failed { exit_code, output } => (
+                                Some(format_failure("fast check", *exit_code, output, &policy)),
+                                Some((event_seq, *exit_code)),
+                            ),
+                            _ => (None, Some((event_seq, 0))),
+                        };
+                        return handle_fingerprint_error(
+                            router,
+                            key,
+                            &edit.review,
+                            event_seq,
+                            &error,
+                            failure,
+                            fast_check,
+                        )
+                        .await;
+                    }
+                }
                 if let CheckOutcome::Failed { exit_code, output } = outcome {
                     fast_check_exit = Some(exit_code);
                     failure = Some(format_failure("fast check", exit_code, &output, &policy));
@@ -1028,7 +1001,7 @@ async fn check_after_edit(
                     uncertain: true,
                     fingerprint: Some(dispatch_fingerprint),
                     passed: None,
-                    retry: CheckRetry::No,
+                    retry: false,
                 };
             }
             Err(error) => {
@@ -1044,7 +1017,7 @@ async fn check_after_edit(
                     uncertain: false,
                     fingerprint: checked_fingerprint,
                     passed: None,
-                    retry: CheckRetry::No,
+                    retry: false,
                 };
             }
         }
@@ -1100,7 +1073,7 @@ async fn check_after_edit(
         uncertain,
         fingerprint: checked_fingerprint,
         passed,
-        retry: CheckRetry::No,
+        retry: false,
     }
 }
 
@@ -1111,53 +1084,15 @@ async fn pre_dispatch_fingerprint(
     project: &str,
     workspace: &str,
     expected: &str,
-    resume: Option<CheckResume>,
-) -> std::result::Result<String, Box<CheckDisposition>> {
+) -> std::result::Result<String, CheckDisposition> {
     let dispatch_fingerprint = match work_fingerprint(workspace).await {
         Ok(fingerprint) => fingerprint,
         Err(error) => {
-            if fingerprint_deadline_elapsed(&error) {
-                if !release_project_check_obligations(router, review).await {
-                    sync_fingerprint_stuck_wait(router, key).await;
-                    return Err(Box::new(CheckDisposition {
-                        uncertain: false,
-                        fingerprint: None,
-                        passed: None,
-                        retry: CheckRetry::No,
-                    }));
-                }
-                sync_fingerprint_deadline_wait(router, key, true).await;
-                log_error(
-                    router,
-                    "daemon.project_check_fingerprint_retry",
-                    key,
-                    review.first().map_or(0, |event| event.seq),
-                    &error,
-                );
-                return Err(Box::new(CheckDisposition {
-                    uncertain: false,
-                    fingerprint: None,
-                    passed: None,
-                    retry: resume
-                        .map(CheckRetry::Resume)
-                        .unwrap_or(CheckRetry::Restart),
-                }));
-            }
-            settle_project_check_obligations(router, review, "refused").await;
-            sync_fingerprint_refused_wait(router, key, &error).await;
-            log_error(
-                router,
-                "daemon.project_check_fingerprint_failed",
-                key,
-                review.first().map_or(0, |event| event.seq),
-                &error,
-            );
-            return Err(Box::new(CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: CheckRetry::No,
-            }));
+            let event_seq = review.first().map_or(0, |event| event.seq);
+            return Err(handle_fingerprint_error(
+                router, key, review, event_seq, &error, None, None,
+            )
+            .await);
         }
     };
     if dispatch_fingerprint.as_str() != expected {
@@ -1166,12 +1101,12 @@ async fn pre_dispatch_fingerprint(
                 .await;
         }
         settle_project_check_obligations(router, review, "stale").await;
-        return Err(Box::new(CheckDisposition {
+        return Err(CheckDisposition {
             uncertain: false,
             fingerprint: Some(dispatch_fingerprint),
             passed: None,
-            retry: CheckRetry::No,
-        }));
+            retry: false,
+        });
     }
     if router
         .inner
@@ -1182,12 +1117,12 @@ async fn pre_dispatch_fingerprint(
         .unwrap_or(true)
     {
         settle_project_check_obligations(router, review, "unknown").await;
-        return Err(Box::new(CheckDisposition {
+        return Err(CheckDisposition {
             uncertain: true,
             fingerprint: Some(dispatch_fingerprint),
             passed: None,
-            retry: CheckRetry::No,
-        }));
+            retry: false,
+        });
     }
     Ok(dispatch_fingerprint)
 }
@@ -1201,85 +1136,53 @@ fn fingerprint_deadline_elapsed(error: &Error) -> bool {
         && error.message.as_str() == "workspace content digest: deadline_elapsed"
 }
 
-async fn sync_fingerprint_deadline_wait(router: &Router, key: &WorkKey, blocked: bool) {
-    let wait = blocked.then(|| eliot_core::api::OwnerWait {
-        reason: format!(
-            "Project check could not start yet: the workspace fingerprint for {} generation {} exceeded its time bound",
-            key.agent, key.generation
-        ),
-        next_step: "The check stays pending and Swarm retries the fingerprint automatically; it runs once a fingerprint completes. No edit is needed."
-            .to_owned(),
-        next_at_ms: None,
-        owner_action: None,
-    });
+enum FingerprintWait {
+    Clear,
+    Retry,
+    Refused(String),
+    Stuck,
+}
+
+async fn sync_fingerprint_wait(router: &Router, key: &WorkKey, state: FingerprintWait) {
+    let wait = match state {
+        FingerprintWait::Clear => None,
+        FingerprintWait::Retry => Some(eliot_core::api::OwnerWait {
+            reason: format!(
+                "Project check could not start yet: the workspace fingerprint for {} generation {} exceeded its time bound",
+                key.agent, key.generation
+            ),
+            next_step: "The check stays pending and Swarm retries the fingerprint automatically; it runs once a fingerprint completes. No edit is needed."
+                .to_owned(),
+            next_at_ms: None,
+            owner_action: None,
+        }),
+        FingerprintWait::Refused(detail) => Some(eliot_core::api::OwnerWait {
+            reason: format!(
+                "Project check refused: workspace fingerprint failed for {} generation {}: {detail}",
+                key.agent, key.generation
+            ),
+            next_step: "The check did not run and will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
+                .to_owned(),
+            next_at_ms: None,
+            owner_action: None,
+        }),
+        FingerprintWait::Stuck => Some(eliot_core::api::OwnerWait {
+            reason: format!(
+                "Project check stuck: the obligation release failed for {} generation {}; no automatic retry can claim it",
+                key.agent, key.generation
+            ),
+            next_step: "The check did not run. The stuck obligation is settled unknown at the next daemon restart; no edit will retry it before then."
+                .to_owned(),
+            next_at_ms: None,
+            owner_action: None,
+        }),
+    };
     let result = router
         .inner
         .store
         .lock()
         .await
         .sync_project_check_fingerprint_wait(&key.agent, key.generation, wait.as_ref(), now_ms());
-    if let Err(error) = result {
-        log_error(
-            router,
-            "daemon.project_check_owner_wait_failed",
-            key,
-            0,
-            &error,
-        );
-    }
-}
-
-/// The obligation release failed, so a retry could never claim its rows.
-/// Say the check is stuck instead of promising an automatic retry; the next
-/// daemon restart abandons the checker_started rows as unknown.
-async fn sync_fingerprint_stuck_wait(router: &Router, key: &WorkKey) {
-    let wait = eliot_core::api::OwnerWait {
-        reason: format!(
-            "Project check stuck: the obligation release failed for {} generation {}; no automatic retry can claim it",
-            key.agent, key.generation
-        ),
-        next_step: "The check did not run. The stuck obligation is settled unknown at the next daemon restart; no edit will retry it before then."
-            .to_owned(),
-        next_at_ms: None,
-        owner_action: None,
-    };
-    let result = router
-        .inner
-        .store
-        .lock()
-        .await
-        .sync_project_check_fingerprint_wait(&key.agent, key.generation, Some(&wait), now_ms());
-    if let Err(error) = result {
-        log_error(
-            router,
-            "daemon.project_check_owner_wait_failed",
-            key,
-            0,
-            &error,
-        );
-    }
-}
-
-/// Replace any pending-retry wait with the honest terminal state: a genuine
-/// read failure stops the check, and only a new Git-visible edit retriggers it.
-async fn sync_fingerprint_refused_wait(router: &Router, key: &WorkKey, error: &Error) {
-    let (detail, _) = eliot_core::api::truncate_bytes(&error.to_string(), 200);
-    let wait = eliot_core::api::OwnerWait {
-        reason: format!(
-            "Project check refused: workspace fingerprint failed for {} generation {}: {detail}",
-            key.agent, key.generation
-        ),
-        next_step: "The check did not run and will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
-            .to_owned(),
-        next_at_ms: None,
-        owner_action: None,
-    };
-    let result = router
-        .inner
-        .store
-        .lock()
-        .await
-        .sync_project_check_fingerprint_wait(&key.agent, key.generation, Some(&wait), now_ms());
     if let Err(error) = result {
         log_error(
             router,
@@ -1379,6 +1282,77 @@ async fn release_project_check_obligations(router: &Router, events: &[Event]) ->
         }
     }
     released
+}
+
+/// Any fingerprint failure anywhere in the check. A deadline trip leaves the
+/// obligation pending with a visible wait and re-runs the whole check from
+/// scratch; a genuine read failure records only the check process's own
+/// reported outcome, replaces any retry wait with the honest refused state,
+/// and never suppresses later checks with an uncertain verdict. Nothing is
+/// ever recorded for a fingerprint that never finished.
+async fn handle_fingerprint_error(
+    router: &Router,
+    key: &WorkKey,
+    review: &[Event],
+    event_seq: i64,
+    error: &Error,
+    failure: Option<String>,
+    fast_check: Option<(i64, i32)>,
+) -> CheckDisposition {
+    if fingerprint_deadline_elapsed(error) {
+        // A failed release keeps checker_started rows a retry could never
+        // claim, so say the check is stuck instead of promising one.
+        if !release_project_check_obligations(router, review).await {
+            sync_fingerprint_wait(router, key, FingerprintWait::Stuck).await;
+            return CheckDisposition {
+                uncertain: false,
+                fingerprint: None,
+                passed: None,
+                retry: false,
+            };
+        }
+        sync_fingerprint_wait(router, key, FingerprintWait::Retry).await;
+        log_error(
+            router,
+            "daemon.project_check_fingerprint_retry",
+            key,
+            event_seq,
+            error,
+        );
+        return CheckDisposition {
+            uncertain: false,
+            fingerprint: None,
+            passed: None,
+            retry: true,
+        };
+    }
+    if (failure.is_some() || fast_check.is_some())
+        && let Err(delivery) = update_failure_context(router, key, failure, fast_check).await
+    {
+        log_error(
+            router,
+            "daemon.project_check_delivery_failed",
+            key,
+            event_seq,
+            &delivery,
+        );
+    }
+    settle_project_check_obligations(router, review, "refused").await;
+    let (detail, _) = eliot_core::api::truncate_bytes(&error.to_string(), 200);
+    sync_fingerprint_wait(router, key, FingerprintWait::Refused(detail)).await;
+    log_error(
+        router,
+        "daemon.project_check_fingerprint_failed",
+        key,
+        event_seq,
+        error,
+    );
+    CheckDisposition {
+        uncertain: false,
+        fingerprint: None,
+        passed: None,
+        retry: false,
+    }
 }
 
 async fn load_project_work(
