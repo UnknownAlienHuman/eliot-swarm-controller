@@ -1449,7 +1449,7 @@ fn admit_worktree_remove_tx(
 
 /// Source checks shared with an Owner wait that offers a plain Resume.
 pub(super) fn require_resume_admission_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     agent: &Agent,
     request: &SubmitCommand,
     explicit_owner_resume: bool,
@@ -2250,6 +2250,7 @@ pub(super) fn submit_restart_resume_tx(
     tx: &Transaction<'_>,
     request: SubmitCommand,
     continuation_brief: bool,
+    startup_through: Option<i64>,
     now: i64,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
@@ -2263,7 +2264,7 @@ pub(super) fn submit_restart_resume_tx(
         now,
         limits,
         policy,
-        StartAdmission::RestartResume,
+        StartAdmission::RestartResume { startup_through },
     )?;
     if admission.is_new {
         super::result_page::record_restart_resume_intent_tx(tx, &command_id, continuation_brief)?;
@@ -2271,9 +2272,10 @@ pub(super) fn submit_restart_resume_tx(
     Ok(admission)
 }
 
+#[derive(Clone, Copy)]
 enum StartAdmission {
     Ordinary,
-    RestartResume,
+    RestartResume { startup_through: Option<i64> },
     SwitchLaunch { replacement: Option<(i64, i64)> },
 }
 
@@ -2296,7 +2298,11 @@ fn submit_tx_mode(
         event,
         continuation_text,
     } = submission;
-    let restart_resume = matches!(start, StartAdmission::RestartResume);
+    let startup_through = match start {
+        StartAdmission::RestartResume { startup_through } => startup_through,
+        _ => None,
+    };
+    let restart_resume = matches!(start, StartAdmission::RestartResume { .. });
     let linked_switch_launch = matches!(start, StartAdmission::SwitchLaunch { .. });
     if linked_switch_launch && request.verb != "launch" {
         return Err(Error::new(
@@ -2334,7 +2340,13 @@ fn submit_tx_mode(
             )
         })?;
         let resume_text = request.args.get("text").and_then(Value::as_str);
-        capacity::require_restart_resume_candidate_tx(tx, target, generation, resume_text)?;
+        capacity::require_restart_resume_candidate_tx(
+            tx,
+            target,
+            generation,
+            resume_text,
+            startup_through,
+        )?;
     }
     if request.selector.is_some() {
         return submit_selector_tx(tx, principal, request, &payload_digest, now, limits);

@@ -27,7 +27,7 @@ use super::{
     Change, CommandRecord, Error, MAX_EVENT_BYTES, Result, Store, canonical, command_binding,
     command_state_name, commit_transaction, decode_json, encode_json, insert_daemon_command_event,
     insert_daemon_event, insert_write_tx, load_agent_by_num, load_command_record, load_turn,
-    turn_state_name, update_command_state, validate_id_age, write_binding,
+    resolve_owner_unknown_turn, update_command_state, validate_id_age, write_binding,
 };
 use eliot_core::is_start_verb;
 use eliot_core::{
@@ -829,13 +829,12 @@ impl Store {
             )?;
             // The same daemon proof holds the workspace's quiescence gate.
             // Reconcile records whose last observation preceded a restart.
-            tx.execute(
-                "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running','unknown')",
-                params![
+            super::processes::close_resolved_launch_processes(
+                &tx,
+                super::processes::OwnerProcessExit {
+                    owner: &format!("workspace:{}#1", super::format_agent_id(agent_num)),
                     now,
-                    format!("workspace:{}#1", super::format_agent_id(agent_num))
-                ],
+                },
             )
             .map_err(sql_error!())?;
             super::close_drained_workspace_process_source(&tx, agent_num, 1, now, &mut events)?;
@@ -1441,21 +1440,16 @@ fn resolve_turn_tx(
         TurnResolveStatus::Failed => TurnOutcome::Failure,
         TurnResolveStatus::Interrupted => TurnOutcome::Interrupted,
     };
-    let changed = tx
-        .execute(
-            "UPDATE turns SET state = ?1, status = ?2, outcome = ?3, completed_at = ?4, resolution_source = 'owner'
-             WHERE agent = ?5 AND generation = ?6 AND turn_id = ?7 AND state = 'unknown'",
-            params![
-                turn_state_name(TurnState::Completed),
-                request.status.as_str(),
-                outcome.as_str(),
-                now,
-                agent_num,
-                request.generation,
-                request.turn_id,
-            ],
-        )
-        .map_err(sql_error!())?;
+    let changed = resolve_owner_unknown_turn(
+        tx,
+        request.status.as_str(),
+        outcome.as_str(),
+        now,
+        agent_num,
+        request.generation,
+        &request.turn_id,
+    )
+    .map_err(sql_error!())?;
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
