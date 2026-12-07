@@ -207,7 +207,7 @@ impl Router {
                 .map_err(|_| Error::new(ErrorCode::Internal, "Agent count is invalid"))?,
             store_write_faulted: write_faulted,
             owned_plugins: self.inner.plugin_host.live_count(),
-            observer_readers: self.inner.plugin_host.observer_count(),
+            observer_readers: 0,
             discovery_readers: self.inner.plugin_host.reader_count(),
             profile_command_issues,
             workspace_custody,
@@ -303,19 +303,8 @@ impl Router {
         command: &Command,
         observe_only: bool,
     ) -> Option<RetainedUnknownSummary> {
-        let target = command.target.clone()?;
-        let generation = command.generation?;
-        if self
-            .inner
-            .plugin_host
-            .observes_generation(&target, generation)
-        {
-            return None;
-        }
-        // The predicate already encodes the durable turn checks (only a
-        // recorded turn matching the live turn backs the command, and a
-        // live turn on the same generation blocks); the plugin check above
-        // covers the non-durable reader.
+        command.target.as_ref()?;
+        command.generation?;
         let mut reason = command
             .outcome
             .as_ref()
@@ -324,7 +313,9 @@ impl Router {
             .map(str::to_owned)
             .filter(|reason| !reason.trim().is_empty())
             .or_else(|| {
-                self.unknown_cause(&command.id)
+                self.inner
+                    .bus
+                    .unknown_cause(&command.id)
                     .filter(|cause| !cause.trim().is_empty())
             })
             .unwrap_or_else(|| "unknown".to_owned());
@@ -468,7 +459,7 @@ impl Router {
 
     async fn read_control_facts(&self, report_drain: bool) -> Result<ControlFacts> {
         self.clear_terminal_unknown_cache().await;
-        let unknown_commands = self.unknown_ids();
+        let unknown_commands = self.inner.bus.unknown_ids();
         // Retained unknowns retire the drain wait everywhere: the Store
         // excludes the predicate in SQL before the unsettled bound, so
         // retained entries can neither occupy a blocker slot nor hide a
@@ -543,15 +534,7 @@ impl Router {
             });
         }
         for (agent, &source_active) in facts.agents.iter().zip(&facts.active_observers) {
-            let observer_present = self
-                .inner
-                .plugin_host
-                .observes_generation(&agent.id, agent.generation);
-            if agent.observe_only
-                && agent.state == AgentState::Unknown
-                && !source_active
-                && !observer_present
-            {
+            if agent.observe_only && agent.state == AgentState::Unknown && !source_active {
                 continue;
             }
             blockers.push(StatusBlocker::AgentLive {

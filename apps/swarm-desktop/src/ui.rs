@@ -95,7 +95,6 @@ use crate::monitor_view;
 use crate::nav::{self, UiAgent};
 use crate::profiles;
 use crate::reparent;
-use crate::scripts;
 use crate::state::{BoundAction, Drafts, MutationLedger, Selection};
 use crate::views::{self, RenderCache, RenderedItem, RowCallbacks};
 

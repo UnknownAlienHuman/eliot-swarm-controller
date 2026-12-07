@@ -65,10 +65,13 @@ impl Router {
     pub(super) async fn task_gate_get(
         &self,
         params: RpcParams<'_, TaskGateGetRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskGateGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        task_reply(self.inner.store.lock().await.task_gate(&request)?)
+        let store = self.inner.store.lock().await;
+        self.reauthorize_remote_on(&store, principal, "task.gate.get", params.as_value())?;
+        task_reply(store.task_gate(&request)?)
     }
 
     pub(super) async fn task_gate_decide(
@@ -629,11 +632,13 @@ impl Router {
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let policy = self.secret_policy_snapshot();
         let change = {
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
             let change = admit(&mut store, &policy)?;
-            drop(admission);
-            let (_store, durability) = self.flush_task_controls(store).await;
+            let (store, durability) = self.flush_task_controls(store).await;
             durability?;
+            store
+                .ensure_task_control_durable()
+                .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))?;
             self.publish_locked(&change.events);
             change
         };
@@ -664,17 +669,27 @@ impl Router {
                 Some(&error),
             );
         }
-        task_reply(self.read_task_turn_control(&change.value).await?)
+        self.read_task_turn_control(&change.value, None)
+            .await
+            .and_then(task_reply)
+            .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
     }
 
     pub(super) async fn task_turn_control_get(
         &self,
         params: RpcParams<'_, TaskTurnControlGetRequest>,
+        principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
         request.validate()?;
         let admission = {
             let store = self.inner.store.lock().await;
+            self.reauthorize_remote_on(
+                &store,
+                principal,
+                "task.turn_control.get",
+                params.as_value(),
+            )?;
             let admission = store
                 .task_turn_admission(&request.task_id, &request.op_id)?
                 .ok_or_else(|| {
@@ -686,19 +701,24 @@ impl Router {
             store.ensure_task_control_receipt_durable(&request.op_id)?;
             admission
         };
-        task_reply(self.read_task_turn_control(&admission).await?)
+        task_reply(
+            self.read_task_turn_control(&admission, Some((principal, params.as_value())))
+                .await?,
+        )
     }
 
     async fn read_task_turn_control(
         &self,
         admission: &TaskTurnAdmission,
+        read_caller: Option<(&Principal, &Value)>,
     ) -> Result<TaskTurnControlReceipt> {
-        let committed = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_turn_control_receipt(admission, None)?;
+        let read = |store: &Store, pending| {
+            if let Some((principal, params)) = read_caller {
+                self.reauthorize_remote_on(store, principal, "task.turn_control.get", params)?;
+            }
+            store.task_turn_control_receipt(admission, pending)
+        };
+        let committed = read(&*self.inner.store.lock().await, None)?;
         if committed.state != TaskTurnControlState::Unknown {
             return Ok(committed);
         }
@@ -708,11 +728,7 @@ impl Router {
             .read_task_turn_journal(admission)
             .await?;
         // Intake can move a journal receipt to the Store during the read.
-        self.inner
-            .store
-            .lock()
-            .await
-            .task_turn_control_receipt(admission, pending)
+        read(&*self.inner.store.lock().await, pending)
     }
 
     pub(super) async fn task_infra_fixed(
@@ -780,20 +796,11 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        if let Principal::RemoteAccess(grant, _) = principal
-            && request
-                .project_id
-                .as_deref()
-                .is_some_and(|project| !grant.allows_project(project))
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "project is outside the remote Grant",
-            ));
-        }
         let policy = self.secret_policy_snapshot();
         let store = self.inner.store.lock().await;
-        let page = if let Principal::RemoteAccess(grant, _) = principal {
+        let page = if let Some(grant) =
+            self.reauthorize_remote_on(&store, principal, "task.list", params.as_value())?
+        {
             store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
         } else {
             store.list_tasks(&request, &policy)?
@@ -841,8 +848,17 @@ impl Router {
             ));
         }
         let is_detail = request.section == "detail";
+        let remote = matches!(principal, Principal::RemoteAccess(..)).then(|| {
+            (
+                self.clone(),
+                principal.clone(),
+                json!({"task_id": request.task_id}),
+            )
+        });
         let project = move |store: &Store| {
-            // A remote manager's Task scope was checked before dispatch.
+            if let Some((router, principal, scope)) = &remote {
+                router.reauthorize_remote_on(store, principal, "task.get", scope)?;
+            }
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
             let section_value = if let Some(section) = task_plan_section(&request.section) {
@@ -1353,7 +1369,7 @@ impl Router {
     ) -> Result<Option<TaskSecretScan>> {
         // Serialize receipt lookup and scanner execution in the repository's
         // existing check lane so simultaneous Tasks can reuse the receipt.
-        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let scan_lock = self.inner.workspaces.check_lock(&input.repo_common_dir);
         let _scan = scan_lock.lock().await;
         let prepared = match crate::git_integration::prepare_secret_scan(
             &input.worktree_path,

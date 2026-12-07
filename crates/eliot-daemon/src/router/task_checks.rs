@@ -245,15 +245,16 @@ impl Router {
 
     async fn lock_check_cargo_target(&self, key: String) -> Result<CargoCheckTarget> {
         let path = task_publication::check_cargo_target(&self.inner.data_root, &key)?;
-        let lock = self.workspace_check_lock(path.to_str().ok_or_else(|| {
+        let target_path = path.to_str().ok_or_else(|| {
             Error::new(ErrorCode::Invalid, "Cargo check target path is not UTF-8")
-        })?);
+        })?;
+        let lock = self.inner.workspaces.check_lock(target_path);
         let permit = Arc::new(lock.lock_owned().await);
         Ok(CargoCheckTarget { key, path, permit })
     }
 
     async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
-        let mut events = self.subscribe_events();
+        let mut events = self.inner.bus.subscribe();
         let mut probes = tokio::time::interval(Duration::from_secs(1));
         probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

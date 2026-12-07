@@ -6,12 +6,128 @@ use crate::{
 };
 use eliot_core::api::OwnerWait;
 use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
+use serde_json::Value;
 
 pub(super) const RETIREMENT_SUFFIX: &str = ".retiring";
 const MAX_PARTS: u64 = 16;
 const MAX_RESTORE_POINTS: usize = 16;
 const MAX_PROOF_BYTES: u64 = 512 * 1024 * 1024;
 type PartIdentity = (PathBuf, eliot_plugin::FileIdentity, u64, SystemTime);
+
+#[cfg(windows)]
+const TEMP_RECORD_SUFFIX: &str = ".temp.json";
+
+#[cfg(windows)]
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeTemp {
+    binding: Binding,
+    directory: String,
+    identity: String,
+}
+
+pub(crate) const RUNTIME_TEMP_VARIABLES: [&str; 3] = ["TEMP", "TMP", "TMPDIR"];
+
+pub(crate) fn apply_runtime_temp_environment(
+    environment: &mut serde_json::Map<String, Value>,
+    temp: Option<&str>,
+) {
+    if let Some(temp) = temp {
+        environment.retain(|name, _| {
+            !RUNTIME_TEMP_VARIABLES
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+        });
+        environment.extend(
+            RUNTIME_TEMP_VARIABLES.map(|name| (name.to_owned(), Value::String(temp.to_owned()))),
+        );
+    }
+}
+
+/// Create scratch before passing its path to a child. An unknown directory at
+/// this name is never adopted, even if its name matches the binding.
+pub(crate) fn prepare_runtime_temp(root: &Path, binding: &Binding) -> Result<Option<String>> {
+    #[cfg(not(windows))]
+    {
+        let _ = (root, binding);
+        Ok(None)
+    }
+    #[cfg(windows)]
+    {
+        use crate::platform::script_file::Directory;
+        let plugins = crate::platform::data_dir::ensure_private_data_dir(root.join("plugins"))?;
+        let parent = Directory::open(&plugins)?;
+        let journal = binding.path(&plugins)?;
+        let name = journal
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| restore_gap("Runtime temporary directory has no valid start binding"))?;
+        let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
+        let directory = if let Some((record, _)) = read_runtime_temp(&parent, name)? {
+            if record.binding != *binding {
+                return Err(restore_gap(
+                    "Runtime temporary directory belongs to another start",
+                ));
+            }
+            let directory = Directory::open(&parent.path.join(record.directory))?;
+            if directory.creation_identity()? != record.identity {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "Runtime temporary directory changed",
+                ));
+            }
+            directory
+        } else {
+            let leaf = format!("temp-{}", ulid::Ulid::generate());
+            let directory = parent.create_directory(&leaf)?;
+            let record = RuntimeTemp {
+                binding: binding.clone(),
+                directory: leaf,
+                identity: directory.creation_identity()?,
+            };
+            parent.publish_new(
+                &marker,
+                &serde_json::to_vec(&record).map_err(|_| {
+                    restore_gap("Runtime temporary directory record could not be encoded")
+                })?,
+            )?;
+            directory
+        };
+        Ok(Some(eliot_core::display_path(
+            directory.path.to_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "Runtime temporary directory path is not Unicode",
+                )
+            })?,
+        )))
+    }
+}
+
+#[cfg(windows)]
+fn read_runtime_temp(
+    parent: &crate::platform::script_file::Directory,
+    name: &str,
+) -> Result<Option<(RuntimeTemp, Vec<u8>)>> {
+    let marker = format!("{name}{TEMP_RECORD_SUFFIX}");
+    if !existing_store_file(&parent.path.join(&marker))? {
+        return Ok(None);
+    }
+    let bytes = crate::platform::script_file::read(&mut parent.file(&marker)?)?;
+    let record: RuntimeTemp = serde_json::from_slice(&bytes)
+        .map_err(|_| restore_gap("Runtime temporary directory record is invalid"))?;
+    if record.binding.path(&parent.path)? != parent.path.join(name)
+        || !record
+            .directory
+            .strip_prefix("temp-")
+            .is_some_and(|id| id.parse::<ulid::Ulid>().is_ok())
+    {
+        return Err(restore_gap(
+            "Runtime temporary directory record is out of scope",
+        ));
+    }
+    Ok(Some((record, bytes)))
+}
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +144,11 @@ pub(crate) fn sweep_runtime_retention(
     after: &mut Option<String>,
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
+    #[cfg(windows)] remove_temp: fn(
+        std::sync::Arc<crate::platform::script_file::Directory>,
+        &str,
+        &str,
+    ) -> Result<()>,
 ) -> Result<()> {
     let plugins = root.join("plugins");
     if !plugins
@@ -46,16 +167,112 @@ pub(crate) fn sweep_runtime_retention(
         None if after.is_some() => next_chain(&plugins, None)?,
         next => next,
     };
-    let Some((name, last_part)) = next else {
+    let Some((name, last_part, has_journal)) = next else {
         *after = None;
         return Ok(());
     };
     *after = Some(name.clone());
-    let retained_since = fs::symlink_metadata(plugins.join(&name))
+    #[cfg(windows)]
+    let temp: Result<Option<_>> = (|| {
+        let parent = crate::platform::script_file::Directory::open(&plugins)?;
+        let Some((record, bytes)) = read_runtime_temp(&parent, &name)? else {
+            return Ok(None);
+        };
+        let writer = match retention_writer(store) {
+            Ok(writer) => writer,
+            Err(error) if error.code == ErrorCode::Busy => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let closed = runtime_temp_is_closed(&writer, &record.binding, &name)?;
+        Ok(closed.then_some((parent, record, bytes)))
+    })();
+    let result = if has_journal {
+        settle_journal_retention(
+            root,
+            &plugins,
+            &name,
+            last_part,
+            store,
+            retention_ms,
+            policy,
+        )
+    } else {
+        Ok(())
+    };
+    #[cfg(windows)]
+    {
+        if let Some((parent, record, bytes)) = temp? {
+            let parent = std::sync::Arc::new(parent);
+            remove_temp(parent.clone(), &record.directory, &record.identity)?;
+            // A crash after removal leaves a retryable record, with no live writer.
+            // The existing relative removal checks the originally read bytes.
+            parent.remove_file(&format!("{name}{TEMP_RECORD_SUFFIX}"), &bytes)?;
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Result<bool> {
+    if let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+    {
+        use eliot_core::CommandState;
+        if !store
+            .get_agent(agent_id)?
+            .is_some_and(|agent| agent.state.is_terminal())
+            || !store.workspace_start_temp_quiescent(agent_id, *generation)?
+        {
+            return Ok(false);
+        }
+        if let Some(start) = store.get_command(&binding.start_op_id)? {
+            if matches!(start.state, CommandState::Accepted | CommandState::Queued) {
+                return Ok(false);
+            }
+            // A terminal workspace receipt is committed before a native Runtime
+            // could launch. Only the separate workspace helper custody applies.
+            if matches!(start.state, CommandState::Failed | CommandState::Cancelled)
+                && start.target.as_deref() == Some(agent_id)
+                && matches!(start.verb.as_str(), "launch" | "resume")
+                && start.outcome.as_ref().is_some_and(|outcome| {
+                    outcome["stage"] == "workspace"
+                        && outcome["target_generation"].as_i64() == Some(*generation)
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    let (start, closed) = restore_runtime_binding(store, binding, name)?;
+    if !closed {
+        return Ok(false);
+    }
+    // Restore also accepts a parked or lost Attempt with closed custody. Temp
+    // reclamation waits for Stopped because either can resume the same Attempt.
+    match start {
+        Some(scope) => Ok(store
+            .task_runtime_intent(&scope)?
+            .is_some_and(|intent| intent.attempt.status == AttemptStatus::Stopped)),
+        None => Ok(true),
+    }
+}
+
+fn settle_journal_retention(
+    root: &Path,
+    plugins: &Path,
+    name: &str,
+    last_part: Option<u64>,
+    store: &StoreHandle,
+    retention_ms: i64,
+    policy: &eliot_core::SecretPolicy,
+) -> Result<()> {
+    let retained_since = fs::symlink_metadata(plugins.join(name))
         .and_then(|metadata| metadata.modified())
         .ok();
-    let wait = match retire_chain(root, &plugins, &name, last_part, store) {
-        Ok(mut store) => return store.sync_runtime_retention_wait(&name, None, now_ms()),
+    let wait = match retire_chain(root, plugins, name, last_part, store) {
+        Ok(mut store) => return store.sync_runtime_retention_wait(name, None, now_ms()),
         Err(error) if error.code == ErrorCode::Busy => return Ok(()),
         Err(error) if retained_since.is_none_or(|since| {
             since.elapsed().unwrap_or_default().as_millis() >= retention_ms.max(0) as u128
@@ -71,7 +288,7 @@ pub(crate) fn sweep_runtime_retention(
         Err(_) => return Ok(()),
     };
     if let Ok(mut store) = retention_writer(store) {
-        store.sync_runtime_retention_wait(&name, Some(&wait), now_ms())?;
+        store.sync_runtime_retention_wait(name, Some(&wait), now_ms())?;
     }
     Ok(())
 }
@@ -82,8 +299,8 @@ fn retention_writer(store: &StoreHandle) -> Result<StoreGuard<'_>> {
         .map_err(|_| Error::new(ErrorCode::Busy, "Store writer is busy"))
 }
 
-fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Option<u64>)>> {
-    let mut candidate: Option<(String, Option<u64>)> = None;
+fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Option<u64>, bool)>> {
+    let mut candidate: Option<(String, Option<u64>, bool)> = None;
     let entries =
         fs::read_dir(plugins).map_err(|error| io_error("list Runtime journals", error))?;
     for entry in entries {
@@ -97,14 +314,37 @@ fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Opt
         } else {
             runtime_journal_part(name)
         };
-        let Some((base, part)) = entry else { continue };
+        #[cfg(windows)]
+        let temp = name
+            .strip_suffix(TEMP_RECORD_SUFFIX)
+            .filter(|base| runtime_journal_name(base));
+        #[cfg(not(windows))]
+        let temp: Option<&str> = None;
+        let (base, part, has_journal) = match (entry, temp) {
+            (Some((base, part)), _) => (base, part, true),
+            (None, Some(base)) => (base, None, false),
+            (None, None) => continue,
+        };
         if after.is_some_and(|after| base <= after) {
             continue;
         }
-        match &mut candidate {
-            Some((chosen, last)) if chosen == base => *last = last.zip(part).map(|(a, b)| a.max(b)),
-            Some((chosen, _)) if chosen.as_str() < base => {}
-            _ => candidate = Some((base.to_owned(), part)),
+        if let Some((chosen, last, journal)) = &mut candidate
+            && chosen == base
+        {
+            if has_journal {
+                *last = if *journal {
+                    last.zip(part)
+                        .map(|(previous, number)| previous.max(number))
+                } else {
+                    part
+                };
+                *journal = true;
+            }
+        } else if candidate
+            .as_ref()
+            .is_none_or(|(chosen, _, _)| base < chosen.as_str())
+        {
+            candidate = Some((base.to_owned(), part, has_journal));
         }
     }
     Ok(candidate)

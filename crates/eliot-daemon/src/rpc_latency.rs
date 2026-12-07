@@ -136,6 +136,7 @@ pub(crate) type StoreHandle = Arc<StoreLock>;
 
 mod user_events;
 pub(crate) use user_events::UserEventDispatchContext;
+mod variable_writes;
 
 pub(crate) struct StoreLock {
     writer: AsyncMutex<Store>,
@@ -143,6 +144,8 @@ pub(crate) struct StoreLock {
     owner_gate_waiters: Semaphore,
     holds: Option<Mutex<BTreeMap<&'static Location<'static>, WriterHolds>>>,
     user_events: user_events::UserEventQueue,
+    var_writes: Mutex<variable_writes::VarWriteQueue>,
+    var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) task_control_journal: TaskControlJournal,
 }
 
@@ -206,6 +209,8 @@ impl StoreLock {
                 .map(|_| Mutex::default()),
             user_events: user_events::UserEventQueue::default(),
             task_control_journal: TaskControlJournal::default(),
+            var_writes: Mutex::default(),
+            var_worker: AsyncMutex::default(),
         }
     }
 
@@ -313,6 +318,8 @@ impl StoreLock {
         crate::logging::record_writer_holds(policy, report);
     }
 }
+
+pub(crate) mod command_submissions;
 
 struct StoreWait(Instant);
 

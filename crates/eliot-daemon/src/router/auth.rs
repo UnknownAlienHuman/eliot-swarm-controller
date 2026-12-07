@@ -306,18 +306,27 @@ impl Router {
     }
 
     /// Recheck a remote caller against its current Grant, as at admission,
-    /// under the Store lock that serves the read, so a long read cannot
-    /// return data after the identity or Grant expired or changed.
+    /// in the same Store read as the result, including after a long poll.
     pub(super) fn reauthorize_remote_on(
         &self,
         store: &eliot_store::Store,
         principal: &Principal,
         method: &str,
         params: &Value,
-    ) -> Result<()> {
+    ) -> Result<Option<RemoteAccessGrant>> {
         let Principal::RemoteAccess(_, remote) = principal else {
-            return Ok(());
+            return Ok(None);
         };
+        let grant = self.current_remote_grant(remote, method)?;
+        Self::authorize_remote_scope_on(store, &grant, method, params)?;
+        Ok(Some(grant))
+    }
+
+    pub(super) fn current_remote_grant(
+        &self,
+        remote: &eliot_core::RemoteCallContext,
+        method: &str,
+    ) -> Result<RemoteAccessGrant> {
         let now = crate::common::now_ms();
         if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {
             return Err(Error::new(
@@ -327,13 +336,8 @@ impl Router {
         }
         let grant =
             crate::config::active_cloud_access_grant(&self.inner.data_root, &remote.identity)?;
-        if !grant.allows(method, now) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "method is outside the remote manager grant",
-            ));
-        }
-        Self::authorize_remote_scope_on(store, &grant, method, params)
+        authorize_remote_method(&grant, eliot_core::api::discovery::method(method), now)?;
+        Ok(grant)
     }
 
     /// Check the Project scope of a remote manager call before its handler.
@@ -480,21 +484,7 @@ pub(super) fn authorize_rpc_method(
     let role = match principal {
         Principal::Owner => Role::Owner,
         Principal::RemoteAccess(grant, _) => {
-            let denied = |reason| Error::new(ErrorCode::NotAllowed, reason);
-            let now = crate::common::now_ms();
-            if grant.expires_utc_ms <= now {
-                return Err(denied(
-                    "remote access Grant expired before method authorization",
-                ));
-            }
-            let op = operation.ok_or_else(|| denied("requested method is not registered"))?;
-            if !op.remote || !op.principals.contains(&Role::RemoteManager) {
-                return Err(denied("registered method does not permit remote access"));
-            }
-            if !grant.allows(op.name, now) {
-                return Err(denied("method is missing from the remote Grant"));
-            }
-            return Ok(());
+            return authorize_remote_method(grant, operation, crate::common::now_ms());
         }
         Principal::Swarm(_) => Role::Swarm,
         Principal::MemoryInference { .. } => Role::MemoryInference,
@@ -533,6 +523,24 @@ pub(super) fn authorize_rpc_method(
         _ => "method requires the owner principal",
     };
     Err(Error::new(ErrorCode::NotAllowed, message))
+}
+
+fn authorize_remote_method(
+    grant: &RemoteAccessGrant,
+    operation: Option<&Method>,
+    now: i64,
+) -> Result<()> {
+    let denied = |reason| Error::new(ErrorCode::NotAllowed, reason);
+    let op = operation.ok_or_else(|| denied("requested method is not registered"))?;
+    if !op.remote || !op.principals.contains(&MethodPrincipal::RemoteManager) {
+        return Err(denied("registered method does not permit remote access"));
+    }
+    if !grant.allows(op.name, now) {
+        return Err(denied(
+            "method is missing from the remote Grant or the Grant expired",
+        ));
+    }
+    Ok(())
 }
 
 fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> bool {

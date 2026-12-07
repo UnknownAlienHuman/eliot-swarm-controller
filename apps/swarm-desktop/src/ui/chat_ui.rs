@@ -1297,7 +1297,10 @@ impl DesktopApp {
                 // The action stays in flight until its command settles, so a
                 // second click cannot send a second Stop.
                 match *outcome {
-                    Ok(reply) if scripts::is_terminal(reply.state) => {
+                    Ok(reply)
+                        if reply.state.is_terminal()
+                            || reply.state == eliot_core::CommandState::Unknown =>
+                    {
                         self.finish_control(reply.state);
                         self.report_control(
                             &what,

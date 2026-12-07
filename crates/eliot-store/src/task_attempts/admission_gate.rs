@@ -314,13 +314,8 @@ pub(super) fn claim_authority(
     replacement: Option<ReplacementAuthority>,
 ) -> Result<ClaimAuthority> {
     let route = input.route_binding.as_ref().ok_or_else(missing_route)?;
-    let route_basis = route_basis_on(
-        conn,
-        &task.project_id,
-        route,
-        replacement.as_ref().map(|r| &r.proposal),
-    )?
-    .ok_or_else(missing_route)?;
+    let route_basis = route_basis_on(conn, task, route, replacement.as_ref().map(|r| &r.proposal))?
+        .ok_or_else(missing_route)?;
     Ok(ClaimAuthority {
         workflow_rev,
         policy_rev: task_gate_policy_revision(conn, &task.task_id)?,
@@ -381,7 +376,7 @@ pub(super) fn claim_sender_admitted_on(
         || authority.policy_rev != task_gate_policy_revision(conn, &scope.task)?
         || route_basis_on(
             conn,
-            &task.project_id,
+            &task,
             binding,
             authority.replacement.as_ref().map(|r| &r.proposal),
         )?
@@ -645,6 +640,13 @@ fn selected_routes_for_task_on(
     task: &str,
     project: &str,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
+    if let Some(route) =
+        super::super::tasks::task_launch_binding_on(conn, task)?.and_then(|binding| binding.route)
+    {
+        return Ok(pinned_executor_route_on(conn, project, &route)?
+            .into_iter()
+            .collect());
+    }
     let Some(proposal) = replacement_context_on(conn, task)? else {
         return Ok(selected_executor_route_on(conn, project)?
             .into_iter()
@@ -990,7 +992,7 @@ fn replacement_basis_on(
     if !applies {
         return Ok(None);
     }
-    let Some(route_basis) = route_basis_on(conn, &task.project_id, route, Some(proposal))? else {
+    let Some(route_basis) = route_basis_on(conn, task, route, Some(proposal))? else {
         return Ok(None);
     };
     let basis = encode_json(&(task.rev, task.r#gen, proposal, prior.custody, route_basis))?;
@@ -1587,12 +1589,17 @@ fn selected_project_route_on(
 
 fn route_basis_on(
     conn: &Connection,
-    project: &str,
+    task: &core::api::TaskSummary,
     binding: &AcceptedRouteBinding,
     proposal: Option<&ReplacementProposal>,
 ) -> Result<Option<String>> {
-    let (selected, provider_sources) = match proposal {
-        Some(proposal) if proposal.reason.uses_fallback() => {
+    let project = &task.project_id;
+    let pinned = super::super::tasks::task_launch_binding_on(conn, &task.task_id)?
+        .and_then(|launch| launch.route);
+    let (selected, provider_sources) = match (pinned, proposal) {
+        (Some(pinned), _) if pinned.scope()? != binding.scope()? => return Ok(None),
+        (Some(pinned), _) => (pinned_executor_route_on(conn, project, &pinned)?, None),
+        (None, Some(proposal)) if proposal.reason.uses_fallback() => {
             let fallback =
                 provider_fallback_routes_on(conn, project, &proposal.prior_attempt_id, "executor")?;
             let selected = fallback
@@ -1633,6 +1640,27 @@ fn route_basis_on(
         encode_json(&route_policy)?
     };
     Ok(Some(core::task_revision_digest(basis.as_bytes())))
+}
+
+fn pinned_executor_route_on(
+    conn: &Connection,
+    project: &str,
+    binding: &AcceptedRouteBinding,
+) -> Result<Option<(i64, RouteDefinition)>> {
+    let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
+        return Ok(None);
+    };
+    let accepted = definitions::routes(conn)?;
+    let route = accepted.definition.and_then(|routes| {
+        routes.route.into_iter().find(|route| {
+            route.id == binding.route_id
+                && route.harness == binding.harness
+                && route.model == binding.model
+                && route.account == binding.account_id
+                && eligible_executor_route(route, &project.profiles)
+        })
+    });
+    Ok(route.map(|route| (accepted.routes_rev, route)))
 }
 
 fn gate_current_on(
@@ -1701,13 +1729,8 @@ fn claim_gate_route_current_on(
 ) -> Result<bool> {
     Ok(
         replacement.map(|proof| &proof.view.id) == gate.replacement_gate_id.as_ref()
-            && route_basis_on(
-                conn,
-                &task.project_id,
-                route,
-                replacement.map(|proof| &proof.proposal),
-            )?
-            .as_ref()
+            && route_basis_on(conn, task, route, replacement.map(|proof| &proof.proposal))?
+                .as_ref()
                 == Some(&gate.basis)
             && replacement
                 .map(|proof| replacement_current_on(conn, task, gate.view.workflow_rev, proof))
@@ -1783,7 +1806,7 @@ pub(super) fn open_claim_gate_tx(
     let replacement = approved_replacement_on(tx, &task.task_id)?;
     let basis = route_basis_on(
         tx,
-        &task.project_id,
+        task,
         route,
         replacement
             .as_ref()
@@ -1853,7 +1876,7 @@ pub(super) fn open_retained_claim_gate_tx(
         .and_then(|authority| authority.replacement.clone());
     let basis = route_basis_on(
         tx,
-        &task.project_id,
+        task,
         &route,
         replacement
             .as_ref()

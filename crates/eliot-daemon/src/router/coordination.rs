@@ -21,13 +21,11 @@ use eliot_core::{
         VarListRequest, VarListResponse, VarSetRequest, VarSetResponse,
     },
 };
-use eliot_plugin::sync::LockExt;
 use eliot_store::{MailSendOutcome, MailSendResult, OwnerProcess};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Instant;
 use tokio::{
-    sync::{oneshot, watch},
+    sync::watch,
     time::{Duration, MissedTickBehavior, interval},
 };
 
@@ -36,51 +34,6 @@ pub(super) fn changed_var(event: &Event) -> Option<VarSetResponse> {
         return None;
     }
     VarSetResponse::deserialize(&event.data).ok()
-}
-
-pub(super) struct PendingVarWrite {
-    principal: String,
-    request: VarSetRequest,
-    audit: Option<eliot_store::VarSetAudit>,
-    queued_at: Option<Instant>,
-    reply: oneshot::Sender<Result<VarWriteReceipt>>,
-}
-
-struct VarWriteReceipt {
-    value: VarSetResponse,
-    commit: Option<(Instant, Duration)>,
-    writer_wait: Duration,
-}
-
-#[derive(Default)]
-pub(super) struct VarWriteQueue {
-    pending: std::collections::VecDeque<PendingVarWrite>,
-    active: bool,
-    closed: bool,
-}
-
-struct VarWorkerGuard {
-    router: Router,
-    armed: bool,
-}
-
-impl Drop for VarWorkerGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut queue = self.router.inner.var_writes.lock_recover();
-        queue.closed = true;
-        queue.active = false;
-        for write in queue.pending.drain(..) {
-            let _ = write.reply.send(Err(Error::new(
-                ErrorCode::Unknown,
-                "variable writer ended without a result",
-            )));
-        }
-        drop(queue);
-        self.router.signal_progress();
-    }
 }
 
 pub(super) fn decode_coordination_request<T>(
@@ -352,54 +305,21 @@ impl Router {
             mutation_id: mutation_id.clone(),
             process: process.clone(),
         });
-        let (reply, received) = oneshot::channel();
-        let refusal = {
-            let mut pending = self.inner.var_writes.lock_recover();
-            if pending.closed {
-                Some(Error::new(
-                    ErrorCode::Unavailable,
-                    "variable write admission is closed",
-                ))
-            } else if pending.pending.len() >= eliot_store::MAX_VAR_WRITE_GROUP * 2 {
-                Some(Error::new(
-                    ErrorCode::Busy,
-                    "variable write queue is full; nothing admitted",
-                ))
-            } else {
-                pending.pending.push_back(PendingVarWrite {
-                    principal: name,
-                    request: request.clone(),
-                    audit,
-                    queued_at: crate::rpc_latency::observes_admission().then(Instant::now),
-                    reply,
-                });
-                // One owned consumer for every queued group, including after
-                // caller cancellation. Queue admission and worker retirement
-                // share this lock.
-                if !pending.active {
-                    // A shutdown joiner first closes admission under this same
-                    // queue lock, so an open queue can always take this guard.
-                    let mut worker = self
-                        .inner
-                        .var_worker
-                        .try_lock()
-                        .expect("open variable queue has no shutdown joiner");
-                    let router = self.clone();
-                    pending.active = true;
-                    *worker = Some(tokio::spawn(async move {
-                        router.flush_var_writes().await;
-                    }));
-                }
-                None
+        let queued = self.inner.store.queue_var_write(
+            &self.inner.bus,
+            &self.inner.progress,
+            name,
+            &request,
+            audit,
+        );
+        let received = match queued {
+            Ok(received) => received,
+            Err(error) => {
+                self.audit_refused_var_set(mutation_id.as_deref(), owner_process)
+                    .await;
+                return Err(error);
             }
         };
-        if let Some(error) = refusal {
-            // Audit outside the queue lock: the worker acquires queue after
-            // store, so auditing while holding queue would invert the order.
-            self.audit_refused_var_set(mutation_id.as_deref(), owner_process)
-                .await;
-            return Err(error);
-        }
         let response = received.await.map_err(|_| {
             Error::new(
                 ErrorCode::Unknown,
@@ -448,90 +368,6 @@ impl Router {
                 Some(&error),
             );
         }
-    }
-
-    async fn flush_var_writes(&self) {
-        let mut failure = VarWorkerGuard {
-            router: self.clone(),
-            armed: true,
-        };
-        loop {
-            let mut store = self.inner.store.lock().await;
-            let acquired_at = Instant::now();
-            let pending: Vec<_> = {
-                let mut queue = self.inner.var_writes.lock_recover();
-                if queue.pending.is_empty() {
-                    queue.active = false;
-                    failure.armed = false;
-                    return;
-                }
-                let count = queue.pending.len().min(eliot_store::MAX_VAR_WRITE_GROUP);
-                queue.pending.drain(..count).collect()
-            };
-            let writes: Vec<_> = pending
-                .iter()
-                .map(|write| eliot_store::GroupedVarSet {
-                    principal: write.principal.clone(),
-                    request: write.request.clone(),
-                    audit: write.audit.clone(),
-                })
-                .collect();
-            let (results, commit) = if pending.iter().any(|write| write.queued_at.is_some()) {
-                eliot_store::observe_commit(|| store.var_set_group(&writes, now_ms()))
-            } else {
-                (store.var_set_group(&writes, now_ms()), None)
-            };
-            // Publish all committed rows in Store order before another writer can
-            // publish a later sequence, then deliver each caller's own outcome.
-            // Each audit precedes its own write, matching the commit order.
-            for outcome in results.iter() {
-                if let Some(event) = &outcome.audit {
-                    self.publish_locked(std::slice::from_ref(event));
-                }
-                if let Ok(change) = &outcome.result {
-                    self.publish_locked(&change.events);
-                }
-            }
-            drop(store);
-            self.signal_progress();
-            for (write, outcome) in pending.into_iter().zip(results) {
-                let _ = write.reply.send(outcome.result.map(|change| {
-                    let commit =
-                        commit.filter(|_| write.queued_at.is_some() && !change.events.is_empty());
-                    VarWriteReceipt {
-                        value: change.value,
-                        commit,
-                        writer_wait: write.queued_at.map_or(Duration::ZERO, |queued| {
-                            acquired_at.saturating_duration_since(queued)
-                        }),
-                    }
-                }));
-            }
-        }
-    }
-
-    pub(crate) async fn finish_var_writes(&self) {
-        // Concurrent shutdown callers join the same completion boundary.
-        {
-            let mut queue = self.inner.var_writes.lock_recover();
-            queue.closed = true;
-        }
-        // Borrow the owned handle while joining: cancellation of a shutdown
-        // caller leaves the handle here for the daemon's final barrier.
-        let mut owned = self.inner.var_worker.lock().await;
-        if let Some(worker) = owned.as_mut()
-            && worker.await.is_err()
-        {
-            let mut queue = self.inner.var_writes.lock_recover();
-            queue.active = false;
-            for write in queue.pending.drain(..) {
-                let _ = write.reply.send(Err(Error::new(
-                    ErrorCode::Unknown,
-                    "variable writer task ended without a result",
-                )));
-            }
-        }
-        owned.take();
     }
 
     pub(super) async fn var_list(

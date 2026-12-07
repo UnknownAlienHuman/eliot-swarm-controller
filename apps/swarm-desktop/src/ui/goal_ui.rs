@@ -1,43 +1,11 @@
-//! The Goal dialog (brand book §18.1 Goal row, §11.3): one native
-//! ContentDialog, opened by the conversation header's Goal, the open
-//! chat's composer (+ → Goal…), a task menu's "Goal…", Details › Goal's
-//! "Goal…" and Home's Goal chip for the new task. It holds the goal text, the
-//! check command (an explicit argv that runs in the task's worktree) and
-//! the limits in their source units (rounds, turns, same-result rounds),
-//! and offers Save, Pause, Resume and Clear as the daemon allows them for
-//! the goal's status (`goal.set`, `goal.pause`, `goal.resume`,
-//! `goal.clear`; no other API).
-//!
-//! The goal shown is the open conversation's (`chat.goal`, read with every
-//! detail read); the dialog keeps only the owner's edits, so a goal that
-//! changes meanwhile shows as it is until a field is edited. Save checks
-//! the request with its own validation before it is sent, and every
-//! validation error and refusal shows in the dialog. Save is named and is
-//! never the default for Enter: the dialog opens with the keyboard in the
-//! goal text, Enter there starts a new line, and Esc and Cancel close it.
-//! Clear asks first, in the same dialog.
-//!
-//! With no goal set, the first message is the objective (brand book §9.1,
-//! `docs/spec/automation.md` "Default Goal objective"): the dialog shows
-//! it as the current goal text, for the owner to replace.
-//!
-//! For the new task, the dialog starts from the Goal the launch will
-//! install: the project's launch policy (`[projects.ID.policy]`), whose
-//! settings stay edited in Settings › Projects alone (the dialog links
-//! there). Save keeps only the fields the owner changed, which the launch
-//! sends as `args.goal`, each overriding its policy default (Command
-//! admission in `docs/spec/api.md`); with no policy check the goal needs
-//! its own text and check, as `goal.set` does.
+//! Edit a managed launch's Task goal before admission. The conversation's
+//! Goal dialog reads retained Agent Goals and offers their drain controls.
 
 use super::launch_ui::NEW_TASK_COMPOSER;
 use super::*;
 use crate::settings_model::PolicyFields;
-use eliot_core::ErrorCode;
-use eliot_core::api::{GoalDefinition, GoalSetRequest, GoalStatus, GoalView};
+use eliot_core::api::{GoalStatus, GoalView};
 use serde_json::{Value, json};
-
-/// The most a round, turn or same-result limit may be (`MAX_GOAL_LIMIT`).
-const MAX_LIMIT: f64 = eliot_core::api::MAX_GOAL_LIMIT as f64;
 
 #[derive(Clone, Debug)]
 pub(super) enum GoalMsg {
@@ -52,32 +20,13 @@ pub(super) enum GoalMsg {
     Policy,
     Text(String),
     Check(String),
-    Rounds(Option<f64>),
-    Turns(Option<f64>),
-    Same(Option<f64>),
     Save,
     Control(client::GoalControl),
     /// Clear's question answered: true clears the goal.
     ClearAnswered(bool),
     /// A call settled: the Agent, what it was, the goal the daemon left.
-    Done(String, Step, Box<MutationResult<GoalView>>),
+    Done(String, client::GoalControl, Box<MutationResult<GoalView>>),
     Closed,
-}
-
-/// What the dialog has in flight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Step {
-    Save,
-    Control(client::GoalControl),
-}
-
-impl Step {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Save => "Save",
-            Self::Control(control) => control.label(),
-        }
-    }
 }
 
 /// The owner's edits, in the fields' own terms.
@@ -85,53 +34,24 @@ impl Step {
 struct Draft {
     text: String,
     check: String,
-    rounds: Option<f64>,
-    turns: Option<f64>,
-    same: Option<f64>,
-}
-
-/// A round, turn or same-result limit as the daemon takes it.
-fn limit(value: Option<f64>, name: &str) -> Result<Option<i64>, String> {
-    match value {
-        None => Ok(None),
-        Some(value) if value.fract() == 0.0 && (1.0..=MAX_LIMIT).contains(&value) => {
-            Ok(Some(value as i64))
-        }
-        Some(_) => Err(format!("{name} takes a whole number from 1 to 1,000,000.")),
-    }
 }
 
 /// The check command's requirement, in the owner's words.
 const CHECK_REQUIRED: &str =
     "Give the check command: the program that proves the goal is met, such as cargo test.";
-/// The bound an idle-driven goal needs, in the owner's words.
-const LIMIT_REQUIRED: &str =
-    "Set a round or turn limit: Swarm runs the goal on every idle turn until one is reached.";
-
-/// The `args.goal` fields the dialog edits, with the limit each names.
-const LIMIT_FIELDS: [(&str, &str); 3] = [
-    ("max_rounds", "Rounds"),
-    ("max_turns", "Turns"),
-    ("max_without_progress", "Same result"),
-];
 
 impl Draft {
     fn empty() -> Self {
         Self {
             text: String::new(),
             check: String::new(),
-            rounds: None,
-            turns: None,
-            same: None,
         }
     }
 
-    /// The project policy's Goal as the dialog shows it: its check and
-    /// rounds (the policy has no goal text: the daemon names the work).
+    /// The check inherited from the Project's launch policy.
     fn of_policy(policy: &PolicyFields) -> Self {
         Self {
             check: argv_text(&policy.check_argv()),
-            rounds: Some(policy.rounds() as f64),
             ..Self::empty()
         }
     }
@@ -149,21 +69,7 @@ impl Draft {
                 .collect();
             self.check = argv_text(&check);
         }
-        for (field, _) in LIMIT_FIELDS {
-            if let Some(value) = goal.get(field) {
-                let value = value.as_i64().map(|limit| limit as f64);
-                match field {
-                    "max_rounds" => self.rounds = value,
-                    "max_turns" => self.turns = value,
-                    _ => self.same = value,
-                }
-            }
-        }
         self
-    }
-
-    fn limits(&self) -> [Option<f64>; 3] {
-        [self.rounds, self.turns, self.same]
     }
 
     /// The new task's `args.goal`: the fields that differ from `base`
@@ -183,16 +89,6 @@ impl Draft {
         if check != parse_argv(&base.check)? {
             goal.insert("check".to_owned(), json!(check));
         }
-        for ((field, name), (mine, theirs)) in LIMIT_FIELDS
-            .into_iter()
-            .zip(self.limits().into_iter().zip(base.limits()))
-        {
-            let mine = limit(mine, name)?;
-            if mine != limit(theirs, name)? {
-                // `null` clears the policy's limit (an Owner override).
-                goal.insert(field.to_owned(), json!(mine));
-            }
-        }
         if goal.is_empty() {
             return Ok(None);
         }
@@ -201,9 +97,6 @@ impl Draft {
         }
         if check.is_empty() {
             return Err(CHECK_REQUIRED.to_owned());
-        }
-        if self.rounds.is_none() && self.turns.is_none() {
-            return Err(LIMIT_REQUIRED.to_owned());
         }
         Ok(Some(goal))
     }
@@ -214,60 +107,9 @@ impl Draft {
             Some(goal) => Self {
                 text: goal.definition.text.clone(),
                 check: argv_text(&goal.definition.check),
-                rounds: goal.definition.max_rounds.map(|limit| limit as f64),
-                turns: goal.definition.max_turns.map(|limit| limit as f64),
-                same: goal
-                    .definition
-                    .max_without_progress
-                    .map(|limit| limit as f64),
             },
             None => Self::empty(),
         }
-    }
-
-    /// The definition Save sends: the edited fields over the current
-    /// goal's other settings (cadence, scope, cost, escalation), or the
-    /// owner's words for what is wrong.
-    fn definition(&self, goal: Option<&GoalView>) -> Result<GoalDefinition, String> {
-        let text = self.text.trim();
-        if text.is_empty() {
-            return Err("Write what the goal is.".to_owned());
-        }
-        let check = parse_argv(&self.check)?;
-        if check.is_empty() {
-            return Err(CHECK_REQUIRED.to_owned());
-        }
-        let mut definition = goal.map_or_else(
-            || GoalDefinition {
-                text: String::new(),
-                check: Vec::new(),
-                check_cwd: None,
-                check_timeout_ms: None,
-                check_timeout_retry_safe: false,
-                max_turns: None,
-                max_rounds: None,
-                max_without_progress: None,
-                cadence_ms: None,
-                scope: Vec::new(),
-                policy_scope: Vec::new(),
-                check_inputs: Vec::new(),
-                max_cost: None,
-                escalation: None,
-            },
-            |goal| goal.definition.clone(),
-        );
-        definition.text = text.to_owned();
-        definition.check = check;
-        definition.max_rounds = limit(self.rounds, "Rounds")?;
-        definition.max_turns = limit(self.turns, "Turns")?;
-        definition.max_without_progress = limit(self.same, "Same result")?;
-        if definition.cadence_ms.is_none()
-            && definition.max_rounds.is_none()
-            && definition.max_turns.is_none()
-        {
-            return Err(LIMIT_REQUIRED.to_owned());
-        }
-        Ok(definition)
     }
 }
 
@@ -278,14 +120,11 @@ pub(super) struct GoalDialog {
     title: String,
     /// The edits; none shows the current goal's values.
     draft: Option<Draft>,
-    busy: Option<Step>,
+    busy: Option<client::GoalControl>,
     /// The last validation error or refusal.
     error: Option<String>,
     /// Clear was pressed: the footer asks first.
     confirm_clear: bool,
-    /// A save whose outcome is unknown: its id and definition, reused when
-    /// the same goal is saved again so the daemon answers the first one.
-    retry: Option<(String, GoalDefinition)>,
 }
 
 impl GoalDialog {
@@ -307,7 +146,7 @@ pub(super) struct GoalState {
 
 /// The controls the daemon accepts for a goal in `status`
 /// (`eliot-store` goal state changes): Pause an active goal, Resume a
-/// paused one, Clear any goal; Save (`goal.set`) always replaces it.
+/// paused one, or clear the retained Goal.
 fn allowed(status: GoalStatus) -> &'static [client::GoalControl] {
     use client::GoalControl::{Clear, Pause, Resume};
     match status {
@@ -319,10 +158,7 @@ fn allowed(status: GoalStatus) -> &'static [client::GoalControl] {
 }
 
 /// The check command's help: its tooltip and UI Automation help text.
-const CHECK_HELP: &str = "Runs in the task's worktree without a shell; exit 0 means met";
-/// The limits' help: their tooltip and UI Automation help text.
-const LIMITS_HELP: &str = "Rounds of checks, the task's turns, and rounds in a row with the same result; empty means no limit";
-
+const CHECK_HELP: &str = "The approved check runs without a shell in the Task worktree";
 /// The goal's state in a few words, for the dialog's context line.
 fn status_words(goal: &GoalView) -> String {
     let (state, reason) = match goal.status {
@@ -428,25 +264,14 @@ impl DesktopApp {
             .map_err(|error| format!("Goal: {error}"))
     }
 
-    /// Home's Goal chip words: the Goal the new task will start with
-    /// ("Goal · 3 rounds"), or "Goal" with none.
+    /// Home's Goal chip shows whether the launch carries a Goal.
     pub(super) fn launch_goal_label(&self) -> String {
-        let (_, shown, policy) = self.launch_goal_drafts();
-        if !policy && self.launch.goal.is_none() {
-            return "Goal".to_owned();
+        if self.launch.goal.is_some() || self.launch_policy().is_some() {
+            "Goal · configured"
+        } else {
+            "Goal"
         }
-        let count = |value: f64, one: &str, many: &str| {
-            let value = value as i64;
-            format!(
-                "Goal \u{b7} {value} {}",
-                if value == 1 { one } else { many }
-            )
-        };
-        match (shown.rounds, shown.turns) {
-            (Some(rounds), _) => count(rounds, "round", "rounds"),
-            (None, Some(turns)) => count(turns, "turn", "turns"),
-            (None, None) => "Goal".to_owned(),
-        }
+        .to_owned()
     }
 
     /// The fields the open dialog starts from: the Agent's goal, or with
@@ -469,7 +294,6 @@ impl DesktopApp {
                     .bound_detail()
                     .ok()
                     .filter(|detail| detail.agent == open.agent)
-                    // Save checks the goal text limit like any edit.
                     .and_then(|detail| detail.default_goal_objective.clone())
                     .unwrap_or_default(),
                 ..Draft::empty()
@@ -513,7 +337,6 @@ impl DesktopApp {
                     busy: None,
                     error: None,
                     confirm_clear: false,
-                    retry: None,
                 });
             }
             GoalMsg::Open(agent) => {
@@ -535,16 +358,17 @@ impl DesktopApp {
                     busy: None,
                     error: None,
                     confirm_clear: false,
-                    retry: None,
                 });
             }
             GoalMsg::Closed => self.goal.open = None,
-            GoalMsg::Text(_)
-            | GoalMsg::Check(_)
-            | GoalMsg::Rounds(_)
-            | GoalMsg::Turns(_)
-            | GoalMsg::Same(_) => {
-                let Some(current) = self.goal.open.as_ref().map(|open| self.goal_base(open)) else {
+            GoalMsg::Text(_) | GoalMsg::Check(_) => {
+                let Some(current) = self
+                    .goal
+                    .open
+                    .as_ref()
+                    .filter(|open| open.new_task())
+                    .map(|open| self.goal_base(open))
+                else {
                     return;
                 };
                 let Some(open) = self.goal.open.as_mut() else {
@@ -554,14 +378,11 @@ impl DesktopApp {
                 match msg {
                     GoalMsg::Text(text) => draft.text = text,
                     GoalMsg::Check(check) => draft.check = check,
-                    GoalMsg::Rounds(value) => draft.rounds = value,
-                    GoalMsg::Turns(value) => draft.turns = value,
-                    GoalMsg::Same(value) => draft.same = value,
                     _ => {}
                 }
                 open.error = None;
             }
-            GoalMsg::Save => self.save_goal(context),
+            GoalMsg::Save => self.save_goal(),
             GoalMsg::Control(client::GoalControl::Clear) => {
                 if let Some(open) = self.goal.open.as_mut() {
                     open.confirm_clear = true;
@@ -573,56 +394,28 @@ impl DesktopApp {
                 };
                 open.confirm_clear = false;
                 if clear {
-                    self.goal_call(Step::Control(client::GoalControl::Clear), None, context);
+                    self.goal_call(client::GoalControl::Clear, context);
                 }
             }
-            GoalMsg::Control(control) => self.goal_call(Step::Control(control), None, context),
-            GoalMsg::Done(agent, step, result) => self.goal_done(agent, step, *result, context),
+            GoalMsg::Control(control) => self.goal_call(control, context),
+            GoalMsg::Done(agent, control, result) => {
+                self.goal_done(agent, control, *result, context)
+            }
         }
     }
 
-    /// Save: the edited goal, checked here, then `goal.set`; for the new
-    /// task, the changed fields kept for its launch.
-    fn save_goal(&mut self, context: &ComponentContext<Self>) {
-        let Some(open) = self.goal.open.as_ref() else {
+    /// Save the Task launch draft.
+    fn save_goal(&mut self) {
+        let Some(open) = self.goal.open.as_ref().filter(|open| open.new_task()) else {
             return;
         };
-        let draft = open.draft.clone().unwrap_or_else(|| self.goal_base(open));
-        if open.new_task() {
-            let (base, _, policy) = self.launch_goal_drafts();
-            match draft.launch_goal(&base, policy) {
-                Ok(goal) => {
-                    self.launch.goal = goal;
-                    self.goal.open = None;
-                }
-                Err(error) => {
-                    if let Some(open) = self.goal.open.as_mut() {
-                        open.error = Some(error);
-                    }
-                }
+        let (base, shown, policy) = self.launch_goal_drafts();
+        let draft = open.draft.as_ref().unwrap_or(&shown);
+        match draft.launch_goal(&base, policy) {
+            Ok(goal) => {
+                self.launch.goal = goal;
+                self.goal.open = None;
             }
-            return;
-        }
-        let goal = self.dialog_goal(&open.agent).flatten();
-        let checked = draft.definition(goal).and_then(|definition| {
-            let id = open
-                .retry
-                .as_ref()
-                .filter(|(_, sent)| *sent == definition)
-                .map_or_else(client::new_mutation_id, |(id, _)| id.clone());
-            let request = GoalSetRequest {
-                id,
-                agent: open.agent.clone(),
-                mode: eliot_core::api::GoalMode::Eliot,
-                definition,
-            };
-            request
-                .validate()
-                .map(|()| request)
-                .map_err(|error| error.user_message())
-        });
-        match checked {
-            Ok(request) => self.goal_call(Step::Save, Some(request), context),
             Err(error) => {
                 if let Some(open) = self.goal.open.as_mut() {
                     open.error = Some(error);
@@ -632,17 +425,12 @@ impl DesktopApp {
     }
 
     /// One goal call at a time, bound to the dialog's Agent.
-    fn goal_call(
-        &mut self,
-        step: Step,
-        request: Option<GoalSetRequest>,
-        context: &ComponentContext<Self>,
-    ) {
+    fn goal_call(&mut self, control: client::GoalControl, context: &ComponentContext<Self>) {
         let data_dir = match self.data_dir.clone() {
             Ok(data_dir) => data_dir,
             Err(error) => {
                 if let Some(open) = self.goal.open.as_mut() {
-                    open.error = Some(format!("{} was not sent: {error}", step.label()));
+                    open.error = Some(format!("{} was not sent: {error}", control.label()));
                 }
                 return;
             }
@@ -651,41 +439,25 @@ impl DesktopApp {
         let Some(open) = self.goal.open.as_mut().filter(|open| open.busy.is_none()) else {
             return;
         };
-        open.busy = Some(step);
+        open.busy = Some(control);
         open.error = None;
-        if let Some(request) = &request {
-            open.retry = Some((request.id.clone(), request.definition.clone()));
-        }
         let agent = open.agent.clone();
         let _task = context.spawn_background(move |_| {
-            let result = match (step, request) {
-                (Step::Save, Some(request)) => {
-                    client::block_on(client::goal_set(&data_dir, &request))
-                }
-                (Step::Control(control), _) => client::block_on(client::goal_control(
-                    &data_dir,
-                    client::new_mutation_id(),
-                    &agent,
-                    control,
-                )),
-                (Step::Save, None) => Err(eliot_core::Error::new(
-                    ErrorCode::Invalid,
-                    "nothing to save",
-                )),
-            };
-            Message::Goal(GoalMsg::Done(agent, step, Box::new(result)))
+            let result = client::block_on(client::goal_control(
+                &data_dir,
+                client::new_mutation_id(),
+                &agent,
+                control,
+            ));
+            Message::Goal(GoalMsg::Done(agent, control, Box::new(result)))
         });
     }
 
-    /// A goal call settled: the goal the daemon left becomes the open
-    /// conversation's (the header and Details show it); a confirmed save
-    /// closes the dialog, a refusal stays in it. The goal is read again
-    /// either way: a read begun before the call is dropped, and an
-    /// unconfirmed call shows what the daemon holds.
+    /// Refresh the retained view after a Goal control settles.
     fn goal_done(
         &mut self,
         agent: String,
-        step: Step,
+        control: client::GoalControl,
         result: MutationResult<GoalView>,
         context: &ComponentContext<Self>,
     ) {
@@ -694,15 +466,11 @@ impl DesktopApp {
             .goal
             .open
             .as_mut()
-            .filter(|open| open.agent == agent && open.busy == Some(step));
+            .filter(|open| open.agent == agent && open.busy == Some(control));
         match result {
             Ok(goal) => {
                 if let Some(open) = open {
                     open.busy = None;
-                    open.retry = None;
-                    if step == Step::Save {
-                        self.goal.open = None;
-                    }
                 }
                 if open_agent {
                     self.chat.goal = Some((agent, Some(goal)));
@@ -713,17 +481,14 @@ impl DesktopApp {
                 let uncertain = crate::state::uncertain(&error);
                 if let Some(open) = open {
                     open.busy = None;
-                    if !uncertain {
-                        open.retry = None;
-                    }
                     open.error = Some(if uncertain {
                         format!(
-                            "{} was not confirmed; saving again reuses its id: {}",
-                            step.label(),
+                            "{} was not confirmed: {}",
+                            control.label(),
                             error.user_message()
                         )
                     } else {
-                        format!("{} was refused: {}", step.label(), error.user_message())
+                        format!("{} was refused: {}", control.label(), error.user_message())
                     });
                 }
             }
@@ -753,18 +518,10 @@ impl DesktopApp {
             .filter(|(id, _)| *id == open.agent)
             .map(|(_, error)| error.as_str())
             .or_else(|| self.daemon_down().then_some("Swarm is not running"));
-        // Unknown until a read succeeds: a failed read never reads as "no
-        // goal", so Save cannot replace a goal it did not see.
-        // A dialog without a goal yet has no status line: its title says it.
         let context_line = match (goal, read_error) {
             (None, Some(error)) => Some(format!("The goal could not be read: {error}")),
             (None, None) => Some("Reading the goal…".to_owned()),
-            // Brand book §9.1: the first message serves as the goal.
-            (Some(None), None) if !self.goal_base(open).text.is_empty() => Some(
-                "No goal set: the first message is the objective. Replace it with your goal."
-                    .to_owned(),
-            ),
-            (Some(None), None) => None,
+            (Some(None), None) => Some("Create a Task for managed work with a goal.".to_owned()),
             (Some(None), Some(error)) => {
                 Some(format!("No goal when last read. Not read again: {error}"))
             }
@@ -782,12 +539,11 @@ impl DesktopApp {
             &draft,
             context_line,
             open.error.clone(),
-            stale,
+            true,
             None,
             context,
         );
-        // Keyed by the question, so no button of one footer is reused as
-        // another's (a second click on Clear goal never lands on Save).
+        // Keep confirmation buttons distinct from the action that opened them.
         let footer = Grid::new().keyed_children(vec![if open.confirm_clear {
             KeyedView::new("ask", self.goal_clear_footer(context))
         } else {
@@ -795,7 +551,7 @@ impl DesktopApp {
         }]);
         let heading = match current {
             Some(_) => format!("Goal for “{}”", open.title),
-            None => format!("Set a goal for “{}”", open.title),
+            None => "Goal".to_owned(),
         };
         Some(super::dialog_ui::surface(
             context,
@@ -868,35 +624,16 @@ impl DesktopApp {
     }
 
     /// The dialog's body: its context line, an optional link, the goal
-    /// text, the check command, the limits and the error.
+    /// text, the check command and the error.
     fn goal_fields(
         &self,
         draft: &Draft,
         context_line: Option<String>,
         error: Option<String>,
-        stale: bool,
+        read_only: bool,
         link: Option<View>,
         context: &mut ViewContext<Self>,
     ) -> View {
-        let number = |header: &str, value: Option<f64>, message: fn(Option<f64>) -> GoalMsg| {
-            NumberBox::new()
-                .header(controls::secondary(header))
-                .automation_name(header)
-                .minimum(1.0)
-                .maximum(MAX_LIMIT)
-                .value(value)
-                .is_enabled(!stale)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .on_value_changed(context.callback(move |value| Message::Goal(message(value))))
-        };
-        let limits = Grid::new()
-            .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
-            .column_spacing(tokens::spacing::SM)
-            .children((
-                number("Rounds", draft.rounds, GoalMsg::Rounds),
-                number("Turns", draft.turns, GoalMsg::Turns).grid_column(1),
-                number("Same result", draft.same, GoalMsg::Same).grid_column(2),
-            ));
         let error: Option<View> = error.map(|error| {
             controls::body(error)
                 .foreground(ThemeBrush::SystemCritical)
@@ -918,7 +655,7 @@ impl DesktopApp {
                         .element_ref(&self.dialog.field)
                         .header(controls::secondary("Goal"))
                         .automation_name("Goal")
-                        .is_enabled(!stale)
+                        .is_enabled(!read_only)
                         .text(draft.text.clone())
                         .placeholder_text("What is done when the goal is met")
                         .accepts_return(true)
@@ -934,7 +671,7 @@ impl DesktopApp {
                     controls::field()
                         .header(controls::secondary("Check command"))
                         .automation_name("Check command")
-                        .is_enabled(!stale)
+                        .is_enabled(!read_only)
                         .text(draft.check.clone())
                         .placeholder_text("cargo test")
                         .on_text_changed(crate::views::text_edits(
@@ -942,11 +679,6 @@ impl DesktopApp {
                         ))
                         .automation_help_text(CHECK_HELP)
                         .tooltip(CHECK_HELP),
-                ),
-                Some(
-                    limits
-                        .automation_help_text(LIMITS_HELP)
-                        .tooltip(LIMITS_HELP),
                 ),
                 error,
             ]))
@@ -984,8 +716,7 @@ impl DesktopApp {
             .into()
     }
 
-    /// The footer: Pause or Resume and Clear at the left, as the goal's
-    /// status allows them; Cancel and Save goal at the right.
+    /// Controls for the retained Goal and a close action.
     fn goal_footer(
         &self,
         open: &GoalDialog,
@@ -994,11 +725,11 @@ impl DesktopApp {
         context: &mut ViewContext<Self>,
     ) -> View {
         let controls_now = goal.flatten().map_or(&[][..], |goal| allowed(goal.status));
-        let working = |step: Step, idle: &str| -> String {
-            if open.busy == Some(step) {
-                format!("{}…", step.label())
+        let working = |control: client::GoalControl| -> String {
+            if open.busy == Some(control) {
+                format!("{}…", control.label())
             } else {
-                idle.to_owned()
+                control.label().to_owned()
             }
         };
         let left: Vec<KeyedView> = controls_now
@@ -1006,7 +737,7 @@ impl DesktopApp {
             .map(|control| {
                 let words = match control {
                     client::GoalControl::Clear => "Clear…".to_owned(),
-                    other => working(Step::Control(*other), other.label()),
+                    other => working(*other),
                 };
                 KeyedView::new(
                     control.label(),
@@ -1018,11 +749,6 @@ impl DesktopApp {
                 )
             })
             .collect();
-        let save = controls::filled()
-            .is_enabled(!busy && goal.is_some())
-            .automation_name("Save goal")
-            .on_click(context.message(Message::Goal(GoalMsg::Save)))
-            .content(controls::label(&working(Step::Save, "Save goal")));
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .column_spacing(tokens::spacing::SM)
@@ -1036,11 +762,11 @@ impl DesktopApp {
                     .content(super::dialog_ui::actions(
                         controls::text_button()
                             .element_ref(&self.dialog.close)
-                            .automation_name("Cancel goal")
+                            .automation_name("Close goal")
                             .on_click(context.message(Message::Goal(GoalMsg::Closed)))
-                            .content(controls::label("Cancel"))
+                            .content(controls::label("Close"))
                             .into(),
-                        Some(save.into()),
+                        None,
                     )),
             ))
             .into()

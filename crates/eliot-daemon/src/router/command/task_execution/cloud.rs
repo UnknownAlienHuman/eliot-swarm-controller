@@ -264,12 +264,12 @@ impl Router {
                 return Err(provider_unknown());
             }
             let binding = cloud.request_binding(scope);
-            let (method, params) = match (&runtime.task_id, &runtime.session_id) {
-                (Some(task), Some(session)) => (
+            let (method, params) = match &runtime.task_id {
+                Some(task) => (
                     "cloud.poll",
-                    json!({"binding":binding,"task_id":task,"session_id":session}),
+                    json!({"binding":binding,"task_id":task,"session_id":runtime.session_id}),
                 ),
-                _ => ("cloud.readback", binding),
+                None => ("cloud.readback", binding),
             };
             self.call_copilot(&cloud, scope, method, params, shutdown)
                 .await
