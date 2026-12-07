@@ -25,11 +25,6 @@ use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_utf8, valid_model_
 use tokio::process::Command;
 use tokio::time::Instant;
 
-/// Exact argv for the catalogue child: `models`, nothing else.
-pub(crate) fn models_argv() -> [&'static str; 1] {
-    ["models"]
-}
-
 /// How long the catalogue child may run before it is killed and reaped.
 pub(crate) const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -59,7 +54,7 @@ pub(crate) async fn run_models(
     )]
     let mut command = Command::new(program);
     command
-        .args(models_argv())
+        .args(["models"])
         .envs(environment.iter().map(|(name, value)| (name, value)));
     let text = run_bounded_utf8(
         command,
