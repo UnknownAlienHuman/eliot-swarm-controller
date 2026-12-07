@@ -61,6 +61,10 @@ def baseline_config():
 
 def compare_thresholds(current, baseline, ref):
     """Thresholds may tighten in a PR; none may become more permissive than base."""
+    new_writer_limit = current.get("store_owners", {}).get("max_legacy_writer_pairs")
+    if (not isinstance(new_writer_limit, int) or isinstance(new_writer_limit, bool)
+            or new_writer_limit < 0):
+        fail.append("store_owners.max_legacy_writer_pairs must be a nonnegative integer")
     if baseline is None:
         return
     print(f"база порогов: {ref}")
@@ -100,6 +104,15 @@ def compare_thresholds(current, baseline, ref):
             better.append(f"добавлен порог max_cycle для {src}: {new_limit}")
         elif isinstance(old_cycles[src], int) and isinstance(new_limit, int) and new_limit < old_cycles[src]:
             better.append(f"max_cycle для {src} снижен относительно базы: {old_cycles[src]} → {new_limit}")
+
+    old_writer_limit = baseline.get("store_owners", {}).get("max_legacy_writer_pairs")
+    if isinstance(old_writer_limit, int) and not isinstance(old_writer_limit, bool):
+        if not isinstance(new_writer_limit, int) or new_writer_limit > old_writer_limit:
+            fail.append("ratchet.toml weakens the Store legacy-writer threshold")
+        elif new_writer_limit < old_writer_limit:
+            better.append(f"Store legacy-writer threshold: {old_writer_limit} → {new_writer_limit}")
+    elif isinstance(new_writer_limit, int):
+        better.append(f"Store legacy-writer threshold added: {new_writer_limit}")
 
     old_spec = baseline.get("automata", {}).get("spec")
     new_spec = current.get("automata", {}).get("spec")
@@ -275,6 +288,14 @@ if base_cfg is not None:
     p = run("store_owners.py", "--base", base_ref)
     if p.returncode != 0:
         fail.append("Store ownership check failed")
+    match = re.search(r"legacy writer pairs: (\d+)", p.stdout)
+    limit = cfg.get("store_owners", {}).get("max_legacy_writer_pairs")
+    if match is None:
+        fail.append("Store ownership check did not report a legacy-writer count")
+    elif isinstance(limit, int) and not isinstance(limit, bool):
+        count = int(match.group(1))
+        if count > limit:
+            fail.append(f"Store legacy-writer budget exceeded: observed {count}, maximum {limit}")
 
 print()
 for b in better:

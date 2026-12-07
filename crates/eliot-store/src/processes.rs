@@ -131,16 +131,13 @@ impl Store {
             }
         }
         if changed {
-            db!(tx.execute(
-            "UPDATE source_state SET last_store_seq = COALESCE(?1, last_store_seq), updated_at = ?2
-             WHERE agent = ?3 AND generation = ?4 AND source = ?5",
-            params![
+            db!(source_state::advance_process_source_seq(
+                &tx,
                 events.last().map(|event| event.seq),
                 now,
                 agent_num,
                 generation,
                 scope.source()
-            ],
             ));
         }
         if matches!(scope, ProcessSourceKind::Workspace) {
