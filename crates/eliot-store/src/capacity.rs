@@ -1985,6 +1985,13 @@ pub(super) fn release_owned_exit_tx(
     release_proven_generation_tx(tx, agent, generation)
 }
 
+pub(super) fn delete_agent_tree_owned_exits_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM owned_exits WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 /// Record the plugin host's proof that the generation's reader has drained or
 /// joined after abandonment. The OS source proves process exit independently.
 pub(super) fn record_owned_reader_drain_tx(
