@@ -2,11 +2,10 @@
 use super::args::{
     ChatAttachArgs, ChatCommand, ChatDetachArgs, ChatGroupArgs, ChatOrganizationArgs, ChatTagArgs,
 };
-use super::support::{Failure, mutation_id, print_value};
+use super::support::{Failure, mutate_checked, mutation_id, print_value, read_checked};
 use eliot_core::api::{
     ArchivedFilter, ChatAttachRequest, ChatDetachRequest, ChatGroupRequest,
-    ChatOrganizationMutationResponse, ChatOrganizationRequest, ChatOrganizationResponse,
-    ChatTagRequest, WaitTurnRef,
+    ChatOrganizationRequest, ChatTagRequest, WaitTurnRef,
 };
 use std::path::Path;
 
@@ -32,14 +31,7 @@ pub(super) async fn run_chat(
                 },
                 query: None,
             };
-            request.validate().map_err(Failure::for_read)?;
-            let response: ChatOrganizationResponse =
-                crate::cli::support::call_typed(data_dir, "chat.organization", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = read_checked(data_dir, &request).await?;
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid organization response"))?,
@@ -54,14 +46,7 @@ pub(super) async fn run_chat(
                 project,
                 expected_revision: None,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: ChatOrganizationMutationResponse =
-                crate::cli::support::call_typed(data_dir, "chat.attach", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = mutate_checked(data_dir, &request).await?;
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid attach response"))?,
@@ -75,14 +60,7 @@ pub(super) async fn run_chat(
                 agents,
                 expected_revision: None,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: ChatOrganizationMutationResponse =
-                crate::cli::support::call_typed(data_dir, "chat.detach", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = mutate_checked(data_dir, &request).await?;
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid detach response"))?,
@@ -101,14 +79,7 @@ pub(super) async fn run_chat(
                 tags: tag,
                 expected_revision: (!revision.is_empty()).then_some(revision),
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: ChatOrganizationMutationResponse =
-                crate::cli::support::call_typed(data_dir, "chat.tag", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = mutate_checked(data_dir, &request).await?;
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid tag response"))?,
@@ -131,14 +102,7 @@ pub(super) async fn run_chat(
                 rules: rule,
                 replace_manual_tags,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: ChatOrganizationMutationResponse =
-                crate::cli::support::call_typed(data_dir, "chat.group", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = mutate_checked(data_dir, &request).await?;
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid content grouping response"))?,
