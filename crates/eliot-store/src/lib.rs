@@ -3872,18 +3872,41 @@ impl Store {
         }
     }
 
-    /// Exact current-generation start, including a failed launch with no turn.
-    /// Generation is unique for launch/resume; never substitute another Agent
-    /// or a timestamp-near command when retention removed the causal command.
+    /// Read the command that started the generation. Later Resume admissions
+    /// can target the same generation without ever starting a Runtime.
     pub fn generation_start_command(
         &self,
         agent: &str,
         generation: i64,
     ) -> Result<Option<Command>> {
-        let id: Option<String> = self.connection.query_row(
-            "SELECT id FROM commands WHERE target = ?1 AND generation = ?2 AND verb IN ('launch', 'resume') ORDER BY created_at DESC, id DESC LIMIT 1",
-            params![parse_agent_id(agent)?, generation], |row| row.get(0),
-        ).optional().map_err(sql_error!())?;
+        let id: Option<String> = self
+            .connection
+            .prepare_cached(
+                "WITH start(id) AS (
+                     SELECT COALESCE(
+                         (SELECT json_extract(data, '$.command_id') FROM events
+                          WHERE agent = ?1 AND generation = ?2 AND source = 'daemon'
+                            AND kind = 'command.dispatched'
+                            AND json_extract(data, '$.verb') IN ('launch', 'resume')
+                          ORDER BY seq LIMIT 1),
+                         (SELECT json_extract(data, '$.command_id') FROM events
+                          WHERE agent = ?1 AND generation = ?2 AND source = 'daemon'
+                            AND kind = 'agent.starting'
+                          ORDER BY seq LIMIT 1))
+                 )
+                 SELECT c.id FROM commands c, start
+                 WHERE c.target = ?1 AND c.generation = ?2 AND c.verb IN ('launch', 'resume')
+                   AND (c.id = start.id OR (start.id IS NULL AND (
+                       c.verb = 'launch' OR (
+                           c.state IN ('dispatched', 'applied', 'failed', 'unknown')
+                           AND (c.expected_generation IS NULL OR c.expected_generation < c.generation)
+                           AND json_extract(c.outcome, '$.stage') IS NOT 'workspace'))))
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT 1",
+            )
+            .map_err(sql_error!())?
+            .query_row(params![parse_agent_id(agent)?, generation], |row| row.get(0))
+            .optional()
+            .map_err(sql_error!())?;
         id.map(|id| self.get_command(&id))
             .transpose()
             .map(Option::flatten)
