@@ -164,6 +164,22 @@ pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) ->
     Ok(())
 }
 
+/// Reconcile route Envelopes left open by older analysis subject writers.
+pub(super) fn close_settled_analysis_route_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'task-analysis-route:*'
+           AND EXISTS (
+             SELECT 1 FROM task_analysis_subjects s
+              WHERE s.packet_digest=substr(messages.thread,length('task-analysis-route:')+1)
+                AND s.closed_at IS NOT NULL
+           )",
+        [now],
+    ));
+    Ok(())
+}
+
 macro_rules! self_completion_mail {
     () => {
         "m.sender = 'swarm' AND EXISTS (
