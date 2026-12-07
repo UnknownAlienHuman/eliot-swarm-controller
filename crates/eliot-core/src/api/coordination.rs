@@ -362,7 +362,7 @@ impl MailDelivery {
 pub struct MailInboxRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Owner must name a concrete Agent mailbox; Agent callers may omit for self, never another mailbox."
+        description = "Owner must name an Agent mailbox; an Agent may omit for self or name a task-continuation predecessor for read-only access."
     )]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,6 +483,9 @@ pub struct MailInboxResponse {
 #[serde(deny_unknown_fields)]
 pub struct MailReadRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Owner names a mailbox; an Agent may omit for self or name a task-continuation predecessor."
+    )]
     pub agent: Option<String>,
     pub delivery_id: String,
 }

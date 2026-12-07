@@ -192,6 +192,75 @@ impl Store {
         self.ensure_committed_reads()?;
         brief::has_unverified_instructions(&self.connection, agent)
     }
+
+    /// An exact current successor may read an earlier Agent in its committed
+    /// task-continuation lineage. Follow directed edges, not a shared root:
+    /// the latter would also admit a sibling continuation. A manual handoff
+    /// of selected inputs is not an inheritance of all predecessor history.
+    pub fn handoff_predecessor_generation(
+        &self,
+        successor: &str,
+        successor_generation: i64,
+        predecessor: &str,
+    ) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        let successor_num = parse_agent_id(successor)?;
+        let predecessor_num = parse_agent_id(predecessor)?;
+        if successor_num == predecessor_num {
+            return Ok(None);
+        }
+        let current = load_agent_by_num(&self.connection, successor_num)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleGeneration,
+                "successor Agent is no longer current",
+            )
+        })?;
+        if current.generation != successor_generation {
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "successor Agent generation is no longer current",
+            ));
+        }
+        let handed_generation: Option<i64> = self
+            .connection
+            .query_row(
+                "WITH RECURSIVE predecessors(agent, generation, lineage_agent, depth) AS (
+                     SELECT source.agent, source.generation, source.lineage_agent, 1
+                     FROM handoff_task_lineages source
+                     JOIN handoff_task_lineages caller
+                       ON caller.agent = ?1 AND caller.generation = ?2
+                      AND caller.lineage_agent = source.lineage_agent
+                     WHERE source.successor_agent = ?1
+                     UNION ALL
+                     SELECT source.agent, source.generation, source.lineage_agent,
+                            predecessors.depth + 1
+                     FROM handoff_task_lineages source
+                     JOIN predecessors ON source.successor_agent = predecessors.agent
+                       AND source.lineage_agent = predecessors.lineage_agent
+                     WHERE predecessors.depth < ?4
+                 )
+                 SELECT generation FROM predecessors WHERE agent = ?3
+                 ORDER BY depth LIMIT 1",
+                params![
+                    successor_num,
+                    successor_generation,
+                    predecessor_num,
+                    MAX_SUCCESSOR_CHAIN as i64
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some(handed_generation) = handed_generation else {
+            return Ok(None);
+        };
+        // A predecessor cannot resume after transfer. If a repaired or
+        // inconsistent row did advance, do not expose that later history.
+        Ok(load_agent_by_num(&self.connection, predecessor_num)?
+            .filter(|agent| agent.generation == handed_generation)
+            .map(|_| handed_generation))
+    }
+
     /// Router preflight permits retained retries during drain, before new admission.
     pub fn replay_handoff(
         &self,

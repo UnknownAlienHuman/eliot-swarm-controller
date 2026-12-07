@@ -1158,8 +1158,9 @@ impl Store {
         now: i64,
     ) -> Result<MailInboxResponse> {
         request.validate()?;
-        let mailbox = self.resolve_mailbox(principal, request.agent.as_deref())?;
-        let mut deliveries = self.inbox_page(mailbox, request, now)?;
+        let (mailbox, mail_generation) =
+            self.resolve_mailbox_read(principal, request.agent.as_deref())?;
+        let mut deliveries = self.inbox_page(mailbox, mail_generation, request, now)?;
         enforce_page_bytes(&mut deliveries)?;
         let next = deliveries
             .last()
@@ -1257,7 +1258,8 @@ impl Store {
         now: i64,
     ) -> Result<MailDelivery> {
         request.validate()?;
-        let mailbox = self.resolve_mailbox(principal, request.agent.as_deref())?;
+        let (mailbox, mail_generation) =
+            self.resolve_mailbox_read(principal, request.agent.as_deref())?;
         let delivery: Option<MailDelivery> = self
             .connection
             .query_row(
@@ -1270,7 +1272,9 @@ impl Store {
         let Some(delivery) = delivery else {
             return Err(absent_delivery_error(&request.delivery_id, mailbox, now));
         };
-        if delivery.recipient != mailbox_name(mailbox) {
+        if delivery.recipient != mailbox_name(mailbox)
+            || mail_generation.is_some_and(|generation| delivery.recipient_generation != generation)
+        {
             return Err(Error::new(
                 ErrorCode::NotFound,
                 "mail delivery was not found",
@@ -1816,6 +1820,30 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    /// Read-only access to a predecessor's retained mailbox. Acknowledgement
+    /// and other mailbox operations continue to use the self-only resolver.
+    fn resolve_mailbox_read(
+        &self,
+        principal: &str,
+        agent: Option<&str>,
+    ) -> Result<(i64, Option<i64>)> {
+        if let Sender::Agent { id, generation, .. } = parse_sender(principal, "mail")?
+            && let Some(predecessor) = agent.filter(|requested| *requested != id)
+        {
+            let handed_generation = self
+                .handoff_predecessor_generation(&id, generation, predecessor)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "Agents read only their handoff mailboxes",
+                    )
+                })?;
+            return Ok((parse_agent_id(predecessor)?, Some(handed_generation)));
+        }
+        self.resolve_mailbox(principal, agent)
+            .map(|mailbox| (mailbox, None))
+    }
+
     fn resolve_mailbox(&self, principal: &str, agent: Option<&str>) -> Result<i64> {
         match parse_sender(principal, "mail")? {
             Sender::Owner => {
@@ -1954,6 +1982,7 @@ impl Store {
     fn inbox_page(
         &self,
         mailbox: i64,
+        mail_generation: Option<i64>,
         request: &MailInboxRequest,
         now: i64,
     ) -> Result<Vec<MailDelivery>> {
@@ -1964,8 +1993,9 @@ impl Store {
                     let row: Option<i64> = self
                         .connection
                         .query_row(
-                            "SELECT id FROM messages WHERE delivery_id = ?1 AND recipient = ?2",
-                            params![after, mailbox],
+                            "SELECT id FROM messages WHERE delivery_id = ?1 AND recipient = ?2
+                               AND (?3 IS NULL OR recipient_generation = ?3)",
+                            params![after, mailbox, mail_generation],
                             |row| row.get(0),
                         )
                         .optional()
@@ -1988,9 +2018,10 @@ impl Store {
                 "SELECT {DELIVERY_COLUMNS} FROM messages m
                  WHERE m.recipient = ?1 AND m.read_at IS NULL
                    AND (?2 IS NULL OR m.id > ?2)
-                   AND (?4 IS NULL OR m.thread = ?4)
-                   AND (?5 IS NULL OR m.reply_to_delivery = ?5)
-                 ORDER BY m.id ASC LIMIT ?3"
+                   AND (?3 IS NULL OR m.recipient_generation = ?3)
+                   AND (?5 IS NULL OR m.thread = ?5)
+                   AND (?6 IS NULL OR m.reply_to_delivery = ?6)
+                 ORDER BY m.id ASC LIMIT ?4"
             ))
             .map_err(sql_error!())?;
         let limit = i64::try_from(request.effective_limit()).unwrap_or(i64::MAX);
@@ -1999,6 +2030,7 @@ impl Store {
                 params![
                     mailbox,
                     after_row,
+                    mail_generation,
                     limit,
                     request.thread.as_deref(),
                     request.reply_to.as_deref()
