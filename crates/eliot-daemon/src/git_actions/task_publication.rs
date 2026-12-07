@@ -208,7 +208,7 @@ pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
     let parent = path.parent().expect("the check job has an owned parent");
     validate_private_root(parent)?;
     validate_private_root(&path)?;
-    crate::router::remove_dir_all(&Directory::open(parent)?, &path)
+    crate::platform::script_file::cleanup::remove_dir_all(&Directory::open(parent)?, &path)
         .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
 }
 

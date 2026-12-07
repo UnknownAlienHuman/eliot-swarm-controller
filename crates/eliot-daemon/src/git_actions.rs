@@ -13,8 +13,8 @@ use crate::{
     automation,
     daemon_process::capture_bounded,
     git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links},
-    platform::OwnedChild,
-    workspace_git::WorkspaceGit,
+    platform::{OwnedChild, script_file::cleanup::remove_dir_all},
+    workspace_git::{WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
@@ -709,7 +709,7 @@ pub(crate) fn cleanup_after_settlement(data_root: &Path, view: &Path) {
     {
         return;
     }
-    let _ = crate::router::remove_dir_all(&parent, view);
+    let _ = remove_dir_all(&parent, view);
 }
 
 /// Merge the pinned commits in a private bare directory. The source object
@@ -2438,21 +2438,6 @@ async fn verify_registered_object_graph(
         OsString::from(oid),
     ];
     run_owned_git(process, &repo.checkout, &args, &[], deadline, cancellation).await
-}
-
-/// Strict branch names for cleanup transport operations. Mirrors the branch
-/// deletion admissibility rule: no metacharacters, no traversal, no lock
-/// suffixes that git itself would refuse or misread.
-pub(crate) fn valid_cleanup_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 256
-        && !branch.contains('\0')
-        && !branch.starts_with('-')
-        && !branch.chars().any(char::is_control)
-        && !branch.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
-        && !branch.contains("..")
-        && !branch.ends_with('/')
-        && !branch.ends_with(".lock")
 }
 
 fn valid_cleanup_remote(remote: &str) -> bool {

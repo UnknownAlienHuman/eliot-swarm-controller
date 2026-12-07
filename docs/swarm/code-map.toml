@@ -1960,6 +1960,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/script_file/cleanup.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep pinned-parent recursive directory removal and the Linux mount-point refusal."
+why = "The platform file layer owns the pinned directory path and link checks for cleanup."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/script_file/hard_links.rs"
 fate = "keep"
 stage = 0
@@ -3581,6 +3590,15 @@ src = "checked"
 edits = [
   { stage = 4, what = "Use the Workspace owner's exact common-dir, path, refs, creation/removal preflight and readback for the integration checkout. Existing Agent and Task worktree callers retain their per-operation Git fences.", refs = ["crates/eliot-daemon/src/workspace_git.rs:165", "crates/eliot-daemon/src/workspace_git.rs:490", "crates/eliot-daemon/src/workspace_git.rs:727", "crates/eliot-daemon/src/workspace_git.rs:1255", "crates/eliot-daemon/src/workspace_git.rs:1547", "crates/eliot-daemon/src/workspaces.rs:567"], symbols = ["WorkspaceGit", "WorkspaceGit::prepare_create", "WorkspaceGit::prepare_remove"] },
 ]
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspace_git/branch_retirement.rs"
+fate = "keep"
+stage = 12
+target = "operations.md"
+take = "Keep the branch and archive ref proof, detached-worktree guard, exact Git transaction and readback."
+why = "Workspace Git owns the bound local Git commands shared by Router and stand cleanup."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/containment.rs"
