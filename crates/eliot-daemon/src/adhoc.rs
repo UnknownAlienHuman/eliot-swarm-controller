@@ -13,6 +13,10 @@
 //! default at start and reports the effective value through its existing
 //! readback; no substitution is ever made for an unavailable requested model.
 
+use crate::harness_capabilities::{
+    native_subagents_default, profile_snapshot, validate_executable_name,
+};
+use crate::platform::minimal_plugin_environment;
 use core::api::harness::{AdhocAccess, AdhocModel, HarnessCapabilities, ProfileCapabilities};
 use eliot_core as core;
 use eliot_core::ErrorCode;
@@ -238,8 +242,7 @@ pub(crate) fn adhoc_snapshot(
         ));
     }
     let profile_name = adhoc_profile_name(&harness);
-    let mut snapshot =
-        crate::config::profile_snapshot(&harness, model.as_deref(), effort.as_deref());
+    let mut snapshot = profile_snapshot(&harness, model.as_deref(), effort.as_deref());
     if let Some(cmd) = cmd {
         let validated = validate_profile_cmd(&profile_name, &harness, &cmd)?;
         if let Some(selector) = auth {
@@ -269,7 +272,7 @@ pub(crate) fn adhoc_snapshot(
     snapshot.insert("mcp".to_owned(), Value::from(defaults.mcp.as_str()));
     snapshot.insert("mcp_allow".to_owned(), Value::Array(Vec::new()));
     snapshot.insert("child_profiles".to_owned(), Value::Array(Vec::new()));
-    let native_subagents = crate::config::native_subagents_default(&harness).ok_or_else(|| {
+    let native_subagents = native_subagents_default(&harness).ok_or_else(|| {
         core::Error::new(
             ErrorCode::Unsupported,
             format!("ad-hoc native_subagents has no default mapping for {harness}"),
@@ -290,7 +293,7 @@ pub(crate) fn adhoc_snapshot(
 
 /// Ad-hoc cmd shape: one explicit executable path, never a shell command.
 pub(crate) fn validate_native_cmd(profile: &str, cmd: &str) -> core::Result<String> {
-    let cmd = crate::config::validate_executable_name(cmd).map_err(|class| {
+    let cmd = validate_executable_name(cmd).map_err(|class| {
         core::Error::new(
             ErrorCode::ProfileError,
             format!("ad-hoc {profile}: cmd {class}"),
@@ -1454,7 +1457,7 @@ fn native_capture(
                     command
                         .args(args)
                         .env_clear()
-                        .envs(crate::router::minimal_plugin_environment());
+                        .envs(minimal_plugin_environment());
                     if let Some(cwd) = cwd {
                         command.current_dir(cwd);
                     }

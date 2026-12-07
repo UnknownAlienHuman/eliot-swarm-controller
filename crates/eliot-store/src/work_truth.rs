@@ -15,33 +15,6 @@ use eliot_core::api::{
     SendTransfer,
 };
 
-const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
-
-pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {
-    if checkpoint_restore_overlaps(conn, workspace)? {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "workspace is reserved for checkpoint restore",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) -> Result<bool> {
-    let mut statement = conn
-        .prepare("SELECT workspace FROM checkpoint_restore_intents")
-        .map_err(sql_error!())?;
-    let paths = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(sql_error!())?;
-    for path in paths {
-        if workspace::workspace_paths_overlap(workspace, &path.map_err(sql_error!())?) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(tx, workspace)?;
     let mut statement = tx
@@ -195,57 +168,6 @@ pub(super) fn inherit_work_task_generation_tx(
 }
 
 impl Store {
-    /// Older daemons still own unfinished checkpoint resets and their custody.
-    pub fn require_legacy_checkpoint_restores_drained(&self) -> Result<()> {
-        self.ensure_committed_reads()?;
-        let pending: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT id FROM checkpoint_restore_intents
-                 UNION ALL
-                 SELECT id FROM writes WHERE principal='owner' AND method=?1 AND result='null'
-                 LIMIT 1",
-                [CHECKPOINT_RESTORE],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some(id) = pending {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                format!(
-                    "legacy checkpoint restore {id} is unsettled. Use a compatible previous daemon to inspect and settle the original reset before retrying startup"
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn retained_checkpoint_restore_release(
-        &self,
-        action_id: &str,
-        restore_id: &str,
-    ) -> Result<Value> {
-        self.ensure_committed_reads()?;
-        let Some((principal, method, digest, result)) = write_binding(&self.connection, action_id)?
-        else {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "fresh checkpoint restore releases are retired",
-            ));
-        };
-        if principal != "owner"
-            || method != "checkpoint.restore.release"
-            || digest != canonical::digest(&json!({"restore_id": restore_id}))?
-        {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "restore release id is already bound",
-            ));
-        }
-        decode_json(&result)
-    }
-
     /// Read at most one outstanding event per Agent, in sequence order.
     pub fn work_truth_events(&self, deferred: &BTreeSet<String>) -> Result<Vec<Event>> {
         let floor = self.event_bounds()?.pruned_through;

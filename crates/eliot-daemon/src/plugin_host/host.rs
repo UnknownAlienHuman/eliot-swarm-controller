@@ -25,8 +25,8 @@ use crate::command_guard::CommandGuardPolicy;
 use crate::common::{now_ms, valid_environment_name};
 use crate::harness_capabilities::HarnessCapabilities;
 use crate::monitor::Monitoring;
-use crate::platform::OwnedChild;
 use crate::platform::custody::{AgentCustodies, AgentSpawnError, LocalPeer};
+use crate::platform::{BASE_ENVIRONMENT_NAMES, OwnedChild, minimal_plugin_environment};
 use actor::run_agent_inner;
 use eliot_core::{
     Agent, BatchAck, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit,
@@ -1827,6 +1827,7 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
+        self.state.monitoring.adopt_generation(&agent).await?;
         let child = self
             .state
             .agent_custodies
@@ -5364,30 +5365,6 @@ fn unsupported_manifest() -> Error {
         ErrorCode::Unsupported,
         "plugin manifest does not match the implemented per-Agent capabilities",
     )
-}
-
-#[cfg(windows)]
-const BASE_ENVIRONMENT_NAMES: &[&str] = &[
-    "USERPROFILE",
-    "HOME",
-    "LOCALAPPDATA",
-    "SystemRoot",
-    "SystemDrive",
-    "ProgramData",
-    "ProgramFiles",
-    "PATHEXT",
-    "PATH",
-    "TEMP",
-];
-
-#[cfg(not(windows))]
-const BASE_ENVIRONMENT_NAMES: &[&str] = &["HOME", "PATH", "TEMP"];
-
-pub(crate) fn minimal_plugin_environment() -> Vec<(OsString, OsString)> {
-    BASE_ENVIRONMENT_NAMES
-        .iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(*name), value)))
-        .collect()
 }
 
 /// Freeze known execution values once, from the exact environment sent to this

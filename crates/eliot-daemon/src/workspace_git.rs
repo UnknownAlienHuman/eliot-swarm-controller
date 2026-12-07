@@ -2333,6 +2333,67 @@ impl WorkspaceGit {
             .await
     }
 
+    pub(crate) async fn require_stopped_worktree_retirement(
+        &self,
+        data_root: &Path,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let cleanup = self
+            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
+            .await?;
+        let subject = &cleanup.subject;
+        let private_refs = self
+            .read(
+                &subject.target.root,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/worktree/",
+                    "refs/bisect/",
+                    "refs/rewritten/",
+                ],
+                deadline,
+            )
+            .await?;
+        if !private_refs.is_empty() {
+            return Err(problem(
+                ErrorCode::Busy,
+                "the checkout contains worktree-private Git refs",
+            ));
+        }
+        let default = containment::prove_default_remote_ancestry(
+            &self.git,
+            data_root,
+            &preparation.repo_path,
+            &subject.source.common_dir,
+            expected_tip,
+            deadline,
+        )
+        .await;
+        if let Err(default_error) = default {
+            let branch = subject
+                .branch
+                .as_deref()
+                .and_then(|reference| reference.strip_prefix("refs/heads/"))
+                .ok_or(default_error)?;
+            containment::prove_pushed_worktree_tip(
+                &self.git,
+                data_root,
+                &preparation.repo_path,
+                &subject.source.common_dir,
+                branch,
+                expected_tip,
+                deadline,
+            )
+            .await?;
+        }
+        self.confirm_subject_mode(preparation, subject, deadline, true)
+            .await
+    }
+
     pub(crate) async fn require_early_reclaim_merge(
         &self,
         data_root: &Path,

@@ -299,6 +299,12 @@ pub(crate) enum CleanupCommand {
         project: Option<String>,
         #[arg(long)]
         older_than: Option<i64>,
+        /// Read stopped worktree cache holds and measured bytes. Owner only.
+        #[arg(long)]
+        stopped_worktree_holds: bool,
+        /// Plan retirement of stopped worktrees older than this exclusive cutoff. Owner only.
+        #[arg(long, value_name = "UNIX_MS")]
+        stopped_older_than: Option<i64>,
         /// Verify and record the retired legacy OpenCode store of this archived Agent. Owner only.
         #[arg(long, value_name = "AGENT")]
         retire_native_store: Option<String>,
@@ -658,9 +664,9 @@ pub(crate) struct LaunchArgs {
     #[arg(long, conflicts_with_all=["workspace","worktree","parent"])]
     pub(crate) chat: bool,
     /// Prepare a managed worktree on a new branch. A value names the branch
-    /// explicitly; a bare `--worktree` generates the standard
-    /// `<project>/<agent>/work` branch (use `--` before the prompt so
-    /// the prompt is not consumed as the value).
+    /// explicitly; a bare `--worktree` uses `swarm/<Task ID>-g1` for a managed
+    /// Goal launch and `<project>/<agent>/work` for an ordinary Agent launch
+    /// (use `--` before the prompt so the prompt is not consumed as the value).
     #[arg(long, value_name = "BRANCH", num_args(0..=1), default_missing_value = "")]
     pub(crate) worktree: Option<String>,
     #[arg(long, value_name = "REF", requires = "worktree")]
