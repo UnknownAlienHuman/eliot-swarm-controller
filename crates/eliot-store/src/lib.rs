@@ -1170,6 +1170,7 @@ mod reparent;
 pub use native_children::{
     NATIVE_CHILD_ATTENTION_PAGE_SIZE, NativeChildrenAttention, NativeChildrenAttentionPage,
 };
+mod agent_edits;
 mod agent_lifecycle;
 pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
 mod auth_login;
