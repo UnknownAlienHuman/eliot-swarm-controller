@@ -616,7 +616,7 @@ callers = ["src/monitor.rs", "src/router.rs", "src/router/status.rs"]
 [[table]]
 name = "project_assignments"
 owner = "src/project_assignment.rs"
-legacy_writers = ["src/remote_managers.rs"]
+legacy_writers = []
 callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 
 [[table]]
