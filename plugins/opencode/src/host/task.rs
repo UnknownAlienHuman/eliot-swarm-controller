@@ -445,17 +445,26 @@ impl TaskSession {
                 "OpenCode Task source or execution lane is unavailable",
             ));
         }
+        if params.scope.rev > self.scope.rev
+            && let Some(previous) = &self.turn
+            && params.previous_turn_id != previous.turn_id
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "OpenCode Task correction does not follow the exact retained terminal turn",
+            ));
+        }
         let until = Instant::now() + RPC_TIMEOUT;
         let started = ActiveInstant::now()?;
         self.source
             .activity
             .send_modify(|activity| activity.turn = Some(started));
         let scope = params.scope.clone();
-        let previous = self.turn.take();
-        if let Some(previous) = previous {
-            self.prior_turns
-                .insert(previous.command_id.clone(), previous);
-        }
+        let previous_command = self.turn.take().map(|previous| {
+            let id = previous.command_id.clone();
+            self.prior_turns.insert(id.clone(), previous);
+            id
+        });
         self.turn = Some(TurnReceipt {
             digest,
             turn_id: None,
@@ -482,7 +491,7 @@ impl TaskSession {
             Err(outcome) => {
                 let error = native_effect_error(outcome);
                 if error.code == ErrorCode::NativeNotDispatched {
-                    self.turn = None;
+                    self.turn = previous_command.and_then(|id| self.prior_turns.remove(&id));
                     self.source.activity.send_replace(TaskActivity::default());
                 }
                 return Err(error);
