@@ -225,6 +225,7 @@ impl Router {
                     plan_id: plan_id.to_owned(),
                     created_at: now_ms(),
                     items: vec![CleanupCandidate {
+                        stopped_retirement: None,
                         artifact,
                         bytes: None,
                         verdict: "safe".to_owned(),
@@ -232,6 +233,7 @@ impl Router {
                         detail: None,
                     }],
                     worktree_caches: Vec::new(),
+                    held_worktrees: Vec::new(),
                     inventory_issues: Vec::new(),
                     truncated: false,
                     continuation: None,

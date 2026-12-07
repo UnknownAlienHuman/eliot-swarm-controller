@@ -5,7 +5,9 @@ use super::*;
 use crate::work_truth::{self, TaskRecord, TaskSource};
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
-use eliot_store::{AutomaticHandoff, BriefFacts, JournalTurn, TaskInputs, TaskInstruction};
+use eliot_store::{
+    AutomaticHandoff, BriefFacts, JournalTurn, TaskExportReadiness, TaskInputs, TaskInstruction,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -92,15 +94,19 @@ pub(crate) async fn run_task_exports(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
+    let mut journal = router.inner.store.task_control_journal.progress.subscribe();
     let mut retry = tokio::time::interval(Duration::from_secs(2));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     router.note_worker_task_running("task_exports");
     // At startup recheck a blocked ref once, in case the Owner restored its parent.
     let mut retry_blocked = true;
+    let mut after = String::new();
+    let mut waiting_for_ack = false;
     loop {
         tokio::select! {
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
             _ = retry.tick() => {},
+            Ok(()) = journal.changed(), if waiting_for_ack => {},
             event = events.recv() => match event {
                 Ok(event) if matches!(event.kind.as_str(), "task.created" | "task.edited") => {},
                 Ok(_) => continue,
@@ -110,25 +116,32 @@ pub(crate) async fn run_task_exports(
                 )),
             }
         }
-        tokio::select! {
+        waiting_for_ack = tokio::select! {
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            result = router.drain_task_exports(retry_blocked) => result?,
+            result = router.drain_task_exports(&mut after, retry_blocked) => result?,
+        };
+        if !waiting_for_ack {
+            after.clear();
+            retry_blocked = false;
         }
-        retry_blocked = false;
     }
 }
 
 impl Router {
-    async fn drain_task_exports(&self, retry_blocked: bool) -> Result<()> {
-        let mut after = String::new();
+    /// Return whether the current pass is waiting for the journal to be acknowledged.
+    async fn drain_task_exports(&self, after: &mut String, retry_blocked: bool) -> Result<bool> {
         loop {
-            let pending = self
+            let selection = self
                 .inner
                 .store
                 .lock()
                 .await
-                .next_task_export(&after, retry_blocked)?;
-            let Some(pending) = pending else { break };
+                .next_task_export(after, retry_blocked)?;
+            let pending = match selection {
+                TaskExportReadiness::AwaitingAck => return Ok(true),
+                TaskExportReadiness::Ready(pending) => pending,
+                TaskExportReadiness::Exhausted => break,
+            };
             let text = work_truth::render_task_definition(
                 &pending.task_id,
                 pending.rev,
@@ -172,9 +185,10 @@ impl Router {
                     );
                 }
             }
-            after = pending.task_id;
+            *after = pending.task_id;
         }
-        self.deliver_task_export_notices().await
+        self.deliver_task_export_notices().await?;
+        Ok(false)
     }
 
     async fn deliver_task_export_notices(&self) -> Result<()> {
@@ -443,40 +457,6 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let profile = event.subject.as_ref().map_or(&row.profile, |s| &s.profile);
         let entry = journal_entry(agent, generation, profile, turn_id, &turn, &policy);
-        let legacy = self.inner.store.lock().await.legacy_journal_readback(
-            event,
-            turn_id,
-            task_ref.as_deref(),
-            entry.lines().next().expect("journal entry has a heading"),
-        )?;
-        let mut ambiguous_legacy_reference = false;
-        if let Some(legacy) = &legacy
-            && !legacy.references.is_empty()
-        {
-            let profile = if row.generation == generation {
-                &row.profile
-            } else {
-                profile
-            };
-            let entries = legacy
-                .turns
-                .iter()
-                .map(|(id, turn)| journal_entry(agent, generation, profile, id, turn, &policy))
-                .collect::<Vec<_>>();
-            match work_truth::legacy_journal_contains(
-                &self.inner.data_root,
-                &legacy.references,
-                &entries,
-                &entry,
-                legacy.heading_may_be_report_text,
-            )
-            .await?
-            {
-                work_truth::LegacyJournalMatch::Exact => return Ok(None),
-                work_truth::LegacyJournalMatch::Ambiguous => ambiguous_legacy_reference = true,
-                work_truth::LegacyJournalMatch::Absent => {}
-            }
-        }
         let task_ref = if let Some(task_ref) = task_ref {
             task_ref
         } else if let Some(command) = command.as_deref() {
@@ -495,16 +475,8 @@ impl Router {
         let key = eliot_core::api::inference::sha256_hex(
             format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
         );
-        let publication = work_truth::append_journal(
-            &self.inner.data_root,
-            &task_ref,
-            &entry,
-            &key,
-            turn.legacy_covered,
-            legacy.map(|readback| readback.heading_may_be_report_text),
-            ambiguous_legacy_reference,
-        )
-        .await;
+        let publication =
+            work_truth::append_journal(&self.inner.data_root, &task_ref, &entry, &key).await;
         if publication.is_err() && row.generation > generation {
             return Ok(Some("superseded_generation_journal_unconfirmed"));
         }

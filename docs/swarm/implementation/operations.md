@@ -182,6 +182,21 @@ event includes bytes already reclaimed if removal stops partway. Qualification
 builds a Cargo target in a stopped Agent's worktree and in a superseded Attempt's
 worktree, reads the measured bytes, and checks that source and refs survive.
 
+On Windows, Owner `swarm cleanup plan --stopped-worktree-holds` pages retained
+stopped Agent worktrees separately from applyable plans. Each held worktree
+reports the current Agent generation, the first refused custody or checkout
+identity check, and any measured bytes from Git-screened tagged caches. A
+partial measurement is marked incomplete. Follow `--after` even if a page
+contains no holds. The diagnostic creates no removal receipt or cleanup plan.
+
+Owner `swarm cleanup plan --stopped-older-than UNIX_MS` selects only managed
+worktrees whose current Agent generation stopped before the cutoff. Apply
+rechecks the exact stopped generation, checkout, clean contents and HEAD. The
+HEAD must be reachable from a fresh remote default or branch advertisement.
+Worktree-private refs, unverified work, and transferred custody keep the
+checkout. Removal uses the existing worktree receipt and leaves branch refs
+and Agent history available.
+
 **Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement retired with its writer: startup checks for outstanding resets before opening dispatch, and settling one needs a compatible previous daemon. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
@@ -191,7 +206,7 @@ worktree, reads the measured bytes, and checks that source and refs survive.
 - Before draining for a schema-advancing update, the updater proves the retained previous executable can open an unchanged Store copy and the candidate can migrate a separate copy. The committed restart seals a verified Store backup and its matching config.toml snapshot. The candidate verifies that pair before migration. A missing or invalid pair defers the update before it changes the Store.
 - Before replacement admission, rollback restores the sealed Store and config snapshot, then starts the verified previous executable. The updater records the exact backup, previous publication witness and previous release identity before replacing the Store. The previous release resumes an interrupted replacement under the exclusive daemon lock before loading config.toml or opening SQLite. Startup checks the Runtime and control journals, retains pending exports, and reconciles Git before dispatch. Runtime restore accepts custody already settled in the backup and acknowledges live source frames only from their exact Store receipts. An acknowledged range can also be covered by pruned Store history. A changed publication witness, a frame beyond the backup boundary, or an unresolved live dispatch holds recovery with an action for the owner. After replacement admission, rollback probes a copy of the current Store before stopping the replacement and retains admitted writes.
 - Неудачный старт: демон не поднялся после обновления — служба проверяет совместимость схемы. Прежний бинарник запускается только с совместимой базой либо после описанного восстановления; иначе уведомление и остановка без бесконечного retry.
-- The rollback release must support replay of the exact replacement intent. The qualified Windows schema-191 image uses its original Store replay format. The updater captures its config snapshot after the old daemon exits and restores that snapshot before recording the legacy Store intent. Other releases advertise their replay protocol. A supervised rollback also verifies the retained executable through the supervisor before replacement and at launch.
+- The rollback release advertises Store replacement protocol 1. The replacement intent binds the verified config snapshot to its Store backup. A supervised rollback also verifies the retained executable through the supervisor before replacement and at launch.
 
 #### Update and rollback runbook
 

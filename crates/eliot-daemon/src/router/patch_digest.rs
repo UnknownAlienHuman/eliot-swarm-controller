@@ -7,7 +7,8 @@ mod diff_text;
 
 use eliot_core::ErrorCode;
 
-use super::{Principal, SecretSet, hierarchy, principal_name};
+use super::{Principal, hierarchy, principal_name};
+use crate::redaction::SecretSet;
 use crate::{
     git_monitor::{GitProbe, PatchRead},
     monitor::Monitoring,

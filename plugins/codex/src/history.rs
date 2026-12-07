@@ -287,7 +287,7 @@ pub(crate) fn read_rollout_terminal(
     };
     let mut header = false;
     let mut result = None;
-    read_history_records(&path, &root, deadline, |record| {
+    read_history_records(&path, &root, deadline, turn_id.as_bytes(), |record| {
         let kind = record["type"].as_str();
         let p = &record["payload"];
         if !header {

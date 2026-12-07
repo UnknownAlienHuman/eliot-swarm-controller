@@ -257,13 +257,14 @@ impl Store {
             };
             let mut pruned_calls = 0usize;
             for id in call_ids {
-                pruned_calls += tx
-                    .execute(
-                        "DELETE FROM inference_calls WHERE id=?1 AND client_id=?2
-                         AND state='released' AND cleanup_complete=1",
-                        params![id, client],
-                    )
-                    .map_err(sql_error!())?;
+                pruned_calls += delete_released_call_tx(
+                    tx,
+                    ReleasedCallRetention {
+                        call_id: &id,
+                        client_id: client,
+                    },
+                )
+                .map_err(sql_error!())?;
             }
 
             // Preserve every write still inside the live mutation-ID window,

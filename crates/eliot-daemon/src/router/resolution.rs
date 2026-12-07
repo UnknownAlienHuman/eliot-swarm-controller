@@ -9,7 +9,7 @@
 //! transaction re-checks the stored terminality and the proof binding.
 use super::{Principal, Router, contains_known_secret_including_keys, require_owner};
 use super::{RpcParams, RpcReply};
-use crate::{common::now_ms, router::SecretSet};
+use crate::{common::now_ms, redaction::SecretSet};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Error, Result,

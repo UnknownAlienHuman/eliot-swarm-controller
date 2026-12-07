@@ -1608,9 +1608,9 @@ fn apply_removed_workspace(
         ));
     }
     workspace.phase = WorkspacePhase::Removed;
-    db!(tx.execute(
-        "DELETE FROM agent_edits WHERE workspace = ?1",
-        [&workspace.worktree_path]
+    db!(agent_edits::delete_workspace_edits_tx(
+        tx,
+        &workspace.worktree_path
     ));
     Ok(())
 }
@@ -2084,7 +2084,7 @@ pub(super) fn settle_preparation_command(
     events.push(insert_daemon_command_event(
         tx,
         now,
-        &format!("command.{}", command_state_name(state)),
+        &format!("command.{}", state.as_str()),
         Some(parse_agent_id(&agent.id)?),
         Some(agent.generation),
         &command.command.id,
@@ -2278,7 +2278,7 @@ fn settle_workspace_cancel_tx(
         events.push(insert_daemon_command_event(
             tx,
             now,
-            &format!("command.{}", command_state_name(stop_state)),
+            &format!("command.{}", stop_state.as_str()),
             Some(agent_num),
             start.command.generation,
             stop_id,
@@ -2444,6 +2444,48 @@ impl Store {
         let total = usize::try_from(total)
             .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "workspace count is invalid"))?;
         Ok((workspaces, total, more))
+    }
+
+    /// List stopped owners of retained managed worktrees for cleanup inventory.
+    pub fn stopped_workspaces_page(
+        &self,
+        after: Option<&str>,
+        project: Option<&str>,
+        stopped_before: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<WorkspacePreparation>, bool)> {
+        self.ensure_committed_reads()?;
+        validate_limit(limit)?;
+        let after = after.map(parse_agent_id).transpose()?.unwrap_or(0);
+        let mut stmt = self
+            .connection
+            .prepare_cached(&format!(
+                "SELECT {WORKSPACE_COLUMNS} FROM workspaces
+             WHERE agent > ?1 AND phase <> 'removed' AND EXISTS (
+                 SELECT 1 FROM agents a WHERE a.id = workspaces.agent AND a.state = 'stopped'
+                   AND (?2 IS NULL OR a.project = ?2)
+                   AND (?3 IS NULL OR (a.updated_at < ?3 AND NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.agent=a.id AND e.generation=a.generation
+                           AND e.kind IN ('session.ended','agent.stopped','agent.failed','agent.lost')
+                           AND e.ts >= ?3
+                   )))
+             ) ORDER BY agent LIMIT ?4"
+            ))
+            .map_err(sql_error!())?;
+        let mut rows = stmt
+            .query_map(
+                params![after, project, stopped_before, limit as i64 + 1],
+                workspace_from_row,
+            )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let mut more = rows.len() > limit;
+        rows.truncate(limit);
+        let fetched = rows.len();
+        enforce_page_bytes(&mut rows)?;
+        more |= rows.len() < fetched;
+        Ok((rows, more))
     }
 
     /// Runtime recovery/cleanup candidates only; settled workspace history stays
@@ -3703,7 +3745,7 @@ impl Store {
                 events.push(insert_daemon_command_event(
                     &tx,
                     now,
-                    &format!("command.{}", command_state_name(state)),
+                    &format!("command.{}", state.as_str()),
                     Some(agent_num),
                     command.command.generation,
                     command_id,

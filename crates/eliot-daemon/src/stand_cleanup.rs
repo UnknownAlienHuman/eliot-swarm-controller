@@ -1,18 +1,24 @@
 //! Shared stand registration, expiry, external-repo Git proof, and offline cleanup.
 
-use crate::common::now_ms;
+use crate::common::{now_ms, parse_positive_duration_ms};
 use crate::git_monitor::{GitProbe, canonical_root, reject_links};
-use crate::operator::{
-    DaemonLock, create_stand_root, lock_stand_removal, lock_transition, validate_stand_directory,
-    write_stand_record,
+use crate::platform::data_dir::{
+    DaemonLock, check_directory_chain, create_stand_root, lock_stand_removal, lock_transition,
+    validate_stand_directory, write_stand_record,
 };
+#[cfg(not(windows))]
+use crate::platform::script_file::cleanup::remove_dir_all;
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
-use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
-use eliot_client::data_dir::path_comparison_key;
-use eliot_client::{daemon_alive, daemon_info};
+use crate::workspace_git::{
+    RemovalBranch, WorkspaceGit,
+    branch_retirement::{delete_local_branch, pin_local_branch_tip},
+    containment::branch_rev_parse,
+};
+use eliot_client::data_dir::{path_comparison_key, read_only_stand_exists};
+use eliot_client::{daemon_alive, daemon_info, identity_data_dirs_equal as data_dirs_match};
 use eliot_core::ErrorCode;
 use eliot_core::api::{CleanupGitBinding, MAX_ARTIFACT_TTL_MS};
 use eliot_core::{
@@ -459,7 +465,7 @@ pub struct SettledRegistration {
 }
 
 pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
-    let ms = crate::automation::parse_positive_duration_ms(value).map_err(|_| {
+    let ms = parse_positive_duration_ms(value).map_err(|_| {
         Error::new(
             ErrorCode::Invalid,
             "TTL must be a positive duration (e.g. 30m, 24h, 7d)",
@@ -1106,37 +1112,6 @@ fn read_record<T: serde::de::DeserializeOwned>(
     })
 }
 
-pub fn check_directory_chain(path: &Path) -> Result<()> {
-    if path.components().any(|part| part == Component::ParentDir) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "stand path must not contain a parent-directory component",
-        ));
-    }
-    for ancestor in path
-        .ancestors()
-        .filter(|ancestor| !ancestor.as_os_str().is_empty())
-    {
-        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
-            Error::new(
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    ErrorCode::NotFound
-                } else {
-                    ErrorCode::PlatformIo
-                },
-                format!("inspect stand directory: {error}"),
-            )
-        })?;
-        if !metadata.is_dir() || is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "stand path must name a directory without symbolic links or reparse points",
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub fn verify_stand_marker(root: &Path, registration: &StandRegistration) -> Result<()> {
     let path = root.join(STAND_MARKER);
     match read_record::<StandMarker>(&path) {
@@ -1239,7 +1214,7 @@ impl PinnedStandRoot {
             let parent = Directory::open(parent).map_err(std::io::Error::other)?;
             let Self { root, dir, .. } = self;
             drop(dir);
-            crate::router::remove_dir_all(&parent, &root)
+            remove_dir_all(&parent, &root)
         }
     }
 
@@ -1316,6 +1291,111 @@ fn pinned_stand_root(root: &Path, registration: &StandRegistration) -> Result<Pi
     Ok(pinned)
 }
 
+fn same_root(target: &Path, candidate: &Path) -> bool {
+    let canonical = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    data_dirs_match(target, candidate)
+        || data_dirs_match(&canonical, candidate)
+        || std::fs::canonicalize(candidate)
+            .is_ok_and(|canon_candidate| data_dirs_match(&canonical, &canon_candidate))
+}
+
+/// Returns whether `target` is a daemon root this process could resolve as
+/// its own (`--data-dir`-less resolution, `ELIOT_HOME`, the durable selection
+/// and the default, from the environment and the account profile alike).
+/// The issuing parent comes only from the stand registration
+/// ([`refuse_issuing_root`]); live daemons need a full stand binding
+/// ([`verify_stand_target`]).
+pub fn target_is_protected_from_stand_owner_auth(target: &Path) -> bool {
+    crate::platform::data_dir::protected_daemon_roots()
+        .iter()
+        .any(|dir| same_root(target, dir))
+}
+
+/// Refuse a target that is the daemon `stand up` recorded as the stand's
+/// issuing parent. The persisted root is used, never inherited environment.
+pub fn refuse_issuing_root(target: &Path, registration: &StandRegistration) -> Result<()> {
+    if registration
+        .parent_data_dir
+        .as_deref()
+        .is_some_and(|parent| same_root(target, parent))
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "a stand operation cannot target the stand's issuing daemon",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse any target that is not a stand bound by `stand up`: a protected
+/// daemon root, the recorded issuing daemon, or a root that is not the
+/// handle-identified directory `stand up` created with its marker and owner
+/// token. A root with a live (or undeterminable) daemon never qualifies
+/// without that full binding. Returns the owner token. During an interrupted
+/// removal (`removing_pid` recorded, no live daemon, no owner token left)
+/// only the root protections apply and no token is returned. A read-only
+/// Store copy likewise carries no owner token: it starts no daemon, so there
+/// is no credential to bind or return, and only the root protections apply.
+pub fn verify_stand_target(
+    root: &Path,
+    registration: &StandRegistration,
+) -> Result<Option<String>> {
+    verify_stand_root_protection(root, registration)?;
+    let live = match daemon_info(root) {
+        Ok(None) => false,
+        Ok(Some(info)) => daemon_alive(&info).unwrap_or(true),
+        Err(_) => true,
+    };
+    if !live
+        && registration.removing_pid.is_some()
+        && std::fs::symlink_metadata(root.join("owner.token"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    if !live && read_only_stand_exists(root)? {
+        return Ok(None);
+    }
+    match verify_stand_owner_binding(root, registration) {
+        Ok(token) => Ok(Some(token)),
+        Err(error) if live => Err(Error::new(
+            ErrorCode::NotAllowed,
+            format!(
+                "target runs a live daemon that is not a stand created by this registry: {}",
+                error.message
+            ),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Prove a registered stand never bound an owner token or published a daemon
+/// endpoint. This is teardown evidence only. The caller must also hold the
+/// offline daemon lock before removing the stand.
+pub fn verify_unpublished_stand(root: &Path, registration: &StandRegistration) -> Result<bool> {
+    if registration.owner_token_sha256.is_some()
+        || registration.removing_pid.is_some_and(|pid| pid != 0)
+    {
+        return Ok(false);
+    }
+    verify_stand_root_protection(root, registration)?;
+    if daemon_info(root)?.is_some() {
+        return Ok(false);
+    }
+    verify_registered_stand(root, registration)?;
+    Ok(true)
+}
+
+fn verify_stand_root_protection(root: &Path, registration: &StandRegistration) -> Result<()> {
+    if target_is_protected_from_stand_owner_auth(root) {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "a stand operation cannot target a daemon root this process resolves as its own",
+        ));
+    }
+    refuse_issuing_root(root, registration)
+}
+
 pub(crate) fn verify_registered_stand(root: &Path, registration: &StandRegistration) -> Result<()> {
     pinned_stand_root(root, registration).map(drop)
 }
@@ -1369,7 +1449,7 @@ impl PinnedStandRoot {
 /// protection check runs first, and the token is read from the same held
 /// root whose identity and marker were verified.
 pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
-    if crate::operator::target_is_protected_from_stand_owner_auth(root) {
+    if target_is_protected_from_stand_owner_auth(root) {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "a stand operation cannot target a daemon root this process resolves as its own",
@@ -1379,7 +1459,7 @@ pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
     let registry = stand_registry(false)?;
     let name = registry_name(&root);
     let mut registration = read_stand_registration(&registry, &name, &root)?;
-    crate::operator::refuse_issuing_root(&root, &registration)?;
+    refuse_issuing_root(&root, &registration)?;
     let pinned = pinned_stand_root(&root, &registration)?;
     // A token still being written (or unreadable) is "not minted yet": retry,
     // never bind anything but a complete token from the held root.
@@ -1715,7 +1795,7 @@ fn remove_pinned_offline_stand_root(
         if metadata.is_dir() && (is_reparse_point(&metadata) || metadata.file_type().is_symlink()) {
             fs::remove_dir(path).map_err(io_fail)?;
         } else if metadata.is_dir() {
-            crate::router::remove_dir_all(&pinned.dir, &path).map_err(io_fail)?;
+            remove_dir_all(&pinned.dir, &path).map_err(io_fail)?;
         } else {
             fs::remove_file(path).map_err(io_fail)?;
         }
@@ -2291,7 +2371,7 @@ pub(crate) async fn plan_external_git(
                 "stand branch is checked out in another worktree",
             ));
         }
-        let tip = crate::router::Router::pin_local_branch_tip(
+        let tip = pin_local_branch_tip(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
@@ -2648,7 +2728,7 @@ fn remove_recorded_stand_chat(
         identity,
         |parent, name, stage| journal(parent, name, stage, None),
         |stage, path| {
-            crate::router::remove_dir_all(stage, path)?;
+            remove_dir_all(stage, path)?;
             Ok(true)
         },
     )
@@ -2988,7 +3068,7 @@ async fn cleanup_stand_external_git_with_policy(
             });
             continue;
         }
-        let tip = match crate::router::Router::pin_local_branch_tip(
+        let tip = match pin_local_branch_tip(
             &rec.preparation.repo_path,
             &common,
             &rec.preparation.requested_branch,
@@ -3017,7 +3097,7 @@ async fn cleanup_stand_external_git_with_policy(
             admin_identity: String::new(),
             planned_tip: Some(tip.clone()),
         };
-        match Box::pin(crate::router::Router::delete_local_branch(&binding, &tip)).await {
+        match Box::pin(delete_local_branch(&binding, &tip)).await {
             Ok(()) => {
                 registration.settled_external_branches.push(branch_key);
                 write_stand_registration(registry, registry_file, registration)?;
@@ -3547,12 +3627,12 @@ pub(crate) fn owned_stand_artifact_times(
         || registration
             .parent_data_dir
             .as_ref()
-            .is_none_or(|parent| !crate::operator::data_dirs_match(parent, daemon_data_root))
+            .is_none_or(|parent| !data_dirs_match(parent, daemon_data_root))
     {
         return Ok(None);
     }
     verify_stand_marker(stand_root, &registration)?;
-    crate::operator::verify_stand_target(stand_root, &registration)?;
+    verify_stand_target(stand_root, &registration)?;
     Ok(registration
         .marker
         .created_at
@@ -3654,7 +3734,7 @@ pub(crate) async fn plan_stand_artifact(
     let registration = read_stand_registration(&registry, &reg_name, stand_root)?;
     verify_stand_marker(stand_root, &registration)?;
     refuse_parent_root(daemon_data_root, stand_root)?;
-    crate::operator::verify_stand_target(stand_root, &registration)?;
+    verify_stand_target(stand_root, &registration)?;
     let _ = verify_stand_stopped(stand_root, &registration)?;
     require_stand_cleanup_custody_closed(stand_root)?;
     require_empty_stand_scratch(stand_root).await?;
@@ -3694,14 +3774,14 @@ pub(crate) async fn apply_stand_artifact(
     let mut registration = read_stand_registration(&registry, &reg_name, stand_root)?;
     verify_stand_marker(stand_root, &registration)?;
     refuse_parent_root(daemon_data_root, stand_root)?;
-    crate::operator::verify_stand_target(stand_root, &registration)?;
+    verify_stand_target(stand_root, &registration)?;
     let pid = verify_stand_stopped(stand_root, &registration)?.unwrap_or_default();
     let offline = removal.lock_offline()?;
     check_directory_chain(stand_root)?;
     owned_path.require_identity(expected_identity)?;
     registration = read_stand_registration(&registry, &reg_name, stand_root)?;
     verify_stand_marker(stand_root, &registration)?;
-    crate::operator::verify_stand_target(stand_root, &registration)?;
+    verify_stand_target(stand_root, &registration)?;
     check_nested_roots(stand_root)?;
     if let Some(info) = daemon_info(stand_root)?
         && ((registration.removing_pid.is_none() && info.pid != pid) || daemon_alive(&info)?)
@@ -3759,11 +3839,11 @@ pub(crate) async fn apply_stand_artifact(
 
 /// Parent cleanup never treats its own data root as a stand.
 fn refuse_parent_root(daemon_data_root: &Path, stand_root: &Path) -> Result<()> {
-    if crate::operator::data_dirs_match(daemon_data_root, stand_root)
+    if data_dirs_match(daemon_data_root, stand_root)
         || fs::canonicalize(daemon_data_root)
             .ok()
             .zip(fs::canonicalize(stand_root).ok())
-            .is_some_and(|(left, right)| crate::operator::data_dirs_match(&left, &right))
+            .is_some_and(|(left, right)| data_dirs_match(&left, &right))
     {
         return Err(Error::new(
             ErrorCode::NotAllowed,

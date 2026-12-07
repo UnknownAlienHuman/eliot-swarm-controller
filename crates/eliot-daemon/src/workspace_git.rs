@@ -1,5 +1,5 @@
 //! Workspace Git identity and command preparation. Only the manager executes
-//! mutations, under its durable cancellation/spawn gate and ordinary custody.
+//! worktree mutations, under its durable cancellation/spawn gate and ordinary custody.
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
@@ -28,10 +28,13 @@ use std::{
 use tokio::process::Command;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+pub(crate) mod branch_retirement;
 pub(crate) mod containment;
 mod readback;
 pub(crate) use readback::{CheckoutReadStamp, DiffCheckout};
-pub(crate) use readback::{ProjectReadCache, watch_checkout};
+pub(crate) use readback::{
+    ProjectReadCache, ProjectReadbackEvent, ProjectReadbackReporter, watch_checkout,
+};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use readback::{checkout_git_dirs, linked_watch_admin};
 
@@ -2331,13 +2334,60 @@ impl WorkspaceGit {
             .await
     }
 
-    pub(crate) async fn require_early_reclaim_merge(
+    pub(crate) async fn require_stopped_worktree_retirement<Fut>(
         &self,
-        data_root: &Path,
         preparation: &WorkspacePreparation,
         expected_tip: &str,
         deadline: Instant,
-    ) -> Result<()> {
+        prove: impl FnOnce(GitProbe, PathBuf, Option<String>) -> Fut,
+    ) -> Result<()>
+    where
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let cleanup = self
+            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
+            .await?;
+        let subject = &cleanup.subject;
+        let private_refs = self
+            .read(
+                &subject.target.root,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "refs/worktree/",
+                    "refs/bisect/",
+                    "refs/rewritten/",
+                ],
+                deadline,
+            )
+            .await?;
+        if !private_refs.is_empty() {
+            return Err(problem(
+                ErrorCode::Busy,
+                "the checkout contains worktree-private Git refs",
+            ));
+        }
+        prove(
+            self.git.clone(),
+            subject.source.common_dir.clone(),
+            subject.branch.clone(),
+        )
+        .await?;
+        self.confirm_subject_mode(preparation, subject, deadline, true)
+            .await
+    }
+
+    pub(crate) async fn require_early_reclaim_merge<Fut>(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+        prove: impl FnOnce(GitProbe, PathBuf) -> Fut,
+    ) -> Result<()>
+    where
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let subject = self.subject_inner(preparation, deadline, true).await?;
         if subject.head != expected_tip {
             return Err(problem(
@@ -2345,15 +2395,7 @@ impl WorkspaceGit {
                 "worktree tip moved before remote merge proof",
             ));
         }
-        containment::prove_default_remote_ancestry(
-            &self.git,
-            data_root,
-            &preparation.repo_path,
-            &subject.source.common_dir,
-            expected_tip,
-            deadline,
-        )
-        .await?;
+        prove(self.git.clone(), subject.source.common_dir.clone()).await?;
         self.confirm_subject_mode(preparation, &subject, deadline, true)
             .await
     }

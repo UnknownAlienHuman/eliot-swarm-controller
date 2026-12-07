@@ -48,11 +48,10 @@ impl Router {
             self.task_scope_admission(&task.definition).await?;
         }
         let policy = self.secret_policy_snapshot();
-        let mut store = self.inner.store.lock().await;
+        let (mut store, _admission) = self.lock_after_task_controls(false).await?;
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }
-        self.flush_task_controls(&mut store)?;
         let change = store.admit_folder_trigger(trigger, input, &policy, now_ms())?;
         self.publish_locked(&change.events);
         Ok(!change.events.is_empty())
@@ -131,11 +130,10 @@ impl Router {
         if let Some(task) = input.task.as_ref() {
             self.task_scope_admission(&task.definition).await?;
         }
-        let mut store = self.inner.store.lock().await;
+        let (mut store, _admission) = self.lock_after_task_controls(false).await?;
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }
-        self.flush_task_controls(&mut store)?;
         let change = store.admit_folder_intake(&request, input, &secrets, now_ms())?;
         self.publish_locked(&change.events);
         request.validate_response(&change.value)?;
@@ -192,7 +190,7 @@ impl Router {
                     "Folder Task project is not registered",
                 )
             })?;
-        crate::git_actions::validate_approved_endpoint(
+        crate::git_monitor::endpoint::validate_approved_endpoint(
             registration
                 .git
                 .as_ref()
@@ -205,8 +203,11 @@ impl Router {
                     )
                 })?,
         )?;
-        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+        crate::project_registration::verify_project_registration(
+            &self.inner.data_root,
+            &registration,
+        )
+        .await?;
         Ok(registration)
     }
 }

@@ -401,10 +401,13 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 if stale {
-                    db!(tx.execute(
-                        "DELETE FROM agent_edits WHERE workspace = ?1
-                         AND path IN (SELECT value FROM json_each(?2)) AND updated_at <= ?3",
-                        params![snapshot.workspace, clean_paths, snapshot.observed_at],
+                    db!(agent_edits::delete_clean_edit_paths_tx(
+                        &tx,
+                        agent_edits::CleanEditPaths {
+                            workspace: &snapshot.workspace,
+                            paths_json: &clean_paths,
+                            observed_at: snapshot.observed_at,
+                        },
                     ));
                 }
             }
@@ -1351,18 +1354,15 @@ fn persist_git_observation_events(
         }
     }
     for hint in attributed {
-        db!(tx.execute(
-            "INSERT INTO agent_edits(agent, generation, workspace, path, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(agent, generation, path) DO UPDATE
-             SET updated_at = MAX(agent_edits.updated_at, excluded.updated_at)",
-            params![
-                agent_num,
+        db!(agent_edits::upsert_attributed_edit_tx(
+            tx,
+            agent_edits::AttributedEdit {
+                agent: agent_num,
                 generation,
-                snapshot.workspace,
-                hint.path,
-                hint.ts
-            ],
+                workspace: &snapshot.workspace,
+                path: &hint.path,
+                updated_at: hint.ts,
+            },
         ));
         events.push(insert_git_event(tx, agent_num, generation, hint.ts, "file.changed", "file",
             json!({"workspace": snapshot.workspace, "path": hint.path, "cause_seq": hint.event_seq}))?);
