@@ -184,6 +184,11 @@ impl WorkspaceManager {
             }
             #[cfg(windows)]
             if let Some(caches) = preflight.caches {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .require_task_cleanup_effect(&step.id)?;
                 Self::remove_terminal_tagged_caches(caches, deadline).await?;
             }
             let covered = step
