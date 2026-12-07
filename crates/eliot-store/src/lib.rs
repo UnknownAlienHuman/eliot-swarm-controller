@@ -1171,7 +1171,6 @@ pub use native_children::{
     NATIVE_CHILD_ATTENTION_PAGE_SIZE, NativeChildrenAttention, NativeChildrenAttentionPage,
 };
 mod agent_lifecycle;
-pub use agent_lifecycle::AGENT_DELETE_RULE_CURSOR;
 mod auth_login;
 mod native_events;
 mod native_session_failure;
@@ -4376,8 +4375,6 @@ impl Store {
     }
 
     /// Replay must report pruned history instead of silently omitting it.
-    /// Live rule cursors always stay above this floor, so the rule worker
-    /// never trips here; client-supplied replay cursors do.
     fn require_retained(&self, after: i64) -> Result<()> {
         let retained = retention::coverage_pruned_through(&self.connection)?;
         if after < retained {

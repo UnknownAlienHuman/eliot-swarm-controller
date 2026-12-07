@@ -1288,13 +1288,12 @@ treating stopped lifecycle as proof of drained history. An ordinary retained `un
 turn still blocks deletion after stop; the ended-observation evidence retires with its
 tree instead. Delete removes the tree's turns and events without resolving them: no
 resolution is recorded and no `turn.resolved` event is emitted. Live custody, open
-commands other than undispatched Swarm notes, uncertain turns, active or uncertain
-cleanup attempts, or a pinned history floor return `busy`. Oversized operations
+commands other than undispatched Swarm notes, uncertain turns, or active or
+uncertain cleanup attempts return `busy`. Oversized operations
 return `unavailable` before cleanup.
 The final delete transaction cancels undispatched Swarm note injections with
 `delivery: "withdrawn"` and `reason: "agent_deleted"` before pruning the tree's
 command history.
-If a retained legacy rule cursor pins the history, Delete returns `busy` and names the rule.
 Before removing the records, Delete uses the [cleanup ledger](coordination.md#registered-artifacts-and-cleanup-k69)
 to archive eligible Codex chats, delete eligible OpenCode chats and remove the tree's
 eligible Swarm-created worktrees. It uses the same worktree ownership and cleanliness

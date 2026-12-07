@@ -1152,13 +1152,11 @@ gives their oldest surviving timestamps in Unix milliseconds. The event
 history projection reports the current and estimated exclusive replay floors.
 An explicit cursor below the projected floor would receive `history_gap`.
 Physical space reclamation and Git/filesystem effects are outside this
-SQLite preview. Future changes to custody or rule cursors can change the
-forecast.
+SQLite preview. Changes to custody or active source and trigger pins can
+change the forecast.
 
-Cleanup uses bounded batches through the existing Store writer. Delete only an expired,
-contiguous event prefix below every enabled current/retiring rule cursor. Rules
-traverse the global event log; their cursors protect unconsumed history until
-advancement or the ordinary backlog skip/pause transition. Per-Agent sources
+Cleanup uses bounded batches through the existing Store writer. It prunes only an
+expired, contiguous prefix below any pending trigger event. Per-Agent sources
 (including Git and stream) protect only their own Agent/generation's history,
 never another Agent's rows. An open current-generation Git source with an
 established cursor protects its unconsumed native file-change hints after that
