@@ -1133,12 +1133,7 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     ));
     // Keep every surviving child and its original ordinal. Readback must
     // report a gap for the parent whose admitted expansion is now incomplete.
-    delete_db!(tx.execute(
-        "UPDATE commands SET children_pruned=1 WHERE id IN (
-             SELECT c.parent_command FROM deleted_commands d JOIN commands c ON c.id=d.id
-             WHERE c.parent_command NOT IN (SELECT id FROM deleted_commands))",
-        [],
-    ));
+    delete_db!(mark_deleted_children_pruned(tx));
     delete_db!(retention::delete_commands_tx(
         tx,
         ids.iter().map(String::as_str)

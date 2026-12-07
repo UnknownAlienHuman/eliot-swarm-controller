@@ -264,6 +264,22 @@ pub(crate) struct TerminalCleanupCaches {
     pub(crate) directories: Vec<(PathBuf, String)>,
 }
 
+#[cfg(windows)]
+pub(crate) struct TaskCleanupCaches {
+    pub(crate) git: CacheGitCheck,
+    pub(crate) directories: Vec<(
+        PathBuf,
+        String,
+        crate::platform::script_file::CacheTreeSnapshot,
+    )>,
+}
+
+pub(crate) struct TaskRemovalCandidates {
+    pub(crate) files: Vec<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) caches: Option<TaskCleanupCaches>,
+}
+
 pub(crate) struct TerminalCleanupCommand {
     pub(crate) launch_tip: String,
     #[expect(
@@ -1367,25 +1383,28 @@ impl WorkspaceGit {
         expected_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<(String, Vec<PathBuf>)> {
-        self.removal_candidates_inner(preparation, scratch, expected_tip, None, deadline)
-            .await
+        let (head, candidates) = self
+            .removal_candidates_inner(preparation, scratch, expected_tip, None, false, deadline)
+            .await?;
+        Ok((head, candidates.files))
     }
 
-    /// Removal preflight for a checkout whose tracked dirt is covered by a
-    /// scanned stop-time WIP commit instead of a clean parent tip. The
-    /// executor's archived work stays on disk by design; untracked files
-    /// outside the allowed scratch must still be covered, and ignored files
-    /// are never covered because capture cannot see them.
-    pub(crate) async fn removal_candidates_covered_by_wip(
+    /// Task removal admits only exact generated scratch and verified tagged
+    /// caches. A covered WIP still needs its exact index/tree proof; ignored
+    /// files are never WIP-covered. The caller clears caches under its
+    /// journaled removal gate.
+    pub(crate) async fn task_removal_candidates(
         &self,
         preparation: &WorkspacePreparation,
         scratch: &[String],
         expected_tip: Option<&str>,
-        coverage: &WipCoverage<'_>,
+        covered: Option<&WipCoverage<'_>>,
         deadline: Instant,
-    ) -> Result<(String, Vec<PathBuf>)> {
-        self.removal_candidates_inner(preparation, scratch, expected_tip, Some(coverage), deadline)
-            .await
+    ) -> Result<TaskRemovalCandidates> {
+        let (_, candidates) = self
+            .removal_candidates_inner(preparation, scratch, expected_tip, covered, true, deadline)
+            .await?;
+        Ok(candidates)
     }
 
     async fn removal_candidates_inner(
@@ -1394,8 +1413,9 @@ impl WorkspaceGit {
         scratch: &[String],
         expected_tip: Option<&str>,
         covered: Option<&WipCoverage<'_>>,
+        tagged_caches: bool,
         deadline: Instant,
-    ) -> Result<(String, Vec<PathBuf>)> {
+    ) -> Result<(String, TaskRemovalCandidates)> {
         let subject = self.subject(preparation, deadline).await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
@@ -1415,7 +1435,14 @@ impl WorkspaceGit {
             }
             self.confirm_subject(preparation, &subject, deadline)
                 .await?;
-            return Ok((subject.head, Vec::new()));
+            return Ok((
+                subject.head,
+                TaskRemovalCandidates {
+                    files: Vec::new(),
+                    #[cfg(windows)]
+                    caches: None,
+                },
+            ));
         }
         let mut allowed = BTreeSet::new();
         for prefix in scratch {
@@ -1438,10 +1465,25 @@ impl WorkspaceGit {
 
         let other = self.scratch_listing(root, UNTRACKED_ARGS, deadline).await?;
         let ignored = self.scratch_listing(root, IGNORED_ARGS, deadline).await?;
+        #[cfg(windows)]
+        let caches = if tagged_caches && (!other.is_empty() || !ignored.is_empty()) {
+            self.verified_tagged_caches(&subject, deadline).await?
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let _ = tagged_caches;
         if other.is_empty() && ignored.is_empty() {
             self.confirm_subject(preparation, &subject, deadline)
                 .await?;
-            return Ok((subject.head, Vec::new()));
+            return Ok((
+                subject.head,
+                TaskRemovalCandidates {
+                    files: Vec::new(),
+                    #[cfg(windows)]
+                    caches: None,
+                },
+            ));
         }
         let cached = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
         let mut tracked = BTreeSet::new();
@@ -1495,6 +1537,15 @@ impl WorkspaceGit {
             if tracked.contains(&path) {
                 continue;
             }
+            #[cfg(windows)]
+            if caches.as_ref().is_some_and(|caches| {
+                caches
+                    .directories
+                    .iter()
+                    .any(|(directory, _)| path.starts_with(directory))
+            }) {
+                continue;
+            }
             if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
                 // Covered mode proved every worktree file against the WIP tree
                 // just above (and proves it again at readback), so an untracked
@@ -1510,6 +1561,14 @@ impl WorkspaceGit {
             candidates.insert(path);
         }
 
+        // Capture the exact cache entries before the final tracked and listing
+        // readback. A file moved into a cache after this point is not eligible
+        // for deletion even if its directory and Git metadata stay unchanged.
+        #[cfg(windows)]
+        let caches = match caches {
+            Some(caches) => Some(Self::snapshot_task_cleanup_caches(caches, deadline).await?),
+            None => None,
+        };
         self.require_tracked_or_covered(&subject, covered, deadline)
             .await?;
         let cached_readback = scratch_paths(self.git.cached_index_paths(root, deadline).await?)?;
@@ -1524,7 +1583,14 @@ impl WorkspaceGit {
         }
         self.confirm_subject(preparation, &subject, deadline)
             .await?;
-        Ok((subject.head, candidates.into_iter().collect()))
+        Ok((
+            subject.head,
+            TaskRemovalCandidates {
+                files: candidates.into_iter().collect(),
+                #[cfg(windows)]
+                caches,
+            },
+        ))
     }
 
     async fn require_tracked_or_covered(
@@ -1619,12 +1685,11 @@ impl WorkspaceGit {
     }
 
     #[cfg(windows)]
-    async fn terminal_cleanup_caches(
+    async fn verified_tagged_caches(
         &self,
         subject: &Subject,
-        untracked_args: &[&str],
         deadline: Instant,
-    ) -> Result<TerminalCleanupCaches> {
+    ) -> Result<Option<TerminalCleanupCaches>> {
         use crate::platform::script_file::{
             CACHE_TAG_NAME, protected_cleanup_name, valid_cache_tag,
         };
@@ -1666,7 +1731,7 @@ impl WorkspaceGit {
             }
         }
         if directories.is_empty() {
-            return Err(terminal_untracked());
+            return Ok(None);
         }
         let git = self
             .screen_cache_directories(
@@ -1676,6 +1741,62 @@ impl WorkspaceGit {
                 deadline,
             )
             .await?;
+        let directories = identities
+            .into_iter()
+            .filter(|(path, _)| directories.contains(path))
+            .collect();
+        Ok(Some(TerminalCleanupCaches { git, directories }))
+    }
+
+    #[cfg(windows)]
+    async fn snapshot_task_cleanup_caches(
+        caches: TerminalCleanupCaches,
+        deadline: Instant,
+    ) -> Result<TaskCleanupCaches> {
+        use crate::platform::script_file::CleanupTree;
+        tokio::task::spawn_blocking(move || {
+            let mut directories = Vec::with_capacity(caches.directories.len());
+            for (directory, identity) in caches.directories {
+                let (parent, path) = Directory::open(&directory)?.into_parent()?;
+                let tree = CleanupTree::open_task_cache(
+                    std::sync::Arc::new(parent),
+                    &path,
+                    deadline.into_std(),
+                )?;
+                if tree.identity != identity || tree.contains_daemon_lock {
+                    return Err(problem(
+                        ErrorCode::IdentityChanged,
+                        "tagged Task cache changed during preflight",
+                    ));
+                }
+                directories.push((directory, identity, tree.into_cache_snapshot()?));
+            }
+            Ok(TaskCleanupCaches {
+                git: caches.git,
+                directories,
+            })
+        })
+        .await
+        .map_err(|_| problem(ErrorCode::Unavailable, "Task cache scan did not settle"))?
+    }
+
+    #[cfg(windows)]
+    async fn terminal_cleanup_caches(
+        &self,
+        subject: &Subject,
+        untracked_args: &[&str],
+        deadline: Instant,
+    ) -> Result<TerminalCleanupCaches> {
+        let caches = self
+            .verified_tagged_caches(subject, deadline)
+            .await?
+            .ok_or_else(terminal_untracked)?;
+        let root = &subject.target.root;
+        let directories: BTreeSet<_> = caches
+            .directories
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
         let excluded: Vec<String> = directories
             .iter()
             .map(|path| {
@@ -1711,11 +1832,7 @@ impl WorkspaceGit {
                 return Err(terminal_untracked());
             }
         }
-        let directories = identities
-            .into_iter()
-            .filter(|(path, _)| directories.contains(path))
-            .collect();
-        Ok(TerminalCleanupCaches { git, directories })
+        Ok(caches)
     }
 
     /// Prove the checkout matches a scanned stop-time WIP commit: the real

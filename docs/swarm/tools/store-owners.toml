@@ -244,18 +244,7 @@ callers = [
 [[table]]
 name = "commands"
 owner = "src/lib.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/config_overlay.rs",
-    "src/context.rs",
-    "src/dispatch.rs",
-    "src/handoff.rs",
-    "src/hierarchy.rs",
-    "src/native_events.rs",
-    "src/restart_queue.rs",
-    "src/retention.rs",
-    "src/switch.rs",
-]
+legacy_writers = []
 callers = [
     "src/daemon.rs",
     "src/monitor.rs",

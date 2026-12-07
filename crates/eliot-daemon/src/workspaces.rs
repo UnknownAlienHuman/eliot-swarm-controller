@@ -1947,6 +1947,31 @@ impl WorkspaceManager {
         })?
     }
 
+    /// Task cleanup deletes only the cache entries identified during its
+    /// final content preflight. The later tree scan pins current entries and
+    /// refuses a move-in before the first delete in that cache.
+    #[cfg(windows)]
+    async fn remove_task_tagged_caches(
+        caches: crate::workspace_git::TaskCleanupCaches,
+        deadline: Instant,
+    ) -> Result<()> {
+        use crate::platform::script_file::{CleanupTree, Directory};
+        tokio::task::spawn_blocking(move || {
+            let _locks = caches.git.lock_for_removal()?;
+            for (directory, identity, snapshot) in caches.directories {
+                let (parent, path) = Directory::open(&directory)?.into_parent()?;
+                let tree =
+                    CleanupTree::open_task_cache(Arc::new(parent), &path, deadline.into_std())?;
+                tree.require_task_cache_snapshot(&identity, &snapshot)?;
+                tree.remove_cache(|| Instant::now() >= deadline)
+                    .map_err(|(error, _)| *error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| problem(ErrorCode::Unavailable, "Task cache cleanup did not settle"))?
+    }
+
     async fn wait_git_sources_closed(
         &self,
         preparation: &WorkspacePreparation,
