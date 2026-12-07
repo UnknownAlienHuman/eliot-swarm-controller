@@ -17,7 +17,6 @@ mod diagnose;
 mod digests;
 pub(crate) mod discovery;
 mod disk_usage;
-mod goal_audit;
 mod goal_scope;
 mod goals;
 mod handoff;
@@ -71,7 +70,7 @@ pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
 use eliot_core::{is_attachment_verb, is_start_verb, is_user_event_verb};
-pub(crate) use goals::{real_goal_check, run_goal_driver, run_project_checks};
+pub(crate) use goals::run_project_checks;
 pub(crate) use triggers::run_trigger_scheduler;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
@@ -341,11 +340,6 @@ struct RouterInner {
     /// corruption finding forever. Entries only exist for corrupt rows, so
     /// the set stays tiny; a restart re-reports whatever is still fenced.
     digest_quarantine_noted: Mutex<HashSet<(i64, String)>>,
-    /// Bumped by `goal.set`/`goal.resume` when the Goal ends up active and
-    /// idle-keyed. The goal driver sweeps the retained idle subjects on
-    /// every change; reads never bump it. Startup performs no sweep: the
-    /// restart marks every owned session lost, so nothing is eligible.
-    goal_reconcile: watch::Sender<u64>,
     /// Bumped when queued launch arbitration inputs change (enqueued intent,
     /// budget, settings, assignment, hold clear, or admitted slot) so `stop`
     /// acceptance never wakes arbitration ahead of committed `capacity.released`.
@@ -472,7 +466,7 @@ enum SubmissionScope {
 }
 
 use eliot_core::api::discovery::{
-    Method, MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
+    MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
 };
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
@@ -709,6 +703,15 @@ macro_rules! dispatch_rpc {
     }};
 }
 
+enum DispatchTarget<'a> {
+    Registered(MethodHandler),
+    InboxLogin,
+    InboxSubmit,
+    InboxTaskGoal(&'a eliot_core::api::OwnerAction),
+    InboxReleaseCheckpoint,
+    InboxVerifyWorkCommit,
+}
+
 impl Router {
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
@@ -725,7 +728,6 @@ impl Router {
         let agent_credentials: AgentCredentials = Arc::new(Mutex::new(Default::default()));
         let (progress, _) = watch::channel(0_u64);
         let (operation_cancellation, _) = watch::channel(false);
-        let (goal_reconcile, _) = watch::channel(0_u64);
         let (launch_arbitration, _) = watch::channel(0_u64);
         let monitoring = Monitoring::new(Arc::clone(&store), bus.clone(), Arc::clone(&secrets));
         let acl_notices = Arc::new(crate::acl_notice::AclNotices::default());
@@ -823,7 +825,6 @@ impl Router {
                 digest_poll_cursor: Mutex::new(None),
                 digest_sweep_end: Mutex::new(None),
                 digest_quarantine_noted: Mutex::new(HashSet::new()),
-                goal_reconcile,
                 launch_arbitration,
                 direct_launches: Mutex::new(launch_queue::DirectLaunches::default()),
                 usage_summary_cache: Mutex::new(UsageSummaryCache::default()),
@@ -995,15 +996,31 @@ impl Router {
         RpcReply::from_stored(result?)
     }
 
-    async fn dispatch_registered(
+    async fn dispatch(
         &self,
-        operation: &Method,
+        target: DispatchTarget<'_>,
         params: &Value,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        let binding = operation.handler;
-        eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+        // Bound choices can have narrower inputs or authority than a public RPC.
+        // Only the Inbox can select these entry points.
+        match target {
+            DispatchTarget::Registered(binding) => {
+                eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+            }
+            DispatchTarget::InboxLogin => self.inbox_login(params, context).await,
+            DispatchTarget::InboxSubmit => self.submit_bound(params, principal, context).await,
+            DispatchTarget::InboxTaskGoal(action) => self.edit_task_goal(action, principal).await,
+            DispatchTarget::InboxReleaseCheckpoint => {
+                require_owner(principal)?;
+                self.inner
+                    .workspaces
+                    .release_legacy_reset_fence(params)
+                    .await
+            }
+            DispatchTarget::InboxVerifyWorkCommit => self.verify_work_commit(params).await,
+        }
     }
 
     async fn task_fact(
@@ -1248,9 +1265,8 @@ impl Router {
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let result = self
-            .dispatch_registered(operation, &params, &principal, context)
-            .await;
+        let target = DispatchTarget::Registered(operation.handler);
+        let result = self.dispatch(target, &params, &principal, context).await;
         let result = result.map_err(|mut error| {
             if error.code == ErrorCode::Invalid && method == "agent.get" {
                 let id = match &principal {
@@ -2397,7 +2413,6 @@ impl Router {
                             SubmissionScope::Verified
                         },
                         routing::LaunchRouting::default(),
-                        false,
                     )
                     .await?;
                 Ok((request.into(), workspace))
@@ -3300,7 +3315,6 @@ impl Router {
                 SubmissionScope::Verify
             },
             routing::LaunchRouting::default(),
-            false,
         )
         .await
     }
@@ -3312,7 +3326,6 @@ impl Router {
         project_authority_preverified: bool,
         submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
-        legacy_queued_goal: bool,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
@@ -3426,11 +3439,6 @@ impl Router {
                             routing,
                         )
                         .await?;
-                    if legacy_queued_goal {
-                        // Only launch intents queued before Task classification
-                        // still need to resolve a legacy launch Goal.
-                        goals::launch::freeze_launch_goal(self, &mut request, principal).await?;
-                    }
                     Ok(input)
                 }
                 .await;
@@ -3739,12 +3747,6 @@ impl Router {
         let profile = LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?;
         self.refresh_model_hold(profile, &request.args["profile_snapshot"])
             .await;
-        if let Some(source) = routing.audit_source {
-            // The auditor uses the already prepared checkout of this Goal.
-            // It gets a single linked input and no project Goal or setup.
-            request.args["registered_project"] = json!(source.project);
-            return Ok(None);
-        }
         // A switch that requests neither a workspace nor a branch keeps its
         // source checkout: reuse was selected before preparation, so no
         // worktree is minted even under the automatic policy.
@@ -5091,7 +5093,7 @@ impl Router {
             profile_first_calls_truncated,
             profile_native_child_usage,
             profile_native_child_usage_truncated,
-            goal_check_deadlines: self.goal_check_deadlines().await?,
+            goal_check_deadlines: Vec::new(),
             attention_thresholds: Some(self.attention_thresholds().await?),
             owner_rules_drift,
             owner_rules_check_unavailable,

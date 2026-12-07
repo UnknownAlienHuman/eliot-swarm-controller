@@ -625,7 +625,7 @@ pub(super) fn authorize_retained_work_read(
     principal: &Principal,
     id: &str,
     generation: i64,
-) -> Result<()> {
+) -> Result<Agent> {
     authorize_agent_read(store, principal, id, Some(generation))?;
     let target = store
         .get_agent(id)?
@@ -647,7 +647,7 @@ pub(super) fn authorize_retained_work_read(
             ));
         }
     }
-    Ok(())
+    Ok(target)
 }
 
 impl Router {

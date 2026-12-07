@@ -41,6 +41,7 @@ WITHOUT_DIRECT_WRITER = {
     "timers": "src/schema.rs",
     "assignment_legacy_floors": "src/assignment.rs",
     "repeat_failure_alerts": "src/schema.rs",
+    "goal_check_history": "src/schema.rs",  # Historical Agent Goal check timing.
     "schema_migrations": "src/schema.rs",
     "store_identity": "src/capacity.rs",
     "git_work_task_revisions": "src/work_truth/task_records.rs",
