@@ -418,7 +418,7 @@ struct InitializedNative {
     catalogue_omits_model: bool,
 }
 
-pub(crate) async fn run() -> Result<()> {
+pub async fn run_muse() -> Result<()> {
     let (request_tx, requests) = mpsc::channel(16);
     let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
     let result = run_attached(None, requests, None).await;
@@ -572,7 +572,7 @@ pub(crate) async fn run_attached(
     }
 
     if !completed_shutdown && !native_endpoint_retired {
-        plugin.shutdown_owned().await;
+        let _ = plugin.shutdown_paths(true).await;
     }
     if native_endpoint_retired {
         native_retirement
@@ -3207,10 +3207,6 @@ impl MusePlugin {
             }
         }
         self.shutdown_paths(false).await
-    }
-
-    async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_paths(true).await;
     }
 }
 
