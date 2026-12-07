@@ -1387,6 +1387,18 @@ impl Router {
                 "No committed diff against the Workspace base.".to_owned(),
             ));
         }
+        if rework.is_none()
+            && self
+                .inner
+                .workspaces
+                .task_result_includes_newer_main(&input, &workspace.commit)
+                .await?
+        {
+            return Ok(TaskDoneObservation::Unavailable(
+                "Task result includes newer main commits after its frozen base. Reapply only the Task changes onto the frozen base before submitting done."
+                    .to_owned(),
+            ));
+        }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
             .find(|project| project.id == registration.id)

@@ -1848,7 +1848,7 @@ impl Router {
                 ));
             }
             format!(
-                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
+                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. The Task Workspace and required checks use its frozen base; do not advise merging or rebasing onto newer main unless the packet records an integration rework with a required publication base. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
         } else if let Some(continuation) = intent.continuation {
             continuation

@@ -517,6 +517,12 @@ fn retain_check_output(
                 cargo_tests_passed,
             }
         }
+        Some(exit_code) if stdout.is_empty() && stderr.is_empty() => {
+            TaskCheckOutcome::Error(format!(
+                "Required check {} exited with code {exit_code} without stdout or stderr. Verify the check executable and environment; there are no findings for the executor to address.",
+                run.check_id
+            ))
+        }
         Some(exit_code) => {
             let tail = |text: &str| text.ceil_char_boundary(text.len().saturating_sub(2048));
             let findings = format!(
