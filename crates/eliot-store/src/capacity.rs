@@ -1159,13 +1159,11 @@ impl Store {
                 ));
             }
             let owner = format!("agent:{agent}#{generation}");
-            let processes = tx
-                .execute(
-                    "UPDATE processes SET state = 'exited', exit_code = NULL, updated_at = ?1
-                 WHERE owner = ?2 AND state IN ('running', 'unknown')",
-                    params![now, owner],
-                )
-                .map_err(sql_error!())?;
+            let processes = processes::close_restart_custody_processes(
+                &tx,
+                processes::OwnerProcessExit { owner: &owner, now },
+            )
+            .map_err(sql_error!())?;
             source_state::close_os(&tx, now, agent_num, generation).map_err(sql_error!())?;
             let mut events = Vec::new();
             if release_proven_generation_tx(&tx, agent_num, generation)? {

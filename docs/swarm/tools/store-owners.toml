@@ -610,14 +610,7 @@ callers = ["src/plugin_host/host/source_intake.rs"]
 [[table]]
 name = "processes"
 owner = "src/processes.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/capacity.rs",
-    "src/failed_custody.rs",
-    "src/lib.rs",
-    "src/resolution.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = ["src/monitor.rs", "src/router.rs", "src/router/status.rs"]
 
 [[table]]

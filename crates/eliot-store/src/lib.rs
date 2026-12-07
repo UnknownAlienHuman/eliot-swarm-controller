@@ -4752,17 +4752,11 @@ impl Store {
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
         db!(source_state::stale_observe_only_at_restart(&tx, now));
-        let adopted_process_owners = encode_json(
-            &adopted
-                .keys()
-                .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
-                .collect::<Vec<_>>(),
-        )?;
-        db!(tx.execute(
-            "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
-             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
-            params![now, adopted_process_owners],
-        ));
+        let adopted_process_owners = adopted
+            .keys()
+            .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
+            .collect::<Vec<_>>();
+        processes::mark_unadopted_processes_unknown(&tx, now, &adopted_process_owners)?;
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
