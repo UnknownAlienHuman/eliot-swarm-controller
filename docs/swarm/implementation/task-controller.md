@@ -142,15 +142,14 @@ readback fences. The old custody row becomes removed only when the final branch
 removal settles in Store; a successor then recreates the branch from the frozen
 base. An admitted cleanup step remains recoverable after a later Task edit.
 
-Bound launch writes require control journal compatibility version 2. Readers 0
+Bound launch writes require control journal compatibility version 2. Versions 0
 and 1 reject bound controls during rollback preflight. A transferred Workspace
 or active `restart_clean` release requires compatibility version 3. Production
-release `4cb6e303` advertises reader 4 and its rollback target `24a719a4`
-advertises reader 3; both decode version-3 control frames. Workspace transfer
-and restart-clean release are enabled now that both releases can read them.
-`check_rollback_readers` still returns `rollback_held` for a version-2 reader
-while a transferred Workspace exists. Source: `update_backup.rs` at those two
-release SHAs and the current `verify_rollback_workspace_reader` guard.
+release `4cb6e303` advertises compatibility 4 and its rollback target
+`24a719a4` advertises compatibility 3; both decode version-3 control frames.
+Workspace transfer and restart-clean release are enabled. Rollback preflight
+refuses compatibility version 2 while a transferred Workspace exists. This was
+verified by the private stand rollback preflight after a bound Task retry.
 
 ### Запуск Task
 
