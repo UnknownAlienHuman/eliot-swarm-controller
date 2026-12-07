@@ -4766,12 +4766,7 @@ impl Store {
         db!(source_state::stale_native_at_restart(&tx, now, &agent_ids));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
-        db!(tx.execute(
-            "UPDATE mail_notices SET open_notice_command = NULL
-             WHERE open_notice_command IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM commands WHERE commands.id = mail_notices.open_notice_command)",
-            [],
-        ));
+        db!(coordination::clear_orphaned_notice_reservations(&tx));
         db!(tx.execute(
             "UPDATE messages SET presentation_command = NULL
              WHERE presentation_command IS NOT NULL AND presented_at IS NULL
