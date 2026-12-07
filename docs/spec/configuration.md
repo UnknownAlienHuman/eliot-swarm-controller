@@ -1094,23 +1094,6 @@ Unknown keys are errors with location; plugin-private keys are validated by that
 `extends` is one level. Missing fields use [core defaults](core.md#profile).
 Command/write retention must cover the supported retry window and allowed clock skew.
 
-## Global script Run approval
-
-Global event and timer script Run approvals are owner-only in private `<data_dir>/config.toml` under
-`[automation.run]`. The config loader exposes this grant as `config::RunGrantConfig` with
-`interpreters` and `run_env`, via `config::load_automation_config(data_root)?.run`. Interpreter
-map keys are exact literal references used by global event and timer rules; values use the Core
-[`ScriptInterpreter` DTO](../../crates/eliot-core/src/api/scripts.rs). A missing or empty
-`[automation.run]` table or `interpreters` map denies global Run. `run_env` is an exact
-allowlist of literal nonsecret environment names; if absent or empty, no action-supplied
-environment keys are allowed. Names follow [Environment and secrets](#environment-and-secrets).
-
-The fixed private global script-entry root for event and timer Run is `<data_dir>/scripts/`. Any selected entry must
-resolve to a canonical regular file below that root. The owner-approved interpreter and
-Run action are the authorization boundary; there is no per-entry or per-rule file
-allowlist. Project Run remains confined to its separate registered-checkout
-`.eliot/scripts/` root.
-
 ## Project registration and rule authority
 
 A registered project may define a static command refusal table with
@@ -1247,54 +1230,19 @@ fields are part of the saved registration revision and are rechecked at publicat
 Use the [Task publication workflow](../swarm/implementation/integrator.md) to
 configure publication and cut over legacy rules.
 
-For `git.fetch`, a project rule must be granted `git.fetch` and its literal `repository`
-must equal the ID in its saved `project:ID` principal. Owner-global rules may select any
+For `git.fetch`, a project principal's literal `repository`
+must equal the ID in its saved `project:ID` principal. Owner-global callers may select any
 owner-registered repository and use that registration's saved Git approvals. Authority
 comes from the saved principal and registration, never from action args.
 
-Project run uses two additional owner-global approvals. Each
-`[projects.ID.interpreters.NAME]` table requires an absolute `program` executable path
-and a literal `argv_prefix` array; its name is the interpreter reference used by `cmd[0]`.
-A missing or empty `interpreters` map denies project runs. `run_env` is an exact allowlist
-of nonsecret environment names; missing or empty `run_env` permits no action-supplied
-environment keys.
-
-`cmd[1]` must be a literal relative path resolving to a canonical regular file below
-the registered checkout's `.eliot/scripts/`. Reject escapes, symlinks/reparse points,
-devices and alternate streams. Freeze the selected path, size and digest with the
-command and verify them before spawn. Before spawn, authorize the `run` action in
-`actions` and resolve `cmd[0]` to an approved interpreter. After successful exit, check
-each emitted action separately against `actions` and the ordinary Router/Store fences
-before atomic child admission. The interpreter and `run_env` approvals are part of the
-canonical project registration snapshot/revision and are revalidated at admission and
-dispatch.
-
-For an event-triggered Run, a captured `subject.workspace` selects the triggering
-Agent's event-time worktree as the process working directory. This working directory
-does not change the registered checkout's `.eliot/scripts/` entry root or its file and
-interpreter validation. A project Run uses that worktree only when Git confirms it
-shares the registered repository's common directory; a foreign repository is rejected
-before spawn. A relative `cwd` is resolved and contained beneath the selected worktree.
-An Owner-approved absolute `cwd` keeps its existing path policy. When the event has no
-workspace, the Run's configured `cwd` policy applies. Script stdin presents Windows
-verbatim workspace paths in display form; the persisted event and frozen command keep
-the original path identity.
-
-Load project rules only from the registered checkout's `.eliot/rules/*.toml`, never from
-an Agent worktree. Project rule files have principal `project:ID`. The owner registration
-approves the profile, action, interpreter and `run_env` sets; project files cannot define
-or override profiles, interpreter executables or fixed argv prefixes,
-model/effort, route/account, credentials, permissions, workspace mode or Git identity.
-A project rule may supply only literal `run.env` values for owner-approved names. A
-project `.eliot/config.toml` overlay is unsupported. Admission and dispatch recheck the
+A project `.eliot/config.toml` overlay is unsupported. Admission and dispatch recheck the
 registration and the target's approved profile, repository identity, workspace readiness,
 and exact generation before an effect. Missing or changed authority fails closed; there
 is no Owner fallback for a project-scoped request.
 
 Project configuration changes use the private global settings writer. History
 attributes discovery to `project_discovery` and Owner cleanup of stale registrations
-to `project_cleanup`. Invalid
-project rule reload retains the last valid definition and reports a bounded diagnostic.
+to `project_cleanup`.
 
 ## Frozen profile and route binding
 
@@ -1313,7 +1261,7 @@ Named-profile validation uses the adapter's native field mapping, including
 its refusal text and defaults. Shared configuration owns source locations,
 shared fields and validation order.
 
-New launch/attach admissions [capture](../../crates/eliot-daemon/src/config.rs) only
+New launch admissions [capture](../../crates/eliot-daemon/src/config.rs) only
 the nonsecret `CODEX_HOME` and `CODEX_SQLITE_HOME` inputs in
 `profile_snapshot.pass_env_values`. Each selector is explicitly `null` when not
 selected by `pass_env` or unset; a selected empty string remains distinct. Preserve raw
@@ -1586,9 +1534,7 @@ never as `unavailable`, because nothing was written.
 Resolved registrations carry their source revision, rechecked under the settings
 writer lock; publication and Store reconciliation hold that lock and the Store writer
 without asynchronous Git work between them. A delayed save cannot restore older
-project authority after a newer settings save. Automation saves update the
-[assignment timer admission pause](automation.md#targetless-launch)
-under the Store writer before acknowledgement.
+project authority after a newer settings save.
 Before publishing an Owner save that removes project registrations, the daemon
 checks each removed registration under the same Store lock used by Agent admission.
 The check covers the registration's own unsettled commands and every Agent that
@@ -1964,18 +1910,13 @@ secrets then reach the process. It is not default. Route/account selectors still
 explicit. Credential rotation may change authentication success but must not silently
 select another account/provider.
 
-Run scripts use one explicit platform base environment, built after
+Locally spawned processes use one explicit platform base environment, built after
 clearing the daemon environment. It includes `PATH`, temporary-directory variables and
 the platform home/profile variables; Windows also carries `SystemRoot`, `SystemDrive`,
 `WINDIR`, `PATHEXT` and `COMSPEC`, while Unix carries the user and locale variables.
 Windows still requires `SystemRoot` and `PATHEXT` before spawn. The base does not copy
 arbitrary daemon or Agent variables, profile secrets, or route/account credentials and
-selectors. Project script `run.env` is separate from profile `env` and `pass_env`: only
-Run scripts add literal values for owner-approved `run_env` names and their Run identity.
-`run_env` cannot name
-Eliot/Agent/Run identity, credential, route/account, native-store selector, Git identity,
-`PATH` or other reserved environment names; names compare case-insensitively on Windows.
-Project values cannot override the role-specific Run variables.
+selectors. Legacy automation `run_env` grants are refused at config load.
 
 Mask known secret values in native output and reject them in caller durable text.
 Private routing tokens are handled separately from semantic profile data. Native

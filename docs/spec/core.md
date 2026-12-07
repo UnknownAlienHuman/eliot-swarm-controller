@@ -95,7 +95,7 @@ The [`Agent`](../../crates/eliot-core/src/lib.rs) and
 Agent field catalog.
 
 Snapshots contain bounded nonsecret values and admitted file references, not resolved
-secrets. External Agents are observe-only until exact control attach. Native children
+secrets. External Agents are observe-only. Live attachment has retired; use external session inventory or Task adoption. Native children
 remain visible above controller fanout guards; limited children have no widened control
 or independent identity. `own_identity=false` is never owner authority.
 
@@ -179,11 +179,10 @@ authorize a later force-stop of the conflicting Job.
 
 | Input | Result |
 | --- | --- |
-| first launch/attach admission | created, generation 0 |
+| first launch admission | created, generation 0 |
 | controlled start dispatch | target generation, starting |
 | proven refusal before any plugin process is spawned | start command failed, Agent failed; retire unstarted sources and release capacity atomically |
 | exact controlled ready snapshot | reported idle/busy/waiting |
-| observe attach dispatch and exact identity readback | target generation, unknown until current native state is proven |
 | lost start reply without proven endpoint and owner cleanup | starting, start command unknown |
 | proven native endpoint exit plus completed owner cleanup | lost, start command remains unknown |
 | proven native endpoint exit while controlled, after bounded native tail and plugin owner cleanup | lost unless already terminal; preserve terminal turn evidence, otherwise unresolved turn unknown |
@@ -204,7 +203,7 @@ arguments. Swarm derives those choices from retained facts. Snooze
 suppression ends on the next event for that subject.
 
 Core's pure `mover(object)` liveness classification covers every non-terminal
-Agent state, command, Goal, hold, launch intent, assignment wait, harness
+Agent state, command, Goal, hold, launch intent, harness
 request and timer. It reports `Moving` with the expected mover and deadline,
 `Asked` with the matching Owner inbox item, `Long` when a live item exceeds its
 kind-specific state-duration threshold, or `Stuck` with a reason when neither
@@ -380,14 +379,14 @@ For a reusable native child, one terminal turn settles its activity, while the
 harness can still send it more work. Only the end of the child session or its
 producer grant is a lifecycle terminal.
 
-Observe attachment records `origin=external`, `observe_only=true`, `own_identity=false`
-and no token. The generation/source fence commits before reader I/O. Owner-issued native
+A retained observe attachment reads back `origin=external`, `observe_only=true`, `own_identity=false`
+and no token. The generation/source fence committed before reader I/O. Owner-issued native
 control commands reject as well. Detach closes only owned reader resources and source
 lifecycle; it preserves the canonical native subject, history and unknown native state.
 A detached unknown row with closed sources is not a live controlled-Agent drain blocker.
 Unresolved transitions and owned reader custody still block clean drain as appropriate.
 The same rule covers the command side: a stored `unknown` command with no live
-process, turn or reader behind its generation (for example an observer attach
+process, turn or reader behind its generation (for example a retained observer attach
 fenced by a later detach) does not block drain; the drain receipt lists it as
 retained-unresolved instead, and the stored outcome stays `unknown`.
 
@@ -582,7 +581,7 @@ retry a lost acknowledgement and must report a gap/reconcile current state inste
 | Verb | Meaning |
 | --- | --- |
 | launch | Agent/session start; optional prompt is a linked send |
-| attach / detach | exact subject control/observation transition, generation-fenced |
+| detach | exact subject observation end, generation-fenced; retained `attach` commands read back but fresh attach is refused |
 | send | input-to-turn association; terminal result is separate |
 | steer / interrupt | exact captured active turn for steer and non-Owner interrupt; Owner interrupt uses the captured controlled generation and a turn when known, with the [bounded stop escalation](monitoring.md#process-identity-and-custody); an uncertain `steer` claimed at a `turn_safe_point` hook does not mask its turn's native completion |
 | inject | context at its requested next-input or exact-turn safe point; report the actual application point |

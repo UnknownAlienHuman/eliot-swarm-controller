@@ -531,6 +531,7 @@ readback](automation.md#historical-agent-goals) and the
 | `launch.queue` | Read one page of scoped interactive launch intents and their wait reasons |
 | `project.budget.set` | Current manager adjusts free budget or priority within the Owner's grant |
 | `project.overview` | Owner or Agent read of project teams with workspace Git status, token usage, queue, capacity and whole-fleet totals; a manager sees its own team in full and aggregates for other projects |
+| `triggers.get/edit/folder_intake` | Owner-only accepted trigger definition and firing-checkpoint read, revision-guarded replace, and manual folder-brief intake |
 | `profile.list` | owner-only sanitized configured-profile summaries with launch-time resolvability |
 | `harness.list/models/quota` | owner-only installed harness inventory with versions, per-harness read-only native catalogues and provider-supported quota readback; no model turn or inference |
 | `auth.login` | Owner-local compatibility method. Adapters without an interactive Swarm action return `unsupported`. |
@@ -1585,10 +1586,9 @@ may be omitted or `null` to mean absent. `args` defaults to `{}` only when omitt
 must be a JSON object; explicit `null` or another type is `invalid`. Absent expectations
 remain absent. All six response members remain present, including nullable binding,
 outcome and linked-command values; `fanout` is not part of the current response. A
-selector parent reply carries no agent, generation, or linked command. A
-`verb:"run"` request is targetless: `target`, generation/turn/request bindings are absent
-or `null`, and `probe` is false. Its script inputs stay in `args` and follow the owning
-[automation contract](automation.md#frozen-script-inputs). A `verb:"answer"` request
+selector parent reply carries no agent, generation, or linked command. A retained `verb:"run"` command is targetless: `target`, generation/turn/request bindings are absent
+or `null`, and `probe` is false. Fresh `run` submission is refused; Run execution has retired.
+See the retired [automation contract](automation.md#frozen-script-inputs) for the historical shape. A `verb:"answer"` request
 carries its replies in `args` as the shared
 [`AnswerArgs`](../../crates/eliot-core/src/requests.rs); Store admission parses that
 shape before persisting the command, so foreign answer shapes reject as `invalid` and
@@ -1755,7 +1755,7 @@ through `command.get`. If the combined check fails, the daemon checks each input
 the same base and reports branches that fail individually. An explicit request can
 fast-forward a permitted local branch that no worktree has checked out. Integration leaves
 the manager's working tree and index intact and has no remote effect. The same operation
-is available to [authorized automation rules](automation.md#git-actions).
+is available through the ordinary command path ([Git actions](automation.md#git-actions)).
 
 Generation-changing dispatch follows [core](core.md#generation-fence): advance and
 revoke before native I/O, no rollback, no replay after unknown. Terminal settlement
@@ -2049,13 +2049,14 @@ When the reply exceeds the encoded event budget, the retained suffix starts
 with `[... truncated ...]`. Status, exact command/turn binding and any
 structured provider restriction remain authoritative. `Turn.final_text = None`
 means the public final text is unavailable. Full native text remains private history.
-`turn.completed` can carry `data.worktree` when an enabled rule in the Owner or
-Agent's project namespace consumes it. The data includes the SHA-256
+`turn.completed` can carry `data.worktree` when the Agent's project has a configured
+policy check. The data includes the SHA-256
 `fingerprint`, the exact `base` commit, changed `files`, and changed `lines`
-(insertions plus deletions) for [worktree review rules](automation.md#worktree-review-recipe).
+(insertions plus deletions).
 Unavailable worktree observations do not supply a fingerprint or change totals.
-When a project check applies, the rules consume the separately bound passing fact
-for that worktree and author turn.
+The event carries the check requirement as `data.project_check` (`required` or `off`),
+not the check result; a passing check arrives as the separate
+`project.worktree.check.passed` fact bound to the same worktree and author turn.
 `Turn.usage = None` means native token usage is unavailable. A present usage
 carries nullable token members with `scope`/`message_id` attribution when the harness
 reports it; null attribution means the native scope is unknown. Message scope is never
@@ -2217,7 +2218,7 @@ without repeating the steer or treating timeout as turn completion.
 A session whose plugin declares `steer_delivery: "turn_safe_point"` (Claude) takes `steer`
 at a hook. Its admission also requires `args.text` alone, a live runtime with that hook support, a healthy native stream and no in-flight
 stop, and the `#888` Swarm-note frame must fit the 1 MiB hook response. Store rechecks the
-dispatch gates, including rule-action order, and claims pending Claude steers in FIFO order
+dispatch gates and claims pending Claude steers in FIFO order
 on the soonest `PreToolUse`, `PostToolUse` or `PostToolUseFailure` callback
 (`hook.event`) for that exact turn
 using the `#888` Swarm note frame (preserving Owner and manager sender identity). A steer
@@ -3875,6 +3876,7 @@ swarm claim set GLOB [AGENT] [--note TEXT] [--ttl-secs N] | claim list [AGENT] [
 swarm project list | show ID | overview [--project P] [--after C]
 swarm project assignment get PROJECT | usage PROJECT [--epoch E] [--after A] | release PROJECT --epoch E
 swarm project budget PROJECT --revision REV [...] | transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
+swarm triggers get | edit FILE | --inline TOML --expected-rev REV | folder-intake TRIGGER --expected-rev REV [--include BRIEF]
 swarm goal set A --text TEXT [--check CMD [ARGS...]] [--mode eliot|native] [--check-cwd PATH] [--check-timeout-ms MS] [--check-timeout-retry-safe] [--max-turns N] [--max-rounds N] [--max-without-progress N] [--cadence-ms MS] [--scope GLOB]... [--check-input GLOB]... [--max-cost AMOUNT --cost-unit UNIT] [--escalate-model M] [--escalate-effort E] [--escalate-reason TEXT]
 swarm goal show|pause|clear|resume A [--mode eliot|native] [--reason R]
 swarm goal round [A] (--idle-seq SEQ | --slot N) [--mode eliot|native]
