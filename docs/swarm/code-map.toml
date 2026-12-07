@@ -2248,6 +2248,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/router/agent_reads.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Keep the registered Agent and turn read handlers and their fleet projections together."
+why = "These methods assemble scoped Store and monitoring reads at the daemon RPC boundary."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/agent_retirement.rs"
 fate = "delete"
 stage = 12
