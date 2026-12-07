@@ -249,10 +249,7 @@ impl TaskChildUsageTracker {
                 {
                     return Ok(None);
                 }
-                let status = params
-                    .pointer("/turn/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                let status = raw_turn_status(&params).unwrap_or_default();
                 if self
                     .turns
                     .get(&key)

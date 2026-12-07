@@ -2218,10 +2218,7 @@ impl EventProcessor {
         {
             self.turn_has_work_or_uncertain_effects = true;
         }
-        let native_turn_status = params
-            .pointer("/turn/status")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let native_turn_status = raw_turn_status(&params).map(str::to_owned);
         match method {
             "turn/started" => {
                 let notification: NativeTurnStartedNotification = serde_json::from_value(params)
@@ -2792,11 +2789,7 @@ impl EventProcessor {
     }
 
     async fn complete_turn(&mut self, params: Value) -> Result<()> {
-        let native_status = params
-            .pointer("/turn/status")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let native_status = raw_turn_status(&params).unwrap_or_default().to_owned();
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
@@ -4063,6 +4056,10 @@ fn failed_output_tail(output: &str, secrets: &[String]) -> Option<String> {
         &safe[boundary..]
     };
     (!tail.trim().is_empty()).then(|| tail.to_owned())
+}
+
+fn raw_turn_status(params: &Value) -> Option<&str> {
+    params.pointer("/turn/status").and_then(Value::as_str)
 }
 
 fn turn_status(status: &NativeTurnStatus) -> String {
