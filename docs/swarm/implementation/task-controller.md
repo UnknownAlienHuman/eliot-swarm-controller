@@ -104,6 +104,12 @@ executor route, resolved base commit, and requested branch. The command must
 match one required workflow check. An explicit deadline must match that check,
 and an omitted deadline uses the workflow's deadline. Claim and Start enforce
 these bindings after restart and after an edit replaces an unsent Start.
+An explicit profile pins its qualified Executor route; an explicit role pins the
+first configured candidate with one qualified Executor route. A named
+`--worktree` pins that branch, while bare `--worktree` pins the generated
+`swarm/<Task ID>-g1` branch. Both freeze the resolved Git base. Source and
+check: a private Codex stand launch with a non-default profile, worktree and
+explicit base (2026-12-07).
 
 An Executor can take over its bound branch in the exact stopped predecessor
 Workspace after Store transfers custody in one transaction. Fresh Workspaces

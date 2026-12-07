@@ -321,6 +321,7 @@ impl Router {
         }
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let selection = LaunchCommandArgs::read(&launch.args)?;
+        super::check_named_launch_selectors(&launch.args, &selection, principal)?;
         if ["auth", "access", "cmd", "owner_override"]
             .iter()
             .any(|key| launch.args.get(key).is_some())
@@ -328,10 +329,14 @@ impl Router {
         {
             return unmapped_goal("an explicit launch selector has no exact Task mapping");
         }
-        if launch.args.get("role").is_some() {
-            return unmapped_goal(
-                "select a qualified Task executor profile instead of an ordered Agent role",
-            );
+        if launch.args.get("role").is_some() && selection.role.is_none() {
+            return Err(Error::invalid_field("args.role", "a routing role name"));
+        }
+        if let Some(role) = selection.role.as_deref() {
+            crate::config::validate_routing_role(role)?;
+            if selection.profile.is_some() || selection.harness.is_some() {
+                return unmapped_goal("a routing role cannot also select a profile or harness");
+            }
         }
         if let Some((field, _)) = [
             ("max_rounds", goal.max_rounds),
@@ -394,9 +399,28 @@ impl Router {
         }
         let requested_profile = selection.profile.as_deref();
         let requested_model = selection.selected_model();
-        let route_is_explicit =
-            selection.harness.is_some() || requested_model.is_some() || requested_profile.is_some();
-        let route = if route_is_explicit {
+        let route_is_explicit = selection.harness.is_some()
+            || requested_model.is_some()
+            || requested_profile.is_some()
+            || selection.role.is_some();
+        let route = if let Some(role) = selection.role.as_deref() {
+            let routing = crate::config::load_routing_config(&self.inner.data_root)?;
+            let candidates = routing.candidates(role).unwrap_or_default();
+            let store = self.inner.store.lock().await;
+            let mut selected = None;
+            for profile in candidates {
+                if let Some(route) =
+                    store.select_bound_task_executor_route(&project, None, None, Some(profile))?
+                {
+                    selected = Some(route);
+                    break;
+                }
+            }
+            let Some(route) = selected else {
+                return unmapped_goal("the routing role has no qualified Task executor route");
+            };
+            Some(route)
+        } else if route_is_explicit {
             let store = self.inner.store.lock().await;
             let Some(route) = store.select_bound_task_executor_route(
                 &project,
@@ -413,11 +437,31 @@ impl Router {
         } else {
             None
         };
+        let has_worktree = launch.args.get("worktree").is_some();
+        if has_worktree && selection.worktree.is_none() {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a branch name or empty string",
+            ));
+        }
+        if !has_worktree && selection.base.is_some() {
+            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
+        }
         let branch = selection
             .worktree
             .as_deref()
             .filter(|branch| !branch.trim().is_empty());
-        let binding_needed = route_is_explicit || selection.base.is_some() || branch.is_some();
+        if selection
+            .worktree
+            .as_deref()
+            .is_some_and(|requested| !requested.is_empty() && branch.is_none())
+        {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a nonblank branch name",
+            ));
+        }
+        let binding_needed = route_is_explicit || selection.base.is_some() || has_worktree;
         let task_branch = format!("swarm/{}-g1", launch.id);
         let binding = if binding_needed {
             let requested_branch = branch.unwrap_or(&task_branch);
@@ -431,7 +475,7 @@ impl Router {
             let git = crate::workspace_git::WorkspaceGit::new()?;
             let (checkout, repo_common_dir) =
                 git.repository_identity(&registration.checkout).await?;
-            let base_oid = if selection.base.is_some() || branch.is_some() {
+            let base_oid = if selection.base.is_some() || has_worktree {
                 let frozen = git
                     .freeze(
                         &registration.checkout,
@@ -451,7 +495,7 @@ impl Router {
                 repo_common_dir,
                 route,
                 base_oid,
-                branch: branch.map(str::to_owned),
+                branch: has_worktree.then(|| requested_branch.to_owned()),
             })
         } else {
             None
