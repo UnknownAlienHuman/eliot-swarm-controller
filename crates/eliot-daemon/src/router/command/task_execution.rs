@@ -2078,7 +2078,7 @@ impl Router {
             (project, revision, route)
         };
         if !eliot_core::api::HarnessCapabilities::of(&route.harness).task_external_adoption
-            || route.legacy_profile.is_some()
+            || !route.has_task_model()
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,

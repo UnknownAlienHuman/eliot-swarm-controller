@@ -2608,7 +2608,7 @@ impl Router {
             (project, route, qualified)
         };
         if route.harness != page.harness
-            || route.legacy_profile.is_some()
+            || !route.has_task_model()
             || route.qualification_profile() != profile
             || eliot_core::api::HarnessCapabilities::of(&route.harness)
                 .task_route_minimum
