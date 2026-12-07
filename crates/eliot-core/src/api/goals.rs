@@ -264,29 +264,6 @@ impl GoalEscalation {
         }
         Ok(())
     }
-
-    /// The `configure` args this escalation submits.
-    pub fn configure_args(&self) -> serde_json::Value {
-        let mut args = serde_json::Map::new();
-        if let Some(model) = &self.model {
-            args.insert("model".to_owned(), model.clone().into());
-        }
-        if let Some(effort) = &self.effort {
-            args.insert("effort".to_owned(), effort.clone().into());
-        }
-        serde_json::Value::Object(args)
-    }
-}
-
-/// What a failed round's continuation asks of the Agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GoalContinuationStage {
-    /// Fix what the check reports.
-    Repair,
-    /// Two approaches failed the same way: diagnose before changing more.
-    Diagnose,
-    /// The same failure followed the diagnosis: the one escalation applies.
-    Escalate,
 }
 
 /// A Goal's money budget: millionths of one verbatim native cost unit, such
@@ -413,11 +390,6 @@ impl GoalDefinition {
         Ok(())
     }
 
-    /// Whether Swarm records a starting point and checks the change scope.
-    pub fn tracks_changes(&self) -> bool {
-        !self.scope.is_empty() || !self.policy_scope.is_empty() || !self.check_inputs.is_empty()
-    }
-
     /// Automatic `on_idle` driving needs a bound: a Goal without a cadence
     /// is driven on every idle event, so it must set `max_turns` or
     /// `max_rounds`. Cadenced Goals round only on explicit slots and need
@@ -479,38 +451,6 @@ pub struct GoalCounters {
 }
 
 impl GoalCounters {
-    /// The same-failure streak after a failed check with this output, and
-    /// the continuation it calls for: the second identical failure in a row
-    /// (two failed approaches) asks for one diagnosis, and an identical
-    /// failure after that applies the Goal's one escalation, if any.
-    pub fn failure_stage(
-        &self,
-        definition: &GoalDefinition,
-        output_complete: bool,
-        output_digest: Option<&str>,
-    ) -> (i64, GoalContinuationStage) {
-        let same = output_complete
-            && output_digest.is_some()
-            && self.last_output_digest.as_deref() == output_digest;
-        let streak = if same {
-            self.consecutive_same_failure.saturating_add(1)
-        } else {
-            0
-        };
-        let stage = if streak >= 2
-            && self.diagnosis_round.is_some()
-            && self.escalation_round.is_none()
-            && definition.escalation.is_some()
-        {
-            GoalContinuationStage::Escalate
-        } else if streak >= 1 && self.diagnosis_round.is_none() {
-            GoalContinuationStage::Diagnose
-        } else {
-            GoalContinuationStage::Repair
-        };
-        (streak, stage)
-    }
-
     pub fn validate(&self) -> Result<()> {
         for (name, value) in [
             ("rounds", self.rounds),

@@ -179,42 +179,6 @@ impl Store {
         result
     }
 
-    /// Reserve one reaction before any command may be sent. A lost response
-    /// leaves the retained claim in place, including across daemon restart.
-    pub fn claim_attention_step(
-        &mut self,
-        agent: &str,
-        generation: i64,
-        reaction: &AttentionStep,
-        now: i64,
-    ) -> Result<Option<Event>> {
-        if generation < 1 || !reaction.is_bounded() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid monitoring reaction",
-            ));
-        }
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let agent = parse_agent_id(agent)?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let current = load_agent_by_num(&tx, agent)?;
-            if !current.is_some_and(|current| current.generation == generation)
-                || attention_step_claimed_tx(&tx, agent, generation, reaction)?
-            {
-                return Ok(None);
-            }
-            let event = insert_attention_step(&tx, agent, generation, reaction, now)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(Some(event))
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
     /// Admit a reaction's command and record its step in one transaction. A
     /// refused or failed admission leaves no claim, so a later pass retries
     /// with a fresh command; an existing claim or a superseded generation

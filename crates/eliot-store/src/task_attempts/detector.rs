@@ -238,15 +238,6 @@ impl Store {
         Ok(change)
     }
 
-    /// Historical readback never grants permission to apply a native reply.
-    pub fn read_task_stop_callback(
-        &self,
-        callback: &TaskStopCallback,
-    ) -> Result<Option<TaskStopDecision>> {
-        self.ensure_committed_reads()?;
-        retained_stop_decision(&self.connection, callback, &stop_callback_digest(callback)?)
-    }
-
     /// Answer a live retry from the retained decision before gathering new
     /// evidence. Only a live, current invocation without a receipt needs Git.
     pub fn read_live_task_stop_callback(

@@ -1042,11 +1042,11 @@ path = "crates/eliot-core/src/api/git.rs"
 fate = "rewrite"
 stage = 7
 target = "integrator.md"
-take = "Retire GitPublishTrigger (git.rs:327), GitPublishDefinitionArgs (:298), FrozenGitPublish (:367) and GitPublishOutcome (:464) with the project-check publication trigger. Keep the shared fetch DTOs and binding checks."
-why = "Automation, router admission and dispatch, publication, git_actions and Store rule/project validation still use the old DTOs. Replace their authority with the admitted Candidate and recorded step."
+take = "Keep Git Fetch and diff DTOs and their binding checks."
+why = "Task Candidates own publication. The retired typed Git Publish inputs and outcomes have no current readers. Historical command readback uses the stored command envelope."
 src = "checked"
 edits = [
-  { stage = 7, what = "Retire new dirty-worktree publication inputs. Retain old receipt decoding, fetch and diff.", refs = ["crates/eliot-core/src/api/git.rs:341", "crates/eliot-core/src/api/git.rs:370", "crates/eliot-core/src/api/git.rs:410", "crates/eliot-core/src/api/git.rs:518"] },
+  { stage = 7, what = "Remove the retired typed publication path after Task Candidate cutover. Keep legacy command readback, the startup drain check, and project-check receipts.", symbols = ["require_legacy_publication_drained"] },
 ]
 
 [[entry]]

@@ -82,25 +82,6 @@ impl Client {
         guard
     }
 
-    pub async fn dispatch_prepared(
-        &self,
-        request: PreparedRequest,
-        deadline: Instant,
-    ) -> Result<(String, PendingGuard)> {
-        let guard = self.register_response(&request);
-        let PreparedRequest {
-            id,
-            method,
-            encoded,
-        } = request;
-        self.writer
-            .send(encoded, deadline)
-            .await
-            .map_err(|error| self.diagnostic_error(error))
-            .map_err(|error| dispatch_error(&method, error))?;
-        Ok((id, guard))
-    }
-
     pub async fn call(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         let PreparedRequest {
             id,
@@ -389,20 +370,6 @@ pub struct LoadSessionResult {
     pub modes: Option<ModeState>,
     #[serde(default, rename = "configOptions")]
     pub config_options: Option<Vec<ConfigOption>>,
-}
-
-#[derive(Serialize)]
-pub struct SessionPromptParams<'a> {
-    #[serde(rename = "sessionId")]
-    pub session_id: &'a str,
-    pub prompt: [TextContent<'a>; 1],
-}
-
-#[derive(Serialize)]
-pub struct TextContent<'a> {
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub text: &'a str,
 }
 
 /// Build the ACP text prompt envelope.

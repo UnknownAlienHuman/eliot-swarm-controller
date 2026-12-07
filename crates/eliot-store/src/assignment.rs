@@ -2,7 +2,6 @@
 use super::*;
 use eliot_core::ErrorCode;
 use serde::Deserialize;
-use std::collections::HashSet;
 
 const UNKNOWN_ASSIGNMENT_HOLD_MS: i64 = 60_000;
 
@@ -279,12 +278,6 @@ pub(super) fn assignment_generation_drained(
 }
 
 impl Store {
-    pub fn assignment_task_cutover(&self, key: &str) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        validate_key(key)?;
-        assignment_task_cutover_on(&self.connection, key)
-    }
-
     pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         validate_key(key)?;
@@ -327,11 +320,6 @@ impl Store {
         Ok(Some(key))
     }
 
-    pub fn require_assignment_slot(&self, key: &str, max_busy: u64, now_ms: i64) -> Result<()> {
-        self.ensure_committed_reads()?;
-        require_slot(&self.connection, key, max_busy, now_ms)
-    }
-
     pub fn unadmitted_briefs(
         &self,
         key: &str,
@@ -363,131 +351,6 @@ impl Store {
             unadmitted.push(name);
         }
         Ok((unadmitted, floor_blocked))
-    }
-
-    /// Verifies that an event's retained Store cause descends from an Owner
-    /// assignment launch for the exact Agent generation and assignment key.
-    pub fn is_assignment_event(
-        &self,
-        seq: i64,
-        key: &str,
-        agent: &str,
-        generation: i64,
-    ) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        validate_key(key)?;
-        let agent_num = parse_agent_id(agent)?;
-        if seq <= 0 || generation <= 0 {
-            return Ok(false);
-        }
-        let event = self
-            .connection
-            .query_row(
-                "SELECT kind, agent, generation, cause FROM events WHERE seq=?1",
-                [seq],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((kind, Some(event_agent), Some(event_generation), Some(cause))) = event else {
-            return Ok(false);
-        };
-        if event_agent != agent_num || event_generation != generation {
-            return Ok(false);
-        }
-        match kind.as_str() {
-            "turn.completed" => {}
-            // Goal-owned work retires on its Goal's terminal fact.
-            "goal.changed" => {}
-            _ => return Ok(false),
-        }
-        let cause: core::EventCause = serde_json::from_str(&cause)
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "event cause is malformed"))?;
-        let assignment_rule = format!("assignment-{key}");
-        if cause.rule.as_deref() != Some(assignment_rule.as_str()) {
-            return Ok(false);
-        }
-        let mut command_id = cause.command_id;
-        let mut visited = HashSet::new();
-        for _ in 0..=16 {
-            if !visited.insert(command_id.clone()) {
-                return Ok(false);
-            }
-            let command = self
-                .connection
-                .query_row(
-                    "SELECT principal, verb, args, target, generation, parent_command
-                     FROM commands WHERE id=?1",
-                    [&command_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, Option<i64>>(3)?,
-                            row.get::<_, Option<i64>>(4)?,
-                            row.get::<_, Option<String>>(5)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some((principal, verb, args, target, command_generation, parent)) = command else {
-                break;
-            };
-            if verb == "launch" {
-                let launch_args: Value = decode_json(&args)?;
-                let assignment_launch_matches = principal == "owner"
-                    && target == Some(agent_num)
-                    && command_generation == Some(generation)
-                    && launch_args
-                        .get("assignment")
-                        .and_then(|assignment| assignment.get("key"))
-                        .and_then(Value::as_str)
-                        == Some(key);
-                if !assignment_launch_matches {
-                    return Ok(false);
-                }
-                let Some(parent) = parent else {
-                    return Ok(false);
-                };
-                let parent_command = self
-                    .connection
-                    .query_row(
-                        "SELECT principal, verb, args FROM commands WHERE id=?1",
-                        [parent],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()
-                    .map_err(sql_error!())?;
-                let Some((parent_principal, parent_verb, parent_args)) = parent_command else {
-                    return Ok(false);
-                };
-                let parent_args: Value = decode_json(&parent_args)?;
-                return Ok(parent_principal == "owner"
-                    && matches!(parent_verb.as_str(), "rule" | "timer.run" | "rule.catch_up")
-                    && parent_args.get("rule").and_then(Value::as_str)
-                        == Some(assignment_rule.as_str()));
-            }
-            let Some(parent) = parent else {
-                break;
-            };
-            command_id = parent;
-        }
-        Ok(false)
     }
 }
 
