@@ -68,7 +68,13 @@ struct CachedProjectReadback {
 struct WatchedProject {
     watch: Arc<ProjectWatch>,
     revision: FilesystemRevision,
-    stamps: Vec<CheckoutReadStamp>,
+    stamps: Vec<ProjectCheckoutStamp>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ProjectCheckoutStamp {
+    directories: Vec<eliot_plugin::FileIdentity>,
+    head_file: Vec<u8>,
 }
 
 struct ProjectWatch {
@@ -385,10 +391,18 @@ impl ProjectWatch {
     }
 }
 
-fn project_stamps(paths: &[String], common: &str) -> Result<Vec<CheckoutReadStamp>> {
+fn project_stamps(paths: &[String], common: &str) -> Result<Vec<ProjectCheckoutStamp>> {
     paths
         .iter()
-        .map(|path| DiffCheckout::open(path, Some(common))?.read_stamp())
+        .map(|path| {
+            let checkout = DiffCheckout::open(path, Some(common))?;
+            // The project view shows checkout identities and branch names.
+            // Index edits and commits on the same branch do not change it.
+            Ok(ProjectCheckoutStamp {
+                directories: checkout.stamp_directories()?,
+                head_file: read_diff_metadata(checkout.git_dir.file("HEAD")?, 4096)?,
+            })
+        })
         .collect()
 }
 
@@ -477,6 +491,46 @@ impl DiffCheckout {
             git_dir: &self.git_dir.path,
             common_dir: &self.common_dir.path,
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn require_scratch_registration(
+        &self,
+        artifact: &eliot_core::api::ArtifactView,
+        ready_at_ms: i64,
+    ) -> Result<()> {
+        let changed = || {
+            problem(
+                ErrorCode::IdentityChanged,
+                "checkout or Git administration differs from its worktree registration",
+            )
+        };
+        let git = artifact.git.as_ref().ok_or_else(changed)?;
+        // The daemon minted this ID when it registered the linked checkout.
+        // The worktree's created_at is the Agent's admission time instead.
+        let registered = ulid::Ulid::from_string(&artifact.id).map_err(|_| changed())?;
+        // A later registration sweep must not bless a replacement that was
+        // created after the Store last settled this workspace.
+        let ready_at_ms = u64::try_from(ready_at_ms).map_err(|_| changed())?;
+        let cutoff_ms = u128::from(registered.timestamp_ms().min(ready_at_ms));
+        if !same_path(&self.root.path, Path::new(&artifact.path))
+            || !same_path(&self.git_dir.path, Path::new(&git.admin))
+            || !same_path(&self.common_dir.path, Path::new(&git.common))
+        {
+            return Err(changed());
+        }
+        for (directory, expected) in [
+            (&self.root, &artifact.identity),
+            (&self.git_dir, &git.admin_identity),
+        ] {
+            let current = directory.creation_identity()?;
+            let (identity, birth) = current.rsplit_once(':').ok_or_else(changed)?;
+            let birth = birth.parse::<u128>().map_err(|_| changed())?;
+            if identity != expected || birth == 0 || birth / 1_000_000 > cutoff_ms {
+                return Err(changed());
+            }
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -587,6 +641,15 @@ impl DiffCheckout {
                 ));
             }
         };
+        Ok(CheckoutReadStamp {
+            directories: self.stamp_directories()?,
+            head,
+            head_file,
+            index,
+        })
+    }
+
+    fn stamp_directories(&self) -> Result<Vec<eliot_plugin::FileIdentity>> {
         let mut directories = Vec::new();
         for dir in [&self.root, &self.git_dir, &self.common_dir] {
             directories.extend(dir.directory_identities(1).map_err(|_| {
@@ -596,12 +659,7 @@ impl DiffCheckout {
                 )
             })?);
         }
-        Ok(CheckoutReadStamp {
-            directories,
-            head,
-            head_file,
-            index,
-        })
+        Ok(directories)
     }
 
     pub(crate) fn on_branch(&self, branch: &str, oid: &str) -> bool {
@@ -1410,11 +1468,11 @@ fn project_watcher(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(unsupported()),
     }
-    let metadata_roots = ["refs", "info", "reftable"].map(|name| common.join(name));
-    for path in &metadata_roots {
-        if path.is_dir() {
-            paths.insert(path.clone(), RecursiveMode::Recursive);
-        }
+    // Files-format branch names come from the checkout's HEAD. Reftable can
+    // store that binding in its tables.
+    let reftable = common.join("reftable");
+    if reftable.is_dir() {
+        paths.insert(reftable.clone(), RecursiveMode::Recursive);
     }
 
     // Watch every registered checkout pointer, including an absent root
@@ -1457,9 +1515,8 @@ fn project_watcher(
     }
 
     let checkout_roots = roots.iter().map(|root| key(root)).collect();
-    let scope = metadata_roots
+    let scope = [reftable, registry.clone()]
         .into_iter()
-        .chain(std::iter::once(registry.clone()))
         .map(|path| {
             let watched = paths.contains_key(&path);
             (path, watched)
@@ -1479,54 +1536,40 @@ fn project_watcher(
                 .strip_prefix(&registry)
                 .and_then(|tail| tail.strip_prefix('/'));
             let common_tail = path.strip_prefix(&common).and_then(|tail| tail.strip_prefix('/'));
-            let metadata_root = matches!(common_tail, Some("refs" | "info" | "reftable"));
+            let metadata_root = matches!(common_tail, Some("refs" | "objects" | "reftable"));
             let admin_root = admin.is_some_and(|tail| !tail.contains('/'));
             let registry_root = path == registry;
             let directory_modify =
                 matches!(kind, EventKind::Modify(change) if !matches!(change, ModifyKind::Name(_)))
                     && (directories.contains(&path) || metadata_root || registry_root || admin_root);
-            if !directory_modify {
-                if required_bindings.contains(&path) || metadata_root {
-                    return WatchChange::Lost;
-                }
-                if linked_bindings.contains(&path)
-                    || registry_root
-                    || admin_root
-                    || admin.is_some_and(|tail| {
-                        tail.ends_with("/gitdir") || tail.ends_with("/commondir")
-                    })
-                {
-                    return WatchChange::Rebind;
-                }
+            // Windows also reports directory modifications for scratch
+            // indexes and ref locks. The relevant child events are watched
+            // directly; directory replacement still invalidates the binding.
+            if directory_modify {
+                return WatchChange::Ignore;
             }
-            let tracked_file = |name: &str| {
-                matches!(
-                    name,
-                    "HEAD"
-                        | "head"
-                        | "index"
-                        | "config"
-                        | "config.worktree"
-                        | "packed-refs"
-                        | "commondir"
-                        | "gitdir"
-                        | "locked"
-                        | "objects"
-                )
+            if required_bindings.contains(&path) || metadata_root {
+                return WatchChange::Lost;
+            }
+            if linked_bindings.contains(&path)
+                || registry_root
+                || admin_root
+                || admin.is_some_and(|tail| {
+                    tail.ends_with("/gitdir") || tail.ends_with("/commondir")
+                })
+            {
+                return WatchChange::Rebind;
+            }
+            let checkout_metadata = |name: &str| {
+                matches!(name, "HEAD" | "head" | "config" | "config.worktree" | "reftable")
+                    || name.starts_with("reftable/")
             };
-            let common_metadata = common_tail.is_some_and(|tail| {
-                    tracked_file(tail)
-                        || ["refs", "info", "reftable"].iter().any(|directory| {
-                            tail == *directory
-                                || tail
-                                    .strip_prefix(directory)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                });
+            let common_metadata = common_tail
+                .is_some_and(|file| file == "commondir" || checkout_metadata(file));
             let worktree_metadata = admin
                 .and_then(|tail| tail.split_once('/'))
-                .is_some_and(|(_, file)| tracked_file(file));
-            if common_metadata || worktree_metadata || path == common || registry_root || admin_root {
+                .is_some_and(|(_, file)| checkout_metadata(file));
+            if common_metadata || worktree_metadata {
                 WatchChange::Content
             } else {
                 WatchChange::Ignore

@@ -462,7 +462,6 @@ impl Router {
 
 pub(crate) async fn run_attention(
     router: Router,
-    workspaces: crate::workspaces::WorkspaceManager,
     attention_config: crate::config::AttentionConfig,
     mut shutdown: watch::Receiver<bool>,
     reporter: crate::daemon::workers::WorkerReporter,
@@ -473,7 +472,6 @@ pub(crate) async fn run_attention(
     let mut liveness_ticks = interval(Duration::from_secs(180));
     liveness_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous_stuck = eliot_store::StuckStates::new();
-    let mut restore_cursor = String::new();
     let mut liveness_result: Option<oneshot::Receiver<Result<eliot_store::StuckStates>>> = None;
     let suspicion_window = attention_duration(attention_config.no_progress.threshold_secs);
     let state = Arc::new(Mutex::new(AttentionState {
@@ -566,15 +564,6 @@ pub(crate) async fn run_attention(
                 &mut tasks,
             ),
             _ = liveness_ticks.tick(), if liveness_result.is_none() => {
-                match workspaces.settle_legacy_reset_fences(Some(&restore_cursor)).await {
-                    Ok(cursor) => restore_cursor = cursor,
-                    Err(error) => crate::logging::record(
-                        &router.secret_policy_snapshot(),
-                        "daemon.legacy_reset_custody_recheck_failed",
-                        &[],
-                        Some(&error),
-                    ),
-                }
                 let (sender, receiver) = oneshot::channel();
                 let router = router.clone();
                 tasks.spawn(async move {

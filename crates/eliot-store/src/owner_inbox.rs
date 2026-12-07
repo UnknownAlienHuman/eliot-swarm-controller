@@ -180,7 +180,6 @@ pub(super) fn project_into(
 
     project_requests(connection, now, items, &mut liveness, &[])?;
     project_unknown_commands(connection, now, items, &mut liveness, &[])?;
-    project_unknown_restores(connection, now, items, &mut liveness, &[])?;
     project_unknown_turns(connection, now, items, &mut liveness, &[])?;
     project_restart_capacity(connection, now, items, &mut liveness, &[])?;
     project_holds(connection, now, items, &mut liveness, &[])?;
@@ -193,9 +192,6 @@ pub(super) fn project_into(
     project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None, None)?;
     project_supervisor_waits(connection, now, items, None)?;
-    project_assignment_waits(connection, now, items, &mut liveness, &[])?;
-    project_folder_timer_waits(connection, now, items, None)?;
-    project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
@@ -232,19 +228,13 @@ pub(crate) fn project_item(
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
             || subject.starts_with("handoff:agent:")
+            || subject.starts_with("project-check:agent:")
             || subject.starts_with("disk-reserve:")
             || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
         project_supervisor_waits(db, now, &mut items, Some(subject))?;
-        return Ok(items.pop());
-    }
-    if kind == OwnerInboxKind::LaunchQueue
-        && let Some(rule) = subject.strip_prefix("folder_timer:")
-    {
-        let mut items = Vec::new();
-        project_folder_timer_waits(db, now, &mut items, Some(rule))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::UnknownCommand && subject == ARCHIVED_UNKNOWN_COMMANDS_SUBJECT {
@@ -297,10 +287,7 @@ pub(crate) fn project_item(
         }
         OwnerInboxKind::ProjectCheck => (project_unknown_project_checks, subject),
         OwnerInboxKind::HarnessRequest => (project_requests, subject),
-        OwnerInboxKind::UnknownCommand => match subject.strip_prefix("checkpoint_restore:") {
-            Some(id) => (project_unknown_restores, id),
-            None => (project_unknown_commands, subject),
-        },
+        OwnerInboxKind::UnknownCommand => (project_unknown_commands, subject),
         OwnerInboxKind::UnknownTurn => (project_unknown_turns, subject),
         OwnerInboxKind::Hold => (project_holds, subject),
         OwnerInboxKind::HarnessCheck => (project_harness_checks, subject),
@@ -321,7 +308,6 @@ pub(crate) fn project_item(
             }
             Some(("switch", id)) if kind == OwnerInboxKind::Stuck => (project_switch_fences, id),
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
-            Some(("timer", timer)) if kind == OwnerInboxKind::Stuck => (project_timers, timer),
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
             }
@@ -329,7 +315,6 @@ pub(crate) fn project_item(
                 (project_restart_capacity, key)
             }
             Some(("launch", id)) => (project_launch_intents, id),
-            Some(("assignment", timer)) => (project_assignment_waits, timer),
             Some((agent, generation))
                 if kind == OwnerInboxKind::Stuck
                     && generation.starts_with('g')
@@ -405,19 +390,6 @@ pub(crate) fn project_item(
             };
             projector(db, now, &mut items, &mut stats, &[&seq])?;
         }
-        "timer" => {
-            let principal_len = if let Some(rest) = key.strip_prefix("project:") {
-                rest.find(':').map(|len| len + "project:".len())
-            } else {
-                key.find(':')
-            };
-            let Some(index) = principal_len else {
-                return Ok(None);
-            };
-            let (principal, rule) = key.split_at(index);
-            let rule = &rule[1..];
-            projector(db, now, &mut items, &mut stats, &[&principal, &rule])?;
-        }
         "agent" => {
             let Ok(agent) = eliot_core::parse_agent_id(key) else {
                 return Ok(None);
@@ -436,6 +408,42 @@ pub(crate) fn project_item(
 }
 
 impl crate::Store {
+    /// Hold cutover if a restored Store still has a legacy timer or assignment wait.
+    pub fn require_legacy_timer_waits_drained(&self) -> eliot_core::Result<()> {
+        self.ensure_committed_reads()?;
+        let live: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT t.principal, t.rule FROM timers t
+                 JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
+                 LEFT JOIN paused_assignment_timers p ON t.principal='owner' AND p.rule=t.rule
+                 WHERE (r.enabled=1 AND p.rule IS NULL AND (
+                     (r.paused_reason IS NULL AND t.next_due_at IS NOT NULL)
+                     OR (t.principal='owner' AND EXISTS (
+                         SELECT 1 FROM messages m WHERE m.recipient=0
+                         AND m.thread='folder-timer:' || t.rule AND m.owner_wait_closed_at IS NULL
+                     ))
+                 )) OR (t.principal='owner' AND EXISTS (
+                     SELECT 1 FROM assignment_waits w WHERE w.timer=t.rule
+                     AND w.revision=t.schedule_revision AND w.due=t.next_due_at
+                 ))
+                 ORDER BY t.principal,t.rule LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if let Some((principal, rule)) = live {
+            return Err(crate::Error::new(
+                ErrorCode::Busy,
+                format!(
+                    "legacy timer {principal}/{rule} still owns a schedule or wait. Use a compatible previous daemon to settle it and move the schedule to an accepted trigger before retrying startup"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn task_decisions(
         &self,
         task_id: &str,
@@ -689,6 +697,7 @@ fn project_supervisor_waits(
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'handoff:agent:*'
+                OR thread GLOB 'project-check:agent:*'
                 OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
                 OR thread GLOB 'daemon-panic:*' OR thread GLOB 'disk-reserve:*'
                 OR thread GLOB 'store-writer:*')
@@ -1459,82 +1468,6 @@ fn project_unknown_commands(
             now,
             "No action is required: these commands stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact outcome from retained history, resolve the individual receipt.",
         ));
-    }
-    Ok(())
-}
-
-fn project_unknown_restores(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut statement = projection_query(
-        db,
-        "SELECT r.id,r.workspace,r.common_dir,w.created_at,r.applying,
-                r.writer_boot IS NOT NULL,r.custody_error
-         FROM checkpoint_restore_intents r JOIN writes w ON w.id = r.id
-         WHERE w.result <> 'null'",
-        "r.id = ?1",
-        bindings,
-    )?;
-    let rows = statement
-        .query_map(bindings, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, bool>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (id, workspace, common_dir, created_at, applying, armed, custody_error) =
-            row.map_err(sql_error!())?;
-        let reason = if custody_error.is_some() {
-            "checkpoint_restore_writer_custody_check_failed"
-        } else if armed {
-            "checkpoint_restore_writer_exit_unproven"
-        } else {
-            "checkpoint_restore_needs_owner_inspection"
-        };
-        let choices = vec![action(
-            "release_after_inspection",
-            "checkpoint.restore.release",
-            json!({"restore_id": id}),
-        )];
-        tally(stats, &Mover::Parked { reason });
-        let mut restore = item(
-            OwnerInboxKind::UnknownCommand,
-            format!("checkpoint_restore:{id}"),
-            format!("applying:{applying}:armed:{armed}:custody:{custody_error:?}"),
-            now,
-            created_at,
-            reason,
-            None,
-            choices,
-        );
-        let workspace = eliot_core::display_path(&workspace);
-        restore.detail = Some(match custody_error {
-            Some(code) => format!(
-                "{workspace}; Git common directory {} ({code})",
-                eliot_core::display_path(&common_dir)
-            ),
-            None => format!(
-                "{workspace}; Git common directory {}",
-                eliot_core::display_path(&common_dir)
-            ),
-        });
-        restore.instructions = Some(if armed {
-            "Inspect the original checkout and its Git common directory. Release the reservation only after the original restore writer is proven closed and the worktree and index have been inspected."
-        } else {
-            "Inspect the original checkout and its Git common directory, including the worktree and index, before releasing the restore reservation."
-        }.to_owned());
-        items.push(restore);
     }
     Ok(())
 }
@@ -3546,110 +3479,6 @@ fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
     )
 }
 
-fn project_assignment_waits(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(db,
-        "SELECT w.timer,w.revision,w.due,w.project,w.reason,t.next_due_at,r.enabled,r.paused_reason,
-                p.rule IS NOT NULL,w.route
-         FROM assignment_waits w JOIN timers t ON t.principal='owner' AND t.rule=w.timer
-             AND t.schedule_revision=w.revision AND t.next_due_at=w.due
-         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule WHERE 1",
-        "w.timer=?1", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, bool>(8)?,
-                r.get::<_, Option<String>>(9)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (
-            timer,
-            revision,
-            due,
-            project,
-            raw_reason,
-            next_due,
-            enabled,
-            paused_reason,
-            explicitly_paused,
-            route,
-        ) = row.map_err(sql_error!())?;
-        let reason: eliot_core::api::LaunchWaitReason =
-            serde_json::from_str(&raw_reason).map_err(|e| {
-                crate::Error::new(
-                    ErrorCode::Corrupt,
-                    format!("invalid assignment wait reason: {e}"),
-                )
-            })?;
-        let owner_linked = matches!(
-            reason.changed_by.as_str(),
-            "owner" | "owner_or_delegated_manager"
-        );
-        let active =
-            enabled && paused_reason.is_none() && !explicitly_paused && next_due == Some(due);
-        let result = liveness::mover(
-            &LivenessObject::AssignmentWait {
-                since: due,
-                due,
-                timer_active: active,
-                owner_linked,
-            },
-            now,
-        );
-        tally(stats, &result);
-        if owner_linked {
-            let read = action(
-                "inspect",
-                "launch.queue",
-                json!({"project":project,"after":format!("a:{timer}")}),
-            );
-            items.push(item(
-                OwnerInboxKind::LaunchQueue,
-                format!("assignment:{timer}"),
-                format!("{revision}:{due}:{raw_reason}:{route:?}"),
-                now,
-                due,
-                "assignment_wait_needs_owner_change",
-                None,
-                vec![read],
-            ));
-        } else if let Mover::Stuck { reason } = result {
-            let inspect = action(
-                "inspect",
-                "launch.queue",
-                json!({"project":project,"after":format!("a:{timer}")}),
-            );
-            items.push(item(
-                OwnerInboxKind::Stuck,
-                format!("assignment:{timer}"),
-                format!("{revision}:{due}:{raw_reason}:{route:?}"),
-                now,
-                due,
-                reason,
-                None,
-                vec![inspect],
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn project_trigger_waits(
     db: &Connection,
     now: i64,
@@ -3684,117 +3513,6 @@ fn project_trigger_waits(
         entry.envelope = Some(envelope);
         entry.blocks_work = true;
         items.push(entry);
-    }
-    Ok(())
-}
-
-fn project_folder_timer_waits(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    rule: Option<&str>,
-) -> eliot_core::Result<()> {
-    let mut statement = db
-        .prepare_cached(
-            "SELECT t.rule,m.delivery_id,m.admitted_at,m.text FROM timers t
-         JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         JOIN messages m ON m.recipient=0 AND m.thread='folder-timer:' || t.rule
-             AND m.owner_wait_closed_at IS NULL
-         LEFT JOIN paused_assignment_timers p ON p.rule=t.rule
-         WHERE t.principal='owner' AND r.enabled AND p.rule IS NULL
-           AND (?1 IS NULL OR t.rule=?1)",
-        )
-        .map_err(sql_error!())?;
-    let mut rows = statement.query([rule]).map_err(sql_error!())?;
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        let rule: String = row.get(0).map_err(sql_error!())?;
-        let delivery: String = row.get(1).map_err(sql_error!())?;
-        let admitted: i64 = row.get(2).map_err(sql_error!())?;
-        let raw: String = row.get(3).map_err(sql_error!())?;
-        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "Folder timer wait Envelope is invalid")
-        })?;
-        let mut entry = item(
-            OwnerInboxKind::LaunchQueue,
-            format!("folder_timer:{rule}"),
-            delivery.clone(),
-            now,
-            admitted,
-            &wait.reason,
-            None,
-            Vec::new(),
-        );
-        entry.instructions = Some(format!(
-            "Review the configured folder timer rule {rule} and its recorded wait."
-        ));
-        apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
-        items.push(entry);
-    }
-    Ok(())
-}
-
-fn project_timers(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(db,
-        "SELECT t.principal,t.rule,t.schedule_revision,COALESCE(t.last_key,t.anchor),t.next_due_at,
-                COALESCE((SELECT MAX(e.seq) FROM events e
-                   WHERE e.kind IN ('rule.fired','rule.skipped','rule.rejected')
-                   AND CAST(json_extract(e.data,'$.rule') AS TEXT)=t.rule
-                   AND json_extract(e.data,'$.schedule_revision')=t.schedule_revision),0)
-         FROM timers t JOIN rule_state r ON r.principal=t.principal AND r.rule=t.rule
-         LEFT JOIN paused_assignment_timers p ON t.principal='owner' AND p.rule=t.rule
-         WHERE t.next_due_at IS NOT NULL AND r.enabled=1 AND r.paused_reason IS NULL AND p.rule IS NULL", "t.principal=?1 AND t.rule=?2", bindings)?;
-    let rows = stmt
-        .query_map(bindings, |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (principal, rule, revision, anchor, due, event_seq) = row.map_err(sql_error!())?;
-        let due = due.ok_or_else(|| {
-            crate::Error::new(ErrorCode::Corrupt, "timer query returned a null due time")
-        })?;
-        let result = liveness::mover(
-            &LivenessObject::Timer {
-                since: anchor,
-                due: Some(due),
-                active: true,
-            },
-            now,
-        );
-        tally(stats, &result);
-        if let Mover::Stuck { reason } = result {
-            let subject = format!("{principal}:{rule}");
-            let mut overdue = item(
-                OwnerInboxKind::Stuck,
-                format!("timer:{subject}"),
-                format!("timer:{revision}:due:{due}:event:{event_seq}"),
-                now,
-                due,
-                reason,
-                None,
-                Vec::new(),
-            );
-            overdue.detail = Some(format!(
-                "Timer rule {rule} for {principal} is overdue since {due}."
-            ));
-            overdue.instructions = Some(format!(
-                "Review the configured timer rule {rule} and its firing history."
-            ));
-            items.push(overdue);
-        }
     }
     Ok(())
 }

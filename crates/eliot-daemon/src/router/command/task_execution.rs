@@ -347,6 +347,9 @@ impl Router {
             return Ok(Some(TaskDispatch::CloudPoll(runtime.scope)));
         }
         if admit {
+            if store.has_due_task_cleanup(task_id, now_ms())? {
+                return Ok(Some(TaskDispatch::Cleanup));
+            }
             if let Some((scope, false)) = intent {
                 return Ok(Some(TaskDispatch::Runtime(scope, false)));
             }
@@ -360,13 +363,8 @@ impl Router {
         if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
             return Ok(Some(TaskDispatch::Steer(steer)));
         }
-        if admit {
-            if store.has_due_task_cleanup(task_id, now_ms())? {
-                return Ok(Some(TaskDispatch::Cleanup));
-            }
-            if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
-                return Ok(Some(TaskDispatch::InfraProbe));
-            }
+        if admit && store.due_task_infra_probe(task_id, now_ms())?.is_some() {
+            return Ok(Some(TaskDispatch::InfraProbe));
         }
         Ok(None)
     }
@@ -1087,6 +1085,16 @@ impl Router {
         {
             Ok(workspace) => workspace,
             Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::Dispatch,
+                        "task.workspace_custody_unproven",
+                        &error,
+                    )
+                    .await;
+            }
             Err(error)
                 if error.failure_where.as_deref()
                     == Some(crate::git_actions::task_publication::WORKSPACE_BASE_FAILURE) =>
@@ -1485,40 +1493,15 @@ impl Router {
                     .await;
             }
         };
-        self.settle_task_revision(&params, outcome).await
-    }
-
-    async fn settle_task_revision(
-        &self,
-        params: &TaskRevisionChangedParams,
-        outcome: TaskRevisionOutcome<'_>,
-    ) -> Result<()> {
-        if let TaskRevisionOutcome::Acknowledged(ack) = outcome
-            && (ack.scope != params.scope || ack.task_md_digest != params.task_md_digest)
-        {
-            let error = Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task revision receipt does not match its committed operation",
-            );
-            return self
-                .defer_task_intent(
-                    &params.scope,
-                    TaskIntentWork::Readback,
-                    "task.revision_unconfirmed",
-                    &error,
-                )
-                .await;
-        }
         let change =
             self.inner
                 .store
                 .lock()
                 .await
-                .settle_task_revision(params, outcome, now_ms())?;
+                .settle_task_revision(&params, outcome, now_ms())?;
         self.publish_locked(&change.events);
         if change.value {
-            self.send_task_revision_initial_turn(&params.scope, None)
-                .await?;
+            self.send_task_revision_initial_turn(scope, None).await?;
         }
         Ok(())
     }
@@ -1588,7 +1571,7 @@ impl Router {
                 .inner
                 .plugin_host
                 .prepare_task_input_context(&store, scope, &prompt, card);
-            store.begin_task_initial_turn(scope, &turn_op_id, text, card, now_ms())?
+            store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
         let Some((turn_op_id, input)) = input else {
             return Ok(());
@@ -1869,8 +1852,8 @@ impl Router {
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
-                 This Workspace started at its verified committed tip {}. Continue the remaining work \
-                 from that commit using the current task card. The previous comparison base was {}.",
+                 The verified handoff tip is {}. Inspect the retained Workspace and continue the remaining work \
+                 using the current task card. The previous comparison base was {}.",
                 handoff.source.attempt_id,
                 handoff.source.r#gen,
                 handoff.source_revision,

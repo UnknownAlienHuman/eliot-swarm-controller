@@ -53,19 +53,8 @@ pub enum LivenessObject {
         command_active: bool,
         owner_item: bool,
     },
-    AssignmentWait {
-        since: i64,
-        due: i64,
-        timer_active: bool,
-        owner_linked: bool,
-    },
     HarnessRequest {
         since: i64,
-    },
-    Timer {
-        since: i64,
-        due: Option<i64>,
-        active: bool,
     },
 }
 
@@ -416,38 +405,10 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
                 reason: "terminal_launch_intent_in_liveness_input",
             },
         },
-        LivenessObject::AssignmentWait {
-            since,
-            due,
-            timer_active,
-            owner_linked,
-        } => {
-            if *owner_linked {
-                Mover::Asked {
-                    reason: "owner_linked_assignment_wait",
-                    item: OwnerInboxKind::LaunchQueue,
-                }
-            } else if *timer_active && *due > now {
-                moving_or_long(*since, now, 7 * DAY_MS, "assignment_timer", Some(*due))
-            } else {
-                Mover::Stuck {
-                    reason: "assignment_wait_without_active_timer",
-                }
-            }
-        }
         LivenessObject::HarnessRequest { .. } => Mover::Asked {
             reason: "harness_request_in_owner_inbox",
             item: OwnerInboxKind::HarnessRequest,
         },
-        LivenessObject::Timer { since, due, active } => {
-            if *active && due.is_some_and(|at| at > now) {
-                moving_or_long(*since, now, 7 * DAY_MS, "scheduled_timer", *due)
-            } else {
-                Mover::Stuck {
-                    reason: "timer_without_active_future_schedule",
-                }
-            }
-        }
     }
 }
 

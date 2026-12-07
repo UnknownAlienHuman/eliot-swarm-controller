@@ -12,11 +12,48 @@ const MAX_HISTORY_ENTRIES: usize = 32_768;
 const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
-fn unavailable() -> Error {
-    Error::new(
-        ErrorCode::NativeReadback,
-        "Native history is missing, ambiguous or exceeds its read bound",
-    )
+type HistoryFailure = (&'static str, &'static str);
+
+const INVENTORY: HistoryFailure = (
+    "native.history.inventory",
+    "Native history directory could not be enumerated",
+);
+const AMBIGUOUS: HistoryFailure = (
+    "native.history.ambiguous",
+    "More than one history file matches the native session",
+);
+const LIMIT: HistoryFailure = (
+    "native.history.limit",
+    "Native history exceeded its search or read budget",
+);
+const FILE: HistoryFailure = (
+    "native.history.file",
+    "Native history file could not be opened, read or verified",
+);
+const RECORD: HistoryFailure = (
+    "native.history.record",
+    "Native history contains an incomplete or invalid record",
+);
+const CHANGED: HistoryFailure = (
+    "native.history.changed",
+    "Native history file changed during readback",
+);
+
+fn unavailable((location, cause): HistoryFailure) -> Error {
+    Error::new(ErrorCode::NativeReadback, cause).with_where(location)
+}
+
+/// Reconstruct a fixed diagnostic from the reader's failure stage. A plugin
+/// reply can carry native text, so never use its message or stderr here.
+pub fn history_failure_for_log(error: &Error) -> Option<Error> {
+    if error.code != ErrorCode::NativeReadback {
+        return None;
+    }
+    let location = error.failure_where.as_deref()?;
+    [INVENTORY, AMBIGUOUS, LIMIT, FILE, RECORD, CHANGED]
+        .into_iter()
+        .find(|(known, _)| *known == location)
+        .map(unavailable)
 }
 
 pub fn is_native_uuid(value: &str) -> bool {
@@ -57,26 +94,27 @@ pub fn find_exact_history(
         let metadata = match std::fs::symlink_metadata(&dir) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(unavailable()),
+            Err(_) => return Err(unavailable(INVENTORY)),
         };
         if is_link(&metadata) || !metadata.is_dir() {
             continue;
         }
-        let entries = std::fs::read_dir(&dir).map_err(|_| unavailable())?;
+        let entries = std::fs::read_dir(&dir).map_err(|_| unavailable(INVENTORY))?;
         for entry in entries {
-            remaining = remaining.checked_sub(1).ok_or_else(unavailable)?;
+            remaining = remaining.checked_sub(1).ok_or_else(|| unavailable(LIMIT))?;
             if Instant::now() >= deadline {
-                return Err(unavailable());
+                return Err(unavailable(LIMIT));
             }
-            let entry = entry.map_err(|_| unavailable())?;
+            let entry = entry.map_err(|_| unavailable(INVENTORY))?;
             let path = entry.path();
-            let ty = entry.file_type().map_err(|_| unavailable())?;
+            let ty = entry.file_type().map_err(|_| unavailable(INVENTORY))?;
             if ty.is_dir() && left > 0 {
                 pending.push((path, left - 1));
             } else if ty.is_file() && entry.file_name().to_str().is_some_and(&matches) {
-                let metadata = std::fs::symlink_metadata(&path).map_err(|_| unavailable())?;
+                let metadata =
+                    std::fs::symlink_metadata(&path).map_err(|_| unavailable(INVENTORY))?;
                 if !is_link(&metadata) && result.replace(path).is_some() {
-                    return Err(unavailable());
+                    return Err(unavailable(AMBIGUOUS));
                 }
             }
         }
@@ -90,42 +128,42 @@ pub fn read_history_records(
     deadline: Instant,
     mut visit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
-    let file = File::open(path).map_err(|_| unavailable())?;
-    let metadata = file.metadata().map_err(|_| unavailable())?;
-    let final_path = crate::file_final_path(&file).map_err(|_| unavailable())?;
-    if !metadata.is_file()
-        || metadata.len() > MAX_HISTORY_BYTES
-        || !final_path.starts_with(canonical_root)
-    {
-        return Err(unavailable());
+    let file = File::open(path).map_err(|_| unavailable(FILE))?;
+    let metadata = file.metadata().map_err(|_| unavailable(FILE))?;
+    let final_path = crate::file_final_path(&file).map_err(|_| unavailable(FILE))?;
+    if !metadata.is_file() || !final_path.starts_with(canonical_root) {
+        return Err(unavailable(FILE));
+    }
+    if metadata.len() > MAX_HISTORY_BYTES {
+        return Err(unavailable(LIMIT));
     }
     let mut reader = BufReader::new((&file).take(metadata.len()));
     let mut bytes = Vec::new();
     loop {
         if Instant::now() >= deadline {
-            return Err(unavailable());
+            return Err(unavailable(LIMIT));
         }
         bytes.clear();
         let n = (&mut reader)
             .take(MAX_RECORD_BYTES + 1)
             .read_until(b'\n', &mut bytes)
-            .map_err(|_| unavailable())?;
+            .map_err(|_| unavailable(FILE))?;
         if n == 0 {
-            let latest = file.metadata().map_err(|_| unavailable())?;
+            let latest = file.metadata().map_err(|_| unavailable(FILE))?;
             return if latest.len() == metadata.len()
                 && latest.modified().ok() == metadata.modified().ok()
             {
                 Ok(())
             } else {
-                Err(unavailable())
+                Err(unavailable(CHANGED))
             };
         }
         if n as u64 > MAX_RECORD_BYTES {
-            return Err(unavailable());
+            return Err(unavailable(LIMIT));
         }
         if !bytes.ends_with(b"\n") {
-            return Err(unavailable());
+            return Err(unavailable(RECORD));
         }
-        visit(serde_json::from_slice(&bytes).map_err(|_| unavailable())?)?;
+        visit(serde_json::from_slice(&bytes).map_err(|_| unavailable(RECORD))?)?;
     }
 }

@@ -295,6 +295,10 @@ impl Store {
             .map_err(sql_error!())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git commit carries the source and workspace checkpoint boundaries"
+    )]
     pub(super) fn record_git_observation_inner(
         &mut self,
         agent: &str,
@@ -303,6 +307,7 @@ impl Store {
         hints: &[FileChangeHint],
         through: u64,
         now: i64,
+        checkpoint: bool,
     ) -> Result<Vec<Event>> {
         validate_git_snapshot(snapshot)?;
         if hints.len() > MAX_PAGE_ENTRIES || encode_json(&hints)?.len() > MAX_PAGE_BYTES {
@@ -375,6 +380,7 @@ impl Store {
             &tx,
             snapshot,
             baseline.as_ref(),
+            view.head_already_seen,
             &view.undelivered,
             &attributed,
         )?;
@@ -407,10 +413,13 @@ impl Store {
                     ));
                 }
             }
-            // The baseline moves only on a HEAD transition; unchanged probes write nothing here.
-            if baseline
-                .as_ref()
-                .is_none_or(|old| old.head != snapshot.head)
+            // Fast-forward pages may be retried (including after a daemon
+            // restart). Keep the old HEAD until all bindings have the range.
+            if checkpoint
+                && (snapshot.history_complete || snapshot.history_gap)
+                && baseline
+                    .as_ref()
+                    .is_none_or(|old| old.head != snapshot.head)
             {
                 db!(tx.execute(
                     "INSERT INTO git_workspaces(workspace, head, updated_at) VALUES (?1, ?2, ?3)
@@ -589,6 +598,7 @@ fn validate_git_hint_batch<'a>(
 struct GitView {
     data: Value,
     changed: bool,
+    head_already_seen: bool,
     undelivered: Vec<GitCommit>,
     upstream_moved: Option<core::GitUpstreamMoved>,
 }
@@ -695,6 +705,7 @@ fn update_git_work_state(
     tx: &Transaction<'_>,
     snapshot: &GitSnapshot,
     baseline: Option<&GitBaseline>,
+    head_already_seen: bool,
     undelivered: &[GitCommit],
     attributed: &[&FileChangeHint],
 ) -> Result<bool> {
@@ -742,7 +753,7 @@ fn update_git_work_state(
         (prev, curr) => curr.or(prev),
     };
 
-    let head_moved = baseline.is_some_and(|old| old.head != snapshot.head);
+    let head_moved = !head_already_seen && baseline.is_some_and(|old| old.head != snapshot.head);
     let commit_landed = !undelivered.is_empty()
         || (head_moved && commits_ahead.is_some_and(|count| count > 0))
         || (baseline.is_none() && commits_ahead.is_some_and(|count| count > 0))
@@ -1012,6 +1023,8 @@ impl Store {
     }
 }
 
+const MAX_PERSISTED_GIT_PATH_PREVIEW: usize = 16;
+
 /// The canonical persisted `git.changed` representation: the full snapshot
 /// identity plus the dirty content digest, path coverage and completion
 /// flags. Including the content digest makes a new write to an already
@@ -1051,8 +1064,18 @@ fn git_changed_data(
 /// paths to fit, marked, so a giant single commit cannot roll back the whole
 /// observation. Mirrors the file-change `changed_paths_truncated` marker.
 fn bound_git_committed_data(snapshot: &GitSnapshot, commit: &GitCommit) -> Result<Value> {
-    let mut paths = commit.paths.clone();
-    let mut data = git_committed_data(snapshot, &commit.oid, &paths, false);
+    let mut paths: Vec<_> = commit
+        .paths
+        .iter()
+        .take(MAX_PERSISTED_GIT_PATH_PREVIEW)
+        .cloned()
+        .collect();
+    let mut data = git_committed_data(
+        snapshot,
+        &commit.oid,
+        &paths,
+        commit.paths.len() > paths.len(),
+    );
     while encode_json(&data)?.len() > MAX_EVENT_BYTES {
         if paths.len() > 1 {
             paths.truncate(paths.len() / 2);
@@ -1189,6 +1212,13 @@ fn compute_git_view(
     .collect();
     let mut complete = snapshot.complete;
     let mut base_complete = snapshot.base_complete;
+    // The live Git view still carries full base coverage. The event is a
+    // bounded preview: in-tree event readers only test whether any base
+    // path changed, while view_digest commits to the complete sorted set.
+    if committed_paths.len() > MAX_PERSISTED_GIT_PATH_PREVIEW {
+        committed_paths.truncate(MAX_PERSISTED_GIT_PATH_PREVIEW);
+        base_complete = false;
+    }
     let mut data = git_changed_data(
         snapshot,
         &dirty,
@@ -1258,6 +1288,9 @@ fn compute_git_view(
             base_deleted: refs.dependency.clone().filter(|_| base_deleted),
         })
     });
+    let head_already_seen = previous
+        .as_ref()
+        .is_some_and(|previous| previous["head"].as_str() == snapshot.head.as_deref());
     let changed = match previous {
         Some(previous) => canonical::digest(&previous)? != canonical::digest(&data)?,
         None => true,
@@ -1265,6 +1298,7 @@ fn compute_git_view(
     Ok(GitView {
         data,
         changed,
+        head_already_seen,
         undelivered,
         upstream_moved,
     })

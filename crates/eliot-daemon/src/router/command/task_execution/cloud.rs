@@ -355,7 +355,7 @@ impl Router {
         match observation {
             Some(observed) => {
                 let state = match observed.state.as_str() {
-                    "active" | "created_unresolved" => State::Active,
+                    "active" => State::Active,
                     "waiting_input" => State::WaitingInput,
                     "terminal_ok" | "terminal_result_unverified" => State::TerminalOk,
                     "terminal_fail" => State::TerminalFail,
@@ -368,7 +368,13 @@ impl Router {
                     observed.session_id.as_deref(),
                     cursor,
                     observed.last_observation.as_deref(),
-                    observed.provider_state.as_deref().or(Some("unmapped")),
+                    observed.provider_state.as_deref().or(Some(
+                        if observed.state == "created_unresolved" {
+                            "create_readback_required"
+                        } else {
+                            "unmapped"
+                        },
+                    )),
                     state,
                     now.saturating_add(ACTIVE_POLL_MS),
                     now,

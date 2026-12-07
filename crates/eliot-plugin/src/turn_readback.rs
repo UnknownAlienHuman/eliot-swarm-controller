@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use eliot_core::{Error, Result};
 
 mod files;
-pub use files::{find_exact_history, is_native_uuid, read_history_records};
+pub use files::{
+    find_exact_history, history_failure_for_log, is_native_uuid, read_history_records,
+};
 
 const MAX_TURN_HISTORY_PAGES: usize = 4;
 

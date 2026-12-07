@@ -13,6 +13,7 @@ use std::path::Path;
 mod windows {
     use super::*;
     use eliot_core::ErrorCode;
+    use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::{BTreeMap, HashSet},
@@ -39,7 +40,6 @@ mod windows {
 
     const MAX_ENTRIES: usize = 20_000;
     const MAX_DEPTH: usize = 64;
-    const MAX_JOURNAL_BYTES: usize = 64 * 1024;
     const FENCE_TIME: Duration = Duration::from_secs(10);
     const DENY_CREATE_MASK: u32 = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
     const WORLD_DENY_ACE: [u8; 20] = [
@@ -142,7 +142,7 @@ mod windows {
         }
 
         /// Bounded snapshot to store in the existing workspace removal outcome.
-        pub(crate) fn journal(&self) -> Result<serde_json::Value> {
+        pub(crate) fn journal(&self, write_limit: usize) -> Result<serde_json::Value> {
             let mut acl_indexes = BTreeMap::new();
             let mut acls = Vec::new();
             let mut entries = Vec::with_capacity(self.directories.len());
@@ -175,9 +175,12 @@ mod windows {
             if serde_json::to_vec(&value)
                 .map_err(|_| refused("could not serialize the ACL journal"))?
                 .len()
-                > MAX_JOURNAL_BYTES
+                > write_limit
             {
-                return Err(refused("ACL journal exceeds 64 KiB"));
+                return Err(refused(&format!(
+                    "ACL journal exceeds {} KiB",
+                    write_limit / 1024
+                )));
             }
             Ok(value)
         }
@@ -249,7 +252,7 @@ mod windows {
             if serde_json::to_vec(value)
                 .map_err(|_| refused("could not serialize the retained ACL journal"))?
                 .len()
-                > MAX_JOURNAL_BYTES
+                > MAX_WORKTREE_ACL_JOURNAL_BYTES
                 || journal.version != 1
                 || journal.entries.len() > MAX_ENTRIES
                 || journal.acls.len() > MAX_ENTRIES
@@ -816,7 +819,7 @@ impl WorktreeWriteGuard {
         ))
     }
 
-    pub(crate) fn journal(&self) -> Result<serde_json::Value> {
+    pub(crate) fn journal(&self, _write_limit: usize) -> Result<serde_json::Value> {
         Err(Error::new(
             ErrorCode::Unsupported,
             "worktree ACL journaling is unavailable",

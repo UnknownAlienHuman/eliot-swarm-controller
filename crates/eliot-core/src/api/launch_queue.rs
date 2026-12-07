@@ -105,6 +105,7 @@ impl LaunchQueueListRequest {
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchQueueView {
     pub interactive: Vec<LaunchIntentView>,
+    /// Empty on Task-capable daemons. Kept for older launch queue readers.
     pub assignments: Vec<AssignmentWaitView>,
     pub next_after: Option<String>,
 }

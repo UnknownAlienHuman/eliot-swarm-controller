@@ -652,6 +652,9 @@ async fn check_after_edit(
     let before = match work_fingerprint(&work.workspace).await {
         Ok(fingerprint) => fingerprint,
         Err(error) => {
+            if fingerprint_cap_exceeded(&error) {
+                sync_fingerprint_cap_wait(router, key, true).await;
+            }
             settle_project_check_obligations(router, &edit.review, "refused").await;
             log_error(
                 router,
@@ -667,6 +670,7 @@ async fn check_after_edit(
             };
         }
     };
+    sync_fingerprint_cap_wait(router, key, false).await;
     let blocked_unknown = router
         .inner
         .store
@@ -789,9 +793,21 @@ async fn check_after_edit(
         )
         .await
         {
-            Ok(CheckOutcome::Passed) => {
-                checked_fingerprint = work_fingerprint(&work.workspace).await.ok();
-            }
+            Ok(CheckOutcome::Passed) => match work_fingerprint(&work.workspace).await {
+                Ok(fingerprint) => checked_fingerprint = Some(fingerprint),
+                Err(error) => {
+                    if work.check.is_some() && fingerprint_cap_exceeded(&error) {
+                        sync_fingerprint_cap_wait(router, key, true).await;
+                    }
+                    log_error(
+                        router,
+                        "daemon.project_check_fingerprint_failed",
+                        key,
+                        event_seq,
+                        &error,
+                    );
+                }
+            },
             Ok(CheckOutcome::Failed { exit_code, output }) => {
                 failure = Some(format_failure("formatter", exit_code, &output, &policy));
                 checked_fingerprint = work_fingerprint(&work.workspace).await.ok();
@@ -979,8 +995,18 @@ async fn pre_dispatch_fingerprint(
 ) -> std::result::Result<String, CheckDisposition> {
     let dispatch_fingerprint = match work_fingerprint(workspace).await {
         Ok(fingerprint) => fingerprint,
-        Err(_) => {
+        Err(error) => {
+            if fingerprint_cap_exceeded(&error) {
+                sync_fingerprint_cap_wait(router, key, true).await;
+            }
             settle_project_check_obligations(router, review, "refused").await;
+            log_error(
+                router,
+                "daemon.project_check_fingerprint_failed",
+                key,
+                review.first().map_or(0, |event| event.seq),
+                &error,
+            );
             return Err(CheckDisposition {
                 uncertain: false,
                 fingerprint: None,
@@ -1020,6 +1046,42 @@ async fn pre_dispatch_fingerprint(
 
 async fn work_fingerprint(workspace: &str) -> Result<String> {
     GitProbe::new()?.work_fingerprint(workspace).await
+}
+
+fn fingerprint_cap_exceeded(error: &Error) -> bool {
+    error.code == ErrorCode::Unavailable
+        && error.message.as_str() == "workspace content digest: cap_exceeded"
+}
+
+async fn sync_fingerprint_cap_wait(router: &Router, key: &WorkKey, blocked: bool) {
+    let wait = blocked.then(|| eliot_core::api::OwnerWait {
+        reason: format!(
+            "Project check could not start: workspace fingerprint cap exceeded for {} generation {}",
+            key.agent, key.generation
+        ),
+        next_step: "The dirty worktree must fit the bounded fingerprint before Swarm can run its configured project check. Ignored files are excluded; tracked changes and nonignored untracked files count."
+            .to_owned(),
+        next_at_ms: None,
+        owner_action: Some(
+            "Reduce nonignored dirty content, then make a new Git-visible edit to retry the project check. The blocked check did not run."
+                .to_owned(),
+        ),
+    });
+    let result = router.inner.store.lock().await.sync_project_check_cap_wait(
+        &key.agent,
+        key.generation,
+        wait.as_ref(),
+        now_ms(),
+    );
+    if let Err(error) = result {
+        log_error(
+            router,
+            "daemon.project_check_owner_wait_failed",
+            key,
+            0,
+            &error,
+        );
+    }
 }
 
 async fn record_worktree_check_outcome(

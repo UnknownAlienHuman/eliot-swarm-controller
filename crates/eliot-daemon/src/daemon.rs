@@ -565,6 +565,7 @@ async fn initialize_runtime(
         ));
     }
     logging::record(&policy, "daemon.goal_retirement_clear", &[], None);
+    store.require_legacy_checkpoint_restores_drained()?;
     store.require_legacy_publication_drained()?;
     store.retire_completed_review_assignments()?;
     crate::automation::check_legacy_automation_cutover(data_dir.path(), &store).await?;
@@ -697,7 +698,6 @@ async fn initialize_runtime(
     }
     bus.publish(&recovered);
     router.note_events(&recovered);
-    workspaces.settle_legacy_reset_fences(None).await?;
     router.reconcile_git_integrations(None).await?;
     logging::record(&policy, "daemon.recovered", &[], None);
     let capacity = restart_capacity::Reconcile {
@@ -784,13 +784,28 @@ async fn spawn_workers(
         let _publication = attempt
             .map(|id| crate::update_backup::lock_update_publication(data_dir.path(), id))
             .transpose()?;
+        let prior_publication = eliot_client::daemon_info(data_dir.path()).ok().flatten();
         // This durable endpoint change is the admission boundary. Boot
         // recovery workers, automation and RPC handling all follow it.
-        data_dir.publish_daemon(
+        let info = data_dir.publish_daemon(
             daemon_lock,
             listener.endpoint(),
             env!("ELIOT_BUILD_VERSION"),
-        )?
+        )?;
+        if let Err(error) = crate::update_backup::publish_worktree_acl_writer(
+            data_dir.path(),
+            attempt,
+            prior_publication.as_ref(),
+            &info,
+        ) {
+            logging::record(
+                &policy,
+                "daemon.worktree_acl_writer_legacy_limit",
+                &[],
+                Some(&error),
+            );
+        }
+        info
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
 
@@ -877,20 +892,13 @@ async fn spawn_workers(
     ));
     let attention_router = router.clone();
     let attention_reporter = worker_reporter.clone();
-    let attention_workspaces = workspaces.clone();
     let attention_factory = move |shutdown: watch::Receiver<bool>| {
         let router = attention_router.clone();
         let reporter = attention_reporter.clone();
-        let workspaces = attention_workspaces.clone();
         async move {
-            let result = crate::router::run_attention(
-                router,
-                workspaces,
-                attention_config,
-                shutdown.clone(),
-                reporter,
-            )
-            .await;
+            let result =
+                crate::router::run_attention(router, attention_config, shutdown.clone(), reporter)
+                    .await;
             crate::daemon::workers::from_result(result, &shutdown)
         }
     };

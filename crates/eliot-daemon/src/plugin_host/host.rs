@@ -1454,6 +1454,8 @@ impl PluginHost {
         let mut attachments = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
         let mut readbacks = Vec::new();
+        #[cfg(any(windows, target_os = "linux"))]
+        let mut retired_exited = 0usize;
         #[cfg(not(any(windows, target_os = "linux")))]
         let readbacks = [];
         loop {
@@ -1515,16 +1517,21 @@ impl PluginHost {
                             proof
                         }
                         Err(error) => {
-                            crate::logging::record(
-                                &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
-                                "daemon.runtime_adoption_refused",
-                                &[
-                                    ("agent", &agent.id),
-                                    ("generation", &agent.generation.to_string()),
-                                ],
-                                Some(&error),
-                            );
-                            self.retire_refused_agent(&agent).await?;
+                            let retired = self.retire_refused_agent(&agent).await;
+                            if error.code == ErrorCode::ProcessGone && matches!(retired, Ok(true)) {
+                                retired_exited += 1;
+                            } else {
+                                crate::logging::record(
+                                    &SecretPolicy::new(self.state.secrets.lock_recover().iter()),
+                                    "daemon.runtime_adoption_refused",
+                                    &[
+                                        ("agent", &agent.id),
+                                        ("generation", &agent.generation.to_string()),
+                                    ],
+                                    Some(&error),
+                                );
+                            }
+                            retired?;
                             let reason = match error.code {
                                 ErrorCode::ProcessGone => "The recorded Runtime already exited",
                                 ErrorCode::ProcessCustodyUnrecorded => {
@@ -1564,6 +1571,15 @@ impl PluginHost {
             .lock()
             .await
             .recover_on_restart(&readbacks, now_ms())?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if retired_exited > 0 {
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.runtime_adoption_exited",
+                &[("suppressed_refusals", &retired_exited.to_string())],
+                None,
+            );
+        }
         #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
@@ -6276,21 +6292,28 @@ async fn settle_owned_source_exit(
     reason: &'static str,
 ) -> Result<()> {
     let (reason, reader_closed) = if let Some(task) = event_task {
-        match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
-            Ok(Ok(())) => (reason, true),
-            Ok(Err(_)) => ("owned_exit_source_failed", true),
-            Err(_) => {
-                task.abort();
-                let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
-                ("owned_exit_drain_timeout", joined)
-            }
-        }
+        drain_owned_source_reader(task, reason).await
     } else {
         // The startup caller has not armed a reader; confirmed custody exit
         // proves its pipes cannot later acquire publication authority.
         (reason, exited)
     };
     settle_drained_source_exit(state, key, reader_closed, exited, reason).await
+}
+
+async fn drain_owned_source_reader(
+    task: &mut tokio::task::JoinHandle<()>,
+    reason: &'static str,
+) -> (&'static str, bool) {
+    match timeout_at(Instant::now() + STOP_GRACE, &mut *task).await {
+        Ok(Ok(())) => (reason, true),
+        Ok(Err(_)) => ("owned_exit_source_failed", true),
+        Err(_) => {
+            task.abort();
+            let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
+            ("owned_exit_drain_timeout", joined)
+        }
+    }
 }
 
 async fn settle_drained_source_exit(

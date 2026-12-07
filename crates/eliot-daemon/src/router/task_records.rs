@@ -323,29 +323,22 @@ impl Router {
         }
         launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
         let selection = LaunchCommandArgs::read(&launch.args)?;
-        if [
-            "profile",
-            "role",
-            "harness",
-            "effort",
-            "auth",
-            "access",
-            "cmd",
-            "owner_override",
-        ]
-        .iter()
-        .any(|key| launch.args.get(key).is_some())
-            || selection.selected_model().is_some()
+        super::check_named_launch_selectors(&launch.args, &selection, principal)?;
+        if ["auth", "access", "cmd", "owner_override"]
+            .iter()
+            .any(|key| launch.args.get(key).is_some())
+            || selection.effort.is_some()
         {
-            return unmapped_goal("the Task cannot preserve the explicit native route");
+            return unmapped_goal("an explicit launch selector has no exact Task mapping");
         }
-        if selection.base.is_some()
-            || selection
-                .worktree
-                .as_deref()
-                .is_some_and(|name| !name.is_empty())
-        {
-            return unmapped_goal("the Task cannot preserve the requested base or worktree name");
+        if launch.args.get("role").is_some() && selection.role.is_none() {
+            return Err(Error::invalid_field("args.role", "a routing role name"));
+        }
+        if let Some(role) = selection.role.as_deref() {
+            crate::config::validate_routing_role(role)?;
+            if selection.profile.is_some() || selection.harness.is_some() {
+                return unmapped_goal("a routing role cannot also select a profile or harness");
+            }
         }
         if let Some((field, _)) = [
             ("max_rounds", goal.max_rounds),
@@ -380,8 +373,7 @@ impl Router {
                 (Some((name, check)), None)
                     if goal
                         .check_timeout_ms
-                        .unwrap_or(eliot_core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
-                        == check.fixed_deadline_ms() =>
+                        .is_none_or(|timeout| timeout == check.fixed_deadline_ms()) =>
                 {
                     name
                 }
@@ -407,6 +399,109 @@ impl Router {
                 "the requested checkout differs from the registered Task checkout",
             );
         }
+        let requested_profile = selection.profile.as_deref();
+        let requested_model = selection.selected_model();
+        let route_is_explicit = selection.harness.is_some()
+            || requested_model.is_some()
+            || requested_profile.is_some()
+            || selection.role.is_some();
+        let route = if let Some(role) = selection.role.as_deref() {
+            let routing = crate::config::load_routing_config(&self.inner.data_root)?;
+            let candidates = routing.candidates(role).unwrap_or_default();
+            let store = self.inner.store.lock().await;
+            let mut selected = None;
+            for profile in candidates {
+                if let Some(route) =
+                    store.select_bound_task_executor_route(&project, None, None, Some(profile))?
+                {
+                    selected = Some(route);
+                    break;
+                }
+            }
+            let Some(route) = selected else {
+                return unmapped_goal("the routing role has no qualified Task executor route");
+            };
+            Some(route)
+        } else if route_is_explicit {
+            let store = self.inner.store.lock().await;
+            let Some(route) = store.select_bound_task_executor_route(
+                &project,
+                selection.harness.as_deref(),
+                requested_model,
+                requested_profile,
+            )?
+            else {
+                return unmapped_goal(
+                    "the explicit route does not map to one qualified Task executor route",
+                );
+            };
+            Some(route)
+        } else {
+            None
+        };
+        let has_worktree = launch.args.get("worktree").is_some();
+        if has_worktree && selection.worktree.is_none() {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a branch name or empty string",
+            ));
+        }
+        if !has_worktree && selection.base.is_some() {
+            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
+        }
+        let branch = selection
+            .worktree
+            .as_deref()
+            .filter(|branch| !branch.trim().is_empty());
+        if selection
+            .worktree
+            .as_deref()
+            .is_some_and(|requested| !requested.is_empty() && branch.is_none())
+        {
+            return Err(Error::invalid_field(
+                "args.worktree",
+                "a nonblank branch name",
+            ));
+        }
+        let binding_needed = route_is_explicit || selection.base.is_some() || has_worktree;
+        let task_branch = format!("swarm/{}-g1", launch.id);
+        let binding = if binding_needed {
+            let requested_branch = branch.unwrap_or(&task_branch);
+            let worktree_path = self.inner.data_root.join("worktrees").join(&task_branch);
+            let worktree_path = worktree_path.to_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "managed Task workspace path is not UTF-8",
+                )
+            })?;
+            let git = crate::workspace_git::WorkspaceGit::new()?;
+            let (checkout, repo_common_dir) =
+                git.repository_identity(&registration.checkout).await?;
+            let base_oid = if selection.base.is_some() || has_worktree {
+                let frozen = git
+                    .freeze(
+                        &registration.checkout,
+                        requested_branch,
+                        selection.base.as_deref(),
+                        None,
+                        worktree_path,
+                        false,
+                    )
+                    .await?;
+                Some(frozen.base_oid)
+            } else {
+                None
+            };
+            Some(eliot_store::TaskLaunchBinding {
+                checkout,
+                repo_common_dir,
+                route,
+                base_oid,
+                branch: has_worktree.then(|| requested_branch.to_owned()),
+            })
+        } else {
+            None
+        };
         let definition = TaskDefinition {
             project_id: project.clone(),
             source_request: launch.args["text"]
@@ -444,8 +539,14 @@ impl Router {
                 "Goal launch policy changed before admission",
             ));
         }
-        let change =
-            store.create_task_from_launch(launch, definition, policy, &secrets, now_ms())?;
+        let change = store.create_task_from_launch(
+            launch,
+            definition,
+            policy,
+            binding,
+            &secrets,
+            now_ms(),
+        )?;
         self.flush_task_controls(&mut store)?;
         self.publish_locked(&change.events);
         Ok(Some(change.value))
