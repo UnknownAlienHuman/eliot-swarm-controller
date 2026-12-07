@@ -432,9 +432,11 @@ owned stream-json reader and process waiter. The turn is running while it has no
 `result` (universal status, native `terminal_reason` as `native_status`). That
 terminal is published before its `turn.completed` write resolves, so a racing send
 sees the finished turn; it carries `write_pending` until the write commits or fails.
-It is lost when the observed exit drained stdout without a `result`. A declared gap or
-a lost stream proves none of these, so the daemon monitor settles the turn
-`unknown` after its bounded reads; the transcript is not read for this.
+If a background init is still pending, the snapshot keeps the session `waiting`
+and retains the exact foreground result for recovery.
+Recovery reports a lost turn after an observed exit drains stdout without a
+`result`. If the bounded reads prove no outcome, the daemon settles the turn
+`unknown` without reading the transcript.
 
 Transcript JSONL is later observe/recovery data with file identity/offset where valid,
 not a parallel live producer. No proven replay cursor means gap + exact current
