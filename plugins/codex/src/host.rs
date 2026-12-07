@@ -676,6 +676,14 @@ fn agent_resume_params(
     serde_json::to_value(NativeThreadResumeParams {
         thread_id: thread_id.to_owned(),
         exclude_turns: true,
+        // Codex restores runtimeWorkspaceRoots from the earlier turn unless
+        // this field is explicit. A checkout must replace its old Git roots,
+        // not accumulate them alongside the new, confined branch files.
+        runtime_workspace_roots: (!start.commit_roots.is_empty()).then(|| {
+            std::iter::once(plan.workspace.to_string_lossy().into_owned())
+                .chain(start.commit_roots.iter().cloned())
+                .collect()
+        }),
         model: Some(model.to_owned()),
         model_provider: Some(plan.route.provider().to_owned()),
         cwd: Some(plan.workspace.to_string_lossy().into_owned()),
@@ -3119,6 +3127,7 @@ impl CodexPlugin {
             serde_json::to_value(NativeThreadResumeParams {
                 thread_id: session.native_ref.clone(),
                 exclude_turns: true,
+                runtime_workspace_roots: None,
                 model: Some(selected.id.clone()),
                 model_provider: Some(route.provider().to_owned()),
                 cwd: Some(workspace.to_string_lossy().into_owned()),
