@@ -848,29 +848,21 @@ fn stage_launch(
         "UPDATE project_transfers SET launch_command=?1 WHERE project=?2",
         params![launch.id, from.project],
     ));
-    let admission = match admission::submit_tx(
-        tx,
-        "owner",
-        launch,
-        None,
-        now,
-        false,
-        limits,
-        capacity_policy,
-    ) {
-        Ok(admission) => admission,
-        Err(error) if error.code == ErrorCode::CapacityUnavailable => {
-            db!(tx.execute_batch(
-                "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
-            ));
-            value.outcome = ProjectTransferOutcome::WaitingCapacity;
-            value
-                .blockers
-                .push(blocker(error.code.as_str(), Some(*error.message)));
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
+    let admission =
+        match admission::submit_tx(tx, "owner", launch, None, now, limits, capacity_policy) {
+            Ok(admission) => admission,
+            Err(error) if error.code == ErrorCode::CapacityUnavailable => {
+                db!(tx.execute_batch(
+                    "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
+                ));
+                value.outcome = ProjectTransferOutcome::WaitingCapacity;
+                value
+                    .blockers
+                    .push(blocker(error.code.as_str(), Some(*error.message)));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
     db!(tx.execute_batch("RELEASE project_transfer_launch"));
     events.extend(admission.events);
     value.launch_command = Some(admission.command.id);

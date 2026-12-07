@@ -2455,7 +2455,7 @@ impl Store {
         let view = goal_view_on(&tx, &goal_holder, row)?;
         let audit_stop = audit_stop
             .filter(|_| changed)
-            .map(|stop| admission::submit_tx(&tx, principal, stop, None, now, false, limits, None))
+            .map(|stop| admission::submit_tx(&tx, principal, stop, None, now, limits, None))
             .transpose()?;
         retain_goal_result(&tx, id, principal, method, &payload_digest, &view, now)?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -3103,7 +3103,6 @@ impl Store {
                             configure,
                             None,
                             now,
-                            false,
                             limits,
                             None,
                         )?);
@@ -3128,16 +3127,8 @@ impl Store {
                         "goal continuation id is already used",
                     ));
                 }
-                let send = admission::submit_tx(
-                    &tx,
-                    &commit.principal,
-                    request,
-                    None,
-                    now,
-                    false,
-                    limits,
-                    None,
-                )?;
+                let send =
+                    admission::submit_tx(&tx, &commit.principal, request, None, now, limits, None)?;
                 let outcome = GoalCommitOutcome::Continued {
                     command_id: send.command.id.clone(),
                 };

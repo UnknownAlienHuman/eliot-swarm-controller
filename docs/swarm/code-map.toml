@@ -3755,9 +3755,10 @@ fate = "keep"
 stage = 2
 target = "store.md"
 take = "Reuse request digest/replay and one-transaction ownership checks for Task admission."
-why = "The Store submit pipeline calls folder record_admission_tx before linking a legacy Goal, and calls reserve_tx in admit_start_postlude_tx."
+why = "The Store admits ordinary commands and preserves exact command replay. Triggers use Task and Delivery admission."
 src = "checked"
 edits = [
+  { stage = 12, what = "Remove the unreachable Rule-action admission mode after trigger cutover. Keep existing command refusals and exact retained readback.", symbols = ["submit_tx", "replay_command_binding"] },
   { stage = 2, what = "Reuse the committed digest and replay pattern; the Task Store owner writes Task admission, revision and export in one transaction.", refs = ["crates/eliot-store/src/admission.rs:53", "crates/eliot-store/src/admission.rs:119", "crates/eliot-store/src/admission.rs:2260", "crates/eliot-store/src/admission.rs:2308"], symbols = ["command_payload_digest", "replay_command_binding", "submit_tx", "admit_start_postlude_tx"] },
   { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths. Legacy launch admission calls assignment::record_admission_tx and goals::install_assignment_goal_tx; ordinary goal installation remains live.", refs = ["crates/eliot-store/src/admission.rs:1211", "crates/eliot-store/src/admission.rs:1213", "crates/eliot-store/src/admission.rs:1224"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
   { stage = 4, what = "Keep legacy local integration admission and same-ID command readback separate from Task queue and Step admission. The router calls Store admission after freezing the legacy branch inputs.", refs = ["crates/eliot-store/src/admission.rs:720-743", "crates/eliot-daemon/src/router.rs:2398"] },
@@ -3988,6 +3989,7 @@ take = "retain_write_tx и Sender переносятся в keep-файл хра
 why = "Владельческие требования «пробуждение по ответу» и «пробуждение по завершению фонового процесса» сохраняются; файл содержит shared notice gate, а не только почту и переменные (заголовок файла); почта удаляется, пробуждение переносится."
 src = "checked"
 edits = [
+  { stage = 12, what = "Remove the retired Rule-action admission validators. Keep scope and recipient checks used to settle retained Rule commands.", symbols = ["resolve_rule_var_scope", "load_rule_mail_recipients_tx"] },
   { stage = 12, what = "Commit daemon panic and restart-exhaustion Envelopes under separate incident subjects using the existing owner mailbox transaction.", refs = ["crates/eliot-store/src/coordination.rs:429", "crates/eliot-store/src/coordination.rs:438", "crates/eliot-store/src/coordination.rs:451"], symbols = ["record_daemon_incident"] },
   { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:59"], symbols = ["sync_owner_wait_tx"] },
   { stage = 3, what = "Extract stable recipient/delivery reservation, cooldown and terminal settlement patterns for owner Envelopes. Existing mail notice rows continue serving retained Agent recipients.", refs = ["crates/eliot-store/src/coordination.rs:978", "crates/eliot-store/src/coordination.rs:994", "crates/eliot-store/src/coordination.rs:1027", "crates/eliot-store/src/coordination.rs:1090", "crates/eliot-store/src/coordination.rs:2301"], symbols = ["notice_claim", "notice_release", "due_mail_notice_recipients", "settle_notice_terminal_tx"] },
