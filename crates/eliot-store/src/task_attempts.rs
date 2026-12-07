@@ -1125,25 +1125,8 @@ fn task_source_scope_is_bound_on(
     )))
 }
 
-/// Identify the last admitted native turn from committed Runtime evidence.
 fn require_task_terminal_turn(conn: &Connection, scope: &CommandScope) -> Result<()> {
-    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
-    let Some(turn) = turn else {
-        return if matches!(
-            state.as_deref(),
-            None | Some("planned" | "refused" | "confirmed_absent")
-        ) {
-            Ok(())
-        } else {
-            Err(unproven_task_terminal_turn())
-        };
-    };
-    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-    if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
-        Ok(())
-    } else {
-        Err(unproven_task_terminal_turn())
-    }
+    task_terminal_turn_binding(conn, scope).map(|_| ())
 }
 
 fn task_terminal_outcome(
@@ -1169,25 +1152,6 @@ fn task_terminal_outcome(
         .optional()))
 }
 
-// Enable writes in a release whose previous deployable daemon can replay a
-// correction receipt before checking terminal custody. Until then the durable
-// edit remains planned and can still be applied through Stop and Resume.
-const TASK_LIVE_EDIT_WRITES_ENABLED: bool = false;
-
-fn task_revision_input_ready_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
-    if !TASK_LIVE_EDIT_WRITES_ENABLED {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Live edit delivery awaits a rollback-compatible daemon. Stop and resume the Task to use the revised definition.",
-        ));
-    }
-    match require_task_terminal_turn(conn, scope) {
-        Ok(()) => Ok(true),
-        Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 fn unproven_task_terminal_turn() -> Error {
     Error::new(
         ErrorCode::ProcessCustodyUnproven,
@@ -1197,9 +1161,10 @@ fn unproven_task_terminal_turn() -> Error {
 
 type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
 
+/// Identify the last admitted native turn from committed Runtime evidence.
 fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
-    let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, _, bool) = db!(conn
-        .query_row(
+    let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, Option<String>, bool) =
+        db!(conn.query_row(
             "SELECT c.turn_id,c.turn_start_state,
                  (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
                     AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
@@ -1211,34 +1176,30 @@ fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result
                     AND i.state IN ('sending','unknown')))
          FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
             params![scope.task, scope.r#gen, scope.attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?
+            )),
         ));
     if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
         return Err(unproven_task_terminal_turn());
     }
+    if let Some(turn) = &turn {
+        let runtime_id = runtime_id
+            .as_deref()
+            .ok_or_else(unproven_task_terminal_turn)?;
+        if task_terminal_outcome(conn, scope, runtime_id, turn)?.is_none() {
+            return Err(unproven_task_terminal_turn());
+        }
+    } else if !matches!(
+        state.as_deref(),
+        None | Some("planned" | "refused" | "confirmed_absent")
+    ) {
+        return Err(unproven_task_terminal_turn());
+    }
     Ok((turn, state, runtime_id))
-}
-
-/// Return the exact terminal turn a live revision correction must follow.
-/// A confirmed-absent send can already have cleared the custody turn on older
-/// Stores, so recover it only from retained terminal evidence for this Attempt.
-fn task_previous_terminal_turn_on(
-    conn: &Connection,
-    scope: &CommandScope,
-) -> Result<Option<String>> {
-    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
-    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
-    if let Some(turn) = turn {
-        return if task_terminal_outcome(conn, scope, &runtime_id, &turn)?.is_some() {
-            Ok(Some(turn))
-        } else {
-            Err(unproven_task_terminal_turn())
-        };
-    }
-    if state.as_deref() != Some("confirmed_absent") {
-        return Ok(None);
-    }
-    last_task_terminal_turn_on(conn, scope, &runtime_id)
 }
 
 fn last_task_terminal_turn_on(
@@ -1867,7 +1828,11 @@ pub(super) mod runtime {
         /// The old exact turn must settle before a new definition can be sent.
         pub fn task_revision_input_ready(&self, scope: &CommandScope) -> Result<bool> {
             self.ensure_committed_reads()?;
-            task_revision_input_ready_on(&self.connection, scope)
+            match require_task_terminal_turn(&self.connection, scope) {
+                Ok(()) => Ok(true),
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
+                Err(error) => Err(error),
+            }
         }
 
         /// Settle an exact revision outcome. Only absence re-arms a current
@@ -2485,7 +2450,6 @@ pub(super) mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             text: Result<String>,
-            revised_card: Option<&str>,
             now: i64,
         ) -> Result<Option<(String, core::TaskAttemptInitialSendParams)>> {
             scope.validate()?;
@@ -2507,9 +2471,15 @@ pub(super) mod runtime {
                 }
                 let revision_input = intent.intent_kind == TaskIntentKind::RevisionChanged
                     && intent.dispatch_state == TaskDispatchState::Planned;
-                if revision_input && !task_revision_input_ready_on(tx, scope)? {
-                    return Ok(None);
-                }
+                let boundary = if revision_input {
+                    match task_terminal_turn_binding(tx, scope) {
+                        Ok(boundary) => Some(boundary),
+                        Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
                         intent.dispatch_state == TaskDispatchState::Sending
@@ -2564,10 +2534,17 @@ pub(super) mod runtime {
                     ));
                 }
                 let config = super::config_overlay::task_send_config(tx, scope)?;
-                let previous_turn_id = if revision_input {
-                    task_previous_terminal_turn_on(tx, scope)?
-                } else {
-                    None
+                let previous_turn_id = match boundary {
+                    Some((turn, state, runtime_id)) => {
+                        let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
+                        // Older Stores could clear the turn on a confirmed-absent send.
+                        if turn.is_none() && state.as_deref() == Some("confirmed_absent") {
+                            last_task_terminal_turn_on(tx, scope, &runtime_id)?
+                        } else {
+                            turn
+                        }
+                    }
+                    None => None,
                 };
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
@@ -2614,11 +2591,6 @@ pub(super) mod runtime {
                         let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(|| {
                             Error::new(ErrorCode::SourceIntegrity, "Task correction has no open Runtime")
                         })?;
-                        let card = revised_card.ok_or_else(|| {
-                            Error::new(ErrorCode::SourceIntegrity, "Task correction has no revised card")
-                        })?;
-                        // Keep the card digest readable by older Store readers.
-                        reason.reason = Some(core::task_revision_digest(card.as_bytes()));
                         reason.revision_input = true;
                         reason.previous_turn_id.clone_from(&input.previous_turn_id);
                         db!(tx.execute(

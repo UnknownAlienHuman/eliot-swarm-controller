@@ -1176,14 +1176,14 @@ impl WorkspaceManager {
         if !workspace_git_effect_quiescent(&slot) {
             return Ok(None);
         }
+        let scope = eliot_core::ExecutionScope::AgentGeneration {
+            agent_id: preparation.agent.clone(),
+            generation: preparation.target_generation,
+        };
         let (profile, creation_identity) = {
             let store = self.inner.store.lock().await;
             let Some(profile) = self.scratch_reclaim_profile(&store, preparation)? else {
                 return Ok(None);
-            };
-            let scope = eliot_core::ExecutionScope::AgentGeneration {
-                agent_id: preparation.agent.clone(),
-                generation: preparation.target_generation,
             };
             let Some(identity) =
                 store.worktree_cache_identity(&scope, &preparation.worktree_path)?
@@ -1214,6 +1214,14 @@ impl WorkspaceManager {
             .await?;
         let mut reclaimed = 0_u64;
         let mut first_error = None;
+        let policy = SecretPolicy::new(
+            self.inner
+                .secrets
+                .lock_recover()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
         for (index, directory) in scan.directories.iter().enumerate() {
             if self.inner.startup_closed.load(Ordering::SeqCst) {
                 return Ok(None);
@@ -1224,6 +1232,7 @@ impl WorkspaceManager {
                 }
                 return Ok(None);
             }
+            let path = policy.redact_bounded(&directory.to_string_lossy(), 4096);
             let directory = directory.clone();
             let deadline = Instant::now() + GIT_TIME;
             git.confirm_scratch_reclaim(preparation, &scan, deadline)
@@ -1239,10 +1248,6 @@ impl WorkspaceManager {
                 if self.scratch_reclaim_profile(&store, preparation)?.as_ref() != Some(&profile) {
                     return Ok(None);
                 }
-                let scope = eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: preparation.agent.clone(),
-                    generation: preparation.target_generation,
-                };
                 let Some(reservation) = store.reserve_worktree_cache(
                     &preparation.worktree_path,
                     &scope,
@@ -1291,7 +1296,18 @@ impl WorkspaceManager {
                 )
             })?;
             match removed {
-                Ok(bytes) => reclaimed = reclaimed.saturating_add(bytes),
+                Ok(bytes) => {
+                    let item = eliot_core::api::CleanupWorktreeCache {
+                        owner: scope.clone(),
+                        worktree: policy.redact_bounded(&preparation.worktree_path, 4096),
+                        path,
+                        bytes: Some(bytes),
+                    };
+                    let mut store = self.inner.store.lock().await;
+                    let event = store.record_automatic_cache_cleanup(&[item], now_ms())?;
+                    self.publish(&[event]);
+                    reclaimed = reclaimed.saturating_add(bytes);
+                }
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -1475,7 +1491,8 @@ impl WorkspaceManager {
                 Ok(guard) => guard,
                 Err(error) => return removal_preflight_error(&error, "write_guard"),
             };
-        let journal = match write_guard.journal() {
+        let write_limit = crate::update_backup::worktree_acl_write_limit(&self.inner.data_root);
+        let journal = match write_guard.journal(write_limit) {
             Ok(journal) => journal,
             Err(error) => return removal_preflight_error(&error, "write_guard_journal"),
         };

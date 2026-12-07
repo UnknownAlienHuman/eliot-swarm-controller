@@ -3079,6 +3079,7 @@ impl EventProcessor {
         ) {
             self.close_open_tools(&turn_id, &command_id).await?;
         }
+        self.recover_stopped_child_terminals().await;
         let session = self.status.thread_id.clone();
         self.stream_source()
             .commit_session_end(session.as_deref())

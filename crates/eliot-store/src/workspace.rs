@@ -7,6 +7,33 @@ const WORKSPACE_COLUMNS: &str = "agent, target_generation, start_command_id, pro
     repo_common_dir, requested_branch, base_ref, base_oid, worktree_path, frozen_setup,
     phase, setup_index, outcome, updated_at";
 
+/// A Windows ACL undo snapshot includes one path and identity per directory.
+/// Leave room for the rest of the workspace row within its 900 KiB readback cap.
+pub const MAX_WORKTREE_ACL_JOURNAL_BYTES: usize = 768 * 1024;
+
+/// Find a retained undo journal that the selected rollback release cannot read.
+pub fn oversized_worktree_acl_journal(
+    store_path: &std::path::Path,
+    max_bytes: u32,
+) -> Result<Option<(String, i64)>> {
+    let connection =
+        Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error!())?;
+    // Workspace outcomes are persisted as compact JSON. Measure encoded bytes,
+    // as the recovery reader does, including non-ASCII directory paths.
+    connection
+        .query_row(
+            "SELECT agent, journal_bytes FROM (
+                 SELECT agent, length(CAST(json_extract(outcome, '$.removal_write_guard') AS BLOB))
+                     AS journal_bytes FROM workspaces
+             ) WHERE journal_bytes > ?1 ORDER BY agent LIMIT 1",
+            [max_bytes],
+            |row| Ok((format_agent_id(row.get(0)?), row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())
+}
+
 pub(super) fn workspace_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<WorkspacePreparation> {
@@ -1876,12 +1903,14 @@ pub(super) fn admit_workspace_preparation(
         workspace.start_command_id = request.id.clone();
         workspace.target_generation = target;
         workspace.phase = WorkspacePhase::Creating;
-        workspace.outcome = Some(json!({
+        let mut outcome = json!({
             "stage": "creation",
             "reuse": true,
             "native_git_write_dispatched": false,
             "resume_previous": resume_previous,
-        }));
+        });
+        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut outcome);
+        workspace.outcome = Some(outcome);
         workspace.updated_at = now;
         persist_workspace(tx, &old, &workspace)?;
         events.push(workspace_event(tx, &workspace, now)?);
@@ -2723,7 +2752,7 @@ impl Store {
         if let Some(guard) = guard {
             if old.phase != WorkspacePhase::Removing
                 || outcome.contains_key("removal_write_guard")
-                || encode_json(&guard)?.len() > 64 * 1024
+                || encode_json(&guard)?.len() > MAX_WORKTREE_ACL_JOURNAL_BYTES
             {
                 return Err(Error::new(
                     ErrorCode::BadState,

@@ -115,7 +115,9 @@ pub use turn_recovery::{
     TurnStallEvidence,
 };
 pub use usage::ResolvedUsageScope;
-pub use workspace::StandWorkspaceRecord;
+pub use workspace::{
+    MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
+};
 
 /// A retained command whose legacy automation effect still needs reconciliation.
 /// The command ID is the original admission ID used for readback and settlement.
@@ -4867,6 +4869,10 @@ impl Store {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "One Git commit carries the source and workspace checkpoint boundaries"
+    )]
     pub fn record_git_observation(
         &mut self,
         agent: &str,
@@ -4875,10 +4881,12 @@ impl Store {
         hints: &[FileChangeHint],
         through: u64,
         now: i64,
+        checkpoint: bool,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result =
-            self.record_git_observation_inner(agent, generation, snapshot, hints, through, now);
+        let result = self.record_git_observation_inner(
+            agent, generation, snapshot, hints, through, now, checkpoint,
+        );
         self.fault_on_persistence_error(&result);
         result
     }
