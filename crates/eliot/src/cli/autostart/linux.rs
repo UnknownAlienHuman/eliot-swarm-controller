@@ -1,5 +1,8 @@
 use super::super::support::{Failure, print_value};
-use eliot_daemon::DataDir;
+use super::{
+    MAX_OUTPUT_BYTES, canonical_data_dir, canonical_missing_path, canonical_path, io_failure,
+    safe_output,
+};
 use eliot_daemon::crash::DAEMON_RESTART_LIMIT;
 use serde_json::{Value, json};
 use std::{
@@ -7,7 +10,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 #[expect(
@@ -18,7 +21,6 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 struct UnitPlan {
     data_dir: PathBuf,
@@ -31,7 +33,7 @@ struct UnitPlan {
     failure_contents: String,
 }
 
-pub(super) async fn install(
+pub(crate) async fn install(
     data_dir: &Path,
     json_output: bool,
     dry_run: bool,
@@ -88,7 +90,7 @@ pub(super) async fn install(
     Ok(0)
 }
 
-pub(super) async fn uninstall(
+pub(crate) async fn uninstall(
     data_dir: &Path,
     json_output: bool,
     dry_run: bool,
@@ -145,7 +147,12 @@ fn build_plan(
     create_data_dir: bool,
     allow_missing_data_dir: bool,
 ) -> Result<UnitPlan, Failure> {
-    let data_root = canonical_data_dir(data_dir, create_data_dir, allow_missing_data_dir)?;
+    let data_root = canonical_data_dir(
+        data_dir,
+        create_data_dir,
+        allow_missing_data_dir,
+        data_dir_failure,
+    )?;
     let executable =
         env::current_exe().map_err(|error| io_failure("locate Swarm executable", error))?;
     let executable = canonical_path(&executable, "Swarm executable")?;
@@ -180,32 +187,6 @@ fn build_plan(
     })
 }
 
-fn canonical_data_dir(
-    data_dir: &Path,
-    create_data_dir: bool,
-    allow_missing_data_dir: bool,
-) -> Result<PathBuf, Failure> {
-    if create_data_dir {
-        let private_dir = DataDir::open(data_dir).map_err(data_dir_failure)?;
-        return canonical_path(private_dir.path(), "data directory");
-    }
-    match fs::symlink_metadata(data_dir) {
-        Ok(_) => {
-            let private_dir =
-                eliot_client::DataDir::open_existing(data_dir).map_err(data_dir_failure)?;
-            canonical_path(private_dir.path(), "data directory")
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_missing_data_dir => {
-            canonical_missing_path(data_dir, "data directory")
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Failure::new(
-            1,
-            "cannot plan daemon autostart because the data directory does not exist",
-        )),
-        Err(error) => Err(io_failure("inspect the private data directory", error)),
-    }
-}
-
 fn systemd_user_config_dir() -> Result<PathBuf, Failure> {
     let config_home = match env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -228,70 +209,7 @@ fn systemd_user_config_dir() -> Result<PathBuf, Failure> {
     )
 }
 
-fn canonical_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| io_failure(&format!("canonicalize {label}"), error))?;
-    validate_absolute_path(&canonical, label)
-}
-
-fn canonical_missing_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map_err(|error| io_failure("locate current directory", error))?
-            .join(path)
-    };
-    if absolute
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(Failure::new(
-            2,
-            format!("{label} paths may not contain parent traversal"),
-        ));
-    }
-    let mut ancestor = absolute.clone();
-    let mut missing = Vec::new();
-    loop {
-        match fs::metadata(&ancestor) {
-            Ok(metadata) => {
-                if !metadata.is_dir() {
-                    return Err(Failure::new(
-                        2,
-                        format!("the existing {label} ancestor is not a directory"),
-                    ));
-                }
-                let mut resolved = canonical_path(&ancestor, label)?;
-                for component in missing.iter().rev() {
-                    resolved.push(component);
-                }
-                return validate_absolute_path(&resolved, label);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = ancestor.file_name().ok_or_else(|| {
-                    Failure::new(
-                        2,
-                        format!("cannot resolve {label} without an existing ancestor"),
-                    )
-                })?;
-                missing.push(name.to_os_string());
-                ancestor = ancestor
-                    .parent()
-                    .ok_or_else(|| {
-                        Failure::new(
-                            2,
-                            format!("cannot resolve {label} without an existing ancestor"),
-                        )
-                    })?
-                    .to_path_buf();
-            }
-            Err(error) => return Err(io_failure(&format!("inspect a {label} ancestor"), error)),
-        }
-    }
-}
-
-fn validate_absolute_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
+pub(super) fn validate_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
     if !path.is_absolute() {
         return Err(Failure::new(2, format!("{label} must be an absolute path")));
     }
@@ -619,24 +537,4 @@ fn data_dir_failure(error: eliot_core::Error) -> Failure {
             error.message, error.code
         ),
     )
-}
-
-fn safe_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .take(400)
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
-fn io_failure(action: &str, error: std::io::Error) -> Failure {
-    Failure::new(1, format!("{action}: {error}"))
 }
