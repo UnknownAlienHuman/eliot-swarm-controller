@@ -220,3 +220,35 @@ fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
         ),
     )
 }
+
+/// Resolve the vendor binary for quota reads: the discovery-selected native
+/// payload, refused when the file or any ancestor redirects through a link,
+/// junction, or mount point. Quota executes this binary directly and never
+/// runs the launcher script.
+#[cfg(windows)]
+pub(crate) fn verified_quota_binary() -> core::Result<PathBuf> {
+    let unavailable =
+        || core::Error::new(ErrorCode::Unsupported, "Muse vendor binary is unavailable");
+    let binary = candidate_paths()
+        .map_err(|_| unavailable())?
+        .into_iter()
+        .next()
+        .ok_or_else(unavailable)?;
+    for ancestor in binary.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|_| unavailable())?;
+        if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+            return Err(unavailable());
+        }
+    }
+    if !binary.is_file() {
+        return Err(unavailable());
+    }
+    Ok(binary)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}

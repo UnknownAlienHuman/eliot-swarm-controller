@@ -1,5 +1,6 @@
 //! Translation of the vendor's one-shot subscription allowance command.
 
+#[cfg(not(windows))]
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaEvidence, QuotaWindowBounds};
 use eliot_plugin::quota;
@@ -18,31 +19,17 @@ pub(crate) async fn read(
     params: eliot_plugin::protocol::QuotaReadParams,
 ) -> eliot_core::Result<Value> {
     use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_with_stderr};
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
     use tokio::time::Instant;
 
     if let Some(reason) = crate::capabilities::route_refusal(&params.profile, &params.environment) {
         return Err(quota::environment(reason));
     }
-    let launcher = Path::new(crate::install::LAUNCHER_DIR).join(".muse-launcher.ps1");
-    if !launcher.is_file() {
-        return Err(eliot_core::Error::new(
-            ErrorCode::Unsupported,
-            "Muse vendor launcher is unavailable",
-        ));
-    }
+    let binary = crate::install::verified_quota_binary()?;
     let environment = params
         .environment
         .as_object()
         .ok_or_else(|| quota::environment("Muse quota environment is unavailable"))?;
-    let system_root = environment
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("SystemRoot"))
-        .and_then(|(_, value)| value.as_str())
-        .map(Path::new)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| quota::environment("Windows PowerShell is unavailable"))?;
-    let shell = system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     #[expect(
         clippy::disallowed_methods,
         reason = "The Muse allowance reader bounds and owns this metadata process."
@@ -51,7 +38,7 @@ pub(crate) async fn read(
         clippy::disallowed_types,
         reason = "The command is executed within the daemon-owned metadata plugin."
     )]
-    let mut command = tokio::process::Command::new(shell);
+    let mut command = tokio::process::Command::new(&binary);
     command
         .env_clear()
         .envs(environment.iter().filter_map(|(name, value)| {
@@ -64,15 +51,6 @@ pub(crate) async fn read(
         .env("TBH_CREDENTIAL_BACKEND", "file")
         .env("MUSE_LOGIN", "0")
         .env("MUSE_NO_AUTO_UPDATE", "1")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(launcher)
         .args(["usage", "--json"]);
     if let Some(channel) = crate::install::installed_channel() {
         command.env("MUSE_CHANNEL", channel);
