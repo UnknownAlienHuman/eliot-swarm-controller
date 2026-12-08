@@ -130,7 +130,6 @@ impl GitProbe {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut digest = Sha256::new();
-        let mut total_bytes = 0;
         for entry in &work.dirty {
             hash_dirty_entry(&mut digest, entry);
             let object = entries.get(entry.path.as_str());
@@ -148,27 +147,33 @@ impl GitProbe {
                 })
                 .filter(|oid| is_git_oid(oid))
                 .ok_or_else(content_mismatch)?;
-            let blob = self
-                .run_scoped(
-                    root,
-                    &["cat-file", "blob", oid],
-                    &overrides,
-                    &[],
-                    deadline,
-                    Some(binding),
-                )
-                .await?;
-            if blob.code != 0 {
+            // Stream the blob through the digest in bounded memory: the
+            // proof reproduces digests the fingerprint no longer caps.
+            let command =
+                self.build_command(root, &["cat-file", "blob", oid], &overrides, Some(binding))?;
+            let (code, file) = Self::capture_git(command, &[], deadline, |stdout| async move {
+                let mut reader = stdout;
+                let mut file_hasher = Sha256::new();
+                let mut chunk = vec![0_u8; DIGEST_CHUNK_BYTES];
+                let mut len = 0_u64;
+                loop {
+                    let read = reader
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| unavailable("Git blob read failed"))?;
+                    if read == 0 {
+                        break;
+                    }
+                    file_hasher.update(&chunk[..read]);
+                    len += read as u64;
+                }
+                Ok((len, file_hasher.finalize()))
+            })
+            .await?;
+            if code != 0 {
                 return Err(unavailable("could not read Git blob"));
             }
-            let size = blob.stdout.len() as u64;
-            total_bytes += size;
-            if size > WORK_UNTRACKED_MAX_BYTES_PER_FILE
-                || total_bytes > WORK_UNTRACKED_MAX_TOTAL_BYTES
-            {
-                return Err(unavailable("commit paths exceed the observation bound"));
-            }
-            hash_dirty_file(&mut digest, &blob.stdout);
+            hash_file_digest(&mut digest, file.0, file.1.as_slice());
         }
         if hex_digest(digest.finalize().as_slice()) != work.digest {
             return Err(content_mismatch());
