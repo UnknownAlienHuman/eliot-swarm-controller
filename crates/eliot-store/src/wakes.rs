@@ -629,6 +629,13 @@ fn parse_agent_principal(principal: &str) -> Result<(i64, String, i64)> {
     Ok((agent_num, format_agent_id(agent_num), generation))
 }
 
+pub(super) fn delete_agent_tree_wakes_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM agent_wakes WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 pub(super) fn cancel_unsubmitted_wakes_on_stop(
     tx: &Transaction<'_>,
     agent: i64,

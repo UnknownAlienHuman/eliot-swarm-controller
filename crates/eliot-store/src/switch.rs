@@ -34,6 +34,26 @@ const REQUESTED_BY: &str = "requested_by";
 const TARGET_PROJECT: &str = "switch_target_project";
 const PROVIDER_ROUTE_WITHHELD: ErrorCode = ErrorCode::ProviderRouteWithheld;
 
+pub(super) fn advance_deleted_successor_chain_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE agent_successors SET successor =
+                 (SELECT next.successor FROM agent_successors next
+                  WHERE next.agent = agent_successors.successor)
+             WHERE successor IN (SELECT id FROM deleted_agents)
+               AND agent NOT IN (SELECT id FROM deleted_agents)
+               AND EXISTS (SELECT 1 FROM agent_successors next
+                           WHERE next.agent = agent_successors.successor)",
+        [],
+    )
+}
+
+pub(super) fn delete_agent_tree_successors_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    tx.execute(
+        "DELETE FROM agent_successors WHERE agent IN (SELECT id FROM deleted_agents)",
+        [],
+    )
+}
+
 pub type SwitchLiveCheckout = (String, i64, String, String);
 
 pub struct SwitchReservation<'a> {

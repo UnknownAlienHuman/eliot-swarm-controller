@@ -999,71 +999,45 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()>
     // A deleted holder passes the worktree on to its own successor, so an
     // earlier source in the chain never regains a worktree someone else holds.
     for _ in 0..64 {
-        let moved = delete_db!(tx.execute(
-            "UPDATE agent_successors SET successor =
-                 (SELECT next.successor FROM agent_successors next
-                  WHERE next.agent = agent_successors.successor)
-             WHERE successor IN (SELECT id FROM deleted_agents)
-               AND agent NOT IN (SELECT id FROM deleted_agents)
-               AND EXISTS (SELECT 1 FROM agent_successors next
-                           WHERE next.agent = agent_successors.successor)",
-            []
-        ));
+        let moved = delete_db!(switch::advance_deleted_successor_chain_tx(tx));
         if moved == 0 {
             break;
         }
     }
     // A deleted terminal successor still proves that a surviving source
     // generation handed off. Keep that no-FK row as its durable fence.
-    delete_db!(tx.execute(
-        "DELETE FROM agent_successors WHERE agent IN (SELECT id FROM deleted_agents)",
-        []
-    ));
+    delete_db!(switch::delete_agent_tree_successors_tx(tx));
     delete_db!(config_overlay::delete_agent_tree_configs_tx(tx));
     delete_db!(agent_edits::delete_agent_tree_edits_tx(tx));
-    for (table, column) in [("workspaces", "agent"), ("agent_wakes", "agent")] {
-        delete_db!(tx.execute(
-            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
-            []
-        ));
-    }
+    delete_db!(workspace::delete_agent_tree_workspaces_tx(tx));
+    delete_db!(wakes::delete_agent_tree_wakes_tx(tx));
     delete_db!(background_wakes::delete_agent_tree_background_wakes_tx(tx));
     delete_db!(delete_agent_tree_turns(tx));
     delete_db!(native_events::delete_agent_tree_pending_requests_tx(tx));
     delete_db!(delete_agent_tree_source_owners_tx(tx));
     delete_db!(crate::source_state::delete_agent_tree_rows(tx));
-    for (table, column) in [
-        ("session_usage", "agent"),
-        ("goals", "agent"),
-        ("goal_markers", "agent"),
-        ("claims", "agent"),
-    ] {
+    delete_db!(native_events::delete_agent_tree_session_usage_tx(tx));
+    for (table, column) in [("goals", "agent"), ("goal_markers", "agent")] {
         delete_db!(tx.execute(
             &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
             []
         ));
     }
+    delete_db!(attribution::delete_agent_tree_claims_tx(tx));
     delete_db!(capacity::delete_agent_tree_owned_exits_tx(tx));
     delete_db!(coordination::delete_agent_tree_notices(tx));
     delete_db!(coordination::delete_agent_tree_attention_wakes_tx(tx));
     delete_db!(digests::delete_agent_tree_digests_tx(tx));
+    delete_db!(cleanup::delete_agent_tree_artifacts_tx(tx));
+    delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
+    delete_db!(work_truth::delete_agent_tree_git_checkpoints_tx(tx));
     delete_db!(tx.execute(
-        "DELETE FROM artifacts WHERE agent IN (SELECT id FROM deleted_agents)",
+        "DELETE FROM git_checkpoint_restore_points WHERE agent IN (SELECT id FROM deleted_agents)",
         []
     ));
-    delete_db!(chat_organization::delete_agent_tree_chat_overlays_tx(tx));
-    for (table, column) in [
-        ("git_checkpoints", "agent"),
-        ("git_checkpoint_restore_points", "agent"),
-        ("git_work_tasks", "agent"),
-    ] {
-        delete_db!(tx.execute(
-            &format!("DELETE FROM {table} WHERE {column} IN (SELECT id FROM deleted_agents)"),
-            []
-        ));
-    }
+    delete_db!(work_truth::delete_agent_tree_git_work_tasks_tx(tx));
     delete_db!(native_children::delete_agent_tree_registrations_tx(tx));
-    delete_db!(tx.execute("DELETE FROM messages WHERE recipient IN (SELECT id FROM deleted_agents) OR sender IN (SELECT 'a'||id FROM deleted_agents)",[]));
+    delete_db!(coordination::delete_agent_tree_messages(tx));
     // Mark a conservative history floor before removing individual retained events.
     delete_db!(retention::advance_rule_history_for_deleted_agents_tx(tx));
     delete_db!(crate::event_coverage::record_event_pruning_tx(

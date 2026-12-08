@@ -56,13 +56,13 @@ callers = []
 [[table]]
 name = "agent_successors"
 owner = "src/switch.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/switch.rs"]
 
 [[table]]
 name = "agent_wakes"
 owner = "src/wakes.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/wake.rs"]
 
 [[table]]
@@ -132,7 +132,7 @@ callers = ["src/router/launch_queue.rs"]
 [[table]]
 name = "artifacts"
 owner = "src/cleanup.rs"
-legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/workspace.rs"]
+legacy_writers = []
 callers = [
     "src/operator.rs",
     "src/plugin_host/host.rs",
@@ -225,7 +225,7 @@ callers = ["src/router/cleanup/delete.rs"]
 [[table]]
 name = "claims"
 owner = "src/attribution.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/attribution.rs", "src/router/child_run.rs", "src/router/patch_digest.rs"]
 
 [[table]]
@@ -366,7 +366,7 @@ callers = []
 [[table]]
 name = "git_checkpoints"
 owner = "src/work_truth.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/router.rs",
     "src/router/context_notes.rs",
@@ -407,7 +407,7 @@ callers = ["src/router/task_records.rs"]
 [[table]]
 name = "git_work_tasks"
 owner = "src/work_truth.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/router/context_notes.rs", "src/router/task_card.rs", "src/router/work_truth.rs"]
 
 [[table]]
@@ -539,12 +539,7 @@ callers = ["src/router/launch_queue.rs"]
 [[table]]
 name = "messages"
 owner = "src/coordination.rs"
-legacy_writers = [
-    "src/agent_lifecycle.rs",
-    "src/lib.rs",
-    "src/native_events.rs",
-    "src/retention.rs",
-]
+legacy_writers = []
 callers = ["src/router.rs", "src/router/coordination.rs", "src/router/disk_usage.rs"]
 
 [[table]]
@@ -719,7 +714,7 @@ callers = ["src/daemon.rs", "src/router/settings_repair.rs", "src/update_backup.
 [[table]]
 name = "session_usage"
 owner = "src/native_events.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = ["src/plugin_host/host/source_intake.rs"]
 
 [[table]]
@@ -920,7 +915,7 @@ callers = ["src/router/work_truth.rs"]
 [[table]]
 name = "workspaces"
 owner = "src/workspace.rs"
-legacy_writers = ["src/agent_lifecycle.rs"]
+legacy_writers = []
 callers = [
     "src/monitor.rs",
     "src/router.rs",
