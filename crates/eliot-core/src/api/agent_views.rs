@@ -611,6 +611,27 @@ impl AgentSummary {
         Ok(())
     }
 
+    /// Drop a native notice this summary cannot vouch for: one bound to a
+    /// generation or turn the summary does not reference. The producer
+    /// binds notices to the latest lifecycle turn, which outruns the
+    /// latest *completed* turn whenever a turn started but never
+    /// completed (crash, stop, or a Store copy with scrubbed active
+    /// turns); the notice itself is well-formed, only its binding is
+    /// stale. Producers call this so one odd row never aborts a whole
+    /// list or a daemon update; readers of older daemons apply the same
+    /// rule before validating. Malformed notices are left for
+    /// [`Self::validate`] to reject as before.
+    pub fn retain_bound_native_notice(&mut self) {
+        let bound = self.native_notice.as_ref().is_none_or(|notice| {
+            notice.generation == self.generation
+                && Some(notice.turn_id.as_str())
+                    == self.active_turn.as_deref().or(self.last_turn_id.as_deref())
+        });
+        if !bound {
+            self.native_notice = None;
+        }
+    }
+
     /// Fleet token count for this summary plus its provenance scope:
     /// `"turn"` for the newest terminal turn's native turn usage,
     /// `"session"` for the session-snapshot fallback. Every fleet surface
