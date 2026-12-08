@@ -16,7 +16,7 @@
 
 **Статус.** Целевой контракт этапа 1; количество методов прежнего кода не является требованием нового API. [STATUS.md](../STATUS.md) хранит границы проверенного.
 
-Донор: `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `update.rs:835–840` (служебный код 130), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Детали выноса и вызывающие — [code-map.toml](../code-map.toml). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2855`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`.
+Донор: `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `crates/eliot-client/src/startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. CLI на базе `8e3502d5`: `crates/eliot/src/cli/args.rs:37–64,583–645` (clap, flags, exit codes, текстовый ввод), `support.rs:259–295,346–375,423–521` (id, submit, wait, вывод), `waits.rs:184–245`, `reads.rs:1383–1552` (bounded read retry и watch), `update.rs:835–840` (служебный код 130), `crates/eliot/src/main.rs:16–26,79–180,269–278` (порядок старта, выбор runtime и ошибки). Identity/env: `crates/eliot-daemon/src/daemon.rs:2700–2825` (проверки роли и owner fallback), `config.rs:3239` (резервные имена env), `scripts.rs:251` и `plugin_host/host.rs:4016` (очистка роли и запрет fallback). Пределы: `crates/eliot-daemon/src/daemon.rs:42` (локальный RPC 4 МиБ), `crates/eliot-core/src/diagnostics.rs:58` (diagnostics 16 КиБ), `crates/eliot-core/src/limits.rs:5–12` (другие transport/text budgets). Детали выноса и вызывающие — [code-map.toml](../code-map.toml). Stage 7 source anchors: committed wait projection at `crates/eliot-store/src/owner_inbox.rs:2855`, and scoped detector steer at `crates/eliot-daemon/src/router/command/task_execution.rs:497`. Canonical CLI forms quoted here because bare `save`, `remove`, `close` and `models` collide with old-code guard symbols: `swarm settings save <FILE>` persists daemon settings from a bounded JSON file; `swarm worktree remove <AGENT>` deletes a terminal Agent's clean worktree while retaining its branch; `swarm goal round close --round <KEY> <AGENT>` replays an exact retained custody-close receipt; `swarm models` reads a harness native model catalogue through its own read-only method.
 
 ## Запись реестра
 
@@ -81,7 +81,7 @@ CLI передаёт точный путь собственного исполн
 - `--help`, `-h`, `--version`, `swarm help <команда>` и пустой `swarm` работают локально. Help содержит смысл результата, обязательные аргументы, пример, режим ожидания и exit codes; показывает только подключённые команды. Help/version остаются текстовыми запросами с кодом 0, в том числе рядом с `--json`. `--` завершает разбор опций. Внешнему процессу передаются отдельные native argv; shell-строка из пользовательского текста не собирается.
 - Для команд с телом сообщения поддержать взаимоисключающие позиционный текст, `--text-file PATH`, `--text-file -` (stdin). У команды с обязательным телом выбран ровно один источник; у команды с необязательным телом отсутствие сохраняет прежний смысл. Stdin читается только по явному `-`, до RPC, с пределом размера и обработкой EOF/ошибки; буквальный файл `-` указывается как `./-` или `.\-`. Тело — UTF-8, максимум существующих 512 КиБ; проверка считает байты после кодирования, не символы. Начальный UTF-8 BOM file/stdin считается маркером кодировки и снимается один раз до проверки тела; чтение ограничено лимитом тела, тремя байтами возможного BOM и одним байтом для обнаружения превышения. Невалидный UTF-8, включая UTF-16 с BOM, отклоняется; угадывания кодировки или автоматической перекодировки нет. Завершающие переводы строк сохраняются, CRLF не нормализуется; семантическая валидация одинакова для argv/file/stdin. Path/argv сохраняют native представление и не проходят через lossy UTF-8; `--source` остаётся ссылкой на материал, не источником текста.
 - Клиентские опции с несколькими источниками явно описывают приоритет: флаг → документированная переменная окружения → клиентская настройка → default. Невалидное явно заданное значение даёт ошибку, не скрытый fallback. Это не меняет владельца серверной конфигурации. Контекст проекта разрешается для каждого вызова из явного селектора или однозначной привязки worktree; глобального «последнего выбранного проекта» нет. Identity/роль Attempt берутся из аутентификации, а не из имени проекта или переменной окружения.
-- Completion генерируется из того же clap-дерева; базовая генерация для Bash, Zsh, Fish и PowerShell не подключается к демону и не запускает плагины. Динамические подсказки, если понадобятся, ограничены временем и разрешённым read-only каталогом, без auto-start и побочных эффектов. Собственный shell parser, DSL или NLP-диспетчер для базового CLI не нужен.
+- Completion генерируется из того же clap-дерева; базовая генерация для Bash, Zsh, Fish, PowerShell и Elvish не подключается к демону и не запускает плагины. Динамические подсказки, если понадобятся, ограничены временем и разрешённым read-only каталогом, без auto-start и побочных эффектов. Собственный shell parser, DSL или NLP-диспетчер для базового CLI не нужен.
 
 ### Вывод, ошибки и терминал
 
@@ -265,6 +265,227 @@ Fluent opens individual Task decisions in the same Task detail from the Project 
 For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
 
 Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+
+## Subcommand index
+
+One-line reference for owner-facing subcommands; purposes and argument shapes follow `<subcommand> --help`. Four canonical forms live in the block Donor note above because their names collide with old-code guard symbols.
+
+**setup**
+- `swarm completion <SHELL>` — generate shell completions without connecting to the daemon.
+- `swarm mcp` — serve one generic { method, params } MCP tool over stdio (default) or loopback StreamableHTTP.
+- `swarm status` — read daemon state without starting a daemon.
+- `swarm doctor` — report harness self-checks and missing profile executables.
+
+**cleanup**
+- `swarm cleanup plan` — list eligible cleanup candidates with measured bytes.
+- `swarm cleanup apply <PLAN_ID>` — apply one saved cleanup plan.
+- `swarm cleanup apply-all` — apply cleanup across a scope without a saved plan.
+- `swarm cleanup status <ID>` — read a cleanup job admitted by apply or apply-all.
+
+**artifact**
+- `swarm artifact reconcile <ARTIFACT>` — re-read an unknown artifact as Owner without performing cleanup.
+- `swarm artifact register --kind <KIND> --purpose <PURPOSE> <PATH>` — register an artifact directory owned by this Agent generation.
+
+**settings**
+- `swarm settings read` — read settings sections and bounded author history.
+- settings persistence: see the block Donor note for the canonical form.
+- `swarm settings claude-cmd <PROFILE>` — replace one missing Claude executable path or restore automatic selection.
+
+**config**
+- `swarm config get` — read the accepted definition and revision.
+- `swarm config edit --expected-rev <REVISION> <FILE>` — replace the definition from a bounded TOML file.
+
+**extension**
+- `swarm extension run <NAME>` — start a configured owner extension and pass arguments after -- to it.
+
+**routes**
+- `swarm routes get` — read the accepted definition and revision.
+- `swarm routes edit --expected-rev <REVISION> <FILE>` — replace the definition from a bounded TOML file.
+- `swarm routes qualification` — read qualification and refusal reasons for accepted routes.
+- `swarm routes qualify <ROUTE_ID>` — check an accepted route's launch prerequisites.
+
+**workflow**
+- `swarm workflow get` — read the accepted definition and revision.
+- `swarm workflow edit --expected-rev <REVISION> <FILE>` — replace the definition from a bounded TOML file.
+
+**triggers**
+- `swarm triggers get` — read the accepted trigger definition and firing checkpoints.
+- `swarm triggers edit --expected-rev <REVISION> [FILE]` — replace the trigger definition from a bounded TOML file or inline TOML.
+- `swarm triggers folder-intake --expected-rev <REVISION> <TRIGGER>` — manually admit the newest supported folder brief for a folder trigger.
+
+**daemon**
+- `swarm daemon` — start the local daemon, detached unless --foreground.
+- `swarm daemon stop` — shut down the running daemon.
+- `swarm daemon install` — install current-user daemon autostart.
+- `swarm daemon uninstall` — delete this data directory's verified current-user autostart.
+- `swarm daemon update [RELEASE]` — drain admitted work and start a new daemon release.
+
+**auth**
+- `swarm auth login --harness <HARNESS>` — queue or reopen the Owner login action for one harness.
+
+**stand**
+- `swarm stand up --root <ROOT>` — initialize a fresh private daemon and scratch Git repository.
+- `swarm stand down <PATH>` — drain the private daemon and delete this stand's files.
+- `swarm stand list` — list registered stands with expiry and liveness status.
+- `swarm stand prune` — tear down expired registered stands.
+
+**maintenance**
+- `swarm maintenance run` — run one bounded retention pass now and report pruned counts.
+- `swarm maintenance compact` — compact an existing Store offline and enable incremental vacuum.
+
+**store**
+- `swarm store compact` — rebuild the Store and enable incremental vacuum after a disk-space preflight.
+- `swarm store retention-preview` — estimate retention effects from a read-only Store snapshot.
+
+**provider**
+- `swarm provider holds` — read one bounded page of durable provider holds.
+- `swarm provider clear-hold --corrective-evidence <EVIDENCE> <SCOPE>` — clear a provider hold with exact owner corrective evidence.
+
+**project**
+- `swarm project list` — list owner-registered projects and their authority bounds.
+- `swarm project show <ID>` — show one owner-registered project readback.
+- `swarm project overview` — read one project team or every team with fleet totals.
+- `swarm project assignment` — read or change current project manager assignments.
+- `swarm project assignment get <PROJECT>` — read a project's current assignment.
+- `swarm project assignment usage <PROJECT>` — read turn usage for an assignment epoch, or the project's unattributed turns.
+- `swarm project assignment claim <PROJECT> [AGENT]` — claim as the current Agent, or explicitly name a manager at a revision.
+- `swarm project assignment launch --profile <PROFILE> <PROJECT>` — reserve and launch the manager using an approved profile.
+- `swarm project assignment release --epoch <EPOCH> <PROJECT>` — release an assignment using its current epoch.
+- `swarm project broadcast <PROJECT> [text]` — queue soonest context for every visible working Agent in a project.
+- `swarm project budget --revision <REVISION> <PROJECT>` — change unused manager capacity or priority within the Owner grant.
+- `swarm project transfer --revision <REVISION> <PROJECT>` — transfer an assignment to another manager.
+- `swarm project transfer --revision <REVISION> <PROJECT> begin` — fence the current manager and report drain blockers.
+- `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT>` — select an eligible idle manager or provision a replacement under policy.
+- `swarm project transfer --revision <REVISION> <PROJECT> commit <INTENT> [DESTINATION]` — atomically move the assignment to the exact destination generation.
+- `swarm project transfer --revision <REVISION> <PROJECT> cancel <INTENT>` — cancel the intent and lift the source drain fence.
+
+**goal**
+- `swarm goal retirement-status` — read the durable retirement gate for the legacy Agent Goal driver.
+- `swarm goal set <AGENT>` — replay an accepted legacy Agent Goal set; new work uses task create.
+- `swarm goal show <AGENT>` — show the Goal definition, counters, budgets and limits.
+- `swarm goal pause <AGENT>` — replay an exact retained pause receipt; fresh mutations are retired.
+- `swarm goal clear <AGENT>` — replay an exact retained clear receipt; fresh mutations are retired.
+- `swarm goal resume <AGENT>` — replay an exact retained resume receipt; fresh mutations are retired.
+- `swarm goal round [AGENT]` — replay an exact retained round receipt; fresh mutations are retired.
+- goal round custody receipts: see the block Donor note for the canonical form.
+
+**task**
+- `swarm task done [text]` — record successful completion for the authenticated Task Attempt.
+- `swarm task note [text]` — record a note for the authenticated Task Attempt.
+- `swarm task blocked [text]` — record a blocking reason for the authenticated Task Attempt.
+- `swarm task create --project <PROJECT>` — create a Task under a registered Project from a complete JSON definition.
+- `swarm task adopt <FILE>` — admit a released Muse session using a JSON request with a retained adoption ID.
+- `swarm task edit --task-id <TASK_ID>` — edit fields or replace the complete definition of a ready, claimed, running, or held Task.
+- `swarm task cancel --task-id <TASK_ID> --expected-rev <EXPECTED_REV> --reason <REASON>` — cancel a Task at the expected revision.
+- `swarm task stop --task-id <TASK_ID> --expected-rev <EXPECTED_REV> --reason <REASON>` — pause a Task at the expected revision.
+- `swarm task resume --task-id <TASK_ID> --expected-rev <EXPECTED_REV>` — lift the owner pause from a Task at the expected revision.
+- `swarm task steer --expected-rev <EXPECTED_REV> --gen <GENERATION> --attempt-id <ATTEMPT_ID> <TASK_ID> <text>` — deliver text to the current Task Attempt turn.
+- `swarm task interrupt --expected-rev <EXPECTED_REV> --gen <GENERATION> --attempt-id <ATTEMPT_ID> <TASK_ID>` — interrupt the current Task Attempt turn.
+- `swarm task turn-control <TASK_ID> <OP_ID>` — read a retained Task turn-control operation.
+- `swarm task infra-fixed --task-id <TASK_ID> --expected-rev <EXPECTED_REV>` — retry an infrastructure-held Task after repairing the cause.
+- `swarm task gate --task-id <TASK_ID>` — read the current Owner gate for one Task.
+- `swarm task gate-decide --task-id <TASK_ID> --expected-rev <EXPECTED_REV> --gate-id <GATE_ID>` — decide the current Owner gate at the expected Task revision.
+- `swarm task list` — list durable Tasks after an opaque cursor.
+- `swarm task get --task-id <TASK_ID>` — read one Task section, or detail for retained Attempt, turn and Stop WIP receipts.
+- `swarm task manager-start --task-id <TASK_ID> --expected-rev <EXPECTED_REV>` — start a manager Attempt to plan an aggregate Task.
+
+**agent session**
+- `swarm launch [PROMPT]` — start an Agent using the named profile.
+- `swarm send <AGENT> [text]` — send text to an existing Agent.
+- `swarm resume <AGENT> [PROMPT]` — resume a retained native session, optionally with new input.
+- `swarm steer <AGENT> [text]` — steer the exact active turn.
+- `swarm inject <AGENT> [text]` — add context at the soonest available point or at a specified point.
+- `swarm interrupt <AGENT>` — interrupt the controlled session or bind to a specific turn.
+- `swarm compact <AGENT>` — compact an Agent's context at an idle boundary.
+- `swarm approve <AGENT>` — approve a pending native request.
+- `swarm deny <AGENT>` — deny a pending native request.
+- `swarm answer --answers-file <PATH> <AGENT>` — answer a pending native question from a bounded JSON file.
+- `swarm configure <AGENT_OR_TASK>` — set a live Agent's model or effort, or a Task Attempt's effort, for its next turn.
+- `swarm wait [ID]...` — wait for a frozen set of child commands/turns with all/any semantics.
+- `swarm digest --to <AGENT> [ID]...` — register a durable completion digest delivering one coalesced parent mailbox result.
+
+**observation**
+- `swarm discover --profile <PROFILE>` — discover one page of native sessions through an explicit profile.
+- `swarm harnesses` — list installed harness executables with versions.
+- model catalogues: see the block Donor note for the canonical form.
+- `swarm quota --harness <HARNESS>` — read provider-supported account quota with timestamp, scope, status and details when supported.
+- `swarm attach --profile <PROFILE> --harness <HARNESS> --scope <SCOPE> --ref <REF>` — replay a retained observer attach by its original ID.
+- `swarm heavy [AGENT]` — read heavy child-process episodes with per-Agent totals over a window.
+- `swarm launch-queue [INTENT]` — read one queued launch intent or list pending launches and assignment waits.
+- `swarm ls` — list compact Agent summaries in your scope.
+- `swarm top` — list compact Agent summaries with cached observations in your scope.
+- `swarm show <AGENT>` — show one Agent.
+- `swarm processes <AGENT>` — read one page of an Agent's process records.
+- `swarm stats <AGENT>` — read an Agent's ephemeral process statistics.
+- `swarm usage [AGENT]` — read bounded usage totals with explicit coverage for one Agent, project or tree.
+- `swarm git-status <AGENT>` — read the current Git snapshot for an Agent's workspace.
+- `swarm patch-digest <AGENT>` — digest an Agent's patch for review.
+- `swarm diff <AGENT>` — read one bounded workspace patch.
+- `swarm edits <AGENT>` — read one page of edits attributed to an Agent by native file-change hints.
+- `swarm autonomy` — read Swarm autonomy counts for the last 24 hours (owner only).
+- `swarm unarchive <AGENT>` — restore an archived Agent tree.
+- `swarm watch [AGENT]` — follow new committed events; use --after to replay retained history.
+- `swarm result <AGENT>` — read an Agent's retained turn results.
+- `swarm history --view <VIEW> <AGENT>` — read a retained observer subject.
+- `swarm who` — show current workers and their file areas.
+- `swarm identity` — read your authenticated identity and allowed scopes.
+
+**lifecycle**
+- `swarm detach <AGENT>` — logically detach a retired observer binding from an Agent generation.
+- `swarm stop <AGENT>` — stop an Agent.
+- `swarm archive <AGENT>` — hide an idle or ended (stopped, failed or lost) Agent tree.
+- `swarm delete <AGENT>` — delete stopped or failed Agent tree records after custody drains, preserving files.
+
+**hierarchy**
+- `swarm reparent --parent <MANAGER> --generation <GENERATION> --parent-generation <PARENT_GENERATION> [AGENT]` — move one Agent subtree, or all children, to another manager (Owner only).
+- `swarm handoff --to <TO> --generation <GENERATION> --to-generation <TO_GENERATION> --task-command <TASK_COMMAND> <FROM> [COMMANDS]...` — transfer task inputs, claims, paused Goal and children to an existing Agent.
+- `swarm switch --generation <GENERATION> <FROM> [COMMANDS]...` — launch a new session and hand off task inputs, claims, Goal and children (Owner, or a manager Agent in its controlled scope).
+
+**diagnosis**
+- `swarm why <TARGET>` — explain why and where a command, Agent or turn failed (owner only).
+- `swarm events` — read committed events from the retained history.
+
+**git, bindings, worktree**
+- `swarm git integrate --project <PROJECT> --base <BRANCH> <BRANCH>...` — merge local branches in a private checkout and run the project check.
+- `swarm binding list --agent <AGENT> --generation <GENERATION>` — page retained task bindings for one Agent generation.
+- `swarm binding get --agent <AGENT> --generation <GENERATION> --task-command <TASK_COMMAND>` — read a UTF-8 page of one retained task section.
+- worktree cleanup: see the block Donor note for the canonical form.
+
+**commands and turns**
+- `swarm cmd show <COMMAND_ID>` — read one retained command by ID.
+- `swarm cmd children <COMMAND_ID>` — read one bounded page of a retained command expansion.
+- `swarm cmd resolve --reason <text> <COMMAND_ID>` — resolve an unknown command to its owner-asserted terminal state.
+- `swarm cmd resolve-custody --generation <GENERATION> --reason <REASON> <AGENT>` — assert that an exact Failed Agent generation's entire process family exited.
+- `swarm cmd settle-stopped` — preview or settle historical stops, linked Owner interrupt fallbacks and exact native reply receipts.
+- `swarm cmd cancel <COMMAND_ID>` — withdraw one undispatched SEND with no native effect.
+- `swarm turn resolve --generation <GENERATION> --turn-id <TURN> --status <STATUS> --reason <text> <AGENT>` — resolve an unknown turn to its owner-asserted terminal status.
+
+**chat**
+- `swarm chat organization` — read the grouped work projection for teams and ancestry.
+- `swarm chat attach --project <PROJECT> [CHAT]...` — place chats under a retained project; placement only.
+- `swarm chat detach [CHAT]...` — return chats to the no-project bucket; placement only.
+- `swarm chat tag [AGENT]...` — replace the tag groups of Agents or chats.
+- `swarm chat group --generation <GENERATION> --turn-id <TURN_ID> --revision <REVISION> --rule <TAG=LITERAL> <AGENT>` — replace one Agent's tags by applying literal rules to a retained turn.
+
+**mail**
+- `swarm msg inbox [AGENT]` — read one page of unread mail for the current Agent mailbox.
+- `swarm msg send [text]` — queue one message to the named recipients.
+- `swarm msg show <DELIVERY> [AGENT]` — read one exact delivery without marking it.
+- `swarm msg ack [AGENT]` — acknowledge exact delivery ids.
+
+**inbox**
+- `swarm inbox [AGENT]` — read Owner inbox items, or Agent mail for one Agent.
+- `swarm inbox decide <ITEM> <CHOICE>` — apply a choice using the item reference printed by the inbox.
+- `swarm inbox snooze <ITEM>` — hide this revision until its subject changes.
+- `swarm inbox apply` — apply recommended actions for all current items of a kind or explicit reviewed refs.
+
+**variables and claims**
+- `swarm var set <KEY> [VALUE]` — write one variable, optionally guarded by its expected version.
+- `swarm var get <KEY>` — read one variable value with its version and writer.
+- `swarm var list` — page variable keys and their versions within a readable scope.
+- `swarm claim set <GLOB> [AGENT]` — claim a project-relative glob for an Agent generation.
+- `swarm claim list [AGENT]` — list live claims in scope.
+- `swarm claim release <GLOB> [AGENT]` — release one live claim.
 
 ## Приёмка
 

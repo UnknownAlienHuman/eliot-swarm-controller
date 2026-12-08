@@ -176,7 +176,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `integrate_ttl` | таймер integrate\_ttl | integrating |
 | `edit` | task.edit владельца или менеджера | НЕФИНАЛЬНЫЕ |
 | `cancel` | swarm task cancel владельца | НЕФИНАЛЬНЫЕ |
-| `blocked` | агент: swarm task blocked \<тип> | running |
+| `blocked` | агент: swarm task blocked [текст] | running |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: подтверждён применимый Hold route/Account | claimed, running |
 | `route_wait` | task controller: local refusal of an unsent retained or adopted Start | claimed, running |

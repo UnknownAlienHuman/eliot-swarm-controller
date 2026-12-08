@@ -49,7 +49,7 @@ For an ordinary Agent, the Owner Inbox projects each retained refusal by its eve
 
 Project `profiles` допускает существующие native profile names и явные `cloud:<route-id>` selectors. Native names обязаны ссылаться на реальные глобальные профили. Cloud selector принимает только bounded route ID из RouteDefinition и выбирает точное совпадение `route.id` только для Copilot executor; он не выбирает Agent/native profile, reviewer или analyst. Пустой allowlist сохраняет прежнее поведение. Выбор всё равно проходит существующую Owner route qualification и остальные admission gates.
 
-В ожидании `gate:replace_executor` Owner Inbox и `swarm task get --section detail` показывают доступное решение Gate либо текущее условие его открытия. При незавершённой custody видны Attempt, недостающее доказательство остановки или точная операция, которую Swarm сверяет. При проблеме маршрута видны выбор, квалификация или Hold; требуемая правка или квалификация указана в действии владельца.
+В ожидании `gate:replace_executor` Owner Inbox и `swarm task get --task-id <TASK_ID> --section detail` показывают доступное решение Gate либо текущее условие его открытия. При незавершённой custody видны Attempt, недостающее доказательство остановки или точная операция, которую Swarm сверяет. При проблеме маршрута видны выбор, квалификация или Hold; требуемая правка или квалификация указана в действии владельца.
 
 Ожидание открытия Gate при нехватке дискового резерва показывает требование той же проверки Store и Workspace; контроллер повторяет её через общий цикл восстановления. При потере квалификации или появлении Hold для маршрута одобрение исчезает из списка действий, а отказ допустим, пока основание Gate остаётся актуальным.
 

@@ -102,7 +102,7 @@ Swarm — оркестратор харнессов. Это конвейер п�
 Изменено:
 - Предел Stop-блокировок Claude Code — 8 подряд; это указано в CHANGELOG 2.1.143, а `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` переопределяет значение. Запись 2.1.333 относится к asyncRewake, не к cap. Локальный прогон 2.1.332 измерил выбранный CAP=3 и сохраняется как observation конкретного запуска; общий Swarm limit остаётся 3 и независим от native cap. Текущие ссылки и дата сверки — [plugins/claude-code.md](plugins/claude-code.md).
 - Официальные Claude hooks docs подтверждают native `PostToolBatch` callback после tool batch; minimum version и запуск на 2.1.332 ещё не установлены. `onFailure` поддержан для command/HTTP hooks с 2.1.295 и `mcp_tool` с 2.1.328; документация содержит PreToolUse example, исключает Stop/background hooks и описывает Windows shell-form failure. Нельзя обобщать эти capabilities на другие harnesses; сверено в [plugins/claude-code.md](plugins/claude-code.md) 01.12.2026.
-- Таймауты: умолчание 600 с у command; swarm hook получает явный timeout.
+- Таймауты: умолчание 600 с у command; hook получает явный timeout.
 - Новые события Claude Code (PreCompact/PostCompact, TaskCreated/TaskCompleted, PreModelSwitch/PostModelSwitch, MessageDisplay) записаны в plugins/claude-code.md; Swarm их пока не использует.
 - Gemini CLI: для подписок Google AI Pro и Ultra заменён Antigravity CLI с 18.06.2026 (Enterprise Code Assist сохраняет доступ). Antigravity Stop: decision «continue», таймаут по умолчанию 30 с.
 - claude --cloud документирован; follow-up без ожидания ответа. Команды остановки нет, поэтому правило «без отмены — orphan» сохраняется.

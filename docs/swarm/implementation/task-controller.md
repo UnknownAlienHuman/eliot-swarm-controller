@@ -300,7 +300,7 @@ The claim Gate opens after definition, dependency, writer scope, route, Hold and
 - Use the closed list and per-kind guards in [automata.md](automata.md#условия-gate). Deploy is reserved.
 - Approval binds the exact Gate subject, Task revision and generation, workflow and policy revisions, and the applicable route binding. Revalidate the applicable conditions at the effect boundary. Supersede changed decision bases and keep temporarily blocked decisions visible with the next action.
 
-- swarm task cancel \<id> — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
+- swarm task cancel — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
 - `swarm task stop` ставит обратимую owner-паузу. `swarm task resume` снимает её или повторяет допуск после Owner sign-in при `auth_required`. Перед повтором Store проверяет, что прежний писатель остановлен. При integrating сначала устанавливается фактический исход: выполненный push остаётся выполненным, unknown не превращается в отмену. Правка задачи снимает допуски старой ревизии, но сама не снимает auth, infra или pause владельца. Типизированный unblock исправляет конкретную причину и повторно проверяет условия. Полный протокол — [automata.md](automata.md), wire-методы — [cli-mcp.md](cli-mcp.md).
 - Supported Gates can be configured individually. The default workflow selects auto for supported Gates.
 - Ожидание владельца не останавливает остальное: агенты на других задачах работают, ждёт только эта задача. Ожидание само не истекает; раз в held\_ttl владелец получает напоминание.
