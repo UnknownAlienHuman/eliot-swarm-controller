@@ -267,24 +267,14 @@ pub struct TurnResolveRequest {
 impl TurnResolveRequest {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "resolution write id must be nonempty")?;
-        if self.agent.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "turn.resolve agent must be nonempty",
-            ));
-        }
+        validate_identifier(&self.agent, "turn.resolve agent must be nonempty")?;
         if self.generation < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "turn.resolve generation must be a nonnegative integer",
             ));
         }
-        if self.turn_id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "turn.resolve turn_id must be nonempty",
-            ));
-        }
+        validate_identifier(&self.turn_id, "turn.resolve turn_id must be nonempty")?;
         validate_identifier(&self.reason, "resolution reason must be nonempty")
     }
 

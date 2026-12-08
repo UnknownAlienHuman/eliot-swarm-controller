@@ -300,6 +300,17 @@ pub(super) fn validate_identifier(value: &str, message: &'static str) -> Result<
     Ok(())
 }
 
+pub(super) fn validate_bounded_text(
+    value: &str,
+    max_bytes: usize,
+    message: &'static str,
+) -> Result<()> {
+    if value.trim().is_empty() || value.len() > max_bytes {
+        return Err(Error::new(ErrorCode::Invalid, message));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_generation(value: i64) -> Result<()> {
     if value < 0 {
         return Err(Error::new(

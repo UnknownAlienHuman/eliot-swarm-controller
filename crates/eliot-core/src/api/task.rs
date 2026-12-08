@@ -526,15 +526,7 @@ pub struct TaskInfraFixedRequest {
 
 impl TaskInfraFixedRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        validate_ulid(&self.task_id)?;
-        if self.expected_rev < 1 {
-            return Err(Error::invalid_field(
-                "expected_rev",
-                "positive Task revision",
-            ));
-        }
-        Ok(())
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)
     }
 
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
@@ -1075,15 +1067,7 @@ pub struct TaskManagerStartResponse {
 
 impl TaskManagerStartRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        validate_ulid(&self.task_id)?;
-        if self.expected_rev < 1 {
-            return Err(Error::invalid_field(
-                "expected_rev",
-                "positive Task revision",
-            ));
-        }
-        Ok(())
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)
     }
 
     pub fn validate_response(&self, reply: &TaskManagerStartResponse) -> Result<()> {
@@ -1381,14 +1365,7 @@ impl TaskAdoptRequest {
 
 impl TaskEditRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        validate_ulid(&self.task_id)?;
-        if self.expected_rev < 1 {
-            return Err(Error::invalid_field(
-                "expected_rev",
-                "positive Task revision",
-            ));
-        }
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
         self.definition.validate()
     }
 
@@ -1464,14 +1441,7 @@ impl TaskEditRequest {
 
 impl TaskCancelRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.id)?;
-        validate_ulid(&self.task_id)?;
-        if self.expected_rev < 1 {
-            return Err(Error::invalid_field(
-                "expected_rev",
-                "positive Task revision",
-            ));
-        }
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
         if !valid_text(&self.reason) || self.reason.len() > MAX_TASK_REASON_BYTES {
             return Err(Error::invalid_field(
                 "reason",

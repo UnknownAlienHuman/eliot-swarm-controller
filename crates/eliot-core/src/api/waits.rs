@@ -303,12 +303,7 @@ impl WaitEntryResult {
                 "wait entry kind must be command or turn",
             ));
         }
-        if self.id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "wait entry id must be nonempty",
-            ));
-        }
+        validate_identifier(&self.id, "wait entry id must be nonempty")?;
         if self.branch.is_some() && self.branch_error.is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,

@@ -1,5 +1,5 @@
 //! Owner task transfer to an existing Agent; ordinary commands own delivery.
-use super::{ClaimConflict, ReparentedAgent};
+use super::{ClaimConflict, ReparentedAgent, reads::validate_identifier};
 use crate::ErrorCode;
 use crate::{CommandState, Error, Result, parse_agent_id};
 use schemars::JsonSchema;
@@ -157,12 +157,7 @@ pub struct CommandCancelRequest {
 
 impl CommandCancelRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "cancel mutation id must be nonblank",
-            ));
-        }
+        validate_identifier(&self.id, "cancel mutation id must be nonblank")?;
         crate::command::validate_command_id(&self.command_id)
     }
 }

@@ -4,6 +4,7 @@
 //! harness plugins expose no Goal protocol. A money budget (`max_cost`) is
 //! kept only from the Agent's native session cost in its own unit.
 
+use super::reads::{validate_bounded_text, validate_identifier};
 use crate::ErrorCode;
 use crate::{Error, Result, api::coordination::normalize_claim_glob, limits::MAX_TEXT_BYTES};
 use serde::{Deserialize, Serialize};
@@ -246,12 +247,11 @@ impl GoalCostLimit {
 
 impl GoalDefinition {
     pub fn validate(&self) -> Result<()> {
-        if self.text.trim().is_empty() || self.text.len() > MAX_GOAL_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal text must be nonempty and at most 64 KiB",
-            ));
-        }
+        validate_bounded_text(
+            &self.text,
+            MAX_GOAL_TEXT_BYTES,
+            "goal text must be nonempty and at most 64 KiB",
+        )?;
         if self.check.is_empty() || self.check.len() > MAX_GOAL_CHECK_ARGS {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -549,12 +549,7 @@ pub struct GoalRoundMarker {
 
 impl GoalRoundMarker {
     pub fn validate(&self) -> Result<()> {
-        if self.round_key.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal round marker key must be nonempty",
-            ));
-        }
+        validate_identifier(&self.round_key, "goal round marker key must be nonempty")?;
         if self.generation < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -609,7 +604,7 @@ pub struct GoalView {
 
 impl GoalView {
     pub fn validate(&self) -> Result<()> {
-        validate_agent(&self.agent)?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")?;
         if self.generation < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -651,12 +646,11 @@ impl GoalView {
                 "goal cost baseline observation is invalid",
             ));
         }
-        if self.cost_status.trim().is_empty() || self.cost_status.len() > 256 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal cost status must be short text",
-            ));
-        }
+        validate_bounded_text(
+            &self.cost_status,
+            256,
+            "goal cost status must be short text",
+        )?;
         if let Some(marker) = &self.round_marker {
             marker.validate()?;
         }
@@ -680,13 +674,8 @@ fn default_mode() -> GoalMode {
 
 impl GoalSetRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal set id must be nonempty",
-            ));
-        }
-        validate_agent(&self.agent)?;
+        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal set id must be nonempty")?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")?;
         self.definition.validate()?;
         // Native mode is refused as unsupported either way; only Eliot
         // Goals drive automatically and need the bound.
@@ -781,7 +770,7 @@ pub struct GoalRetirementStatus {
 
 impl GoalGetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_agent(&self.agent)
+        validate_identifier(&self.agent, "goal agent must be nonempty")
     }
 
     /// A missing Goal reads as none, never as an error.
@@ -816,13 +805,8 @@ pub struct GoalPauseRequest {
 
 impl GoalPauseRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal pause id must be nonempty",
-            ));
-        }
-        validate_agent(&self.agent)?;
+        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal pause id must be nonempty")?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")?;
         if let Some(reason) = &self.reason
             && (reason.trim().is_empty() || reason.len() > MAX_GOAL_OBSERVATION_BYTES)
         {
@@ -860,13 +844,8 @@ pub struct GoalClearRequest {
 
 impl GoalClearRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal clear id must be nonempty",
-            ));
-        }
-        validate_agent(&self.agent)
+        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal clear id must be nonempty")?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")
     }
 
     pub fn validate_response(&self, response: &GoalView) -> Result<()> {
@@ -895,13 +874,8 @@ pub struct GoalResumeRequest {
 
 impl GoalResumeRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal resume id must be nonempty",
-            ));
-        }
-        validate_agent(&self.agent)
+        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal resume id must be nonempty")?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")
     }
 
     pub fn validate_response(&self, response: &GoalView) -> Result<()> {
@@ -949,7 +923,7 @@ impl GoalRoundCloseRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_agent(&self.agent)?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")?;
         self.round_key()?;
         if self.id.is_empty()
             || self.generation.is_some_and(|n| n < 1)
@@ -1011,13 +985,8 @@ pub struct GoalRoundRequest {
 
 impl GoalRoundRequest {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "goal round id must be nonempty",
-            ));
-        }
-        validate_agent(&self.agent)?;
+        validate_bounded_text(&self.id, MAX_TEXT_BYTES, "goal round id must be nonempty")?;
+        validate_identifier(&self.agent, "goal agent must be nonempty")?;
         match (self.idle_seq, self.slot) {
             (Some(idle_seq), None) => {
                 if idle_seq < 0 {
@@ -1202,14 +1171,4 @@ pub struct GoalRoundResponse {
     /// Continued only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<crate::api::CommandSubmitResponse>,
-}
-
-fn validate_agent(agent: &str) -> Result<()> {
-    if agent.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "goal agent must be nonempty",
-        ));
-    }
-    Ok(())
 }
