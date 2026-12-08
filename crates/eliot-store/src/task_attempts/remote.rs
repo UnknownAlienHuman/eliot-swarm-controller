@@ -300,10 +300,7 @@ impl Store {
     ) -> Result<Change<bool>> {
         self.task_write(|tx| {
             let Some(runtime) = load_remote_runtime_on(tx, scope)? else {
-                return Ok(Change {
-                    value: false,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(false));
             };
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if runtime.terminal_id.is_none()
@@ -316,10 +313,7 @@ impl Store {
                         && attempt.status == AttemptStatus::Stopped
                 })
             {
-                return Ok(Change {
-                    value: false,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(false));
             }
             let events =
                 apply_remote_terminal_task_tx(tx, &state, &runtime, runtime.state_class, now)?;
@@ -390,7 +384,7 @@ impl Store {
                 Error::new(ErrorCode::ScopeMismatch, "Remote Runtime binding does not match this scope")
             })?;
             if poll_cursor <= before.poll_cursor {
-                return Ok(Change { value: false, events: Vec::new() });
+                return Ok(Change::without_events(false));
             }
             let no_identity = state_class == RemoteProviderStateClass::Unknown
                 && task_id.is_none()
@@ -603,7 +597,7 @@ impl Store {
             {
                 // Exact terminal replay is idempotent; do not reset a retry
                 // deadline or emit a second terminal event.
-                return Ok(Change { value: (), events: Vec::new() });
+                return Ok(Change::without_events(()));
             }
             if let Some(existing) = runtime.terminal_id.as_deref()
                 && (existing != terminal_id
@@ -629,7 +623,7 @@ impl Store {
             settle_remote_start_intent_tx(tx, scope, "applied", None, now)?;
             settle_remote_control_intents_tx(tx, scope, true, now)?;
             if runtime.terminal_id.is_some() {
-                return Ok(Change { value: (), events: Vec::new() });
+                return Ok(Change::without_events(()));
             }
             let mut events = Vec::new();
             let state = load_task_execution_state_on(tx, &scope.task)?;

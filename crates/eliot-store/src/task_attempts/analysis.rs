@@ -188,7 +188,7 @@ impl Store {
                 let value = match receipt {
                     VerdictReceipt::Recorded { response, .. } | VerdictReceipt::Legacy(response) => response,
                 };
-                return Ok(Change {value,events:Vec::new()});
+                return Ok(Change::without_events(value));
             }
             if verdict_scope_on(tx,credential_digest)? != *scope {
                 return Err(verdict_assignment_unavailable());
@@ -504,10 +504,7 @@ impl Store {
     ) -> Result<Change<bool>> {
         let state = load_task_execution_state_on(tx, &subject.task_id)?;
         let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
-            return Ok(Change {
-                value: false,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(false));
         };
         if scan.base != admission.workspace.base_oid
             || admission
@@ -515,10 +512,7 @@ impl Store {
                 .as_ref()
                 .is_some_and(|(tree, tip)| &scan.tree != tree || &scan.tip != tip)
         {
-            return Ok(Change {
-                value: false,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(false));
         }
         let scope = CommandScope {
             op_id: start_op_id.to_owned(),
@@ -537,10 +531,7 @@ impl Store {
             now,
         )?
         else {
-            return Ok(Change {
-                value: false,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(false));
         };
         let changed = db!(tx.execute(
             "UPDATE task_analysis_subjects SET analyst_attempt_id=?1

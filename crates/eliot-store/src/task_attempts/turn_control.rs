@@ -120,10 +120,7 @@ impl Store {
         }
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| admission.commit_with(tx, |tx, payload| {
             require_current_task_scope_on(tx, &scope)?;

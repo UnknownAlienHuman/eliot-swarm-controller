@@ -77,10 +77,7 @@ impl Store {
     ) -> Result<Change<TaskControlResponse>> {
         self.ensure_committed_reads()?;
         if let Some(value) = admission.replay_on(&self.connection)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         self.task_write(|tx| admission.commit_with(tx, |tx, _| apply(tx)))
     }
