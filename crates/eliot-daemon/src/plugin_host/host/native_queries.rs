@@ -34,7 +34,6 @@ pub(super) const MAX_READERS: usize = 4;
 // Launch preparation is independent of interactive discovery. Bound active
 // read-only helpers while admitted commands wait fairly instead of refusing.
 pub(super) const MAX_LAUNCH_READERS: usize = 32;
-const READER_DEADLINE: Duration = Duration::from_secs(25);
 /// How long a catalogue or quota read waits for an interactive reader slot.
 const DISCOVERY_SLOT_WAIT: Duration = Duration::from_secs(8);
 const MAX_CURSOR_BYTES: usize = 16 * 1024;
@@ -116,12 +115,11 @@ impl PluginHost {
                 .await;
             match opened.result {
                 Ok(mut reader) => {
-                    let until = Instant::now() + READER_DEADLINE;
                     let read = async {
-                        let manifest = reader.initialize(harness, until).await?;
+                        let manifest = reader.initialize(harness).await?;
                         require_proxy_capability(&profile, &manifest)?;
                         let expected = json!({"released": true, "native": payload["native"]});
-                        let value = reader.client.call(METHOD, payload, until).await?;
+                        let value = reader.client.call(METHOD, payload).await?;
                         if value != expected {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
@@ -131,7 +129,7 @@ impl PluginHost {
                         Ok(())
                     };
                     let result = tokio::select! {
-                        result = tokio::time::timeout_at(until, read) => result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "Muse custody probe exceeded its deadline"))),
+                        result = read => result,
                         _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
                     };
                     let closure = reader
@@ -251,13 +249,12 @@ impl PluginHost {
             Ok(reader) => reader,
             Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
         };
-        let until = Instant::now() + READER_DEADLINE;
         let read = async {
-            reader.initialize(harness, until).await?;
+            reader.initialize(harness).await?;
             let payload = serde_json::to_value(&request).map_err(|_| {
                 Error::new(ErrorCode::Invalid, "Could not encode turn history binding")
             })?;
-            let reply = reader.client.call(method, payload, until).await?;
+            let reply = reader.client.call(method, payload).await?;
             reject_reserved_metadata(&reply, &reader.metadata_secrets, method)?;
             if reply["native_scope"].as_str() != Some(request.native_scope.as_str())
                 || reply["native_ref"].as_str() != Some(request.native_ref.as_str())
@@ -313,8 +310,7 @@ impl PluginHost {
             })
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "Native history reader exceeded its deadline"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Native history reader was cancelled")),
         };
         let closure = reader
@@ -617,10 +613,9 @@ impl PluginHost {
             Ok(reader) => reader,
             Err(error) => return failed_metadata_open(error, opened.cleanup_confirmed, method),
         };
-        let until = Instant::now() + READER_DEADLINE;
         let result = tokio::select! {
             result = async {
-                let manifest = reader.initialize(&harness, until).await?;
+                let manifest = reader.initialize(&harness).await?;
                 require_proxy_capability(&profile, &manifest)?;
                 let verb = if is_resume { "resume" } else { "launch" };
                 if !manifest.verbs.iter().any(|value| value == verb) {
@@ -628,7 +623,7 @@ impl PluginHost {
                 }
                 params.source_plan = manifest.sources.get("controlled").map(|plan| json!(plan));
                 let wire = serde_json::to_value(params).map_err(|_| Error::new(ErrorCode::Unknown, "cannot encode start plan"))?;
-                let reply = reader.client.call(method, wire, until).await?;
+                let reply = reader.client.call(method, wire).await?;
                 if reply != json!({"validated":true}) {
                     return Err(Error::new(ErrorCode::Unknown, "adapter did not confirm startup validation"));
                 }
@@ -685,13 +680,9 @@ impl PluginHost {
             workspace: workspace.to_owned(),
         };
         let registration = self.wait_metadata_reader().await?;
-        self.spawn_metadata_reader_with_reply(
-            registration,
-            move |host, stop_rx, mut reply| async move {
-                let completion = host.read_profile_store(params, stop_rx, &mut reply).await;
-                (completion, reply)
-            },
-        )
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_profile_store(params, stop_rx).await
+        })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "profile.store reader stopped"))?
     }
@@ -749,11 +740,11 @@ impl PluginHost {
             match opened.result {
                 Ok(mut reader) => {
                     let read = async {
-                        let manifest = reader.initialize(harness, deadline).await?;
+                        let manifest = reader.initialize(harness).await?;
                         require_proxy_capability(&profile, &manifest)?;
                         let request =
                             json!({"profile": profile, "target_environment": environment});
-                        let value = reader.client.call(METHOD, request, deadline).await?;
+                        let value = reader.client.call(METHOD, request).await?;
                         reject_reserved_metadata(&value, &reader.metadata_secrets, METHOD)?;
                         serde_json::from_value(value["configuration_digest"].clone()).map_err(
                             |_| {
@@ -765,8 +756,7 @@ impl PluginHost {
                         )
                     };
                     let result = tokio::select! {
-                        result = tokio::time::timeout_at(deadline, read) =>
-                            result.unwrap_or_else(|_| Err(crate::adhoc::discovery_timeout())),
+                        result = read => result,
                         _ = stop.changed() =>
                             Err(Error::new(ErrorCode::Cancelled, "Task hook qualification cancelled")),
                     };
@@ -813,32 +803,12 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let reader_budget = options
-            .budget_seconds
-            .map_or(READER_DEADLINE, Duration::from_secs);
-        let until = deadline.min(Instant::now() + reader_budget);
-        let (id, stop_rx, done_tx) = self.register_metadata_reader_slot(slot)?;
-        let host = self.clone();
-        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
-        let (mut reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let read = host.read_model_catalogue(request, stop_rx, until);
-            tokio::pin!(read);
-            let completion = tokio::select! {
-                completion = &mut read => completion,
-                _ = reply.closed() => {
-                    stop_tx.send_if_modified(|stop| {
-                        if stop.is_some() { return false; }
-                        *stop = Some(Instant::now() + READER_CLOSE_BUDGET);
-                        true
-                    });
-                    read.await
-                }
-            };
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response.await.map_err(|_| {
+        let registration = self.register_metadata_reader_slot(slot)?;
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_model_catalogue(request, stop_rx).await
+        })
+        .await
+        .map_err(|_| {
             Error::new(
                 options
                     .interruption_code
@@ -872,10 +842,9 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let until = deadline.min(Instant::now() + READER_DEADLINE);
         let registration = self.register_metadata_reader_slot(slot)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_quota(profile, environment, stop_rx, until).await
+            host.read_quota(profile, environment, stop_rx).await
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
@@ -886,7 +855,6 @@ impl PluginHost {
         profile: Value,
         environment: Value,
         mut stop: watch::Receiver<Option<Instant>>,
-        until: Instant,
     ) -> MetadataRead<Value> {
         if stop.borrow().is_some() {
             return MetadataRead {
@@ -894,12 +862,6 @@ impl PluginHost {
                     ErrorCode::Cancelled,
                     "quota.read was cancelled before spawn",
                 )),
-                cleanup: ReaderCleanup::Confirmed,
-            };
-        }
-        if Instant::now() >= until {
-            return MetadataRead {
-                result: Err(crate::adhoc::discovery_timeout()),
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
@@ -935,14 +897,14 @@ impl PluginHost {
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets = metadata_secret_snapshot(&profile, &environment, known);
         let read = async {
-            let manifest = reader.initialize(&harness, until).await?;
+            let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(&profile, &manifest)?;
             let request = serde_json::to_value(eliot_plugin::protocol::QuotaReadParams {
                 profile,
                 environment,
             })
             .map_err(|_| Error::new(ErrorCode::Internal, "quota.read params encoding failed"))?;
-            let value = reader.client.call("quota.read", request, until).await?;
+            let value = reader.client.call("quota.read", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "quota.read")?;
             let details = value
                 .get("details")
@@ -966,8 +928,7 @@ impl PluginHost {
             Ok(value)
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Timeout, "quota.read deadline exceeded"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
         };
         let result = result.map_err(|error| {
@@ -1027,12 +988,11 @@ impl PluginHost {
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets = metadata_secret_snapshot(&profile, &environment, known);
-        let until = Instant::now() + READER_DEADLINE;
         let workspace_bound = HarnessCapabilities::of(&harness).native_archive
             == Some(NativeArchiveBinding::Workspace);
         let mut archive_dispatched = false;
         let read = async {
-            let manifest = reader.initialize(&harness, until).await?;
+            let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(&profile, &manifest)?;
             // The OpenCode reader proves its served store derives this exact
             // retained scope before the delete; the workspace binds the
@@ -1058,7 +1018,7 @@ impl PluginHost {
                 Error::new(ErrorCode::Invalid, "native.archive params cannot encode")
             })?;
             archive_dispatched = true;
-            let value = reader.client.call("native.archive", request, until).await?;
+            let value = reader.client.call("native.archive", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "native.archive")?;
             let archived = value
                 .get("archived")
@@ -1092,8 +1052,7 @@ impl PluginHost {
             Ok(None)
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "native.archive deadline exceeded"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "native.archive was cancelled")),
         };
         let result = result.map_err(|error| {
@@ -1121,7 +1080,6 @@ impl PluginHost {
         &self,
         mut request: ModelListParams,
         stop: watch::Receiver<Option<Instant>>,
-        until: Instant,
     ) -> MetadataRead<ModelCatalogue> {
         // OpenCode's two CLI operations must never share a reader lifetime:
         // closing the first Job proves its standalone server is gone before
@@ -1132,7 +1090,7 @@ impl PluginHost {
                 .separate_variant_reader
         });
         let mut catalogue = self
-            .read_model_catalogue_part(request.clone(), stop.clone(), until)
+            .read_model_catalogue_part(request.clone(), stop.clone())
             .await;
         if !separate_variant_reader
             || catalogue.result.is_err()
@@ -1141,7 +1099,7 @@ impl PluginHost {
             return catalogue;
         }
         request.part = ModelListPart::Variants;
-        let metadata = self.read_model_catalogue_part(request, stop, until).await;
+        let metadata = self.read_model_catalogue_part(request, stop).await;
         // A missing optional inventory can degrade only after proven cleanup.
         // In particular a cancelled read or unknown family cannot become success.
         if metadata.cleanup != ReaderCleanup::Confirmed
@@ -1163,22 +1121,12 @@ impl PluginHost {
         &self,
         request: ModelListParams,
         mut stop: watch::Receiver<Option<Instant>>,
-        until: Instant,
     ) -> MetadataRead<ModelCatalogue> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
                     ErrorCode::Cancelled,
                     "model.list was cancelled before spawn",
-                )),
-                cleanup: ReaderCleanup::Confirmed,
-            };
-        }
-        if Instant::now() >= until {
-            return MetadataRead {
-                result: Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "model.list deadline exceeded before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
             };
@@ -1216,25 +1164,17 @@ impl PluginHost {
             if HarnessCapabilities::of(&harness).models_preview_auth_integrations {
                 reader.create_model_catalogue_dir()?;
             }
-            let manifest = reader.initialize(&harness, until).await?;
+            let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(profile, &manifest)?;
             let request = serde_json::to_value(&request).map_err(|_| {
                 Error::new(ErrorCode::Internal, "model.list params encoding failed")
             })?;
-            let value = reader.client.call("model.list", request, until).await?;
+            let value = reader.client.call("model.list", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "model.list")?;
             ModelCatalogue::decode(value, None)
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(
-                    HarnessCapabilities::of(&harness)
-                        .model_reader
-                        .interruption_code
-                        .cloned()
-                        .unwrap_or(ErrorCode::Unavailable),
-                    "model.list deadline exceeded",
-                ))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "model.list was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "model.list")
@@ -1348,37 +1288,39 @@ impl PluginHost {
     }
 
     // Keep the reader task alive after an RPC disconnect so it can close
-    // and reap its process and settle custody before replying.
+    // and reap its process and settle custody before replying. When the
+    // caller future itself goes away (launch cancel, shutdown), fire the
+    // reader stop so the read aborts instead of running unbounded, then
+    // release the slot once its cleanup settles.
     fn spawn_metadata_reader<T, F>(
         &self,
-        registration: ReaderRegistration,
+        (id, stop_rx, done_tx): ReaderRegistration,
         read: impl FnOnce(Self, watch::Receiver<Option<Instant>>) -> F + Send + 'static,
     ) -> oneshot::Receiver<Result<T>>
     where
         T: Send + 'static,
         F: Future<Output = MetadataRead<T>> + Send + 'static,
     {
-        self.spawn_metadata_reader_with_reply(registration, move |host, stop, reply| async move {
-            (read(host, stop).await, reply)
-        })
-    }
-
-    fn spawn_metadata_reader_with_reply<T, F>(
-        &self,
-        (id, stop, done): ReaderRegistration,
-        read: impl FnOnce(Self, watch::Receiver<Option<Instant>>, oneshot::Sender<Result<T>>) -> F
-        + Send
-        + 'static,
-    ) -> oneshot::Receiver<Result<T>>
-    where
-        T: Send + 'static,
-        F: Future<Output = (MetadataRead<T>, oneshot::Sender<Result<T>>)> + Send + 'static,
-    {
+        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
         let host = self.clone();
-        let (reply, response) = oneshot::channel();
+        let (mut reply, response) = oneshot::channel();
         tokio::spawn(async move {
-            let (completion, reply) = read(host.clone(), stop, reply).await;
-            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let read = read(host.clone(), stop_rx);
+            tokio::pin!(read);
+            let completion = tokio::select! {
+                completion = &mut read => completion,
+                _ = reply.closed() => {
+                    stop_tx.send_if_modified(|stop| {
+                        if stop.is_some() {
+                            return false;
+                        }
+                        *stop = Some(Instant::now() + READER_CLOSE_BUDGET);
+                        true
+                    });
+                    read.await
+                }
+            };
+            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
             let _ = reply.send(completion.result);
         });
         response
@@ -1398,9 +1340,8 @@ impl PluginHost {
         &self,
         params: ProfileStoreParams,
         mut stop: watch::Receiver<Option<Instant>>,
-        reply: &mut tokio::sync::oneshot::Sender<Result<ProfileStoreResult>>,
     ) -> MetadataRead<ProfileStoreResult> {
-        if stop.borrow().is_some() || reply.is_closed() {
+        if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
                     ErrorCode::Cancelled,
@@ -1432,14 +1373,14 @@ impl PluginHost {
                 return failed_metadata_open(error, opened.cleanup_confirmed, "profile.store");
             }
         };
-        if reply.is_closed() {
+        if stop.borrow().is_some() {
             return self
                 .close_metadata_reader(
                     reader,
                     &stop,
                     Err(Error::new(
                         ErrorCode::Cancelled,
-                        "profile.store caller was cancelled",
+                        "profile.store was cancelled",
                     )),
                     "profile.store",
                 )
@@ -1450,12 +1391,12 @@ impl PluginHost {
         let metadata_secrets =
             metadata_secret_snapshot(&params.profile, &params.target_environment, known);
         let read = async {
-            let manifest = reader.initialize_wait(harness).await?;
+            let manifest = reader.initialize(harness).await?;
             require_proxy_capability(&params.profile, &manifest)?;
             let request = serde_json::to_value(&params).map_err(|_| {
                 Error::new(ErrorCode::Internal, "cannot encode profile.store params")
             })?;
-            let value = reader.client.call_wait("profile.store", request).await?;
+            let value = reader.client.call("profile.store", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "profile.store")?;
             let preparation: ProfileStoreResult = serde_json::from_value(value).map_err(|_| {
                 Error::new(
@@ -1484,7 +1425,6 @@ impl PluginHost {
         let result = tokio::select! {
             result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "profile.store was cancelled")),
-            _ = reply.closed() => Err(Error::new(ErrorCode::Cancelled, "profile.store caller was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "profile.store")
             .await
@@ -1536,9 +1476,8 @@ impl PluginHost {
                 return failed_metadata_open(error, opened.cleanup_confirmed, "discovery");
             }
         };
-        let until = Instant::now() + READER_DEADLINE;
         let read = async {
-            let manifest = reader.initialize(harness, until).await?;
+            let manifest = reader.initialize(harness).await?;
             require_proxy_capability(&profile, &manifest)?;
             if !manifest.features.discover {
                 return Err(Error::new(
@@ -1555,7 +1494,6 @@ impl PluginHost {
                         "native_scope": native_scope, "cursor": cursor,
                         "archived": archived, "limit": limit,
                     }),
-                    until,
                 )
                 .await?;
             let page = validate_page(
@@ -1573,8 +1511,7 @@ impl PluginHost {
             })
         };
         let result = tokio::select! {
-            result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "discovery deadline exceeded"))),
+            result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "discovery was cancelled")),
         };
         let secrets = reader.secrets.clone();

@@ -248,9 +248,9 @@ impl<C: NativeStdioConfig> StdioClient<C> {
             .map_err(|error| self.diagnostic_error(error))
     }
 
-    /// Wait for the correlated reply or owned process/stream exit. Used only
-    /// for a tracked metadata startup reader; its owner can cancel and reap it.
-    pub async fn call_wait(&self, method: &str, params: Value) -> Result<Value> {
+    /// Wait for the correlated reply or owned process/stream exit.
+    /// The caller owns the reader and ends the wait by dropping or reaping it.
+    pub async fn call_unbounded(&self, method: &str, params: Value) -> Result<Value> {
         self.call_inner(method, params, None)
             .await
             .map_err(|error| self.diagnostic_error(error))
@@ -425,7 +425,7 @@ impl<C: NativeStdioConfig> StdioClient<C> {
         self.write_encoded(encoded, deadline).await
     }
 
-    pub async fn notify_wait(&self, method: &str, params: Option<Value>) -> Result<()> {
+    pub async fn notify_unbounded(&self, method: &str, params: Option<Value>) -> Result<()> {
         if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
             return Err(Error::new(
                 ErrorCode::Invalid,

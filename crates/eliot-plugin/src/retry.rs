@@ -122,31 +122,6 @@ pub enum StartupAttempt<T> {
 /// Retry one owned, read-only initialization before it issues any native
 /// session or thread request. Later failures go straight to the caller.
 pub async fn start_read_only_native<T, Attempt>(
-    deadline: Instant,
-    pre_spawn_refusal: impl Fn() -> eliot_core::Error,
-    attempt: impl FnMut() -> Attempt,
-) -> eliot_core::Result<T>
-where
-    Attempt: Future<Output = eliot_core::Result<StartupAttempt<T>>> + Send,
-{
-    start_read_only_native_inner(Some(deadline), pre_spawn_refusal, attempt).await
-}
-
-/// A tracked metadata reader can wait for its native initialize reply until
-/// the owned process exits or its owner cancels the reader.
-pub async fn start_read_only_native_wait<T, Attempt>(
-    pre_spawn_refusal: impl Fn() -> eliot_core::Error,
-    attempt: impl FnMut() -> Attempt,
-) -> eliot_core::Result<T>
-where
-    Attempt: Future<Output = eliot_core::Result<StartupAttempt<T>>> + Send,
-{
-    start_read_only_native_inner(None, pre_spawn_refusal, attempt).await
-}
-
-async fn start_read_only_native_inner<T, Attempt>(
-    deadline: Option<Instant>,
-    pre_spawn_refusal: impl Fn() -> eliot_core::Error,
     mut attempt: impl FnMut() -> Attempt,
 ) -> eliot_core::Result<T>
 where
@@ -154,9 +129,6 @@ where
 {
     let mut retry = Retry::new(RetryOperation::NativeStartup);
     loop {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(pre_spawn_refusal());
-        }
         let failure = match attempt().await? {
             StartupAttempt::Ready(ready) => return Ok(ready),
             StartupAttempt::InitializationFailed(failure) => failure,
@@ -169,10 +141,7 @@ where
         let eligible = no_effect
             && fact.natural_failure_exit_observed
             && fact.local_state_initialization_failed;
-        match retry
-            .after_start_failure(eligible, no_effect, deadline)
-            .await
-        {
+        match retry.after_start_failure(eligible, no_effect).await {
             StartupAfterFailure::Retry => {}
             StartupAfterFailure::Failed => return Err(failure.pre_effect_error),
             StartupAfterFailure::Unresolved => return Err(failure.error),
@@ -204,21 +173,18 @@ impl Retry {
         }
     }
 
-    /// Decide how to finish a failed initialization from native proof. If
-    /// complete pre-effect evidence allowed a retry but the deadline cannot
-    /// fit it, the attempted startup still failed before creating a session.
+    /// Decide how to finish a failed initialization from native proof.
     async fn after_start_failure(
         &mut self,
         eligible: bool,
         proved_no_effect: bool,
-        deadline: Option<Instant>,
     ) -> StartupAfterFailure {
         let fact = if eligible {
             RetryFact::BeforeEffect
         } else {
             RetryFact::Unknown
         };
-        if self.wait(fact, deadline).await {
+        if self.wait(fact, None).await {
             StartupAfterFailure::Retry
         } else if proved_no_effect && (eligible || self.exhausted()) {
             StartupAfterFailure::Failed

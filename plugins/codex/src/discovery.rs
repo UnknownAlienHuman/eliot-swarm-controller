@@ -31,10 +31,7 @@ use eliot_core::{
 use eliot_plugin::quota::projection::{usage_bound, window_facts};
 use eliot_plugin::{
     DiscoverParams, MAX_EVENT_BYTES,
-    retry::{
-        StartupAttempt, StartupFailure, StartupFailureFact, start_read_only_native,
-        start_read_only_native_wait,
-    },
+    retry::{StartupAttempt, StartupFailure, StartupFailureFact, start_read_only_native},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,7 +50,6 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(25);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_EXIT_CONFIRMATION: Duration = Duration::from_millis(500);
 const MAX_PROFILE_BYTES: usize = 128 * 1024;
@@ -152,7 +148,7 @@ pub(crate) async fn profile_store(
     controller_executable: Option<&str>,
     cloud_mcp_hostname: Option<&str>,
 ) -> Result<eliot_plugin::protocol::ProfileStoreResult> {
-    let (mut probe, drainer, initialized) = start_initialized_reader_wait(
+    let (mut probe, drainer, initialized) = start_initialized_reader(
         NativeLaunch {
             program: launch.program.clone(),
             args: launch.args.clone(),
@@ -169,7 +165,6 @@ pub(crate) async fn profile_store(
             environment,
             &initialized.codex_home,
             &launch.cwd,
-            None,
         )
         .await?;
         let startup = if minimal {
@@ -186,13 +181,7 @@ pub(crate) async fn profile_store(
         Ok(eliot_plugin::protocol::ProfileStoreResult {
             binding: store.native_binding(metadata_secrets)?,
             startup,
-            catalogue_digest: Some(
-                crate::route::model_catalogue_digest(
-                    &config["config"],
-                    Instant::now() + READ_TIMEOUT,
-                )
-                .await?,
-            ),
+            catalogue_digest: Some(crate::route::model_catalogue_digest(&config["config"]).await?),
         })
     }
     .await;
@@ -297,35 +286,26 @@ pub(crate) async fn read_effective_mcp_surface(
     binding: &NativeStoreBinding,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
 ) -> Result<EffectiveMcpSurface> {
     let cwd = launch.cwd.clone();
     let pinned = pinned_launch_for_binding(launch, binding)?;
     let (mut probe, drainer, initialized) =
-        start_initialized_reader(pinned, metadata_secrets, diagnostic_secrets, deadline).await?;
+        start_initialized_reader(pinned, metadata_secrets, diagnostic_secrets).await?;
     let probe_result: Result<EffectiveMcpSurface> = async {
         let client = probe.client();
-        verify_initialized_store(
-            &client,
-            &initialized,
-            binding,
-            &cwd,
-            metadata_secrets,
-            deadline,
-        )
-        .await
-        .map_err(|error| {
-            contextual_error(
-                error,
-                ErrorCode::NativeScopeUnverified,
-                "Codex MCP server enumeration reader is outside the frozen native store",
-            )
-        })?;
+        verify_initialized_store(&client, &initialized, binding, &cwd, metadata_secrets)
+            .await
+            .map_err(|error| {
+                contextual_error(
+                    error,
+                    ErrorCode::NativeScopeUnverified,
+                    "Codex MCP server enumeration reader is outside the frozen native store",
+                )
+            })?;
         let config = client
-            .call(
+            .call_unbounded(
                 "config/read",
                 json!({"cwd": launch.cwd, "includeLayers": false}),
-                deadline,
             )
             .await
             .map_err(|error| {
@@ -367,16 +347,12 @@ pub(crate) const MAX_MODEL_PAGES: usize = 100;
 /// of the page loop behind both the metadata catalogue (`list_models`) and
 /// the launch probe (`discover_model` in `host.rs`). Page params, cursor
 /// advance and the page bound are identical; only failure classification
-/// differs, so every failure maps through the caller's constructors. Each
-/// page is bounded by `per_page` capped by the caller's overall `deadline`,
-/// so two slow pages fit their individual budgets without exceeding the
-/// reader's overall deadline. Returns the entries plus whether the bound
+/// differs, so every failure maps through the caller's constructors. Returns
+/// the entries plus whether the bound
 /// truncated the catalogue: the metadata read keeps the truncated prefix
 /// (as before), the launch probe reports the bound instead.
 pub(crate) async fn collect_model_pages(
     client: &NativeClient,
-    per_page: Duration,
-    overall: Instant,
     encode_error: impl Fn() -> Error,
     call_error: impl Fn(Error) -> Error,
     schema_error: impl Fn() -> Error,
@@ -386,9 +362,8 @@ pub(crate) async fn collect_model_pages(
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
     for _ in 0..MAX_MODEL_PAGES {
-        let deadline = (Instant::now() + per_page).min(overall);
         let response = client
-            .call(
+            .call_unbounded(
                 "model/list",
                 serde_json::to_value(NativeModelListParams {
                     cursor: cursor.clone(),
@@ -396,7 +371,6 @@ pub(crate) async fn collect_model_pages(
                     limit: Some(MODEL_PAGE_SIZE),
                 })
                 .map_err(|_| encode_error())?,
-                deadline,
             )
             .await
             .map_err(&call_error)?;
@@ -423,29 +397,24 @@ pub(crate) async fn list_models(
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
     experimental_api: bool,
-    deadline: Instant,
 ) -> Result<Vec<NativeModelEntry>> {
     let cwd = launch.cwd.clone();
-    let (mut probe, drainer, _initialized) =
-        start_read_only_native(deadline, native_start_failed, || {
-            initialize_reader_attempt(
-                &launch,
-                metadata_secrets,
-                diagnostic_secrets,
-                experimental_api,
-                Some(deadline),
-            )
-        })
-        .await?;
+    let (mut probe, drainer, _initialized) = start_read_only_native(|| {
+        initialize_reader_attempt(
+            &launch,
+            metadata_secrets,
+            diagnostic_secrets,
+            experimental_api,
+        )
+    })
+    .await?;
     let probe_result: Result<Vec<NativeModelEntry>> = async {
         let client = probe.client();
         route
-            .verify_effective_config(&client, &cwd, metadata_secrets, None, false, deadline)
+            .verify_effective_config(&client, &cwd, metadata_secrets, None, false)
             .await?;
         let (entries, _) = collect_model_pages(
             &client,
-            READ_TIMEOUT,
-            deadline,
             invalid_page,
             |error| {
                 contextual_error(
@@ -497,14 +466,13 @@ pub(crate) async fn read_quota(
     launch: NativeLaunch,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
 ) -> Result<Value> {
     let (mut probe, drainer, _initialized) =
-        start_initialized_reader(launch, metadata_secrets, diagnostic_secrets, deadline).await?;
+        start_initialized_reader(launch, metadata_secrets, diagnostic_secrets).await?;
     let probe_result: Result<Value> = async {
         let client = probe.client();
         let rates = client
-            .call("account/rateLimits/read", json!({}), deadline)
+            .call_unbounded("account/rateLimits/read", json!({}))
             .await
             .map_err(quota_read_error)?;
         reject_secrets(&rates, metadata_secrets)?;
@@ -512,7 +480,7 @@ pub(crate) async fn read_quota(
         // Best-effort enrichment: token activity when the native surface
         // offers it. A missing method or malformed payload never fails the
         // primary rate-limit readback.
-        if let Ok(usage) = client.call("account/usage/read", json!({}), deadline).await
+        if let Ok(usage) = client.call_unbounded("account/usage/read", json!({})).await
             && reject_secrets(&usage, metadata_secrets).is_ok()
             && let Some(token_usage) = project_token_usage(&usage)
             && let Value::Object(map) = &mut details
@@ -550,7 +518,6 @@ pub(crate) async fn archive_thread(
     thread_id: String,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
 ) -> Result<()> {
     if thread_id.is_empty() || thread_id.len() > 512 || thread_id.chars().any(char::is_control) {
         return Err(Error::new(
@@ -567,24 +534,15 @@ pub(crate) async fn archive_thread(
     let cwd = launch.cwd.clone();
     let launch = pinned_launch_for_binding(&launch, binding)?;
     let (mut probe, drainer, initialized) =
-        start_initialized_reader(launch, metadata_secrets, diagnostic_secrets, deadline).await?;
+        start_initialized_reader(launch, metadata_secrets, diagnostic_secrets).await?;
     let probe_result: Result<()> = async {
         let client = probe.client();
-        verify_initialized_store(
-            &client,
-            &initialized,
-            binding,
-            &cwd,
-            metadata_secrets,
-            deadline,
-        )
-        .await?;
+        verify_initialized_store(&client, &initialized, binding, &cwd, metadata_secrets).await?;
         let response = client
-            .call(
+            .call_unbounded(
                 "thread/archive",
                 serde_json::to_value(NativeThreadArchiveParams { thread_id })
                     .map_err(|_| invalid_page())?,
-                deadline,
             )
             .await
             .map_err(|error| {
@@ -1115,14 +1073,13 @@ pub(crate) async fn verify_initialized_store(
     binding: &NativeStoreBinding,
     cwd: &Path,
     metadata_secrets: &[String],
-    deadline: Instant,
 ) -> Result<()> {
     let (home, root) = binding_paths(binding)?;
     reject_secrets(
         &serde_json::to_value(binding).map_err(|_| unverified_store())?,
         metadata_secrets,
     )?;
-    let observed = read_store(client, &json!({}), &initialized.codex_home, cwd, deadline).await?;
+    let observed = read_store(client, &json!({}), &initialized.codex_home, cwd).await?;
     validate_pin(home, root, &observed)
 }
 
@@ -1179,7 +1136,6 @@ pub(crate) async fn discover(
     diagnostic_secrets: Vec<String>,
     metadata_secrets: Vec<String>,
 ) -> Result<Value> {
-    let deadline = Instant::now() + READ_TIMEOUT;
     if !(1..=MAX_DISCOVER_PAGE_ENTRIES).contains(&params.limit) {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1208,7 +1164,6 @@ pub(crate) async fn discover(
         &params.target_environment,
         &metadata_secrets,
         &diagnostic_secrets,
-        deadline,
     )
     .await?;
     validate_store(params.native_scope.as_deref(), cursor.as_ref(), &store)?;
@@ -1218,7 +1173,6 @@ pub(crate) async fn discover(
         &metadata_secrets,
         &diagnostic_secrets,
         &store,
-        deadline,
     )
     .await?;
     let result = read_page(
@@ -1228,7 +1182,6 @@ pub(crate) async fn discover(
         &binding,
         &store,
         &metadata_secrets,
-        deadline,
     )
     .await;
     finish_reader(&mut query, Some(drainer)).await?;
@@ -1240,7 +1193,6 @@ pub(crate) async fn probe_store(
     environment: &Value,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
 ) -> Result<StoreContext> {
     let (mut probe, drainer, initialized) = start_initialized_reader(
         NativeLaunch {
@@ -1251,19 +1203,11 @@ pub(crate) async fn probe_store(
         },
         metadata_secrets,
         diagnostic_secrets,
-        deadline,
     )
     .await?;
     let probe_result: Result<StoreContext> = async {
         let client = probe.client();
-        read_store(
-            &client,
-            environment,
-            &initialized.codex_home,
-            &launch.cwd,
-            deadline,
-        )
-        .await
+        read_store(&client, environment, &initialized.codex_home, &launch.cwd).await
     }
     .await;
     finish_reader(&mut probe, Some(drainer)).await?;
@@ -1278,23 +1222,16 @@ pub(crate) async fn open_pinned_reader(
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
     store: &StoreContext,
-    deadline: Instant,
 ) -> Result<(NativeProcess, JoinHandle<()>)> {
     // thread_store is fixed at process startup (pinned message_processor.rs:301-304).
     // A config/read reload must not relabel one store's page with another root.
     let pinned = pinned_launch(launch, store.root())?;
     let (mut query, drainer, initialized) =
-        start_initialized_reader(pinned, metadata_secrets, diagnostic_secrets, deadline).await?;
+        start_initialized_reader(pinned, metadata_secrets, diagnostic_secrets).await?;
     let result = async {
         let client = query.client();
-        let pinned_store = read_store(
-            &client,
-            environment,
-            &initialized.codex_home,
-            &launch.cwd,
-            deadline,
-        )
-        .await?;
+        let pinned_store =
+            read_store(&client, environment, &initialized.codex_home, &launch.cwd).await?;
         validate_pin(store.home(), store.root(), &pinned_store)
     }
     .await;
@@ -1314,49 +1251,34 @@ pub(crate) async fn start_initialized_reader(
     launch: NativeLaunch,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
 ) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
     start_initialized_reader_with_experimental_api(
         launch,
         metadata_secrets,
         diagnostic_secrets,
-        deadline,
         false,
     )
     .await
 }
 
-/// Starts a bounded metadata reader with an explicit experimental API opt-in.
+/// Starts a metadata reader with an explicit experimental API opt-in.
 /// Existing readers keep the default disabled; the Codex Task hook qualifier
 /// opts in because the hook methods are experimental on the supported build.
 pub(crate) async fn start_initialized_reader_with_experimental_api(
     launch: NativeLaunch,
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
-    deadline: Instant,
     experimental_api: bool,
 ) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
-    start_read_only_native(deadline, native_start_failed, || {
+    let attempt = || {
         initialize_reader_attempt(
             &launch,
             metadata_secrets,
             diagnostic_secrets,
             experimental_api,
-            Some(deadline),
         )
-    })
-    .await
-}
-
-async fn start_initialized_reader_wait(
-    launch: NativeLaunch,
-    metadata_secrets: &[String],
-    diagnostic_secrets: &[String],
-) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
-    start_read_only_native_wait(native_start_failed, || {
-        initialize_reader_attempt(&launch, metadata_secrets, diagnostic_secrets, false, None)
-    })
-    .await
+    };
+    start_read_only_native(attempt).await
 }
 
 async fn initialize_reader_attempt(
@@ -1364,17 +1286,14 @@ async fn initialize_reader_attempt(
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
     experimental_api: bool,
-    deadline: Option<Instant>,
 ) -> Result<StartupAttempt<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)>> {
-    let (mut native, drainer, native_frame_seen) =
-        spawn_reader(launch, diagnostic_secrets, deadline).await?;
+    let (mut native, drainer, native_frame_seen) = spawn_reader(launch, diagnostic_secrets).await?;
     let client = native.client();
     let mut initialize_response_received = false;
     let mut initialize_request_failed = false;
     let initialized = initialize_reader(
         &client,
         metadata_secrets,
-        deadline,
         experimental_api,
         &mut initialize_response_received,
         &mut initialize_request_failed,
@@ -1384,7 +1303,7 @@ async fn initialize_reader_attempt(
         Ok(initialized) => initialized,
         Err(error) => {
             // Observe a natural exit before cleanup can terminate the process.
-            let natural_exit = wait_for_natural_startup_exit(&mut native, deadline).await;
+            let natural_exit = wait_for_natural_startup_exit(&mut native).await;
             finish_reader(&mut native, Some(drainer)).await?;
             let stderr = client.stderr_snapshot();
             return Ok(StartupAttempt::InitializationFailed(Box::new(
@@ -1407,7 +1326,7 @@ async fn initialize_reader_attempt(
         }
     };
 
-    if let Err(error) = notify_initialized(&client, deadline).await {
+    if let Err(error) = notify_initialized(&client).await {
         finish_reader(&mut native, Some(drainer)).await?;
         if native_frame_seen.load(Ordering::Acquire) {
             return Err(client.diagnostic_error(Error::new(
@@ -1423,11 +1342,7 @@ async fn initialize_reader_attempt(
 async fn spawn_reader(
     launch: &NativeLaunch,
     diagnostic_secrets: &[String],
-    deadline: Option<Instant>,
 ) -> Result<(NativeProcess, JoinHandle<()>, Arc<AtomicBool>)> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-        return Err(native_start_failed());
-    }
     let mut native = NativeProcess::spawn(
         NativeLaunch {
             program: launch.program.clone(),
@@ -1465,7 +1380,7 @@ async fn spawn_reader(
                         id,
                         &method,
                         &params,
-                        deadline.unwrap_or_else(|| Instant::now() + READ_TIMEOUT),
+                        Instant::now() + CLEANUP_TIMEOUT,
                     )
                     .await;
             }
@@ -1476,12 +1391,9 @@ async fn spawn_reader(
 
 async fn wait_for_natural_startup_exit(
     native: &mut NativeProcess,
-    deadline: Option<Instant>,
 ) -> Option<std::process::ExitStatus> {
-    let exit_deadline = deadline
-        .map(|deadline| (Instant::now() + STARTUP_EXIT_CONFIRMATION).min(deadline))
-        .unwrap_or_else(|| Instant::now() + STARTUP_EXIT_CONFIRMATION);
-    match timeout_at(exit_deadline, native.transport.wait_for_process_exit()).await {
+    let wait = native.transport.wait_for_process_exit();
+    match tokio::time::timeout(STARTUP_EXIT_CONFIRMATION, wait).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(_)) | Err(_) => None,
     }
@@ -1513,7 +1425,6 @@ pub(crate) async fn finish_reader(
 async fn initialize_reader(
     client: &NativeClient,
     secrets: &[String],
-    deadline: Option<Instant>,
     experimental_api: bool,
     response_received: &mut bool,
     request_failed: &mut bool,
@@ -1529,7 +1440,7 @@ async fn initialize_reader(
         }),
     };
     let params = serde_json::to_value(init).map_err(|_| invalid_page())?;
-    let initialized = match native_call(client, "initialize", params, deadline).await {
+    let initialized = match client.call_unbounded("initialize", params).await {
         Ok(initialized) => initialized,
         Err(error) => {
             *request_failed = true;
@@ -1554,19 +1465,17 @@ async fn initialize_reader(
     Ok(initialized)
 }
 
-async fn notify_initialized(client: &NativeClient, deadline: Option<Instant>) -> Result<()> {
-    let result = if let Some(deadline) = deadline {
-        client.notify("initialized", None, deadline).await
-    } else {
-        client.notify_wait("initialized", None).await
-    };
-    result.map_err(|error| {
-        contextual_error(
-            error,
-            ErrorCode::NativeReadback,
-            "Codex discovery initialized failed",
-        )
-    })
+async fn notify_initialized(client: &NativeClient) -> Result<()> {
+    client
+        .notify_unbounded("initialized", None)
+        .await
+        .map_err(|error| {
+            contextual_error(
+                error,
+                ErrorCode::NativeReadback,
+                "Codex discovery initialized failed",
+            )
+        })
 }
 
 async fn read_store(
@@ -1574,17 +1483,10 @@ async fn read_store(
     environment: &Value,
     reported_home: &str,
     reader_cwd: &Path,
-    deadline: Instant,
 ) -> Result<StoreContext> {
-    read_store_config(
-        client,
-        environment,
-        reported_home,
-        reader_cwd,
-        Some(deadline),
-    )
-    .await
-    .map(|(store, _)| store)
+    read_store_config(client, environment, reported_home, reader_cwd)
+        .await
+        .map(|(store, _)| store)
 }
 
 async fn read_store_config(
@@ -1592,27 +1494,26 @@ async fn read_store_config(
     environment: &Value,
     reported_home: &str,
     reader_cwd: &Path,
-    deadline: Option<Instant>,
 ) -> Result<(StoreContext, Value)> {
     // Codex 979011409de0a60b52f179721948e65531d26144:
     // config_manager_service.rs:119-149 returns effective ConfigToml for cwd,
     // including trusted project layers and exact requirements. Config.additional preserves
     // sqlite_home; config/loader/mod.rs:554-561 resolves paths per layer first.
-    let config = native_call(
-        client,
-        "config/read",
-        json!({"cwd": reader_cwd, "includeLayers": true}),
-        deadline,
-    )
-    .await
-    .map_err(|error| {
-        contextual_error(
-            error,
-            ErrorCode::NativeScopeUnverified,
-            "Codex native store selection could not be verified",
+    let config = client
+        .call_unbounded(
+            "config/read",
+            json!({"cwd": reader_cwd, "includeLayers": true}),
         )
-    })?;
-    let requirements = native_call(client, "configRequirements/read", json!({}), deadline)
+        .await
+        .map_err(|error| {
+            contextual_error(
+                error,
+                ErrorCode::NativeScopeUnverified,
+                "Codex native store selection could not be verified",
+            )
+        })?;
+    let requirements = client
+        .call_unbounded("configRequirements/read", json!({}))
         .await
         .map_err(|error| {
             contextual_error(
@@ -1629,28 +1530,8 @@ async fn read_store_config(
     };
     let reported_home = reported_home.to_owned();
     let verify = tokio::task::spawn_blocking(move || verify_store(&reported_home, &selection));
-    let store = if let Some(deadline) = deadline {
-        timeout_at(deadline, verify)
-            .await
-            .map_err(|_| unverified_store())?
-    } else {
-        verify.await
-    }
-    .map_err(|_| unverified_store())??;
+    let store = verify.await.map_err(|_| unverified_store())??;
     Ok((store, config))
-}
-
-async fn native_call(
-    client: &NativeClient,
-    method: &str,
-    params: Value,
-    deadline: Option<Instant>,
-) -> Result<Value> {
-    if let Some(deadline) = deadline {
-        client.call(method, params, deadline).await
-    } else {
-        client.call_wait(method, params).await
-    }
 }
 
 pub(crate) fn pinned_launch(launch: &NativeLaunch, root: &Path) -> Result<NativeLaunch> {
@@ -1688,7 +1569,6 @@ async fn read_page(
     binding: &str,
     store: &StoreContext,
     secrets: &[String],
-    deadline: Instant,
 ) -> Result<Value> {
     // Scope and cursor remain bound to the original selection, not the forced
     // query process's synthetic sessionFlags layer.
@@ -1709,10 +1589,9 @@ async fn read_page(
         use_state_db_only: true,
     };
     let response = client
-        .call(
+        .call_unbounded(
             "thread/list",
             serde_json::to_value(query).map_err(|_| invalid_page())?,
-            deadline,
         )
         .await
         .map_err(|error| {

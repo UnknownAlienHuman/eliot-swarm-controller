@@ -80,17 +80,6 @@ fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {
 
 const RPC_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const OWNER_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
-const COMPACT_RPC_DEADLINE: Duration = Duration::from_secs(180);
-/// Bound for one `agent.start` round trip and its outer absolute wait.
-/// Cold native startup is sequential inside that single RPC: credential
-/// transfer (up to its own 30 s budget) then serve readiness (up to its own
-/// 30 s) then the session phases. Measured on this machine: ~10 s hot-cache
-/// launch-to-ready, ~20 s warm, and a true-cold OpenCode start that exceeded
-/// the old 30 s RPC (`plugin_rpc_timeout`, unknown launch). 90 s covers the
-/// two sequential 30 s cold budgets plus the session chain; every per-phase
-/// inner deadline still fires first on a genuine wedge, so a dead start
-/// still settles unknown instead of pinning the launch.
-const START_TIMEOUT: Duration = Duration::from_secs(90);
 const RPC_GRACE: Duration = Duration::from_secs(2);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// After the plugin leader exited on its own, how long the rest of its
@@ -573,9 +562,7 @@ async fn read_runtime_start(
 ) -> Result<Value> {
     let params = serde_json::to_value(binding)
         .map_err(|_| Error::new(ErrorCode::Internal, "encode retained Runtime start binding"))?;
-    let result = client
-        .call("runtime.start_readback", params, deadline())
-        .await?;
+    let result = client.call("runtime.start_readback", params).await?;
     if result["native_ref"].as_str().is_none_or(str::is_empty)
         || result["native_scope"].as_str().is_none_or(str::is_empty)
     {
@@ -730,25 +717,12 @@ pub(crate) struct PendingCommand {
     response: oneshot::Receiver<Result<Value>>,
     stderr: StderrView,
     credentials: Arc<[String]>,
-    response_timeout: Option<Duration>,
     pub(crate) interrupt_deadline: Option<Instant>,
 }
 
 impl PendingCommand {
     pub(crate) async fn wait(self) -> Result<Value> {
-        let result = if let Some(timeout) = self.response_timeout {
-            match timeout_at(Instant::now() + timeout + RPC_GRACE, self.response).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Agent plugin command exceeded its absolute deadline",
-                    ));
-                }
-            }
-        } else {
-            self.response.await
-        };
+        let result = self.response.await;
         result
             .unwrap_or_else(|_| {
                 Err(Error::new(
@@ -1897,7 +1871,15 @@ impl PluginHost {
             stderr,
         };
         let owner = tokio::spawn(async move {
-            let _ = actor::run_ready_agent(actor, Some(child), client, event_task, messages).await;
+            let _ = actor::run_ready_agent(
+                actor,
+                Some(child),
+                client,
+                event_task,
+                messages,
+                Vec::new(),
+            )
+            .await;
             drop(capture);
         });
         adopt_source_reader(&self.state, &key, owner.abort_handle());
@@ -2508,17 +2490,12 @@ impl PluginHost {
         drop(startup);
         let registered_at = Instant::now();
 
-        let result = match timeout_at(Instant::now() + START_TIMEOUT + RPC_GRACE, started_rx).await
-        {
-            Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent plugin ended before start readiness was established",
-            )),
+        let result = match started_rx.await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(Error::new(
                 ErrorCode::Unknown,
-                "Agent plugin start exceeded its absolute deadline",
+                "Agent plugin ended before start readiness was established",
             )),
         };
         let millis =
@@ -2582,11 +2559,6 @@ impl PluginHost {
             _ => {}
         }
         let (sender, stderr, credentials) = self.sender(&key, &command.verb)?;
-        let response_timeout = match command.verb.as_str() {
-            "steer" => None,
-            "compact" => Some(COMPACT_RPC_DEADLINE),
-            _ => Some(RPC_DEADLINE),
-        };
         let (reply, response) = oneshot::channel();
         let interrupt_deadline = command
             .is_owner_interrupt()
@@ -2609,7 +2581,6 @@ impl PluginHost {
             response,
             stderr,
             credentials,
-            response_timeout,
             interrupt_deadline,
         })
     }
@@ -2794,15 +2765,11 @@ impl PluginHost {
                 "owned Agent plugin is no longer available",
             )
         })?;
-        let result = match timeout_at(Instant::now() + RPC_DEADLINE + RPC_GRACE, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent plugin ended before the turn snapshot was returned",
-            )),
+        let result = match response.await {
+            Ok(result) => result,
             Err(_) => Err(Error::new(
                 ErrorCode::Unknown,
-                "Agent plugin snapshot exceeded its absolute deadline",
+                "Agent plugin ended before the turn snapshot was returned",
             )),
         };
         result.map_err(|error| diagnose_error(error, &stderr, &credentials))
@@ -2893,15 +2860,11 @@ impl PluginHost {
                     "owned Agent plugin is no longer available",
                 ),
             })?;
-        let result = match timeout_at(Instant::now() + RPC_DEADLINE + RPC_GRACE, response).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent plugin ended before the status snapshot was returned",
-            )),
+        let result = match response.await {
+            Ok(result) => result,
             Err(_) => Err(Error::new(
                 ErrorCode::Unknown,
-                "Agent plugin status snapshot exceeded its absolute deadline",
+                "Agent plugin ended before the status snapshot was returned",
             )),
         };
         result.map_err(|error| diagnose_error(error, &stderr, &credentials))
@@ -3343,11 +3306,7 @@ impl PluginHost {
         let params = serde_json::to_value(&binding)
             .map_err(|_| Error::new(ErrorCode::Internal, "agent.models params encoding failed"))?;
         let result = client
-            .call(
-                "agent.models",
-                params,
-                Instant::now() + Duration::from_secs(8),
-            )
+            .call("agent.models", params)
             .await
             .map_err(|error| redact_native_error(error, &credentials))?;
         if !self.state.running.lock_recover().contains_key(&key) {
@@ -4296,7 +4255,6 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
                 "store_root": actor.store_root,
                 "config": {"harness": actor.agent.harness},
             }),
-            deadline(),
         )
         .await
         .map_err(|error| redact_native_error(error, &actor.source_credentials))?;
@@ -4476,7 +4434,7 @@ fn snapshot_future(
             "turn_id": turn_id,
         });
         let result = client
-            .call("agent.snapshot", params, deadline())
+            .call("agent.snapshot", params)
             .await
             .map_err(|error| redact_native_error(error, &source_credentials))
             .map(|mut value| {
@@ -5742,10 +5700,6 @@ fn deadline() -> Instant {
     Instant::now() + RPC_DEADLINE
 }
 
-fn start_deadline() -> Instant {
-    Instant::now() + START_TIMEOUT
-}
-
 async fn enqueue_stop(
     sender: &mpsc::Sender<RuntimeMessage>,
     message: RuntimeMessage,
@@ -5780,7 +5734,7 @@ fn prepare_queued_stop_call(
             "stop queue deadline elapsed before native dispatch",
         ));
     }
-    Ok(client.call("agent.stop", params, deadlines.rpc_deadline(RPC_DEADLINE)))
+    Ok(client.call("agent.stop", params))
 }
 
 async fn wait_child(
@@ -5990,10 +5944,18 @@ async fn shutdown_and_wait_child(
     deadlines: StopDeadlines,
 ) -> (bool, bool) {
     let shutdown = if Instant::now() < deadlines.rpc_until {
-        client
-            .call("shutdown", json!({}), deadlines.rpc_deadline(RPC_DEADLINE))
-            .await
-            .and_then(validate_shutdown)
+        match tokio::time::timeout_at(
+            deadlines.rpc_deadline(RPC_DEADLINE),
+            client.call("shutdown", json!({})),
+        )
+        .await
+        {
+            Ok(result) => result.and_then(validate_shutdown),
+            Err(_) => Err(Error::new(
+                ErrorCode::Unknown,
+                "stop RPC deadline elapsed during shutdown",
+            )),
+        }
     } else {
         Err(Error::new(
             ErrorCode::Unknown,

@@ -8,16 +8,15 @@
 
 use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::{
-    AgentActorConfig, COMPACT_RPC_DEADLINE, MAX_PENDING_SNAPSHOT_READS, PendingFailure,
-    PendingSnapshotFuture, PendingSteerFuture, PluginClient, PluginCommandCompletion,
-    PluginSnapshotCompletion, RPC_GRACE, RuntimeMessage, STOP_GRACE, agent_command_params,
-    cleanup_actor, cleanup_startup, complete_plugin_command, custody_label, deadline,
-    drain_owned_source_reader, fence_command_routing, fence_runtime_generation, initialize_agent,
-    is_failed_start_result, mark_lost_state, mark_lost_state_with_exit, prepare_queued_stop_call,
-    record_plugin_error, redact_native_error, resolve_commit_roots, resolve_resume_config,
-    resolve_send_config, retire_failed_start, settle_drained_source_exit, settle_owned_source_exit,
-    shutdown_and_wait_child, snapshot_future, start_deadline, validate_applied,
-    validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
+    AgentActorConfig, MAX_PENDING_SNAPSHOT_READS, PendingFailure, PendingSnapshotFuture,
+    PendingSteerFuture, PluginClient, PluginCommandCompletion, PluginSnapshotCompletion, RPC_GRACE,
+    RuntimeMessage, STOP_GRACE, agent_command_params, cleanup_actor, cleanup_startup,
+    complete_plugin_command, custody_label, drain_owned_source_reader, fence_command_routing,
+    fence_runtime_generation, initialize_agent, is_failed_start_result, mark_lost_state,
+    mark_lost_state_with_exit, prepare_queued_stop_call, record_plugin_error, redact_native_error,
+    resolve_commit_roots, resolve_resume_config, resolve_send_config, retire_failed_start,
+    settle_drained_source_exit, settle_owned_source_exit, shutdown_and_wait_child, snapshot_future,
+    validate_applied, validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
 use crate::common::OrJsonError;
 use crate::monitor::Monitoring;
@@ -30,9 +29,12 @@ use eliot_plugin::{StderrCapture, StderrView};
 use eliot_store::AgentLossEvidence;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use std::sync::{Arc, Weak};
 #[cfg(windows)]
 use std::time::Duration;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
@@ -278,7 +280,7 @@ pub(super) async fn run_agent_inner(
     mut child: Option<OwnedChild>,
     client: PluginClient,
     mut event_task: tokio::task::JoinHandle<()>,
-    messages: mpsc::Receiver<RuntimeMessage>,
+    mut messages: mpsc::Receiver<RuntimeMessage>,
     started: oneshot::Sender<Result<Value>>,
     stderr_capture: &mut Option<StderrCapture>,
     pending_failure: &mut Option<PendingFailure>,
@@ -288,6 +290,7 @@ pub(super) async fn run_agent_inner(
     // order, so a surviving child drops after the command receiver, event
     // task, monitor and client, exactly as before the split. The child is
     // taken only where the inline code moved or dropped it.
+    let mut stashed = Vec::new();
     if !run_agent_startup(
         &actor,
         &client,
@@ -296,6 +299,8 @@ pub(super) async fn run_agent_inner(
         started,
         stderr_capture,
         pending_failure,
+        &mut messages,
+        &mut stashed,
     )
     .await
     {
@@ -311,7 +316,7 @@ pub(super) async fn run_agent_inner(
         source_credentials: actor.source_credentials,
         stderr: actor.stderr,
     };
-    *pending_failure = run_ready_agent(ready, child, client, event_task, messages).await;
+    *pending_failure = run_ready_agent(ready, child, client, event_task, messages, stashed).await;
 }
 
 pub(super) struct ReadyAgentActor {
@@ -331,6 +336,7 @@ pub(super) async fn run_ready_agent(
     client: PluginClient,
     mut event_task: tokio::task::JoinHandle<()>,
     mut messages: mpsc::Receiver<RuntimeMessage>,
+    stashed: Vec<RuntimeMessage>,
 ) -> Option<PendingFailure> {
     let ReadyAgentActor {
         state,
@@ -360,6 +366,7 @@ pub(super) async fn run_ready_agent(
         pending_steers: &mut pending_steers,
         pending_snapshots: &mut pending_snapshots,
         pending_failure: &mut failure,
+        deferred: VecDeque::from(stashed),
     })
     .await;
     settle_agent_actor(
@@ -396,6 +403,112 @@ struct AgentDispatch<'a> {
     pending_steers: &'a mut FuturesUnordered<PendingSteerFuture>,
     pending_snapshots: &'a mut FuturesUnordered<PendingSnapshotFuture>,
     pending_failure: &'a mut Option<PendingFailure>,
+    deferred: VecDeque<RuntimeMessage>,
+}
+
+/// One startup RPC raced against actor control messages.
+enum StartupStep<T> {
+    /// The RPC finished; handle its outcome normally.
+    Done(T),
+    /// Stop/daemon-force (or channel close) arrived; unwind the startup.
+    /// Boxed: the message dwarfs the RPC outcome.
+    Cancel(Option<Box<RuntimeMessage>>),
+}
+
+/// Drive one unbounded startup RPC while draining actor control messages.
+/// Command and snapshot traffic waits in `stashed` for the dispatch loop;
+/// Stop and daemon-force cancel the step so the caller unwinds. A full
+/// stash refuses further commands like the dispatch loop instead of
+/// growing without bound behind a hung start.
+async fn select_startup_step<T>(
+    step: impl std::future::Future<Output = T>,
+    messages: &mut mpsc::Receiver<RuntimeMessage>,
+    stashed: &mut Vec<RuntimeMessage>,
+) -> StartupStep<T> {
+    tokio::pin!(step);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut step => return StartupStep::Done(output),
+            message = messages.recv() => match message {
+                Some(control @ (RuntimeMessage::Stop { .. } | RuntimeMessage::DaemonForce { .. })) => {
+                    return StartupStep::Cancel(Some(Box::new(control)));
+                }
+                Some(message) => {
+                    if stashed.len() < MAX_PENDING_CALLS {
+                        stashed.push(message);
+                    } else {
+                        let error =
+                            Error::new(ErrorCode::Busy, "Agent plugin command queue is full");
+                        match message {
+                            RuntimeMessage::Command { reply, .. }
+                            | RuntimeMessage::Snapshot { reply, .. } => {
+                                let _ = reply.send(Err(error));
+                            }
+                            RuntimeMessage::Stop { .. } | RuntimeMessage::DaemonForce { .. } => {
+                                unreachable!("control messages return above")
+                            }
+                        }
+                    }
+                }
+                None => return StartupStep::Cancel(None),
+            },
+        }
+    }
+}
+
+/// Unwind a hung startup after Stop/daemon-force (or channel close): reap
+/// the starting child exactly like a failed start, fail readiness as
+/// cancelled, and answer the control message. Always returns false: the
+/// actor ends. The cancelled RPC may have dispatched, so the launch
+/// settles Unknown-with-cause and the Stop reconciles from exit proofs.
+async fn cancel_agent_startup(
+    actor: &AgentActorConfig,
+    child: &mut Option<OwnedChild>,
+    event_task: &mut tokio::task::JoinHandle<()>,
+    started: oneshot::Sender<Result<Value>>,
+    stderr_capture: &mut Option<StderrCapture>,
+    pending_failure: &mut Option<PendingFailure>,
+    message: Option<Box<RuntimeMessage>>,
+) -> bool {
+    let message = message.map(|message| *message);
+    let exit_proved = cleanup_startup(
+        actor,
+        child
+            .take()
+            .expect("actor owns the starting child until cleanup"),
+        event_task,
+        stderr_capture,
+        pending_failure,
+        false,
+        None,
+    )
+    .await;
+    let _ = started.send(Err(Error::new(
+        ErrorCode::Cancelled,
+        "Agent start was cancelled before readiness was established",
+    )));
+    match message {
+        Some(RuntimeMessage::Stop { reply, .. }) => {
+            let _ = reply.send(Err(Error::new(
+                ErrorCode::Cancelled,
+                "Agent start was cancelled before readiness was established",
+            )));
+        }
+        Some(RuntimeMessage::DaemonForce { reply, .. }) => {
+            let _ = reply.send(if exit_proved {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    "daemon force could not confirm startup custody termination",
+                ))
+            });
+        }
+        Some(_) => unreachable!("startup select only surfaces control messages"),
+        None => {}
+    }
+    false
 }
 
 /// Start sequencing: initialize the native source, resolve resume overlays,
@@ -404,6 +517,13 @@ struct AgentDispatch<'a> {
 /// startup drops the handles in the actor frame's original order. Success
 /// leaves the live child and event task in place; every failure path answers
 /// `started` and cleans up exactly as before, returning `false`.
+/// The two unbounded RPC phases race actor control messages: Stop and
+/// daemon-force cancel a hung start, while other traffic waits in `stashed`
+/// for the dispatch loop.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The operation's distinct inputs remain explicit at its established call boundary."
+)]
 async fn run_agent_startup(
     actor: &AgentActorConfig,
     client: &PluginClient,
@@ -412,11 +532,14 @@ async fn run_agent_startup(
     started: oneshot::Sender<Result<Value>>,
     stderr_capture: &mut Option<StderrCapture>,
     pending_failure: &mut Option<PendingFailure>,
+    messages: &mut mpsc::Receiver<RuntimeMessage>,
+    stashed: &mut Vec<RuntimeMessage>,
 ) -> bool {
     let initialize_started = Instant::now();
-    let source_plan = match initialize_agent(actor, client).await {
-        Ok(source_plan) => source_plan,
-        Err(error) => {
+    let initialized = select_startup_step(initialize_agent(actor, client), messages, stashed).await;
+    let source_plan = match initialized {
+        StartupStep::Done(Ok(source_plan)) => source_plan,
+        StartupStep::Done(Err(error)) => {
             let proven_no_dispatch = error.code == ErrorCode::NativeNotDispatched;
             let origin = startup_loss_origin(&error);
             cleanup_startup(
@@ -433,6 +556,18 @@ async fn run_agent_startup(
             .await;
             let _ = started.send(Err(error));
             return false;
+        }
+        StartupStep::Cancel(message) => {
+            return cancel_agent_startup(
+                actor,
+                child,
+                event_task,
+                started,
+                stderr_capture,
+                pending_failure,
+                message,
+            )
+            .await;
         }
     };
     let initialized_at = Instant::now();
@@ -497,7 +632,29 @@ async fn run_agent_startup(
         ErrorCode::Internal,
         "agent.start params could not be encoded",
     ) {
-        Ok(params) => start_with_archive_recovery(actor, client, params, start_deadline()).await,
+        Ok(params) => {
+            match select_startup_step(
+                start_with_archive_recovery(actor, client, params),
+                messages,
+                stashed,
+            )
+            .await
+            {
+                StartupStep::Done(start) => start,
+                StartupStep::Cancel(message) => {
+                    return cancel_agent_startup(
+                        actor,
+                        child,
+                        event_task,
+                        started,
+                        stderr_capture,
+                        pending_failure,
+                        message,
+                    )
+                    .await;
+                }
+            }
+        }
         Err(error) => Err(error),
     };
     crate::logging::record_debug(
@@ -723,13 +880,12 @@ async fn start_with_archive_recovery(
     actor: &AgentActorConfig,
     client: &PluginClient,
     params: Value,
-    deadline: Instant,
 ) -> Result<Value> {
     actor
         .journal
         .begin(actor.start_command.id.clone(), None, "agent.start", &params)
         .await?;
-    let start = client.call("agent.start", params, deadline).await?;
+    let start = client.call("agent.start", params).await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
     }
@@ -775,7 +931,7 @@ async fn start_with_archive_recovery(
             &request,
         )
         .await?;
-    let restored = client.call("native.unarchive", request.clone(), deadline).await
+    let restored = client.call("native.unarchive", request.clone()).await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
                 error.with_message(format!("Native restoration was refused for {}. Restore that session in its retained harness store before retrying Resume.", binding.native_ref))
@@ -812,7 +968,7 @@ async fn start_with_archive_recovery(
         )
         .await?;
     client
-        .call("agent.start.continue", request, deadline)
+        .call("agent.start.continue", request)
         .await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
@@ -882,7 +1038,9 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
         pending_steers,
         pending_snapshots,
         pending_failure,
+        mut deferred,
     } = dispatch;
+    let mut command_pending = false;
     // while_let_loop does not apply: the child borrow must end before
     // take() on break paths, which a while-let condition cannot express.
     #[allow(
@@ -945,6 +1103,9 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
             }
             completion = pending_steers.next(), if !pending_steers.is_empty() => {
                 if let Some(completion) = completion {
+                    if completion.command.verb != "steer" {
+                        command_pending = false;
+                    }
                     complete_plugin_command(
                         completion,
                         agent,
@@ -955,7 +1116,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     );
                 }
             }
-            message = messages.recv() => {
+            message = async {
+                if !command_pending && let Some(message) = deferred.pop_front() {
+                    return Some(message);
+                }
+                messages.recv().await
+            } => {
                 let Some(message) = message else {
                     let _ = child.terminate();
                     let exited = wait_child(&mut *child, STOP_GRACE, monitoring, agent).await;
@@ -967,6 +1133,20 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     }
                     break;
                 };
+                if command_pending && matches!(message, RuntimeMessage::Command { .. } | RuntimeMessage::Snapshot { .. }) {
+                    if deferred.len() < MAX_PENDING_CALLS {
+                        deferred.push_back(message);
+                    } else {
+                        let error = Error::new(ErrorCode::Busy, "Agent plugin command queue is full");
+                        match message {
+                            RuntimeMessage::Command { reply, .. } | RuntimeMessage::Snapshot { reply, .. } => {
+                                let _ = reply.send(Err(error));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    continue;
+                }
                 match message {
                     RuntimeMessage::Command {
                         command,
@@ -1037,17 +1217,13 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                         client.reader_closed(),
                                     );
                                 } else {
-                                    let steer_deadline = deadline();
                                     match client
-                                        .begin_call("agent.command", params, steer_deadline)
+                                        .begin_call("agent.command", params)
                                         .await
                                     {
                                         Ok(pending_call) => {
                                             pending_steers.push(Box::pin(async move {
-                                                // Dispatch is already confirmed. Expiry is unknown,
-                                                // and PendingCall releases the correlation slot; this
-                                                // command must never be sent again.
-                                                let result = pending_call.finish(steer_deadline).await;
+                                                let result = pending_call.finish().await;
                                                 PluginCommandCompletion {
                                                     command,
                                                     reply,
@@ -1071,20 +1247,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 }
                             }
                             Ok(params) => {
-                                let command_deadline = if command.verb == "compact" { Instant::now() + COMPACT_RPC_DEADLINE } else { interrupt_deadline.unwrap_or_else(deadline) };
-                                let result = client.call("agent.command", params, command_deadline).await;
-                                complete_plugin_command(
-                                    PluginCommandCompletion {
-                                        command,
-                                        reply,
-                                        result,
-                                    },
-                                    agent,
-                                    stderr,
-                                    source_credentials,
-                                    pending_failure,
-                                    client.reader_closed(),
-                                );
+                                command_pending = true;
+                                let client = client.clone();
+                                pending_steers.push(Box::pin(async move {
+                                    let result = client.call("agent.command", params).await;
+                                    PluginCommandCompletion { command, reply, result }
+                                }));
                             }
                         }
                     }

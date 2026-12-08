@@ -1200,7 +1200,19 @@ impl Router {
             (id, turn_id, pending)
         };
         let response = match pending {
-            Ok(pending) => pending.wait().await,
+            Ok(pending) => {
+                // Stop must always win: bound the prelude interrupt like an
+                // owner interrupt, then continue to session closure below.
+                let until = pending
+                    .interrupt_deadline
+                    .unwrap_or_else(|| Instant::now() + OWNER_INTERRUPT_TIMEOUT);
+                timeout_at(until, pending.wait()).await.unwrap_or_else(|_| {
+                    Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Harness did not acknowledge interrupt within 10 seconds",
+                    ))
+                })
+            }
             Err(error) => {
                 self.settle_plugin_error(&id, &error).await;
                 return;

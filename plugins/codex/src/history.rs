@@ -75,14 +75,8 @@ pub(crate) async fn task_read(
     });
     prepend_history_overrides(&mut launch.args);
 
-    let deadline = TokioInstant::now() + Duration::from_secs(30);
-    let (mut native, drainer, _) = discovery::start_initialized_reader(
-        launch,
-        &metadata_secrets,
-        &diagnostic_secrets,
-        deadline,
-    )
-    .await?;
+    let (mut native, drainer, _) =
+        discovery::start_initialized_reader(launch, &metadata_secrets, &diagnostic_secrets).await?;
     let result = read_task_turn(&native.client(), &request).await;
     let cleanup = discovery::finish_reader(&mut native, Some(drainer)).await;
     let (outcome, matched_turn_id) = result?;
