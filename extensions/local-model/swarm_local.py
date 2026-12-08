@@ -136,6 +136,18 @@ def processes():
     return result
 
 
+def pid_alive(pid):
+    """Cheap single-pid liveness: on Windows tasklist echoes the pid back, elsewhere os.kill(pid, 0)."""
+    if WIN:
+        _, out, _ = sh(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"])
+        return any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(io.StringIO(out)))
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def serves_config(exe, cmdline, want_exe, want_cfg):
     """True when this process belongs to the server started from the configured file: the launcher
     `<exe> serve --config <file>`, or this install's Python server wrapper; both carry the config path."""
@@ -186,7 +198,7 @@ def instance_pids(cfg, bs):
         return [], None, None
     note = None
     if lst and lst[0] not in trees[0]:
-        note = (f"note: port {bs['port']} is held by PID {lst[0]} ({lst[1]}), outside this "
+        note = (f"port {bs['port']} is held by PID {lst[0]} ({lst[1]}), outside this "
                 "instance; it is left alone")
     return sorted(trees[0]), None, note
 
@@ -301,13 +313,20 @@ def build_report(cfg, bs, lines):
     st = probe(bs)
     sm = summarize(st)
     lst = port_listener(bs["port"])
+    pids, problem, note = instance_pids(cfg, bs)
     stdout_path = newest(os.path.join(cfg["log_dir"], "serve-*.log"))
     engine_path = engine_log_path(stdout_path)
     logs = {"stdout": {"path": stdout_path, "tail": tail(stdout_path, lines) if stdout_path else None},
             "engine": {"path": engine_path, "tail": tail(engine_path, lines) if engine_path else None}}
     state = st["state"]
     problems = []
-    if state == "down" and lst:
+    if problem:
+        problems.append(("identity", problem,
+                         "resolve which process tree serves this config; down stops nothing until it is clear"))
+    elif note:
+        problems.append(("port", note, "stop the outside process holding the port, or change server.port "
+                         "and the Swarm profile base_url"))
+    elif state == "down" and lst:
         problems.append(("port", f"port {bs['port']} held by PID {lst[0]} ({lst[1]}), not answering as this server",
                          "stop that process, or change server.port and the Swarm profile base_url"))
     elif state == "down":
@@ -331,7 +350,7 @@ def build_report(cfg, bs, lines):
     ok = state == "ready" and not problems
     return {
         "ok": ok, "verdict": "OK" if ok else f"PROBLEMS: {len(problems)}", "status": sm,
-        "server_pids": server_pids(cfg, bs),
+        "server_pids": pids,
         "listener": {"pid": lst[0], "image": lst[1]} if lst else None,
         "gpu": gpu_info(),
         "config": {"exe": cfg["exe"], "config": cfg["config"], "log_dir": cfg["log_dir"],
@@ -465,22 +484,28 @@ def cmd_down(cfg, bs):
         print(problem)
         return EXIT_FAIL
     if note:
-        print(note)
+        print(f"note: {note}")
     if not pids:
         print(f"not running: no process serves {cfg['config']}")
         return EXIT_OK
     print(f"stopping the instance of {cfg['config']}: pids {', '.join(map(str, pids))}")
     stop_tree(pids)
     wait, deadline = 15, time.monotonic() + 15
-    while True:
-        alive = set(pids) & {pid for pid, _, _, _ in processes()}
+    alive = set(pids)
+    while alive:
+        alive = {pid for pid in alive if pid_alive(pid)}
         if not alive:
-            print("stopped; every instance process exited")
-            return EXIT_OK
+            break
         if time.monotonic() >= deadline:
             print(f"still running after {wait} s: pids {', '.join(map(str, sorted(alive)))}; not stopped")
             return EXIT_FAIL
         time.sleep(1)
+    st = probe(bs, want_status=False)
+    if st["state"] == "down":
+        print("stopped; every instance process exited and /health unreachable")
+        return EXIT_OK
+    print(f"instance processes exited, but {st['url']} still answers (state {st['state']}); port not free")
+    return EXIT_FAIL
 
 
 # ---------- harness ----------
@@ -641,11 +666,21 @@ def main(argv=None):
 
     if args.cmd == "status":
         st = probe(bs)
-        sm, pids = summarize(st), server_pids(cfg, bs)
+        pids, problem, note = instance_pids(cfg, bs)
+        sm = summarize(st)
         if args.json:
-            print(json.dumps({"summary": sm, "server_pids": pids}, indent=2))
+            out = {"summary": sm, "server_pids": pids}
+            if problem:
+                out["problem"] = problem
+            if note:
+                out["note"] = note
+            print(json.dumps(out, indent=2))
         else:
             print_block(sm, pids)
+            if problem:
+                print(f"problem: {problem}")
+            if note:
+                print(f"note: {note}")
         return STATE_EXIT[st["state"]]
     if args.cmd == "up":
         return cmd_up(cfg, bs, args.no_wait)
