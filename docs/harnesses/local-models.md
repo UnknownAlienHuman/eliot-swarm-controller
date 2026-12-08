@@ -6,6 +6,14 @@ is an inference service, not an Agent harness. Eliot treats it as an adopted or 
 and were not rechecked on 2026-10-26; verify the installed server/model/route before
 implementation.
 
+## Owner extension
+
+[`extensions/local-model`](../../extensions/local-model/README.md) is an Owner extension
+(`swarm extension run local -- <command>`) that starts, stops and diagnoses a Basalt server,
+qualifies it with one tool-call round trip and writes the OpenCode `local_provider` profile.
+It runs as the Owner, outside the daemon, so the ownership rules below still hold for the
+daemon.
+
 ## Ownership
 
 - adopted/owner-run endpoint: health-check/read-only only; Eliot never starts, stops,
