@@ -130,7 +130,7 @@ impl Store {
     ) -> Result<Change<TaskStopDecision>> {
         let digest = stop_callback_digest(callback)?;
         let continue_without_write = || Change::without_events(TaskStopDecision::Continue);
-        let mut change = self.task_write(|tx| {
+        let change = self.task_write(|tx| {
             if let Some(value) = live_stop_decision(tx, callback, &digest, live_until)? {
                 return Ok(Change::without_events(value));
             }
@@ -223,9 +223,8 @@ impl Store {
                 events: vec![event],
             })
         })?;
-        if !stop_callback_live(callback, live_until) {
-            change.value = TaskStopDecision::Continue;
-        }
+        // The committed decision stands even if the deadline elapsed during
+        // COMMIT; the reply must match the persisted row and counters.
         Ok(change)
     }
 
