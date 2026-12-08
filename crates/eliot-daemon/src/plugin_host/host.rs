@@ -71,7 +71,9 @@ use tokio::{
 use ulid::Ulid;
 
 pub(crate) use source_intake::task_turn_capture;
-pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
+pub(crate) use task_runtime::{
+    TaskAttemptRuntime, TaskRuntimeError, TaskRuntimeReceipt, TaskRuntimeState,
+};
 
 #[cfg(target_os = "linux")]
 fn is_retained_runtime(identity: &ProcessIdentity) -> Result<bool> {

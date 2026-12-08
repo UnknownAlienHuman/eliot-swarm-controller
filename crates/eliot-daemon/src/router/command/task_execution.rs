@@ -1,6 +1,8 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
-use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
+use crate::router::plugin_host::{
+    TaskAttemptRuntime, TaskRuntimeError, TaskRuntimeReceipt, TaskRuntimeState,
+};
 use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
@@ -1213,7 +1215,30 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        match self.inner.plugin_host.start_task(request).await {
+        // A committed Stop must interrupt a hung native start instead of
+        // waiting behind it: the worker holds the task's runtime slot.
+        let mut start = std::pin::pin!(self.inner.plugin_host.start_task(request));
+        let start = tokio::select! {
+            result = &mut start => result,
+            _ = self.wait_for_task_send_end(&scope, &mut events, &mut stops) => {
+                Err(Box::new(TaskRuntimeError {
+                    error: Error::new(
+                        ErrorCode::Cancelled,
+                        "Task Stop committed during start; start outcome unconfirmed",
+                    ),
+                    receipt: TaskRuntimeReceipt {
+                        scope: scope.clone(),
+                        process: None,
+                        pre_native_auth_exit: None,
+                        exit_code: None,
+                        native_session: None,
+                        first_turn_id: None,
+                        state: TaskRuntimeState::Unknown,
+                    },
+                }))
+            }
+        };
+        match start {
             Ok(receipt) if receipt.scope == scope && receipt.state == TaskRuntimeState::Ready => {
                 Ok(())
             }
@@ -1275,6 +1300,44 @@ impl Router {
     ) -> Result<()> {
         loop {
             if !self.task_start_preparation_active(scope).await? {
+                return Ok(());
+            }
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
+                        ErrorCode::Unavailable,
+                        "Task controller event bus is closed",
+                    )),
+                },
+                signal = stops.changed() => signal.map_err(|_| Error::new(
+                    ErrorCode::Unavailable,
+                    "Task Stop commit signal is closed",
+                ))?,
+            }
+        }
+    }
+
+    async fn task_send_active(&self, scope: &CommandScope) -> Result<bool> {
+        let store = self.inner.store.lock().await;
+        let Some(intent) = store.task_runtime_intent(scope)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            intent.attempt.status,
+            AttemptStatus::Starting | AttemptStatus::Running
+        ))
+    }
+
+    async fn wait_for_task_send_end(
+        &self,
+        scope: &CommandScope,
+        events: &mut broadcast::Receiver<Event>,
+        stops: &mut watch::Receiver<()>,
+    ) -> Result<()> {
+        loop {
+            if !self.task_send_active(scope).await? {
                 return Ok(());
             }
             tokio::select! {
@@ -1663,12 +1726,41 @@ impl Router {
         let Some((turn_op_id, input)) = input else {
             return Ok(());
         };
-        let turn_id = match self
+        // Subscribe before the send so a committed Stop cannot be missed
+        // between beginning the turn and waiting for its receipt. A hung
+        // native send must not hold the task's runtime slot past a Stop.
+        let mut events = self.inner.bus.subscribe();
+        let mut stops = self
             .inner
-            .plugin_host
-            .send_task_input(&turn_op_id, &input)
-            .await
-        {
+            .store
+            .task_control_journal
+            .stop_committed
+            .subscribe();
+        let mut send = std::pin::pin!(self.inner.plugin_host.send_task_input(&turn_op_id, &input));
+        let outcome = tokio::select! {
+            outcome = &mut send => outcome,
+            _ = self.wait_for_task_send_end(scope, &mut events, &mut stops) => {
+                let error = Error::new(
+                    ErrorCode::Cancelled,
+                    "Task Stop committed during turn send; send outcome unconfirmed",
+                );
+                self.inner.store.lock().await.note_task_turn_send_failure(
+                    &input,
+                    &turn_op_id,
+                    false,
+                    now_ms(),
+                )?;
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Dispatch,
+                        "task.revision_turn_deferred",
+                        &error,
+                    )
+                    .await;
+            }
+        };
+        let turn_id = match outcome {
             // New edits commit from the existing source receipt. Leave the
             // successful transport response available only as native evidence.
             Ok(_) if card.is_some() => return Ok(()),
