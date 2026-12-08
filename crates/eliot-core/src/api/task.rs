@@ -1439,6 +1439,27 @@ impl TaskEditRequest {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEditGetRequest {
+    pub task_id: String,
+    pub id: String,
+}
+
+impl TaskEditGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id || reply.task_id != self.task_id {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
 impl TaskCancelRequest {
     pub fn validate(&self) -> Result<()> {
         validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;

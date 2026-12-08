@@ -6,11 +6,11 @@ use super::{
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
     MAX_TASK_DEFINITION_BYTES, REDACTION_MARKER, TaskAdoptRequest, TaskCancelRequest,
-    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-    TaskGateGetRequest, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
-    TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest, TaskResumeRequest,
-    TaskSteerRequest, TaskStopRequest, TaskTurnControlGetRequest, TaskTurnControlReceipt,
-    TaskTurnControlState, inference::sha256_hex,
+    TaskCreateRequest, TaskDefinition, TaskEditGetRequest, TaskEditRequest,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGetRequest, TaskGetResponse,
+    TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest, TaskManagerStartRequest,
+    TaskMutationResponse, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
+    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, inference::sha256_hex,
 };
 use eliot_core::{
     ErrorCode, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskStopCallbackRequest,
@@ -266,13 +266,20 @@ async fn edit_definition(
     decode_definition(value)
 }
 
+/// A field edit ready to submit, or the original outcome when its
+/// mutation id was already admitted for this task.
+pub(crate) enum TaskFieldEditPreparation {
+    Submit(TaskEditRequest),
+    Replayed(TaskMutationResponse),
+}
+
 pub(crate) async fn prepare_task_field_edit(
     data_dir: &Path,
     id: String,
     task_id: String,
     expected_rev: Option<i64>,
     fields: TaskFieldEdits,
-) -> eliot_core::Result<TaskEditRequest> {
+) -> eliot_core::Result<TaskFieldEditPreparation> {
     use eliot_client::{CheckedCallError, CheckedReplyShape, client_call_checked};
     use eliot_core::Error;
 
@@ -285,6 +292,12 @@ pub(crate) async fn prepare_task_field_edit(
             ErrorCode::Invalid,
             "Specify at least one field to edit",
         ));
+    }
+    // Probe by mutation id before rebuilding: a retry must present the
+    // original outcome instead of re-applying additive fields onto the
+    // already-edited definition, which mis-validates as duplicate criteria.
+    if let Some(response) = probe_task_edit_receipt(data_dir, &id, &task_id).await? {
+        return Ok(TaskFieldEditPreparation::Replayed(response));
     }
     let mut read = TaskGetRequest {
         task_id: task_id.clone(),
@@ -355,7 +368,42 @@ pub(crate) async fn prepare_task_field_edit(
         definition,
     };
     request.validate()?;
-    Ok(request)
+    Ok(TaskFieldEditPreparation::Submit(request))
+}
+
+/// Read back the retained receipt for a Task edit mutation id, if the
+/// daemon admitted it for this task. A missing receipt means a fresh id.
+/// A denied or ambiguous probe leaves the submit as the arbiter, as before:
+/// the owner-only read is not authorized for agent callers.
+async fn probe_task_edit_receipt(
+    data_dir: &Path,
+    id: &str,
+    task_id: &str,
+) -> eliot_core::Result<Option<TaskMutationResponse>> {
+    use eliot_client::{CheckedCallError, CheckedReplyShape, client_call_checked};
+
+    let probe = TaskEditGetRequest {
+        task_id: task_id.to_owned(),
+        id: id.to_owned(),
+    };
+    match client_call_checked(data_dir, &probe, CheckedReplyShape::ObjectOrNull).await {
+        Ok(response) => Ok(Some(response)),
+        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error))
+            if error.code == ErrorCode::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error))
+            if matches!(
+                error.code,
+                ErrorCode::Unknown | ErrorCode::AdmissionUnknown | ErrorCode::NotAllowed
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error)) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 pub(crate) async fn run(
@@ -469,21 +517,32 @@ async fn run_command(
             fields,
         } => {
             let id = mutation_id(supplied_id)?;
-            let request = if path.is_some() || definition_json.is_some() {
-                TaskEditRequest {
+            if path.is_some() || definition_json.is_some() {
+                let request = TaskEditRequest {
                     id,
                     expected_rev: expected_rev.ok_or_else(|| {
                         Failure::new(2, "A complete definition requires --expected-rev")
                     })?,
                     definition: edit_definition(path, definition_json, &data_dir, &task_id).await?,
                     task_id,
-                }
+                };
+                mutate_and_print!(&data_dir, json_output, request)
             } else {
-                prepare_task_field_edit(&data_dir, id, task_id, expected_rev, fields)
+                match prepare_task_field_edit(&data_dir, id, task_id, expected_rev, fields)
                     .await
                     .map_err(Failure::for_read)?
-            };
-            mutate_and_print!(&data_dir, json_output, request)
+                {
+                    TaskFieldEditPreparation::Submit(request) => {
+                        mutate_and_print!(&data_dir, json_output, request)
+                    }
+                    TaskFieldEditPreparation::Replayed(response) => {
+                        let result = serde_json::to_value(&response)
+                            .map_err(|_| Failure::new(4, "task.edit response is invalid"))?;
+                        print_value(&result, json_output);
+                        Ok(0)
+                    }
+                }
+            }
         }
         TaskCommand::Cancel {
             task_id,

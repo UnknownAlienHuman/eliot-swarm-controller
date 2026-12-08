@@ -4079,6 +4079,53 @@ fn replay_bound_with<T>(
     })?))
 }
 
+/// A retained Task admission row with its bound method and task. Only
+/// task.edit rows carry a decoded mutation response: deferred receipts wrap
+/// it beside the original request while immediate ones store it bare, and
+/// other methods keep their own receipt shapes.
+pub struct TaskEditReceipt {
+    pub method: String,
+    pub task_id: String,
+    pub response: Option<TaskMutationResponse>,
+}
+
+impl Store {
+    /// Read one retained Task admission receipt by mutation id for exact
+    /// retry. The caller verifies the bound method and task.
+    pub fn task_edit_receipt(&self, id: &str) -> Result<Option<TaskEditReceipt>> {
+        self.ensure_committed_reads()?;
+        let row: Option<(String, String, String)> = self
+            .connection
+            .query_row(
+                "SELECT method, task_id, receipt FROM task_admissions WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        let Some((method, task_id, receipt)) = row else {
+            return Ok(None);
+        };
+        let response = (method == "task.edit")
+            .then(|| {
+                let value: Value = decode(&receipt)?;
+                let response = value.get("response").cloned().unwrap_or(value);
+                serde_json::from_value(response).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task admission receipt is invalid",
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(Some(TaskEditReceipt {
+            method,
+            task_id,
+            response,
+        }))
+    }
+}
+
 /// The caller has already resolved the exact Owner decision and its daemon-minted action ID.
 pub(super) fn owner_task_receipt(
     conn: &Connection,

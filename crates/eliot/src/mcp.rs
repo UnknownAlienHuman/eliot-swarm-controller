@@ -44,7 +44,7 @@ pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use crate::cli::{args::TaskFieldEdits, prepare_task_field_edit};
+use crate::cli::{TaskFieldEditPreparation, args::TaskFieldEdits, prepare_task_field_edit};
 use eliot_core::api::{
     TaskEditRequest,
     discovery::{Checked, is_mutation_id_method},
@@ -297,14 +297,26 @@ impl ServerHandler for EliotMcpHandler {
                     .unwrap_or_else(|| ulid::Ulid::generate().to_string());
                 let edit = match prepare_task_field_edit(
                     &data_dir,
-                    id,
+                    id.clone(),
                     edit.task_id,
                     edit.expected_rev,
                     edit.fields,
                 )
                 .await
                 {
-                    Ok(edit) => edit,
+                    Ok(TaskFieldEditPreparation::Submit(edit)) => edit,
+                    Ok(TaskFieldEditPreparation::Replayed(response)) => {
+                        let value = serde_json::to_value(&response).map_err(|_| {
+                            McpError::internal_error("Task edit receipt could not be encoded", None)
+                        })?;
+                        let output = success_output(
+                            TaskEditRequest::METHOD,
+                            &value,
+                            Some(&Value::String(id)),
+                            http,
+                        );
+                        return Ok(CallToolResult::structured(output).into());
+                    }
                     Err(error) => {
                         return Ok(CallToolResult::structured_error(mcp_error_value(
                             &error,
