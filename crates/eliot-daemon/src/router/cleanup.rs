@@ -44,6 +44,19 @@ const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 const TRANSIENT_SCRATCH_RETRIES: u32 = 1;
 const TRANSIENT_SCRATCH_RETRY_DELAY: Duration = Duration::from_secs(2);
 
+fn empty_cleanup_plan() -> CleanupPlan {
+    CleanupPlan {
+        plan_id: ulid::Ulid::generate().to_string(),
+        created_at: now_ms(),
+        items: Vec::new(),
+        worktree_caches: Vec::new(),
+        held_worktrees: Vec::new(),
+        inventory_issues: Vec::new(),
+        truncated: false,
+        continuation: None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CleanupApplyMode<'a> {
     Manual,
@@ -1946,16 +1959,7 @@ impl Router {
             .map(PlanContinuation::decode)
             .transpose()?
             .unwrap_or_default();
-        let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::generate().to_string(),
-            created_at: now_ms(),
-            items: Vec::new(),
-            worktree_caches: Vec::new(),
-            held_worktrees: Vec::new(),
-            inventory_issues: Vec::new(),
-            truncated: false,
-            continuation: None,
-        };
+        let mut plan = empty_cleanup_plan();
         let age_order = manual_listing && request.older_than.is_some();
         let binding = cleanup_plan_request_binding(&name, &request, bulk, age_order)?;
         #[cfg(windows)]
@@ -2742,16 +2746,9 @@ impl Router {
             rows.last().map(|(workspace, _)| workspace.agent.as_str()),
             more,
         )?;
-        let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::generate().to_string(),
-            created_at: now_ms(),
-            items: Vec::new(),
-            worktree_caches: Vec::new(),
-            held_worktrees: Vec::new(),
-            inventory_issues: Vec::new(),
-            truncated: more,
-            continuation,
-        };
+        let mut plan = empty_cleanup_plan();
+        plan.truncated = more;
+        plan.continuation = continuation;
         let policy = self.secret_policy_snapshot();
         for (workspace, artifact) in rows {
             let Some(artifact) = artifact.filter(|artifact| {
@@ -3208,16 +3205,9 @@ impl Router {
             .lock()
             .await
             .cleanup_terminal_cargo_targets(&agent)?;
-        let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::generate().to_string(),
-            created_at: now_ms(),
-            items: Vec::new(),
-            truncated: inventory_issue.is_some(),
-            worktree_caches: Vec::new(),
-            held_worktrees: Vec::new(),
-            inventory_issues: inventory_issue.into_iter().collect(),
-            continuation: None,
-        };
+        let mut plan = empty_cleanup_plan();
+        plan.truncated = inventory_issue.is_some();
+        plan.inventory_issues = inventory_issue.into_iter().collect();
         if plan.truncated {
             let mut store = self.inner.store.lock().await;
             let event = store.record_automatic_cleanup(
@@ -5227,16 +5217,7 @@ impl Router {
             Ok((artifacts, truncated)) => (artifacts, truncated),
             Err(_) => return,
         };
-        let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::generate().to_string(),
-            created_at: now_ms(),
-            items: Vec::new(),
-            worktree_caches: Vec::new(),
-            held_worktrees: Vec::new(),
-            inventory_issues: Vec::new(),
-            truncated: false,
-            continuation: None,
-        };
+        let mut plan = empty_cleanup_plan();
         plan.truncated |= retirement_truncated;
         for artifact in inventory {
             if plan.items.len() >= MAX_CLEANUP_ITEMS {
