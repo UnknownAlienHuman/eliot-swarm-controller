@@ -270,23 +270,19 @@ impl Router {
                     pending_response(&request, snapshot)?
                 };
                 request.validate_response(&response)?;
-                return RpcReply::encode(response).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "swarm.digest response could not be encoded",
-                    )
-                });
+                return RpcReply::encode_internal(
+                    response,
+                    "swarm.digest response could not be encoded",
+                );
             }
             if let Some(mail_id) = row.delivered_mail_id.clone() {
                 let results = digest_results_locked(&store, &row, &marks)?;
                 let response = delivered_response(&row, mail_id, results)?;
                 request.validate_response(&response)?;
-                return RpcReply::encode(response).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "swarm.digest response could not be encoded",
-                    )
-                });
+                return RpcReply::encode_internal(
+                    response,
+                    "swarm.digest response could not be encoded",
+                );
             }
             (row, snapshot)
         };
@@ -294,12 +290,10 @@ impl Router {
             match self.deliver_digest(&row.id).await {
                 Ok(Some(response)) => {
                     request.validate_response(&response)?;
-                    return RpcReply::encode(response).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "swarm.digest response could not be encoded",
-                        )
-                    });
+                    return RpcReply::encode_internal(
+                        response,
+                        "swarm.digest response could not be encoded",
+                    );
                 }
                 Ok(None) => {}
                 Err(error) if error.code == ErrorCode::MailboxFull => {}
@@ -309,21 +303,14 @@ impl Router {
             // with the settled snapshot; the driver retries.
             let pending = pending_response(&request, snapshot)?;
             request.validate_response(&pending)?;
-            return RpcReply::encode(pending).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "swarm.digest response could not be encoded",
-                )
-            });
+            return RpcReply::encode_internal(
+                pending,
+                "swarm.digest response could not be encoded",
+            );
         }
         let pending = pending_response(&request, snapshot)?;
         request.validate_response(&pending)?;
-        RpcReply::encode(pending).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "swarm.digest response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(pending, "swarm.digest response could not be encoded")
     }
 
     /// Deliver one pending digest when its mode condition holds. Returns

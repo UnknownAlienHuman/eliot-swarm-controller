@@ -244,12 +244,7 @@ impl Router {
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "custody resolution could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "custody resolution could not be encoded")
     }
 
     pub(super) async fn command_settle_stopped(
@@ -291,8 +286,7 @@ impl Router {
         if change.value.applied {
             self.signal_progress();
         }
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "stop settlement could not be encoded"))
+        RpcReply::encode_internal(change.value, "stop settlement could not be encoded")
     }
 
     pub(super) async fn command_resolve(
@@ -313,12 +307,7 @@ impl Router {
         let command = {
             let store = self.inner.store.lock().await;
             if let Some(value) = store.stored_command_resolution("owner", &request)? {
-                return RpcReply::encode(value).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "command resolution could not be encoded",
-                    )
-                });
+                return RpcReply::encode_internal(value, "command resolution could not be encoded");
             }
             store.get_command(&request.command_id)?
         };
@@ -359,12 +348,7 @@ impl Router {
                 .resolve_workspace_resolution(&request, &preparation)
                 .await?;
             self.signal_progress();
-            return RpcReply::encode(value).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "command resolution could not be encoded",
-                )
-            });
+            return RpcReply::encode_internal(value, "command resolution could not be encoded");
         }
         let live_agent = if request.resolution == eliot_core::api::CommandResolution::Applied {
             let store = self.inner.store.lock().await;
@@ -409,12 +393,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "command resolution could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "command resolution could not be encoded")
     }
 
     pub(super) async fn configure_readback(
@@ -473,9 +452,7 @@ impl Router {
         };
         if let Some(value) = replay {
             self.signal_progress();
-            return RpcReply::encode(value).map_err(|_| {
-                Error::new(ErrorCode::Internal, "turn resolution could not be encoded")
-            });
+            return RpcReply::encode_internal(value, "turn resolution could not be encoded");
         }
         // Read the stored generation and the readback binding first; the
         // resolving transaction below re-checks terminality and the proof.
@@ -524,8 +501,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "turn resolution could not be encoded"))
+        RpcReply::encode_internal(change.value, "turn resolution could not be encoded")
     }
 
     /// Prove one turn inactive through the owned plugin. Any readback

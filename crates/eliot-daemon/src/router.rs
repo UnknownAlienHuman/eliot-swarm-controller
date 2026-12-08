@@ -597,6 +597,13 @@ impl<T> RpcReply<T> {
         })
     }
 
+    fn encode_internal(value: T, message: &'static str) -> Result<Self>
+    where
+        T: serde::Serialize,
+    {
+        Self::encode(value).map_err(|_| Error::new(ErrorCode::Internal, message))
+    }
+
     fn from_stored(value: Value) -> Result<Self>
     where
         T: serde::de::DeserializeOwned,
@@ -894,8 +901,7 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::DaemonRestartStatusResponse>> {
         let request = params.decode()?;
         let response = self.restart_status(&request.restart_id)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "restart status could not be encoded"))
+        RpcReply::encode_internal(response, "restart status could not be encoded")
     }
 
     #[cfg(debug_assertions)]
@@ -905,15 +911,12 @@ impl Router {
     ) -> Result<RpcReply<eliot_core::api::DaemonPanicTestResponse>> {
         params.decode()?.validate()?;
         // IPC triggers the panic after sending this acknowledgement.
-        RpcReply::encode(eliot_core::api::DaemonPanicTestResponse {
-            state: "panicking".to_owned(),
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "panic acknowledgement could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            eliot_core::api::DaemonPanicTestResponse {
+                state: "panicking".to_owned(),
+            },
+            "panic acknowledgement could not be encoded",
+        )
     }
 
     async fn rpc_agent_archive(
@@ -926,8 +929,7 @@ impl Router {
         let change =
             store.archive_agent_tree(&request.id, &request.agent, request.archived, now_ms())?;
         self.publish_locked(&change.events);
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Agent tree result encoding failed"))
+        RpcReply::encode_internal(change.value, "Agent tree result encoding failed")
     }
 
     async fn dispatch(
@@ -992,12 +994,7 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         let change = store.submit_task_fact(scope, credential_digest, kind, &request, now_ms())?;
         self.publish_locked(&change.events);
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task submission receipt could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "Task submission receipt could not be encoded")
     }
 
     /// One native Stop execution of the current executor. The hook command
@@ -1021,12 +1018,7 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let encode = |reply: Reply| {
-            RpcReply::encode(reply).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Task Stop callback reply could not be encoded",
-                )
-            })
+            RpcReply::encode_internal(reply, "Task Stop callback reply could not be encoded")
         };
         // The Attempt credential also reaches agent tools. Only the Runtime's
         // native Stop hook holds the secret its start issued, so an executor
@@ -2095,8 +2087,7 @@ impl Router {
             .previews()
             .watch(&self.inner.store, request, principal)
             .await?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "turn preview could not be encoded"))
+        RpcReply::encode_internal(response, "turn preview could not be encoded")
     }
 
     pub(crate) fn operation_cancellation_receiver(&self) -> watch::Receiver<bool> {
@@ -2228,12 +2219,7 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "provider hold reader failed"))??;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "provider hold page could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "provider hold page could not be encoded")
     }
 
     async fn provider_clear_hold(
@@ -2259,12 +2245,7 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "provider correction could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "provider correction could not be encoded")
     }
 
     async fn project_get(
@@ -2291,12 +2272,7 @@ impl Router {
         display_project_registration(&mut registrations[0]);
         let [registration] = registrations;
         registration.validate()?;
-        RpcReply::encode(registration).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "project registration could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(registration, "project registration could not be encoded")
     }
 
     async fn project_list(
@@ -2328,12 +2304,7 @@ impl Router {
         for registration in &registrations {
             registration.validate()?;
         }
-        RpcReply::encode(registrations).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "project registrations could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(registrations, "project registrations could not be encoded")
     }
 
     async fn project_git_readbacks(
@@ -2386,8 +2357,7 @@ impl Router {
             workspaces,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "workspace.list could not be encoded"))
+        RpcReply::encode_internal(response, "workspace.list could not be encoded")
     }
 
     async fn project_discover(
@@ -2407,12 +2377,7 @@ impl Router {
         )
         .await?;
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "project discovery could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "project discovery could not be encoded")
     }
 
     pub(crate) async fn reconcile_configured_projects(
@@ -2568,8 +2533,7 @@ impl Router {
             self.check_external_session_adoption(&request.profile, &page, selection)
                 .await?;
         }
-        RpcReply::encode(page)
-            .map_err(|_| Error::new(ErrorCode::Internal, "discovery page could not be encoded"))
+        RpcReply::encode_internal(page, "discovery page could not be encoded")
     }
 
     async fn check_external_session_adoption(
@@ -2766,8 +2730,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "heavy work is invalid"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "heavy work could not be encoded"))
+        RpcReply::encode_internal(response, "heavy work could not be encoded")
     }
 
     /// Read-only harness installation and self-check report per harness: the
@@ -2933,8 +2896,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "harness doctor is invalid"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "harness doctor could not be encoded"))
+        RpcReply::encode_internal(response, "harness doctor could not be encoded")
     }
 
     /// Bounded usage totals with explicit coverage over one Agent, project
@@ -3029,8 +2991,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "usage summary could not be encoded"))
+        RpcReply::encode_internal(response, "usage summary could not be encoded")
     }
 
     /// Variable scopes an Agent can read (global plus its own project), so
@@ -3065,8 +3026,7 @@ impl Router {
             hi: store.high_water()?,
         };
         bounds.validate()?;
-        RpcReply::encode(bounds)
-            .map_err(|_| Error::new(ErrorCode::Internal, "event bounds could not be encoded"))
+        RpcReply::encode_internal(bounds, "event bounds could not be encoded")
     }
 
     async fn events_read(
@@ -3087,18 +3047,15 @@ impl Router {
                 &filter,
             )
             .await?;
-        RpcReply::encode(EventsReadResponse {
-            events,
-            next,
-            high_water,
-            truncated,
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "events.read response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            EventsReadResponse {
+                events,
+                next,
+                high_water,
+                truncated,
+            },
+            "events.read response could not be encoded",
+        )
     }
 
     async fn events_subscribe(
@@ -3173,19 +3130,16 @@ impl Router {
                 }
             }
         }
-        RpcReply::encode(EventsSubscribeResponse {
-            events,
-            next: cursor,
-            high_water,
-            lagged,
-            truncated,
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "events.subscribe response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            EventsSubscribeResponse {
+                events,
+                next: cursor,
+                high_water,
+                lagged,
+                truncated,
+            },
+            "events.subscribe response could not be encoded",
+        )
     }
 
     async fn swarm_wait(
@@ -3286,12 +3240,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "swarm.wait response is invalid"))?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "swarm.wait response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "swarm.wait response could not be encoded")
     }
 
     /// Snapshot every frozen entry under one Store lock: authorize and read
@@ -3832,12 +3781,7 @@ impl Router {
             processes_deleted: report.processes_deleted,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "maintenance.run result could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "maintenance.run result could not be encoded")
     }
 
     pub(super) fn set_previous_crash(&self, crash: Option<CrashMarker>) {
@@ -3959,8 +3903,7 @@ impl Router {
         self.inner.plugin_host.close_discovery_admission();
         self.inner.store.finish_var_writes().await;
         self.signal_progress();
-        RpcReply::encode(response?)
-            .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))
+        RpcReply::encode_internal(response?, "shutdown result could not be encoded")
     }
 
     fn restart_status(
