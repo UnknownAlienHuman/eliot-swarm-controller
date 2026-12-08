@@ -294,7 +294,10 @@ a syntax-validated npm `package`, an absolute HTTP(S) `base_url`, an optional
 `context_limit` and `output_limit`, and optional `efforts`. Model IDs may contain
 slash segments. Each effort becomes an OpenCode variant of the same id whose request
 body sets `reasoning_effort`; a profile `effort` must name one of the selected model's
-efforts, because OpenCode refuses an undeclared variant at turn time.
+efforts, because OpenCode refuses an undeclared variant at turn time. The model
+catalogue of a local-provider profile is its declaration (`<id>/<model>` with its
+efforts): OpenCode 2.4's standalone `model.list` answers before config providers load
+and returns no entries, which left launch `--model`/`--effort` overrides refused.
 `base_url` rejects userinfo, queries, fragments, and substitutions. The OpenCode
 adapter declares decoding and validation of this payload through its profile
 capability for save and launch admission. Retained startup uses the same decoder

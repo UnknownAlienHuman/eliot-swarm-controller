@@ -1235,6 +1235,24 @@ impl OpenCodePlugin {
         let fragment = start_local_provider(profile)?;
         if let Some(fragment) = fragment.as_ref() {
             validate_local_provider_environment(fragment, profile.get("pass_env"), &environment)?;
+            // OpenCode 2.4's standalone model.list answers before config
+            // providers load (an empty list), so a typed local provider's
+            // catalogue is its own declaration: the models and efforts it
+            // renders into the isolated config.
+            let models: Vec<Value> = fragment
+                .models
+                .iter()
+                .map(|entry| format!("{}/{}", fragment.id, entry.id))
+                .zip(&fragment.models)
+                .filter(|(id, _)| id.len() <= MAX_MODEL_ID_BYTES)
+                .map(|(id, entry)| match params.part {
+                    ModelListPart::Models => json!({"id": id, "default": false}),
+                    ModelListPart::Variants => json!({
+                        "id": id, "default": false, "efforts": entry.efforts, "display_name": Value::Null
+                    }),
+                })
+                .collect();
+            return Ok(json!({"models": models, "default": Value::Null, "provenance": "preview"}));
         }
         let until = Instant::now() + RPC_TIMEOUT;
         let config_home = base.join("config");
