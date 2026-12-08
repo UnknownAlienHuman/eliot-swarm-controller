@@ -61,41 +61,23 @@ pub(crate) fn describe_request(
                 "approval_kind".to_owned(),
                 Value::String(approval_kind.to_owned()),
             );
-            if let Some(command) = params.command {
-                details.insert("command".to_owned(), Value::String(command));
-            }
-            if let Some(cwd) = params.cwd {
-                details.insert("cwd".to_owned(), Value::String(cwd));
-            }
-            if let Some(reason) = params.reason {
-                details.insert("reason".to_owned(), Value::String(reason));
-            }
-            if let Some(approval_id) = params.approval_id {
-                details.insert("approval_id".to_owned(), Value::String(approval_id));
-            }
+            insert_opt_string(&mut details, "command", params.command);
+            insert_opt_string(&mut details, "cwd", params.cwd);
+            insert_opt_string(&mut details, "reason", params.reason);
+            insert_opt_string(&mut details, "approval_id", params.approval_id);
             if let Some(context) = params.network_approval_context {
                 details.insert("network_approval_context".to_owned(), context);
             }
             if let Some(amendment) = params.proposed_execpolicy_amendment {
                 details.insert(
                     "proposed_execpolicy_amendment".to_owned(),
-                    serde_json::to_value(amendment).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Codex execpolicy proposal could not be encoded",
-                        )
-                    })?,
+                    encode_native(&amendment, "Codex execpolicy proposal could not be encoded")?,
                 );
             }
             if let Some(amendments) = params.proposed_network_policy_amendments {
                 details.insert(
                     "proposed_network_policy_amendments".to_owned(),
-                    serde_json::to_value(amendments).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Codex network proposal could not be encoded",
-                        )
-                    })?,
+                    encode_native(&amendments, "Codex network proposal could not be encoded")?,
                 );
             }
             make_pending(
@@ -125,9 +107,7 @@ pub(crate) fn describe_request(
             let mut details = Map::new();
             details.insert("item_id".to_owned(), Value::String(params.item_id));
             details.insert("started_at_ms".to_owned(), json!(params.started_at_ms));
-            if let Some(reason) = params.reason {
-                details.insert("reason".to_owned(), Value::String(reason));
-            }
+            insert_opt_string(&mut details, "reason", params.reason);
             make_pending(
                 method,
                 transport_id,
@@ -163,12 +143,8 @@ pub(crate) fn describe_request(
                     offered.insert("question".to_owned(), Value::String(question.question));
                     offered.insert("is_other".to_owned(), Value::Bool(question.is_other));
                     if let Some(options) = question.options {
-                        let options = serde_json::to_value(options).map_err(|_| {
-                            Error::new(
-                                ErrorCode::Internal,
-                                "Codex question options could not be encoded",
-                            )
-                        })?;
+                        let options =
+                            encode_native(&options, "Codex question options could not be encoded")?;
                         offered.insert("options".to_owned(), options);
                     }
                 }
@@ -235,10 +211,8 @@ pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> R
     }
 }
 
-fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> {
-    let args = AnswerArgs::parse(args)?;
-    let questions: Vec<OfferedQuestion> = request
-        .details
+fn offered_questions(details: &Value) -> Result<Vec<OfferedQuestion>> {
+    details
         .get("questions")
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
@@ -247,7 +221,12 @@ fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> 
                 ErrorCode::SourceIntegrity,
                 "pending request omitted question offers",
             )
-        })?;
+        })
+}
+
+fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> {
+    let args = AnswerArgs::parse(args)?;
+    let questions = offered_questions(&request.details)?;
     let offered = questions
         .iter()
         .map(|question| (question.id.clone(), question))
@@ -311,6 +290,12 @@ impl OfferedQuestion {
             }
             _ => true,
         }
+    }
+}
+
+fn insert_opt_string(details: &mut Map<String, Value>, key: &str, value: Option<String>) {
+    if let Some(value) = value {
+        details.insert(key.to_owned(), Value::String(value));
     }
 }
 
@@ -384,12 +369,11 @@ fn require_approval_args(args: &Value, approve: bool) -> Result<()> {
 }
 
 fn encode_response<T: serde::Serialize>(response: T) -> Result<Value> {
-    serde_json::to_value(response).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "native request response could not be encoded",
-        )
-    })
+    encode_native(&response, "native request response could not be encoded")
+}
+
+fn encode_native<T: serde::Serialize>(value: &T, message: &str) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| Error::new(ErrorCode::Internal, message))
 }
 /// Project the retained native offer to its public `request.opened` kind and details.
 pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
@@ -401,16 +385,7 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
     })?;
     match request.kind.as_str() {
         "user_input" => {
-            let offered: Vec<OfferedQuestion> = details
-                .get("questions")
-                .cloned()
-                .and_then(|value| serde_json::from_value(value).ok())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "pending request omitted question offers",
-                    )
-                })?;
+            let offered = offered_questions(&request.details)?;
             let questions = offered
                 .into_iter()
                 .map(|question| {
@@ -446,43 +421,35 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
                     }
                 })
                 .collect::<Vec<_>>();
-            let details = serde_json::to_value(QuestionRequest { questions }).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "question public details could not be encoded",
-                )
-            })?;
+            let details = encode_native(
+                &QuestionRequest { questions },
+                "question public details could not be encoded",
+            )?;
             Ok(("question".to_owned(), details))
         }
         "command_execution_approval" | "file_change_approval" => {
             let summary = approval_summary(request.kind.as_str(), details);
-            let details = serde_json::to_value(ApprovalRequest {
-                summary,
-                choices: vec![
-                    ApprovalChoice {
-                        id: "approve".to_owned(),
-                        label: "Approve".to_owned(),
-                        decision: ApprovalDecision::Approve,
+            let details = encode_native(
+                &ApprovalRequest {
+                    summary,
+                    choices: [
+                        ("approve", "Approve", ApprovalDecision::Approve),
+                        ("deny", "Deny", ApprovalDecision::Deny),
+                    ]
+                    .into_iter()
+                    .map(|(id, label, decision)| ApprovalChoice {
+                        id: id.to_owned(),
+                        label: label.to_owned(),
+                        decision,
                         feedback_allowed: false,
                         scope: None,
-                    },
-                    ApprovalChoice {
-                        id: "deny".to_owned(),
-                        label: "Deny".to_owned(),
-                        decision: ApprovalDecision::Deny,
-                        feedback_allowed: false,
-                        scope: None,
-                    },
-                ],
-                feedback_allowed: false,
-                guard_refusal: None,
-            })
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "approval public details could not be encoded",
-                )
-            })?;
+                    })
+                    .collect(),
+                    feedback_allowed: false,
+                    guard_refusal: None,
+                },
+                "approval public details could not be encoded",
+            )?;
             Ok(("approval".to_owned(), details))
         }
         _ => Err(Error::new(
@@ -498,17 +465,15 @@ fn approval_summary(kind: &str, details: &Map<String, Value>) -> String {
         _ => "File change approval",
     }
     .to_owned();
-    if let Some(command) = details.get("command").and_then(Value::as_str) {
-        summary.push_str(": ");
-        summary.push_str(command);
-    }
-    if let Some(cwd) = details.get("cwd").and_then(Value::as_str) {
-        summary.push_str(" in ");
-        summary.push_str(cwd);
-    }
-    if let Some(reason) = details.get("reason").and_then(Value::as_str) {
-        summary.push_str(" — ");
-        summary.push_str(reason);
-    }
+    append_summary_field(&mut summary, details, "command", ": ");
+    append_summary_field(&mut summary, details, "cwd", " in ");
+    append_summary_field(&mut summary, details, "reason", " — ");
     summary
+}
+
+fn append_summary_field(summary: &mut String, details: &Map<String, Value>, key: &str, sep: &str) {
+    if let Some(value) = details.get(key).and_then(Value::as_str) {
+        summary.push_str(sep);
+        summary.push_str(value);
+    }
 }
