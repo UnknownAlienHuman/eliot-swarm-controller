@@ -3079,6 +3079,12 @@ impl Store {
         self.load_snapshot_agent(parse_agent_id(id)?)
     }
 
+    /// Native sessions recorded for one Agent across all its generations.
+    /// See [`native_events::agent_native_sessions`].
+    pub fn agent_native_sessions(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
+        native_events::agent_native_sessions(&self.connection, agent_id)
+    }
+
     fn load_snapshot_agent(&self, agent_num: i64) -> Result<Option<Agent>> {
         if let Some(cache) = self.snapshot_agent.borrow().as_ref()
             && let Some((id, agent)) = cache.last.as_ref()

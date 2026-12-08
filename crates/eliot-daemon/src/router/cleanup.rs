@@ -69,6 +69,7 @@ enum CleanupApplyMode<'a> {
 enum CleanupRemoval {
     Removed(u64),
     AlreadyAbsent,
+    NativeSessionsDeleted,
 }
 
 impl CleanupRemoval {
@@ -76,6 +77,7 @@ impl CleanupRemoval {
         let (bytes_reclaimed, reason) = match self {
             Self::Removed(bytes) => (bytes, None),
             Self::AlreadyAbsent => (0, Some("already_absent".to_owned())),
+            Self::NativeSessionsDeleted => (0, Some("native_session_deleted".to_owned())),
         };
         CleanupItemOutcome {
             artifact_id: artifact_id.to_owned(),
@@ -2329,7 +2331,6 @@ impl Router {
                 } else if candidate.artifact.kind == ArtifactKind::NativeSession {
                     if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
                         candidate.verdict = "safe".to_owned();
-                        candidate.reason = "native_archive_pending".to_owned();
                         candidate.bytes = None;
                     }
                 } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
@@ -2491,7 +2492,6 @@ impl Router {
                 }
                 ArtifactKind::NativeSession => {
                     candidate.verdict = "safe".to_owned();
-                    candidate.reason = "native_archive_pending".to_owned();
                 }
                 _ => {
                     let (bytes, absent) = self
@@ -2529,14 +2529,26 @@ impl Router {
     ) -> Result<bool> {
         let store = self.inner.store.lock().await;
         let eligible: Result<bool> = (|| {
-            if candidate.artifact.kind == ArtifactKind::NativeSession
-                && (!store
-                    .get_agent(&candidate.artifact.agent)?
-                    .is_some_and(|agent| swarm_created_session_agent(&agent))
-                    || !native_archive_supported(&candidate.artifact.purpose))
-            {
-                candidate.reason = "no_native_archive".to_owned();
-                return Ok(false);
+            if candidate.artifact.kind == ArtifactKind::NativeSession {
+                let agent = store.get_agent(&candidate.artifact.agent)?;
+                let supported = agent.as_ref().is_some_and(|agent| {
+                    swarm_created_session_agent(agent)
+                        && (native_archive_supported(&candidate.artifact.purpose)
+                            || (agent.state.is_terminal()
+                                && native_delete_supported(&candidate.artifact.purpose)))
+                });
+                if !supported {
+                    candidate.reason = "no_native_archive".to_owned();
+                    return Ok(false);
+                }
+                candidate.reason = if agent.is_some_and(|agent| {
+                    agent.state.is_terminal() && native_delete_supported(&agent.harness)
+                }) {
+                    "native_delete_pending"
+                } else {
+                    "native_archive_pending"
+                }
+                .to_owned();
             }
             let quiescent = store.cleanup_agent_quiescent(&candidate.artifact)?;
             if !quiescent && store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
@@ -3857,6 +3869,65 @@ impl Router {
         page_error.map_or(Ok(()), Err)
     }
 
+    /// Delete every native session recorded for one terminal
+    /// Swarm-created Agent (retained projection plus per-generation
+    /// session identities) through each harness's own delete. Only
+    /// sessions this Agent created are ever addressed: attached or
+    /// observed sessions belong to their own producer, and live Agents
+    /// never reach here. A definitive failure fails the item; an
+    /// uncertain effect stays unknown and is never replayed as skipped.
+    async fn cleanup_delete_native_sessions(
+        &self,
+        principal: &str,
+        artifact: &ArtifactView,
+        agent: &Agent,
+    ) -> Result<CleanupRemoval> {
+        {
+            let store = self.inner.store.lock().await;
+            if !store.cleanup_authorized(principal, artifact)?
+                || !store.cleanup_agent_quiescent(artifact)?
+            {
+                return Err(Error::new(
+                    ErrorCode::AgentNotQuiescent,
+                    "native session authority changed",
+                ));
+            }
+        }
+        let profile = frozen_delete_profile(agent, artifact)?;
+        let sessions = {
+            self.inner
+                .store
+                .lock()
+                .await
+                .agent_native_sessions(&agent.id)?
+        };
+        self.check_cleanup_worker_shutdown()?;
+        for (scope, reference) in &sessions {
+            self.inner
+                .plugin_host
+                .delete_native_session(profile.clone(), scope, reference, agent)
+                .await
+                .map_err(|error| {
+                    if matches!(
+                        error.code.as_str(),
+                        "unavailable"
+                            | "unknown"
+                            | "cancelled"
+                            | "busy"
+                            | "native_readback"
+                            | "source_integrity"
+                    ) {
+                        // Transport, timeout or shutdown: the delete may or
+                        // may not have happened. Never claim a skip.
+                        Error::new(ErrorCode::Unknown, (*error.message).clone())
+                    } else {
+                        error
+                    }
+                })?;
+        }
+        Ok(CleanupRemoval::NativeSessionsDeleted)
+    }
+
     async fn cleanup_remove(
         &self,
         principal: &str,
@@ -3938,7 +4009,9 @@ impl Router {
             // delete on the retained per-Agent store; every other harness
             // has no documented archive surface and stays kept. Only a
             // Swarm-created Agent's session is ever archived: attached or
-            // observed sessions belong to their own producer.
+            // observed sessions belong to their own producer. Terminal
+            // agents on delete-capable harnesses delete every recorded
+            // native session instead of merely archiving it.
             let agent = self
                 .inner
                 .store
@@ -3946,6 +4019,14 @@ impl Router {
                 .await
                 .get_agent(&artifact.agent)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
+            if agent.state.is_terminal()
+                && swarm_created_session_agent(&agent)
+                && native_delete_supported(&agent.harness)
+            {
+                return self
+                    .cleanup_delete_native_sessions(principal, artifact, &agent)
+                    .await;
+            }
             if !swarm_created_session_agent(&agent) || !native_archive_supported(&artifact.purpose)
             {
                 return Err(Error::new(
@@ -5041,6 +5122,57 @@ fn native_archive_supported(harness: &str) -> bool {
         .is_some()
 }
 
+fn native_delete_supported(harness: &str) -> bool {
+    eliot_core::api::HarnessCapabilities::of(harness).native_delete
+}
+
+fn frozen_delete_profile(agent: &Agent, artifact: &ArtifactView) -> Result<Value> {
+    let reference = native_session_reference(artifact)?;
+    let profile = agent.profile_snapshot.clone();
+    if !swarm_created_session_agent(agent)
+        || agent.id != artifact.agent
+        || agent.generation != artifact.generation
+        || agent.native_scope.as_deref() != Some(artifact.identity.as_str())
+        || agent.native_ref.as_deref() != Some(reference.as_str())
+        || !native_delete_supported(&agent.harness)
+        || artifact.purpose != agent.harness
+        || profile["harness"] != agent.harness.as_str()
+    {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "delete identity differs from the frozen native store",
+        ));
+    }
+    if eliot_core::api::HarnessCapabilities::of(&agent.harness).native_archive
+        == Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore)
+    {
+        let binding: eliot_core::NativeStoreBinding = profile
+            .get("native_store_binding")
+            .cloned()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "delete requires the frozen native store",
+                )
+            })
+            .and_then(|value| {
+                serde_json::from_value(value).map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "frozen delete store is malformed",
+                    )
+                })
+            })?;
+        if binding.native_scope != artifact.identity {
+            return Err(Error::new(
+                ErrorCode::NativeScopeUnverified,
+                "delete identity differs from the frozen native store",
+            ));
+        }
+    }
+    Ok(profile)
+}
+
 fn cleanup_tree_root(artifact: &ArtifactView) -> Option<&str> {
     let (agent, _) = artifact.tree.last()?.split_once(':')?;
     Some(agent)
@@ -5293,7 +5425,7 @@ impl Router {
 fn cleanup_operation_failed(code: &str) -> bool {
     matches!(
         code,
-        "internal" | "platform_io" | "store_io" | "source_integrity"
+        "internal" | "platform_io" | "store_io" | "source_integrity" | "native_delete_failed"
     )
 }
 

@@ -306,6 +306,37 @@ pub struct RetiredNativeStore {
     pub shared: bool,
 }
 
+/// `native.delete`: permanently delete exactly one retained native session
+/// of a terminal Swarm-created Agent through a dedicated reader instance
+/// with no turn and no inference. Unlike archive, delete frees the native
+/// store through the harness's own supported mechanism (Codex `codex
+/// delete`, Antigravity `agy conversations clean`, OpenCode `DELETE
+/// /api/session/{id}`, Claude's retained transcript file). Raw store files
+/// outside the harness's own resolution are never touched.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDeleteParams {
+    pub profile: Value,
+    pub native_ref: String,
+    /// Prepared environment for a workspace-bound reader or retained store
+    /// selectors for a store-bound reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_environment: Option<Value>,
+    /// The Agent whose frozen store the reader must prove it serves before
+    /// the delete. Required by harnesses whose sessions live in a per-Agent
+    /// store (OpenCode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The frozen native scope recorded with the session. The reader proves
+    /// its served store derives this exact scope before the delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_scope: Option<String>,
+    /// The Agent workspace the per-Agent server binds its directory context
+    /// to (OpenCode). Absent for harnesses without a directory-bound server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
 /// Bind an archived-session fact and the subsequent native operations to the
 /// still-owned start attempt. This binding is also the unarchive acknowledgement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

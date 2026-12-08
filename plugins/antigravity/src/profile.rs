@@ -24,7 +24,7 @@ use crate::{
     session::without_verbatim_prefix,
 };
 
-const ISOLATED_GEMINI_SCOPE: &str = ":isolated-gemini:";
+pub(crate) const ISOLATED_GEMINI_SCOPE: &str = ":isolated-gemini:";
 
 pub(crate) struct Plan {
     pub launch: NativeLaunch,

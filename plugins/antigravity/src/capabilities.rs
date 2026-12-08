@@ -116,6 +116,7 @@ pub fn declaration() -> HarnessCapabilities {
         user_instruction_files: crate::instructions::USER_FILES,
         reader_executable_discovery: true,
         resume_config: true,
+        native_delete: true,
         guard_refusal_point: Some(InjectPoint::TurnSafePoint),
         configure_session_mode: ConfigureSessionMode::Always,
         configure_reports_effort_verification: true,

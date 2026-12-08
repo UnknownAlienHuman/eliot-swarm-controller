@@ -11,10 +11,11 @@ use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
     peer::journal::{self, Binding, Journal},
-    protocol::{ManifestFeatures, PluginProtocolVersion, stream_sources},
+    protocol::{ManifestFeatures, NativeDeleteParams, PluginProtocolVersion, stream_sources},
     session::{
-        decode, initialize_fields_valid, model_catalogue_profile, not_initialized,
-        required_native_cmd, validate_binding, validate_identity,
+        decode, ensure_dedicated_reader, ensure_reader_harness, initialize_fields_valid,
+        model_catalogue_profile, not_initialized, required_native_cmd, validate_binding,
+        validate_identity,
     },
 };
 use serde_json::{Value, json};
@@ -460,6 +461,10 @@ impl Plugin {
                 .model_list(&request.params)
                 .await
                 .map(DispatchOutcome::Immediate),
+            "native.delete" => self
+                .native_delete(&request.params)
+                .await
+                .map(DispatchOutcome::Immediate),
             "agent.validate_start" => self
                 .validate_start(&request.params)
                 .map(DispatchOutcome::Immediate),
@@ -604,6 +609,62 @@ impl Plugin {
         )
         .await?;
         Ok(json!({"models": models, "default": Value::Null}))
+    }
+
+    /// Delete one retained conversation through `agy conversations clean`.
+    /// A dedicated reader plugin instance runs the frozen snapshot `cmd`
+    /// with no session, no turn and no inference. A missing conversation
+    /// counts as deleted so cleanup replays stay idempotent. Used by Swarm
+    /// cleanup for terminal Swarm-created Antigravity Agents; raw store
+    /// files are never touched.
+    async fn native_delete(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some() || self.start.is_some(),
+            "Antigravity",
+            "native.delete",
+        )?;
+        let params: NativeDeleteParams =
+            decode(raw, "Antigravity native.delete params are invalid")?;
+        ensure_reader_harness(
+            &params.profile,
+            "antigravity",
+            "Antigravity",
+            "native.delete",
+        )?;
+        if params
+            .native_scope
+            .as_deref()
+            .is_some_and(|scope| scope.contains(crate::profile::ISOLATED_GEMINI_SCOPE))
+        {
+            // Isolated sessions live in a Swarm-managed `--gemini-dir` the
+            // conversations CLI cannot address (no dir flag, home-scoped
+            // store). Nothing in the shared harness store names this ref,
+            // so there is nothing for the harness mechanism to delete.
+            // Refuse before any native effect; the isolated data stays
+            // resumable until instance reaping removes its directory.
+            return Err(Error::new(
+                ErrorCode::NativeDeleteRefused,
+                "Antigravity session lives in an isolated store outside the shared conversations",
+            ));
+        }
+        let program = required_native_cmd(
+            &params.profile,
+            "Antigravity native.delete requires a frozen native cmd",
+        )?;
+        let environment = crate::profile::reader_environment(&params.profile)?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Antigravity"))?;
+        crate::native::run_conversation_clean(
+            std::ffi::OsStr::new(program),
+            &environment.variables,
+            &params.native_ref,
+            std::slice::from_ref(&initialized.credential),
+            Instant::now() + crate::native::DELETE_TIMEOUT,
+        )
+        .await?;
+        Ok(json!({"deleted": true}))
     }
 
     fn bound(&mut self, agent: &str, generation: i64) -> Result<&mut Session> {

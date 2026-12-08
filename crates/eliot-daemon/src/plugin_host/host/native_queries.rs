@@ -13,8 +13,8 @@ use eliot_core::{
     },
 };
 use eliot_plugin::protocol::{
-    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeTurnEvidenceRequest,
-    ProfileStoreParams, ProfileStoreResult, RetiredNativeStore,
+    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteParams,
+    NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult, RetiredNativeStore,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -485,6 +485,68 @@ impl PluginHost {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
+    }
+
+    /// Permanently delete one retained native session of a terminal
+    /// Swarm-created Agent through the harness's own supported mechanism
+    /// (Codex `codex delete`, Antigravity `agy conversations clean`,
+    /// OpenCode `DELETE /api/session/{id}`, Claude's retained transcript
+    /// file). A dedicated metadata reader calls `native.delete` with no
+    /// turn and no inference. Harnesses without a delete surface stay
+    /// `unsupported` without spawning a reader, and the caller keeps the
+    /// session. Never deletes raw native store files.
+    pub(crate) async fn delete_native_session(
+        &self,
+        profile: Value,
+        native_scope: &str,
+        native_ref: &str,
+        agent: &eliot_core::Agent,
+    ) -> Result<()> {
+        self.run_native_delete(profile, native_scope, native_ref, agent)
+            .await
+            .map(|_| ())
+    }
+
+    async fn run_native_delete(
+        &self,
+        profile: Value,
+        native_scope: &str,
+        native_ref: &str,
+        agent: &eliot_core::Agent,
+    ) -> Result<()> {
+        if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default()).native_delete {
+            return Err(Error::new(
+                ErrorCode::NoNativeDelete,
+                "harness has no native delete method",
+            ));
+        }
+        if native_ref.is_empty()
+            || native_ref.len() > 512
+            || native_ref.chars().any(char::is_control)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "native session reference is invalid",
+            ));
+        }
+        let environment = Value::Object(build_process_environment(&profile)?);
+        let registration = self.register_metadata_reader()?;
+        let native_scope = native_scope.to_owned();
+        let native_ref = native_ref.to_owned();
+        let agent = agent.clone();
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_delete(
+                profile,
+                environment,
+                native_scope,
+                native_ref,
+                &agent,
+                stop_rx,
+            )
+            .await
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "delete reader stopped"))?
     }
 
     /// Reuse the native adapter's start-plan validator in a tracked reader.
@@ -1073,6 +1135,125 @@ impl PluginHost {
             }
         });
         self.close_metadata_reader(reader, &stop, result, "native.archive")
+            .await
+    }
+
+    async fn read_delete(
+        &self,
+        profile: Value,
+        environment: Value,
+        native_scope: String,
+        native_ref: String,
+        agent: &eliot_core::Agent,
+        mut stop: watch::Receiver<Option<Instant>>,
+    ) -> MetadataRead<()> {
+        if stop.borrow().is_some() {
+            return MetadataRead {
+                result: Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "native.delete was cancelled before spawn",
+                )),
+                cleanup: ReaderCleanup::Confirmed,
+            };
+        }
+        let Some(harness) = profile["harness"].as_str() else {
+            return MetadataRead {
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
+                cleanup: ReaderCleanup::Confirmed,
+            };
+        };
+        let harness = harness.to_owned();
+        let opened = self
+            .open_reader_with_cleanup(
+                &AgentKey {
+                    id: "native-delete".to_owned(),
+                    generation: 0,
+                },
+                &harness,
+                &profile,
+                &environment,
+            )
+            .await;
+        let mut reader = match opened.result {
+            Ok(reader) => reader,
+            Err(error) => {
+                return failed_metadata_open(error, opened.cleanup_confirmed, "native.delete");
+            }
+        };
+        let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
+        known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
+        let metadata_secrets = metadata_secret_snapshot(&profile, &environment, known);
+        let workspace_bound = HarnessCapabilities::of(&harness).native_archive
+            == Some(NativeArchiveBinding::Workspace);
+        let mut delete_dispatched = false;
+        let read = async {
+            let manifest = reader.initialize(&harness).await?;
+            require_proxy_capability(&profile, &manifest)?;
+            // Mirror the archive reader setup: a workspace-bound harness
+            // gets the full environment with the Agent workspace as
+            // directory context; every other harness resolves its ambient
+            // store from history environment. Identity always travels so
+            // each plugin can verify the retained scope before deleting.
+            let request = NativeDeleteParams {
+                target_environment: Some(if workspace_bound {
+                    environment
+                } else {
+                    history_environment(&profile)
+                }),
+                profile,
+                native_ref,
+                agent_id: Some(agent.id.clone()),
+                native_scope: Some(native_scope),
+                workspace: agent.workspace.clone(),
+            };
+            let request = serde_json::to_value(&request).map_err(|_| {
+                Error::new(ErrorCode::Invalid, "native.delete params cannot encode")
+            })?;
+            delete_dispatched = true;
+            let value = reader.client.call("native.delete", request).await?;
+            reject_reserved_metadata(&value, &metadata_secrets, "native.delete")?;
+            let deleted = value
+                .get("deleted")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "native.delete result is malformed",
+                    )
+                })?;
+            if !deleted {
+                return Err(Error::new(
+                    ErrorCode::NativeDeleteFailed,
+                    "native delete did not confirm the session",
+                ));
+            }
+            Ok(())
+        };
+        let result = tokio::select! {
+            result = read => result,
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "native.delete was cancelled")),
+        };
+        let result = result.map_err(|error| {
+            // native.delete refuses only before any native mutation
+            // (protocol guarantee), on every binding: a refusal proves no
+            // effect, so it passes through instead of collapsing to Unknown.
+            let refused = error.code == ErrorCode::NativeDeleteRefused;
+            let error = if delete_dispatched && !refused {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "native.delete may have taken effect; no replay",
+                )
+            } else {
+                error
+            };
+            let message = error.message.clone();
+            if message.contains("native.delete") {
+                error
+            } else {
+                error.with_message(format!("native.delete: {message}"))
+            }
+        });
+        self.close_metadata_reader(reader, &stop, result, "native.delete")
             .await
     }
 

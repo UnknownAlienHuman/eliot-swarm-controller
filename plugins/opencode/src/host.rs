@@ -30,7 +30,7 @@ use eliot_plugin::{
     peer::journal::{self, Binding, Journal},
     protocol::{
         AgentModelCatalogue, AgentModelsParams, ModelListParams, ModelListPart,
-        NativeArchiveParams, stream_sources,
+        NativeArchiveParams, NativeDeleteParams, stream_sources,
     },
     retry::{Readiness, RetryOperation, poll_idempotent, settle_readiness},
     session::{
@@ -675,6 +675,7 @@ impl OpenCodePlugin {
             "model.list" => self.model_list(&request.params).await,
             "quota.read" => crate::quota::read(&request.params).await,
             "native.archive" => self.native_archive(&request.params).await,
+            "native.delete" => self.native_delete(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => {
                 let result = Box::pin(self.start(&request.params, client)).await;
@@ -901,6 +902,119 @@ impl OpenCodePlugin {
                 ErrorCode::Unknown,
                 format!(
                     "OpenCode native.archive server cleanup is unconfirmed ({})",
+                    error.message
+                ),
+            ))),
+            (Err(error), _) => Err(server.diagnostic_error(error)),
+        }
+    }
+
+    /// Permanently delete one retained OpenCode session through the
+    /// documented `DELETE /api/session/{id}` call. A dedicated reader plugin
+    /// instance runs a short-lived owned server on the exact retained per-Agent
+    /// store and directory, proves that store derives the retained native scope,
+    /// and deletes through the same retained-session reconciliation as archive
+    /// (exact presence proof, complete inventory, child refusal, post-delete
+    /// absence proof). An absent target counts as deleted. The stopped isolated
+    /// reader has no live Agent turn. Raw store files are never touched.
+    async fn native_delete(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some() || self.failed_start.is_some(),
+            "OpenCode",
+            "native.delete",
+        )?;
+        let params: NativeDeleteParams = decode(raw, "OpenCode native.delete params are invalid")?;
+        ensure_reader_harness(&params.profile, "opencode", "OpenCode", "native.delete")?;
+        if params.native_ref.is_empty()
+            || params.native_ref.len() > 512
+            || params.native_ref.chars().any(char::is_control)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "OpenCode native.delete needs a native session reference",
+            ));
+        }
+        let agent_id = params
+            .agent_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "OpenCode native.delete needs the retained Agent id",
+                )
+            })?;
+        let native_scope = params
+            .native_scope
+            .as_deref()
+            .filter(|scope| !scope.is_empty())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "OpenCode native.delete needs the retained native scope",
+                )
+            })?;
+        let workspace = params.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "OpenCode native.delete needs the retained Agent workspace",
+            )
+        })?;
+        let program = required_native_cmd(
+            &params.profile,
+            "OpenCode native.delete requires a discovered native cmd",
+        )?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("OpenCode"))?;
+        let TargetEnvironment {
+            variables: environment,
+            mut secrets,
+        } = target_environment(
+            params.target_environment.as_ref(),
+            params.profile.get("pass_env"),
+            "OpenCode",
+        )?;
+        let envelope = Instant::now() + ARCHIVE_ENVELOPE;
+        secrets.push(initialized.credential.clone());
+        let mut server = OwnedServer::spawn_archive_reader(
+            ArchiveServerLaunch {
+                program: OsString::from(program),
+                workspace: PathBuf::from(workspace),
+                instance_dir: PathBuf::from(&initialized.instance_dir),
+                store_root: PathBuf::from(&initialized.store_root),
+                agent_id: agent_id.to_owned(),
+                native_scope: native_scope.to_owned(),
+                environment: environment.clone(),
+            },
+            &secrets,
+            phase_deadline(envelope, ARCHIVE_SPAWN_BUDGET),
+        )
+        .await?;
+        let result =
+            Self::archive_retained_session(&server, native_scope, &params.native_ref, envelope)
+                .await
+                .map(|_| json!({"deleted": true}))
+                .map_err(|error| {
+                    if error.code == ErrorCode::NativeArchiveRefused {
+                        Error::new(ErrorCode::NativeDeleteRefused, (*error.message).clone())
+                    } else {
+                        error
+                    }
+                });
+        // The reader server is ours: end it on every path. An unconfirmed
+        // termination after a successful delete leaves the outcome unknown,
+        // never a claimed delete.
+        let stopped = server
+            .terminate(true, Instant::now() + ARCHIVE_SHUTDOWN_BUDGET)
+            .await;
+        match (result, stopped) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(server.diagnostic_error(Error::new(
+                ErrorCode::Unknown,
+                format!(
+                    "OpenCode native.delete server cleanup is unconfirmed ({})",
                     error.message
                 ),
             ))),
