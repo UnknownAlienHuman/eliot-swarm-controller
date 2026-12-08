@@ -78,7 +78,7 @@ const TASK_TERMINAL_READBACK_INTERVAL: Duration = Duration::from_secs(5);
 const AGENT_RESTART_BUDGET: Duration = Duration::from_secs(20);
 const AGENT_RESTART_SEND_BUDGET: Duration = Duration::from_secs(25);
 const TASK_RESTART_BUDGET: Duration = Duration::from_secs(55);
-const COMPACTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 const TURN_PAGE_SIZE: u32 = 1000;
 const MAX_TURN_PAGES: usize = 16;
 const ITEM_PAGE_SIZE: u32 = 1000;
@@ -1960,6 +1960,19 @@ pub async fn run_codex() -> Result<()> {
     result
 }
 
+/// The compaction reservation key when this request starts a compact
+/// verb run: preempting it must release the gate it will hold.
+fn compact_reservation_id(request: &RpcRequest) -> Option<String> {
+    if !eliot_plugin::is_compact_command(request) {
+        return None;
+    }
+    request
+        .params
+        .get("command_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 pub(crate) async fn run_attached(
     binding: Option<eliot_plugin::peer::journal::Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
@@ -1978,7 +1991,7 @@ pub(crate) async fn run_attached(
     let mut pending_request = None;
     let mut original_start = None;
     let initial_start_deadline = detached.then(|| Instant::now() + Duration::from_secs(60));
-    loop {
+    'run: loop {
         let had_task_session = plugin.task_session.is_some();
         let request = if let Some(request) = pending_request.take() {
             Some(request)
@@ -2055,6 +2068,58 @@ pub(crate) async fn run_attached(
         let is_shutdown = request.method == "shutdown";
         let result = if request.method == "runtime.start_readback" {
             plugin.runtime_start_readback(binding.as_ref(), &request.params)
+        } else if let Some(command_id) = compact_reservation_id(&request) {
+            // Boxed (not stack-pinned) so dropping the task on preemption
+            // ends its plugin borrow and the gate cleanup below compiles.
+            let mut task = Box::pin(plugin.dispatch(&request, &client));
+            loop {
+                match eliot_plugin::poll_control(&mut requests, task.as_mut(), |(request, _)| {
+                    eliot_plugin::is_control_request(request)
+                })
+                .await
+                {
+                    eliot_plugin::ControlPoll::Ready(result) => break result,
+                    eliot_plugin::ControlPoll::Preempted(next) => {
+                        drop(task);
+                        if let Some(session) = plugin.session.as_mut() {
+                            let _ = session.events.clear_compaction(command_id).await;
+                        }
+                        let preempted = client
+                            .respond(
+                                request.id.clone(),
+                                Err(Error::new(
+                                    ErrorCode::Busy,
+                                    "compact was preempted by host control; retry the request",
+                                )),
+                                Instant::now() + RPC_TIMEOUT,
+                            )
+                            .await;
+                        if preempted.is_err() && !detached {
+                            break 'run;
+                        }
+                        let Some(next) = next else { break 'run };
+                        pending_request = Some(next);
+                        continue 'run;
+                    }
+                    eliot_plugin::ControlPoll::Busy((other, other_client)) => {
+                        if other_client
+                            .respond(
+                                other.id,
+                                Err(Error::new(
+                                    ErrorCode::Busy,
+                                    "plugin is busy with compaction; retry the request",
+                                )),
+                                Instant::now() + RPC_TIMEOUT,
+                            )
+                            .await
+                            .is_err()
+                            && !detached
+                        {
+                            break 'run;
+                        }
+                    }
+                }
+            }
         } else if request.method == "agent.snapshot" {
             match eliot_plugin::preemptible_snapshot(
                 &mut requests,
@@ -5556,11 +5621,7 @@ impl CodexPlugin {
             session.phase = SessionPhase::Unknown;
             return Ok(incomplete("unknown", None, Lifecycle, &error.message));
         }
-        let progress = match session
-            .events
-            .wait_compaction(&command_id, Instant::now() + COMPACTION_TIMEOUT)
-            .await
-        {
+        let progress = match session.events.wait_compaction(&command_id).await {
             Ok(progress) => progress,
             Err(error) => {
                 session.phase = SessionPhase::Unknown;

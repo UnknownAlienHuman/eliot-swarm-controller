@@ -35,8 +35,8 @@ pub mod usage;
 pub use debug::{DebugRecord, parse_debug_line};
 pub use file_identity::{FileIdentity, file_final_path, file_identity};
 pub use peer::{
-    CommitSink, Peer, PeerClient, SnapshotDispatch, is_definite_batch_rejection,
-    preemptible_snapshot,
+    CommitSink, ControlPoll, Peer, PeerClient, SnapshotDispatch, is_compact_command,
+    is_control_request, is_definite_batch_rejection, poll_control, preemptible_snapshot,
 };
 pub use protocol::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,

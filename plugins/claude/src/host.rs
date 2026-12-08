@@ -34,9 +34,7 @@ use tokio::{
 };
 
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-// The daemon allows 180 s for a compact RPC. Share that budget across the
-// `/compact` input association and the native compaction lifecycle.
-const COMPACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 // The daemon gives agent.command 30 s. Share one shorter budget across the
 // input write and association, leaving time to return the actual native cause.
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
@@ -344,11 +342,18 @@ pub(crate) async fn run() -> Result<()> {
         let request = if let Some(request) = pending_request.take() {
             Some(request)
         } else {
+            // After a stop the native exit is expected: keep serving the
+            // retained stop snapshots and the shutdown handshake instead of
+            // retiring the endpoint out from under them.
+            let stopped = plugin
+                .session
+                .as_ref()
+                .is_some_and(|session| session.phase == SessionPhase::Stopped);
             tokio::select! {
                 biased;
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
-                ) => {
+                ), if !stopped => {
                     native_endpoint_retired = true;
                     None
                 }
@@ -422,9 +427,10 @@ async fn serve_request(
     }
 }
 
-/// Serve one ordinary request, preempting ONLY a status snapshot: a host
-/// control arriving during snapshot dispatch answers the snapshot `busy`
-/// and is retained for the next iteration. Every other method dispatches
+/// Serve one ordinary request, preempting a status snapshot or a compact
+/// verb: a host control arriving during their dispatch answers the
+/// in-flight request `busy` and is retained for the next iteration, so
+/// Stop always wins over a hung compaction. Every other method dispatches
 /// to completion, so no mutating effect is dropped or canceled. A dead
 /// transport ends the loop.
 async fn serve_request_preemptible(
@@ -433,6 +439,9 @@ async fn serve_request_preemptible(
     requests: &mut mpsc::Receiver<RpcRequest>,
     request: RpcRequest,
 ) -> (Serve, Option<RpcRequest>) {
+    if eliot_plugin::is_compact_command(&request) {
+        return serve_compact_preemptible(plugin, client, requests, request).await;
+    }
     if request.method != "agent.snapshot" {
         return (serve_request(plugin, client, request).await, None);
     }
@@ -464,6 +473,76 @@ async fn serve_request_preemptible(
                 (Serve::Continue, Some(next))
             } else {
                 (Serve::End(false), None)
+            }
+        }
+    }
+}
+
+/// Serve one compact verb while host control stays live: stop, shutdown
+/// and interrupt preempt the boundary wait, anything else is answered
+/// busy immediately. A preempted compact releases its single-flight
+/// gate so a retry never wedges behind it.
+async fn serve_compact_preemptible(
+    plugin: &mut ClaudePlugin,
+    client: &PeerClient,
+    requests: &mut mpsc::Receiver<RpcRequest>,
+    request: RpcRequest,
+) -> (Serve, Option<RpcRequest>) {
+    // Boxed (not stack-pinned) so dropping the task on preemption ends
+    // its plugin borrow and the gate cleanup below compiles.
+    let mut task = Box::pin(plugin.dispatch(&request, client));
+    loop {
+        match eliot_plugin::poll_control(requests, task.as_mut(), eliot_plugin::is_control_request)
+            .await
+        {
+            eliot_plugin::ControlPoll::Ready(result) => {
+                drop(task);
+                let response = client
+                    .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
+                    .await;
+                if response.is_err() {
+                    return (Serve::End(false), None);
+                } else {
+                    return (Serve::Continue, None);
+                }
+            }
+            eliot_plugin::ControlPoll::Preempted(next) => {
+                drop(task);
+                if let Some(session) = plugin.session.as_ref() {
+                    session.events.abort_compact().await;
+                }
+                let preempted = client
+                    .respond(
+                        request.id.clone(),
+                        Err(Error::new(
+                            ErrorCode::Busy,
+                            "compact was preempted by host control; retry the request",
+                        )),
+                        Instant::now() + RPC_TIMEOUT,
+                    )
+                    .await;
+                if preempted.is_err() {
+                    return (Serve::End(false), None);
+                } else if let Some(next) = next {
+                    return (Serve::Continue, Some(next));
+                } else {
+                    return (Serve::End(false), None);
+                }
+            }
+            eliot_plugin::ControlPoll::Busy(other) => {
+                let busy = client
+                    .respond(
+                        other.id,
+                        Err(Error::new(
+                            ErrorCode::Busy,
+                            "plugin is busy with compaction; retry the request",
+                        )),
+                        Instant::now() + RPC_TIMEOUT,
+                    )
+                    .await;
+                if busy.is_err() {
+                    return (Serve::End(false), None);
+                }
             }
         }
     }
@@ -1447,11 +1526,7 @@ impl ClaudePlugin {
                 write_error = Some(error.message);
             }
         }
-        let outcome = match session
-            .events
-            .wait_compaction(previous, Instant::now() + COMPACTION_TIMEOUT)
-            .await
-        {
+        let outcome = match session.events.wait_compaction(previous).await {
             Ok(native_event_id) => Ok(json!({
                 "state": "applied",
                 "command_id": command_id,

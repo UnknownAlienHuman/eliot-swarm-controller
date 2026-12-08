@@ -174,6 +174,12 @@ enum Control {
         dispatched: bool,
         reply: oneshot::Sender<()>,
     },
+    /// Release the single-flight compact gate after host control preempted
+    /// the compact verb mid-wait. Tracked identities stay: the input may
+    /// have been written, and unassociated echoes are tolerated.
+    AbortCompact {
+        reply: oneshot::Sender<()>,
+    },
     CheckTurn {
         turn_id: String,
         reply: oneshot::Sender<Option<bool>>,
@@ -648,6 +654,15 @@ impl EventHandle {
             .await;
     }
 
+    /// Release the single-flight compact gate after host control preempted
+    /// the compact verb. Awaited so a retry never races the cleared gate.
+    pub async fn abort_compact(&self) {
+        let _ = self
+            .actor
+            .call(|reply| Control::AbortCompact { reply })
+            .await;
+    }
+
     /// The exact live turn's interrupt status, or None if the turn ended.
     /// An actor timeout or loss remains an error, never proof of a finished turn.
     pub async fn turn_interrupt_status(&self, turn_id: &str) -> Result<Option<bool>> {
@@ -672,12 +687,10 @@ impl EventHandle {
     /// evidence newer than the caller's snapshot. The boundary itself is the
     /// native result; no turn terminal is consulted and nothing is inferred.
     /// Gaps from the unassociated compact input are expected and never end
-    /// the wait early: only the boundary or the deadline decides.
-    pub async fn wait_compaction(
-        &self,
-        previous: Option<String>,
-        deadline: Instant,
-    ) -> Result<String> {
+    /// the wait early. The wait ends on the boundary, a terminal event
+    /// state, stream close, or host-control preemption at the dispatch
+    /// layer: never on a wall-clock deadline.
+    pub async fn wait_compaction(&self, previous: Option<String>) -> Result<String> {
         let mut status = self.actor.watch().clone();
         loop {
             {
@@ -688,21 +701,23 @@ impl EventHandle {
                 }) {
                     return Ok(evidence.native_event_id.clone());
                 }
+                if current.stopped
+                    || current.native_drained
+                    || current.failure.is_some()
+                    || current.source_unknown
+                {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Claude compaction ended before its boundary was observed",
+                    ));
+                }
             }
-            timeout_at(deadline, status.changed())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Claude compaction boundary was not observed before the deadline",
-                    )
-                })?
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Claude event status stream closed during compaction",
-                    )
-                })?;
+            status.changed().await.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Claude event status stream closed during compaction",
+                )
+            })?;
         }
     }
 
@@ -898,6 +913,11 @@ async fn dispatch_control(
             reply,
         } => {
             processor.end_compact(&uuid, dispatched);
+            publish(processor, status);
+            let _ = reply.send(());
+        }
+        Control::AbortCompact { reply } => {
+            processor.abort_compact();
             publish(processor, status);
             let _ = reply.send(());
         }
@@ -1227,6 +1247,13 @@ impl EventProcessor {
         if !dispatched {
             self.compact_inputs.remove(uuid);
         }
+        self.compact_in_flight = false;
+    }
+
+    /// Release the single-flight compact gate after host control preempted
+    /// the verb mid-wait. Tracked identities stay: the input may have been
+    /// written, and unassociated echoes are tolerated by the waiter.
+    fn abort_compact(&mut self) {
         self.compact_in_flight = false;
     }
 
