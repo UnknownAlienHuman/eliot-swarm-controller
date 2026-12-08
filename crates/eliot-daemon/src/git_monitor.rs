@@ -308,10 +308,9 @@ impl GitProbe {
         let (index_digest, index) = self
             .index_snapshot(root, &overrides, deadline, gitlinks)
             .await?;
-        let status_bytes = self
-            .checked(root, &status_args, &overrides, &[], deadline)
+        let (status, status_digest) = self
+            .status_snapshot(root, &status_args, &overrides, deadline)
             .await?;
-        let status = parse_status(&status_bytes)?;
 
         let mut edited = BTreeSet::new();
         let mut input = Vec::new();
@@ -447,10 +446,10 @@ impl GitProbe {
         let (final_index_digest, _) = self
             .index_snapshot(root, &overrides, deadline, gitlinks)
             .await?;
-        let final_status = self
-            .checked(root, &status_args, &overrides, &[], deadline)
+        let (_, final_status_digest) = self
+            .status_snapshot(root, &status_args, &overrides, deadline)
             .await?;
-        if index_digest != final_index_digest || status_bytes != final_status {
+        if index_digest != final_index_digest || status_digest != final_status_digest {
             return Err(unavailable("Git worktree changed during observation"));
         }
         if !complete || !base_complete {
@@ -1208,17 +1207,14 @@ impl GitProbe {
         deadline: Instant,
         skip_task_card: bool,
     ) -> Result<(Status, Result<String>)> {
-        let status = parse_status(
-            &self
-                .checked(
-                    root,
-                    &status_args("--untracked-files=all"),
-                    overrides,
-                    &[],
-                    deadline,
-                )
-                .await?,
-        )?;
+        let (status, _) = self
+            .status_snapshot(
+                root,
+                &status_args("--untracked-files=all"),
+                overrides,
+                deadline,
+            )
+            .await?;
         let dirty: Vec<_> = status
             .dirty
             .iter()
@@ -1239,11 +1235,9 @@ impl GitProbe {
         let deadline = Instant::now() + PROBE_TIME;
         let overrides = self.safe_overrides(&root, deadline).await?;
         self.require_exact_root(&root, &overrides, deadline).await?;
-        let status = parse_status(
-            &self
-                .checked(&root, SCOPE_STATUS_ARGS, &overrides, &[], deadline)
-                .await?,
-        )?;
+        let (status, _) = self
+            .status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, deadline)
+            .await?;
         let mut changed = BTreeSet::new();
         for entry in status.dirty {
             changed.extend(entry.original_path);
@@ -1328,8 +1322,8 @@ impl GitProbe {
         let overrides = overrides?;
         exact_root?;
         let base = base.filter(|oid| is_git_oid(oid)).map(ToOwned::to_owned);
-        let status_read = self.checked(&root, SCOPE_STATUS_ARGS, &overrides, &[], deadline);
-        let (status_bytes, prefetched_patch) = if let Some(from) = base.as_deref() {
+        let status_read = self.status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, deadline);
+        let (snapshot, prefetched_patch) = if let Some(from) = base.as_deref() {
             let (status, patch) = tokio::join!(
                 status_read,
                 self.read_tracked_patch(&root, from, &overrides, deadline),
@@ -1338,7 +1332,7 @@ impl GitProbe {
         } else {
             (status_read.await?, None)
         };
-        let status = parse_status(&status_bytes)?;
+        let (status, _) = snapshot;
         let untracked = status
             .dirty
             .iter()
@@ -1958,6 +1952,29 @@ impl GitProbe {
         Ok(output.stdout)
     }
 
+    /// Stream one `git status --porcelain=v2 -z` capture into its parsed
+    /// form plus the SHA-256 of the exact raw byte stream, which stability
+    /// checks compare instead of the bytes. No record-count or byte cap:
+    /// only the shared capture deadline bounds the read, so large
+    /// workspaces stay observable instead of refusing their check.
+    async fn status_snapshot(
+        &self,
+        root: &Path,
+        args: &[&str],
+        overrides: &[(String, String)],
+        deadline: Instant,
+    ) -> Result<(Status, [u8; 32])> {
+        let command = self.build_command(root, args, overrides, None)?;
+        let (code, snapshot) = Self::capture_git(command, &[], deadline, |stdout| async move {
+            parse_status_stream(stdout).await
+        })
+        .await?;
+        if code != 0 {
+            return Err(unavailable("Git local readback failed"));
+        }
+        Ok(snapshot)
+    }
+
     async fn run(
         &self,
         root: &Path,
@@ -2333,31 +2350,110 @@ async fn bounded_read<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Result
     }
 }
 
-fn parse_status(bytes: &[u8]) -> Result<Status> {
-    let records = nul_records(bytes)?;
-    let mut records = records.into_iter();
-    let mut head = None;
-    let mut branch = None;
-    let mut seen_head = false;
-    let mut seen_branch = false;
-    let mut dirty = Vec::new();
-    let mut staged_index = BTreeMap::new();
-    let mut renamed_from = BTreeSet::new();
-    while let Some(record) = records.next() {
+async fn parse_status_stream(stdout: ChildStdout) -> Result<(Status, [u8; 32])> {
+    let mut reader = stdout;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 8192];
+    let mut record: Vec<u8> = Vec::new();
+    let mut builder = StatusBuilder::new();
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|_| unavailable("Git status read failed"))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        for byte in buffer[..read].split_inclusive(|byte| *byte == 0) {
+            if let Some(payload) = byte.strip_suffix(&[0]) {
+                record.extend_from_slice(payload);
+                let text = std::str::from_utf8(&record)
+                    .map_err(|_| unavailable("Git output contains non-UTF-8 data"))?;
+                if text.is_empty() {
+                    return Err(unavailable("Git output contains an empty record"));
+                }
+                builder.push(text)?;
+                record.clear();
+            } else {
+                record.extend_from_slice(byte);
+            }
+        }
+    }
+    if !record.is_empty() {
+        return Err(unavailable("Git NUL record is truncated"));
+    }
+    let status = builder.finish()?;
+    Ok((status, digest.finalize().into()))
+}
+
+struct StatusBuilder {
+    head: Option<String>,
+    branch: Option<String>,
+    seen_head: bool,
+    seen_branch: bool,
+    dirty: Vec<GitPathStatus>,
+    staged_index: BTreeMap<String, Vec<String>>,
+    renamed_from: BTreeSet<String>,
+    pending_rename: Option<PendingRename>,
+}
+
+struct PendingRename {
+    status: String,
+    mode_head: String,
+    mode_index: String,
+    oid_head: String,
+    oid_index: String,
+    score: String,
+    path: String,
+}
+
+impl StatusBuilder {
+    fn new() -> Self {
+        Self {
+            head: None,
+            branch: None,
+            seen_head: false,
+            seen_branch: false,
+            dirty: Vec::new(),
+            staged_index: BTreeMap::new(),
+            renamed_from: BTreeSet::new(),
+            pending_rename: None,
+        }
+    }
+
+    fn push(&mut self, record: &str) -> Result<()> {
+        if let Some(pending) = self.pending_rename.take() {
+            let original = git_path(record)?;
+            if pending.score.starts_with('R') {
+                self.renamed_from.insert(original.clone());
+            }
+            let path = git_path(&pending.path)?;
+            if pending.mode_head != pending.mode_index || pending.oid_head != pending.oid_index {
+                self.staged_index
+                    .insert(path.clone(), vec![pending.mode_index, pending.oid_index]);
+            }
+            self.dirty.push(GitPathStatus {
+                path,
+                status: pending.status,
+                original_path: Some(original),
+            });
+            return Ok(());
+        }
         if let Some(oid) = record.strip_prefix("# branch.oid ") {
-            if seen_head || (oid != "(initial)" && !is_git_oid(oid)) {
+            if self.seen_head || (oid != "(initial)" && !is_git_oid(oid)) {
                 return Err(unavailable("Git branch header is malformed"));
             }
-            seen_head = true;
-            head = (oid != "(initial)").then(|| oid.to_owned());
+            self.seen_head = true;
+            self.head = (oid != "(initial)").then(|| oid.to_owned());
         } else if let Some(name) = record.strip_prefix("# branch.head ") {
-            if seen_branch || name.is_empty() {
+            if self.seen_branch || name.is_empty() {
                 return Err(unavailable("Git branch name is malformed"));
             }
-            seen_branch = true;
-            branch = (name != "(detached)").then(|| name.to_owned());
+            self.seen_branch = true;
+            self.branch = (name != "(detached)").then(|| name.to_owned());
         } else if record.starts_with("# ") {
-            continue;
+            // Other headers carry no observation facts.
         } else if let Some((kind, path)) = record
             .split_once(' ')
             .filter(|(kind, _)| matches!(*kind, "?" | "!"))
@@ -2366,7 +2462,7 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
             // entry. The trailing slash marks its type in porcelain output.
             let path = git_path(path.strip_suffix('/').unwrap_or(path))?;
             if kind == "?" {
-                dirty.push(GitPathStatus {
+                self.dirty.push(GitPathStatus {
                     path,
                     status: "??".to_owned(),
                     original_path: None,
@@ -2392,25 +2488,24 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
                     "Git submodule status is not covered by this local probe",
                 ));
             }
-            let original_path = if parts[0] == "2" {
+            if parts[0] == "2" {
                 parts[8]
                     .strip_prefix('R')
                     .or_else(|| parts[8].strip_prefix('C'))
                     .and_then(|score| score.parse::<u8>().ok())
                     .filter(|score| *score <= 100)
                     .ok_or_else(|| unavailable("Git rename/copy score is malformed"))?;
-                let original = git_path(
-                    records
-                        .next()
-                        .ok_or_else(|| unavailable("Git rename omitted its original path"))?,
-                )?;
-                if parts[8].starts_with('R') {
-                    renamed_from.insert(original.clone());
-                }
-                Some(original)
-            } else {
-                None
-            };
+                self.pending_rename = Some(PendingRename {
+                    status: parts[1].to_owned(),
+                    mode_head: parts[3].to_owned(),
+                    mode_index: parts[4].to_owned(),
+                    oid_head: parts[6].to_owned(),
+                    oid_index: parts[7].to_owned(),
+                    score: parts[8].to_owned(),
+                    path: parts[9].to_owned(),
+                });
+                return Ok(());
+            }
             let path = git_path(parts[fields - 1])?;
             // Keep the old digest for an index entry identical to HEAD. A
             // staged mode or blob change can change a check that reads Git.
@@ -2427,26 +2522,33 @@ fn parse_status(bytes: &[u8]) -> Result<Status> {
                 None
             };
             if let Some(identity) = index_identity {
-                staged_index.insert(path.clone(), identity);
+                self.staged_index.insert(path.clone(), identity);
             }
-            dirty.push(GitPathStatus {
+            self.dirty.push(GitPathStatus {
                 path,
                 status: parts[1].to_owned(),
-                original_path,
+                original_path: None,
             });
         }
+        Ok(())
     }
-    if !seen_head || !seen_branch {
-        return Err(unavailable("Git status omitted its exact HEAD/branch"));
+
+    fn finish(mut self) -> Result<Status> {
+        if self.pending_rename.is_some() {
+            return Err(unavailable("Git rename omitted its original path"));
+        }
+        if !self.seen_head || !self.seen_branch {
+            return Err(unavailable("Git status omitted its exact HEAD/branch"));
+        }
+        self.dirty.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(Status {
+            head: self.head,
+            branch: self.branch,
+            dirty: self.dirty,
+            staged_index: self.staged_index,
+            renamed_from: self.renamed_from,
+        })
     }
-    dirty.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(Status {
-        head,
-        branch,
-        dirty,
-        staged_index,
-        renamed_from,
-    })
 }
 
 async fn read_index(
@@ -2707,6 +2809,19 @@ fn null_device() -> &'static str {
 
 fn unavailable(message: &str) -> Error {
     Error::new(ErrorCode::Unavailable, message)
+}
+
+/// A fingerprint failure that must stay pending and retried instead of
+/// refused: the content walk ran out of time, or a status capture hit the
+/// shared observation deadline. Genuine read failures stay refused.
+pub(crate) fn is_fingerprint_deadline_exceeded(error: &Error) -> bool {
+    error.code == ErrorCode::Unavailable
+        && matches!(
+            error.message.as_str(),
+            "workspace content digest: deadline_elapsed"
+                | "Git observation deadline elapsed"
+                | "Git observation timed out"
+        )
 }
 
 fn dirty_worktree_digest(

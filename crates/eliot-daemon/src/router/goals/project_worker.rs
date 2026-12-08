@@ -1138,8 +1138,7 @@ async fn work_fingerprint(workspace: &str) -> Result<String> {
 }
 
 fn fingerprint_deadline_elapsed(error: &Error) -> bool {
-    error.code == ErrorCode::Unavailable
-        && error.message.as_str() == "workspace content digest: deadline_elapsed"
+    crate::git_monitor::is_fingerprint_deadline_exceeded(error)
 }
 
 enum FingerprintWait {
