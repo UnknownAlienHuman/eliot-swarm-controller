@@ -285,6 +285,13 @@ fn typed_provider_json(provider: &LocalProvider) -> serde_json::Value {
         if !limit.is_empty() {
             entry.insert("limit".to_owned(), serde_json::Value::Object(limit));
         }
+        if let Some(efforts) = &model.efforts {
+            let variants = efforts
+                .iter()
+                .map(|effort| serde_json::json!({"id": effort, "body": {"reasoning_effort": effort}}))
+                .collect();
+            entry.insert("variants".to_owned(), serde_json::Value::Array(variants));
+        }
         models.insert(model.id.clone(), serde_json::Value::Object(entry));
     }
     let mut settings = serde_json::Map::new();
