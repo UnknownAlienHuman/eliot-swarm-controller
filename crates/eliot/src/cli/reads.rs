@@ -1368,23 +1368,21 @@ pub(crate) async fn run_result(
                 .outcome
                 .as_ref()
                 .map(|value| format!("{value:?}").to_lowercase());
+            let speed = turn
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.output_tokens_per_second);
             outln!(
-                "Turn {} · generation {} · state {} · status {}",
+                "Turn {} · generation {} · state {} · status {}{}",
                 turn.turn_id,
                 turn.generation,
                 format!("{:?}", turn.state).to_lowercase(),
                 outcome
                     .as_deref()
                     .or(turn.status.as_deref())
-                    .unwrap_or("pending")
+                    .unwrap_or("pending"),
+                speed.map_or_else(String::new, |rate| format!(" · speed {rate:.1} tok/s"))
             );
-            let speed = turn
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.output_tokens_per_second);
-            if let Some(rate) = speed {
-                outln!("Generation speed: {rate:.1} output tok/s");
-            }
         }
         if response.turns.len() > 1 || response.next.is_some() {
             outln!("Use --json to read additional turns and the page cursor.");

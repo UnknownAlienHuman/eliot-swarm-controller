@@ -1389,10 +1389,10 @@ pub struct TurnUsage {
     /// A provider-reported charge for this exact turn in its original unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<SessionCost>,
-    /// Generation speed over the turn's assistant messages: output plus
-    /// reasoning tokens divided by completed-minus-created seconds. The
-    /// window includes time to first token. Unknown when any message lacks
-    /// tokens or timestamps.
+    /// Decode speed over the turn's assistant messages: output plus
+    /// reasoning tokens divided by streamed-minus-firstToken seconds. The
+    /// window covers decoding only: it excludes time to first token and
+    /// tool execution. Unknown when any message lacks tokens or timestamps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens_per_second: Option<f64>,
 }

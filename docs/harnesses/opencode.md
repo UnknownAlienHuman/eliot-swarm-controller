@@ -227,11 +227,12 @@ and `reasoning` are all present. Their checked sum is committed as
 `session.usage.context_used_tokens` with `source = "opencode:assistant_message_tokens"`
 and no context window. A terminal without a complete sample clears that context
 count. The sum matches OpenCode's measured compaction anchor for the latest
-model call. Each assistant message in the slice also carries `time.completed`;
-when every message supplies output, reasoning and both timestamps with a
-positive total span, the terminal attaches `output_tokens_per_second` (output
-plus reasoning over completed-minus-created seconds, including time to first
-token).
+model call. Each assistant message in the slice also carries `time.firstToken`
+and `time.streamed`; when every message supplies output, reasoning and both
+timestamps with a positive total span, the terminal attaches
+`output_tokens_per_second` (output plus reasoning over
+streamed-minus-firstToken seconds: decoding only, excluding time to first
+token and tool execution).
 [OpenCode 2.2.7 compaction](https://github.com/anomalyco/opencode/blob/fedc6f208aa2bd54c1019227214568083f6380ad/packages/core/src/session/compaction.ts).
 
 ## Source ownership and recovery

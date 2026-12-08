@@ -56,9 +56,10 @@ use crate::native::{
     types::{
         AgentSelectedData, AssistantContent, AssistantTokens, EliotContextHook,
         EliotContextResolveInput, ExecutionEventData, FormCancelledData, FormCreatedData,
-        FormRepliedData, InboxEventData, Message, ModelRef, ModelSelectedData, PermissionAskedData,
-        PermissionRepliedData, RetryScheduledData, SessionLifecycleData, SseEnvelope,
-        StepStartedData, StructuredError, ToolEventData, ToolFailedData, ToolInputStartedData,
+        FormRepliedData, InboxEventData, Message, MessageTime, ModelRef, ModelSelectedData,
+        PermissionAskedData, PermissionRepliedData, RetryScheduledData, SessionLifecycleData,
+        SseEnvelope, StepStartedData, StructuredError, ToolEventData, ToolFailedData,
+        ToolInputStartedData,
     },
 };
 
@@ -3857,7 +3858,6 @@ pub(crate) async fn read_turn_messages(
     let user_position = history.input_position;
     let mut assistant_messages = Vec::new();
     let mut usages = HashMap::new();
-    let mut timings = HashMap::new();
     for (position, assistant) in history.assistants {
         let mut message_text = Vec::new();
         for part in assistant.content {
@@ -3868,12 +3868,9 @@ pub(crate) async fn read_turn_messages(
             }
         }
         assistant_messages.push((position, message_text));
-        timings
-            .entry(assistant.id.clone())
-            .or_insert((assistant.time.created, assistant.time.completed));
         usages
             .entry(assistant.id)
-            .or_insert((position, assistant.tokens));
+            .or_insert((position, assistant.tokens, assistant.time.clone()));
     }
     // The newest assistant message strictly between our input and selected
     // idle supplies final_text; earlier messages remain separate events.
@@ -3881,7 +3878,7 @@ pub(crate) async fn read_turn_messages(
     let mut usage = main_loop_usage(&usages, idle_position, user_position);
     if let Some(usage) = usage.as_mut() {
         usage.output_tokens_per_second =
-            turn_output_tokens_per_second(&usages, &timings, idle_position, user_position);
+            turn_output_tokens_per_second(&usages, idle_position, user_position);
     }
     Ok(TurnReadback::Terminal(Box::new(TerminalReadback {
         idle_id: history.terminal.id,
@@ -3940,11 +3937,11 @@ fn project_terminal_text(
 /// A counter is proven only when every assistant message in the slice
 /// supplies it. The Store normalizes these vendor counters on read.
 fn main_loop_usage(
-    usages: &HashMap<String, (usize, Option<AssistantTokens>)>,
+    usages: &HashMap<String, (usize, Option<AssistantTokens>, MessageTime)>,
     idle_position: usize,
     user_position: usize,
 ) -> Option<TurnUsage> {
-    let messages = usages.values().map(|(position, tokens)| {
+    let messages = usages.values().map(|(position, tokens, _)| {
         let usage = tokens
             .as_ref()
             .map_or_else(TurnUsage::default, |tokens| TurnUsage {
@@ -3966,28 +3963,30 @@ fn main_loop_usage(
     )
 }
 
-/// Generation speed over the exact user-to-idle slice: summed output plus
-/// reasoning tokens divided by summed completed-minus-created seconds. The
-/// window includes time to first token. Every assistant message in the slice
-/// must supply both counters and both timestamps with a nonnegative span,
-/// and the total span must be positive; otherwise the speed stays unknown.
+/// Decode speed over the exact user-to-idle slice: summed output plus
+/// reasoning tokens divided by summed streamed-minus-firstToken seconds. The
+/// window covers decoding only: it excludes time to first token and tool
+/// execution. Every assistant message in the slice must supply both counters
+/// and both timestamps with streamed no earlier than firstToken no earlier
+/// than created, and the total span must be positive; otherwise the speed
+/// stays unknown.
 fn turn_output_tokens_per_second(
-    usages: &HashMap<String, (usize, Option<AssistantTokens>)>,
-    timings: &HashMap<String, (i64, Option<i64>)>,
+    usages: &HashMap<String, (usize, Option<AssistantTokens>, MessageTime)>,
     idle_position: usize,
     user_position: usize,
 ) -> Option<f64> {
     let mut total_tokens = 0i64;
     let mut total_ms = 0i64;
-    for (id, (position, assistant_tokens)) in usages {
+    for (position, assistant_tokens, time) in usages.values() {
         if *position <= idle_position || *position >= user_position {
             continue;
         }
         let sample = assistant_tokens.as_ref()?;
         let output = sample.output.filter(|value| *value >= 0)?;
         let reasoning = sample.reasoning.filter(|value| *value >= 0)?;
-        let (created, completed) = *timings.get(id)?;
-        let span_ms = completed?.checked_sub(created).filter(|span| *span >= 0)?;
+        let first_token = time.first_token.filter(|at| *at >= time.created)?;
+        let streamed = time.streamed.filter(|at| *at >= first_token)?;
+        let span_ms = streamed - first_token;
         total_tokens = total_tokens.checked_add(output)?.checked_add(reasoning)?;
         total_ms = total_ms.checked_add(span_ms)?;
     }
@@ -4000,11 +3999,11 @@ fn turn_output_tokens_per_second(
 /// The newest assistant message in the exact input-to-idle slice supplies one
 /// per-call context count only when all disjoint counters are present.
 fn latest_call_context_tokens(
-    usages: &HashMap<String, (usize, Option<AssistantTokens>)>,
+    usages: &HashMap<String, (usize, Option<AssistantTokens>, MessageTime)>,
     idle_position: usize,
     user_position: usize,
 ) -> Option<i64> {
-    let (_, tokens) = usages
+    let (_, tokens, _) = usages
         .values()
         .filter(|entry| entry.0 > idle_position && entry.0 < user_position)
         .min_by_key(|entry| entry.0)?;

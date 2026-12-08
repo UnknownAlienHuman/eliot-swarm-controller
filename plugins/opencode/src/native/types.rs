@@ -417,11 +417,18 @@ pub struct IdleMessage {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MessageTime {
     pub created: i64,
-    /// Installed `completed` (`DateTimeUtcFromMillis`): present on assistant
-    /// messages only. Any unusable value decodes as absent so speed metadata
-    /// can never break the terminal readback.
+    /// Installed `firstToken`/`streamed` (`DateTimeUtcFromMillis`): the first
+    /// streamed output token and the end of the provider response body,
+    /// present on assistant messages only. Any unusable value decodes as
+    /// absent so speed metadata can never break the terminal readback.
+    #[serde(
+        default,
+        rename = "firstToken",
+        deserialize_with = "deserialize_optional_millis"
+    )]
+    pub first_token: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_optional_millis")]
-    pub completed: Option<i64>,
+    pub streamed: Option<i64>,
 }
 
 fn deserialize_optional_millis<'de, D>(
