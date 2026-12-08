@@ -170,6 +170,14 @@ fn native_tool_failure_output(data: &Value) -> (Option<String>, bool) {
     }
     ((!output.is_empty()).then_some(output), truncated)
 }
+
+fn decode_native<T: serde::de::DeserializeOwned>(data: &Value, message: &'static str) -> Result<T> {
+    serde_json::from_value(data.clone()).map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
+}
+
+fn native_event_id(session_id: &str, turn_id: &str, item_id: &str, kind: &str) -> Result<String> {
+    event_id(session_id, turn_id, item_id, kind, "opencode", "OpenCode")
+}
 const REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Per-part tool tracking for the exact active turn: the native name
@@ -1550,14 +1558,7 @@ impl EventProcessor {
         }
         self.pending = None;
         let session_id = self.status.session_id.as_deref().unwrap_or_default();
-        let native_id = event_id(
-            session_id,
-            &turn_id,
-            &turn_id,
-            "turn.started",
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_id = native_event_id(session_id, &turn_id, &turn_id, "turn.started")?;
         let mut data = json!({"command_id": command_id, "turn_id": turn_id});
         if !context.is_empty() {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
@@ -2102,13 +2103,11 @@ impl EventProcessor {
         }
 
         if envelope.event_type == "session.compaction.ended" {
-            let native_id = event_id(
+            let native_id = native_event_id(
                 &session_id,
                 "session",
                 &envelope.id,
                 "session.context.compacted",
-                "opencode",
-                "OpenCode",
             )?;
             let mut data = json!({"reason": reason});
             if envelope.durable.is_none() {
@@ -2162,13 +2161,11 @@ impl EventProcessor {
             message: (!message.is_empty()).then_some(message),
             truncated: chars.next().is_some(),
         };
-        let native_id = event_id(
+        let native_id = native_event_id(
             &retry.session_id,
             &notice.turn_id,
             &envelope.id,
             "turn.notice",
-            "opencode",
-            "OpenCode",
         )?;
         let data = serde_json::to_value(notice).map_err(|_| {
             Error::new(
@@ -2278,12 +2275,10 @@ impl EventProcessor {
     }
 
     async fn observe_session_created(&mut self, data: &Value) -> Result<()> {
-        let created: SessionLifecycleData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode session.created omitted its exact session id",
-            )
-        })?;
+        let created: SessionLifecycleData = decode_native(
+            data,
+            "OpenCode session.created omitted its exact session id",
+        )?;
         if created.session_id.trim().is_empty() {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
@@ -2307,12 +2302,10 @@ impl EventProcessor {
     }
 
     async fn observe_session_deleted(&mut self, data: &Value) -> Result<()> {
-        let deleted: SessionLifecycleData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode session.deleted omitted its exact session id",
-            )
-        })?;
+        let deleted: SessionLifecycleData = decode_native(
+            data,
+            "OpenCode session.deleted omitted its exact session id",
+        )?;
         if self.status.session_id.as_deref() != Some(deleted.session_id.as_str()) {
             return Ok(());
         }
@@ -2328,12 +2321,10 @@ impl EventProcessor {
     }
 
     async fn observe_inbox(&mut self, data: &Value, delivered: bool) -> Result<()> {
-        let inbox: InboxEventData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode inbox event omitted its exact session or inbox id",
-            )
-        })?;
+        let inbox: InboxEventData = decode_native(
+            data,
+            "OpenCode inbox event omitted its exact session or inbox id",
+        )?;
         if self.status.session_id.as_deref() != Some(inbox.session_id.as_str())
             || inbox.inbox_id.trim().is_empty()
         {
@@ -2367,12 +2358,10 @@ impl EventProcessor {
     }
 
     async fn observe_inbox_cancelled(&mut self, data: &Value) -> Result<()> {
-        let inbox: InboxEventData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode inbox event omitted its exact session or inbox id",
-            )
-        })?;
+        let inbox: InboxEventData = decode_native(
+            data,
+            "OpenCode inbox event omitted its exact session or inbox id",
+        )?;
         if self.status.session_id.as_deref() != Some(inbox.session_id.as_str()) {
             return Ok(());
         }
@@ -2396,13 +2385,10 @@ impl EventProcessor {
     }
 
     async fn observe_execution_started(&mut self, envelope: &SseEnvelope) -> Result<()> {
-        let started: ExecutionEventData =
-            serde_json::from_value(envelope.data.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeProtocol,
-                    "OpenCode execution.started omitted its exact session id",
-                )
-            })?;
+        let started: ExecutionEventData = decode_native(
+            &envelope.data,
+            "OpenCode execution.started omitted its exact session id",
+        )?;
         if self.status.session_id.as_deref() != Some(started.session_id.as_str()) {
             return Ok(());
         }
@@ -2434,12 +2420,10 @@ impl EventProcessor {
     /// foreign session drops; a corrupt payload gaps like the other
     /// lifecycle arms.
     async fn observe_tool_input_started(&mut self, data: &Value) -> Result<()> {
-        let started: ToolInputStartedData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode tool input start omitted its exact identity or name",
-            )
-        })?;
+        let started: ToolInputStartedData = decode_native(
+            data,
+            "OpenCode tool input start omitted its exact identity or name",
+        )?;
         if self.status.active_turn_id.is_none()
             || self.status.session_id.as_deref() != Some(started.session_id.as_str())
             || started.id.trim().is_empty()
@@ -2463,13 +2447,10 @@ impl EventProcessor {
     /// persisted. A replayed `called` for an already-started part never
     /// re-commits.
     async fn observe_tool_called(&mut self, envelope: &SseEnvelope) -> Result<()> {
-        let called: ToolEventData =
-            serde_json::from_value(envelope.data.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeProtocol,
-                    "OpenCode tool call omitted its exact identity",
-                )
-            })?;
+        let called: ToolEventData = decode_native(
+            &envelope.data,
+            "OpenCode tool call omitted its exact identity",
+        )?;
         if self.status.session_id.as_deref() != Some(called.session_id.as_str())
             || called.id.trim().is_empty()
         {
@@ -2537,14 +2518,7 @@ impl EventProcessor {
                 .record_gap("OpenCode tool start exceeded the persisted-event bound")
                 .await;
         }
-        let native_id = event_id(
-            &called.session_id,
-            &turn_id,
-            &called.id,
-            "tool.started",
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_id = native_event_id(&called.session_id, &turn_id, &called.id, "tool.started")?;
         self.commit_event("tool.started", native_id, data).await?;
         if let Some(part) = self.tool_parts.get_mut(&called.id) {
             part.shell_cwd = shell_cwd;
@@ -2563,13 +2537,10 @@ impl EventProcessor {
     async fn complete_tool(&mut self, envelope: &SseEnvelope) -> Result<()> {
         let failed_event = envelope.event_type == "session.tool.failed";
         let (terminal, failed, native_error, output_truncated) = if failed_event {
-            let failure: ToolFailedData =
-                serde_json::from_value(envelope.data.clone()).map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeProtocol,
-                        "OpenCode tool failure omitted its exact identity",
-                    )
-                })?;
+            let failure: ToolFailedData = decode_native(
+                &envelope.data,
+                "OpenCode tool failure omitted its exact identity",
+            )?;
             (
                 ToolEventData {
                     session_id: failure.session_id,
@@ -2580,13 +2551,10 @@ impl EventProcessor {
                 false,
             )
         } else {
-            let terminal: ToolEventData =
-                serde_json::from_value(envelope.data.clone()).map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeProtocol,
-                        "OpenCode tool success omitted its exact identity",
-                    )
-                })?;
+            let terminal: ToolEventData = decode_native(
+                &envelope.data,
+                "OpenCode tool success omitted its exact identity",
+            )?;
             let metadata = envelope.data.get("metadata");
             let failed = metadata
                 .and_then(|metadata| metadata.get("status"))
@@ -2666,13 +2634,11 @@ impl EventProcessor {
                 .record_gap("OpenCode tool completion exceeded the persisted-event bound")
                 .await;
         }
-        let native_id = event_id(
+        let native_id = native_event_id(
             &terminal.session_id,
             &turn_id,
             &terminal.id,
             "tool.completed",
-            "opencode",
-            "OpenCode",
         )?;
         self.commit_event("tool.completed", native_id, data).await?;
         if !failed && envelope.data["executed"] != true {
@@ -2714,13 +2680,11 @@ impl EventProcessor {
             if let Some(edit_path) =
                 eliot_plugin::edit_path::evidence(self.http.directory(), path, policy)
             {
-                let id = event_id(
+                let id = native_event_id(
                     &terminal.session_id,
                     turn_id,
                     &format!("{}:{index}", terminal.id),
                     "tool.file.edited",
-                    "opencode",
-                    "OpenCode",
                 )?;
                 self.commit_event(
                     "tool.file.edited",
@@ -2818,13 +2782,10 @@ impl EventProcessor {
     }
 
     async fn complete_turn(&mut self, envelope: &SseEnvelope) -> Result<()> {
-        let terminal: ExecutionEventData =
-            serde_json::from_value(envelope.data.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeProtocol,
-                    "OpenCode execution terminal omitted its exact session id",
-                )
-            })?;
+        let terminal: ExecutionEventData = decode_native(
+            &envelope.data,
+            "OpenCode execution terminal omitted its exact session id",
+        )?;
         if self.status.session_id.as_deref() != Some(terminal.session_id.as_str()) {
             return Ok(());
         }
@@ -2965,13 +2926,11 @@ impl EventProcessor {
                 "turn_id": turn_id,
                 "text": secrets.redact_text(text),
             });
-            let native_id = event_id(
+            let native_id = native_event_id(
                 &terminal.session_id,
                 turn_id,
                 &readback.idle_id,
                 "message.completed",
-                "opencode",
-                "OpenCode",
             )?;
             // A message-event gap does not erase exact terminal text
             // obtained from readback; terminal_turn_data bounds final_text.
@@ -3002,13 +2961,11 @@ impl EventProcessor {
             source: Some("opencode:assistant_message_tokens".to_owned()),
             ..SessionUsage::default()
         };
-        let native_id = event_id(
+        let native_id = native_event_id(
             &terminal.session_id,
             turn_id,
             readback.map_or(turn_id, |readback| readback.idle_id.as_str()),
             "session.usage",
-            "opencode",
-            "OpenCode",
         )?;
         self.commit_event(
             "session.usage",
@@ -3016,14 +2973,7 @@ impl EventProcessor {
             json!({"command_id": command_id, "turn_id": turn_id, "usage": usage}),
         )
         .await?;
-        let native_id = event_id(
-            &terminal.session_id,
-            turn_id,
-            turn_id,
-            "turn.completed",
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_id = native_event_id(&terminal.session_id, turn_id, turn_id, "turn.completed")?;
         self.commit_event("turn.completed", native_id, data).await
     }
 
@@ -3123,14 +3073,7 @@ impl EventProcessor {
         site: &'static str,
         native_tag: &str,
     ) -> Result<()> {
-        let native_id = event_id(
-            session_id,
-            turn_id,
-            item_id,
-            UNCLASSIFIED_NATIVE_EVENT,
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_id = native_event_id(session_id, turn_id, item_id, UNCLASSIFIED_NATIVE_EVENT)?;
         self.commit_event(
             UNCLASSIFIED_NATIVE_EVENT,
             native_id,
@@ -3168,12 +3111,8 @@ impl EventProcessor {
     /// (offers are static — no updated event exists); a re-ask after
     /// resolution gaps, it never reopens.
     async fn open_permission(&mut self, data: &Value) -> Result<()> {
-        let asked: PermissionAskedData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode permission ask omitted its exact identity",
-            )
-        })?;
+        let asked: PermissionAskedData =
+            decode_native(data, "OpenCode permission ask omitted its exact identity")?;
         let Some(turn_id) = self.status.active_turn_id.clone() else {
             return Ok(());
         };
@@ -3191,12 +3130,8 @@ impl EventProcessor {
     /// `form.created`: open a `question` request under the same binding
     /// and idempotency rules as a permission ask.
     async fn open_form(&mut self, data: &Value) -> Result<()> {
-        let created: FormCreatedData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode form creation omitted its exact identity",
-            )
-        })?;
+        let created: FormCreatedData =
+            decode_native(data, "OpenCode form creation omitted its exact identity")?;
         let Some(turn_id) = self.status.active_turn_id.clone() else {
             return Ok(());
         };
@@ -3262,14 +3197,8 @@ impl EventProcessor {
                     "OpenCode native request matched no exact active input",
                 )
             })?;
-        let native_id = event_id(
-            &session_id,
-            &pending.turn_id,
-            &pending.id,
-            "request.opened",
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_id =
+            native_event_id(&session_id, &pending.turn_id, &pending.id, "request.opened")?;
         let Ok((public_kind, public_details)) = public_request_view(&pending) else {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -3430,12 +3359,7 @@ impl EventProcessor {
     /// ids ignore: the ask predates our subscription or never opened.
     async fn settle_permission(&mut self, data: &Value) -> Result<()> {
         let replied: PermissionRepliedData =
-            serde_json::from_value(data.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeProtocol,
-                    "OpenCode permission reply omitted its exact identity",
-                )
-            })?;
+            decode_native(data, "OpenCode permission reply omitted its exact identity")?;
         if self.status.session_id.as_deref() != Some(replied.session_id.as_str()) {
             return Ok(());
         }
@@ -3444,12 +3368,8 @@ impl EventProcessor {
 
     /// `form.replied`: settle under the same rules as a permission reply.
     async fn settle_form(&mut self, data: &Value) -> Result<()> {
-        let replied: FormRepliedData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode form reply omitted its exact identity",
-            )
-        })?;
+        let replied: FormRepliedData =
+            decode_native(data, "OpenCode form reply omitted its exact identity")?;
         if self.status.session_id.as_deref() != Some(replied.session_id.as_str()) {
             return Ok(());
         }
@@ -3461,12 +3381,10 @@ impl EventProcessor {
     /// Our own cancel write still closes without a command binding: a
     /// cancel is not an answer.
     async fn cancel_form(&mut self, data: &Value) -> Result<()> {
-        let cancelled: FormCancelledData = serde_json::from_value(data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeProtocol,
-                "OpenCode form cancellation omitted its exact identity",
-            )
-        })?;
+        let cancelled: FormCancelledData = decode_native(
+            data,
+            "OpenCode form cancellation omitted its exact identity",
+        )?;
         if self.status.session_id.as_deref() != Some(cancelled.session_id.as_str()) {
             return Ok(());
         }
@@ -3490,14 +3408,7 @@ impl EventProcessor {
             pending.reply_state == NativeReplyState::Written && !pending.reply_is_cancel
         });
         let (kind, data) = request_settlement_event(native_id, &turn_id, command_id);
-        let native_event = event_id(
-            &session_id,
-            &turn_id,
-            native_id,
-            kind,
-            "opencode",
-            "OpenCode",
-        )?;
+        let native_event = native_event_id(&session_id, &turn_id, native_id, kind)?;
         self.commit_event(kind, native_event, data).await?;
         self.remember_resolved(native_id);
         Ok(())
@@ -3703,13 +3614,11 @@ impl EventProcessor {
                 "OpenCode session is unresolved",
             ));
         };
-        let native_event = event_id(
+        let native_event = native_event_id(
             &session_id,
             &pending.request.turn_id,
             request_id,
             "request.closed",
-            "opencode",
-            "OpenCode",
         )?;
         self.commit_event(
             "request.closed",
@@ -4074,6 +3983,20 @@ fn latest_call_context_tokens(
     })
 }
 
+fn hook_resolve_input(
+    hook: &EliotContextHook,
+    context: Option<String>,
+    cancel: Option<bool>,
+) -> EliotContextResolveInput {
+    EliotContextResolveInput {
+        hook_id: hook.hook_id.clone(),
+        session_id: hook.session_id.clone(),
+        message_id: hook.message_id.clone(),
+        context,
+        cancel,
+    }
+}
+
 /// One Store claim plus one vendor resolve for a bound hook. The Store
 /// claim commits before the vendor resolve; the resolve runs exactly once
 /// and is never retried on an uncertain outcome. Only a confirmed
@@ -4089,6 +4012,13 @@ async fn run_context_claim(
     deadline: Instant,
 ) -> ContextHookDone {
     let hook_id = hook.hook_id.clone();
+    let done = |claimed: Vec<ContextItem>, outcome: HookResolveOutcome| ContextHookDone {
+        hook_id: hook_id.clone(),
+        turn_id: turn_id.clone(),
+        consumer_id: consumer_id.clone(),
+        claimed,
+        outcome,
+    };
     let claimed = match claim_context_for_hook(&host, &credential, &turn_id, &consumer_id, deadline)
         .await
     {
@@ -4096,119 +4026,41 @@ async fn run_context_claim(
         Err(_) => {
             // No Store claim: one cancel unblocks the vendor hook; no
             // receipt and no applied claim ever follow.
-            let input = EliotContextResolveInput {
-                hook_id: hook.hook_id.clone(),
-                session_id: hook.session_id.clone(),
-                message_id: hook.message_id.clone(),
-                context: None,
-                cancel: Some(true),
-            };
+            let input = hook_resolve_input(&hook, None, Some(true));
             let _ = http
                 .eliot_context_resolve(input, Instant::now() + std::time::Duration::from_secs(30))
                 .await;
-            return ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed: Vec::new(),
-                outcome: HookResolveOutcome::NoReceipt,
-            };
+            return done(Vec::new(), HookResolveOutcome::NoReceipt);
         }
     };
     if claimed.is_empty() {
-        let input = EliotContextResolveInput {
-            hook_id: hook.hook_id.clone(),
-            session_id: hook.session_id.clone(),
-            message_id: hook.message_id.clone(),
-            context: None,
-            cancel: None,
-        };
+        let input = hook_resolve_input(&hook, None, None);
         return match http.eliot_context_resolve(input, deadline).await {
-            Ok(output) if output.status == "empty" => ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed,
-                outcome: HookResolveOutcome::Empty,
-            },
-            _ => ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed,
-                outcome: HookResolveOutcome::NoReceipt,
-            },
+            Ok(output) if output.status == "empty" => done(claimed, HookResolveOutcome::Empty),
+            _ => done(claimed, HookResolveOutcome::NoReceipt),
         };
     }
     let formatted = match with_claimed_context("", &claimed, "OpenCode") {
         Ok(text) => text.strip_suffix("\n\n").unwrap_or(&text).to_owned(),
         Err(_) => {
-            let input = EliotContextResolveInput {
-                hook_id: hook.hook_id.clone(),
-                session_id: hook.session_id.clone(),
-                message_id: hook.message_id.clone(),
-                context: None,
-                cancel: None,
-            };
+            let input = hook_resolve_input(&hook, None, None);
             let _ = http
                 .eliot_context_resolve(input, Instant::now() + std::time::Duration::from_secs(30))
                 .await;
-            return ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed,
-                outcome: HookResolveOutcome::NoReceipt,
-            };
+            return done(claimed, HookResolveOutcome::NoReceipt);
         }
     };
     if formatted.trim().is_empty() {
-        let input = EliotContextResolveInput {
-            hook_id: hook.hook_id.clone(),
-            session_id: hook.session_id.clone(),
-            message_id: hook.message_id.clone(),
-            context: None,
-            cancel: None,
-        };
+        let input = hook_resolve_input(&hook, None, None);
         return match http.eliot_context_resolve(input, deadline).await {
-            Ok(output) if output.status == "empty" => ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed: Vec::new(),
-                outcome: HookResolveOutcome::Empty,
-            },
-            _ => ContextHookDone {
-                hook_id,
-                turn_id,
-                consumer_id,
-                claimed: Vec::new(),
-                outcome: HookResolveOutcome::NoReceipt,
-            },
+            Ok(output) if output.status == "empty" => done(Vec::new(), HookResolveOutcome::Empty),
+            _ => done(Vec::new(), HookResolveOutcome::NoReceipt),
         };
     }
-    let input = EliotContextResolveInput {
-        hook_id: hook.hook_id.clone(),
-        session_id: hook.session_id.clone(),
-        message_id: hook.message_id.clone(),
-        context: Some(formatted),
-        cancel: None,
-    };
+    let input = hook_resolve_input(&hook, Some(formatted), None);
     match http.eliot_context_resolve(input, deadline).await {
-        Ok(output) if output.status == "applied" => ContextHookDone {
-            hook_id,
-            turn_id,
-            consumer_id,
-            claimed,
-            outcome: HookResolveOutcome::Applied,
-        },
-        _ => ContextHookDone {
-            hook_id,
-            turn_id,
-            consumer_id,
-            claimed,
-            outcome: HookResolveOutcome::NoReceipt,
-        },
+        Ok(output) if output.status == "applied" => done(claimed, HookResolveOutcome::Applied),
+        _ => done(claimed, HookResolveOutcome::NoReceipt),
     }
 }
 
