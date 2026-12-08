@@ -6686,8 +6686,18 @@ impl CodexPlugin {
         best_effort: bool,
     ) -> Result<Value> {
         if let Some(mut session) = self.task_session.take() {
-            if let Some(stop) = stop {
-                session.settle_turn_for_shutdown(stop).await?;
+            if let Some(stop) = stop
+                && let Err(error) = session.settle_turn_for_shutdown(stop).await
+            {
+                // A hung or unacknowledged turn must not keep the native
+                // process alive past shutdown: escalate to a forceful
+                // terminate, but keep single-writer custody unless the
+                // process death is confirmed.
+                let until = Instant::now() + RPC_TIMEOUT;
+                if session.terminate_native(true, until).await.is_err() {
+                    self.task_session = Some(session);
+                }
+                return Err(error);
             }
             let until = Instant::now() + RPC_TIMEOUT;
             let result = session.terminate_native(best_effort, until).await;
