@@ -1,7 +1,7 @@
 //! Native suspended launcher used by daemon update and rollback.
 
 use super::{
-    ProcessAttributes, ProcessHandleList, filetime_ticks, process_in_job, wide_path,
+    ProcessAttributes, ProcessHandleList, filetime_ticks, process_in_job, process_times, wide_path,
     windows_command_line, with_job_breakaway,
 };
 use crate::io_error;
@@ -13,9 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::SetHandleInformation;
-use windows_sys::Win32::Foundation::{
-    FILETIME, GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
@@ -236,26 +234,14 @@ fn create_suspended(
         terminate_suspended(&process)?;
         return Err(Error::windows_nested_job());
     }
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: these writable outputs refer to the exact live process handle.
-    if unsafe {
-        windows_sys::Win32::System::Threading::GetProcessTimes(
-            process.as_raw_handle(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
-    {
-        // SAFETY: the exact child is ours and has not been resumed.
-        let error = std::io::Error::last_os_error();
-        let _ = terminate_suspended(&process);
-        return Err(io_error("read update daemon creation time", error));
-    }
+    let (creation, _, _, _) = match process_times(process.as_raw_handle()) {
+        Ok(times) => times,
+        Err(error) => {
+            // SAFETY: the exact child is ours and has not been resumed.
+            let _ = terminate_suspended(&process);
+            return Err(io_error("read update daemon creation time", error));
+        }
+    };
     Ok(UpdateDaemonProcess {
         process,
         thread,
@@ -266,11 +252,7 @@ fn create_suspended(
 }
 
 fn stderr_pipe() -> Result<(File, OwnedHandle)> {
-    let security = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    };
+    let security = inheritable_security_attributes();
     let mut read = null_mut();
     let mut write = null_mut();
     // SAFETY: both outputs are writable and the pipe attributes remain live.
@@ -295,48 +277,54 @@ fn stderr_pipe() -> Result<(File, OwnedHandle)> {
 }
 
 fn null_stdio() -> Result<(OwnedHandle, OwnedHandle)> {
-    let security = SECURITY_ATTRIBUTES {
+    let security = inheritable_security_attributes();
+    let path = wide_path(Path::new("NUL"));
+    let stdin = open_nul_device(
+        &security,
+        &path,
+        GENERIC_READ,
+        "open update daemon null input",
+    )?;
+    let stdout = open_nul_device(
+        &security,
+        &path,
+        GENERIC_WRITE,
+        "open update daemon null output",
+    )?;
+    Ok((stdin, stdout))
+}
+
+fn inheritable_security_attributes() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: null_mut(),
         bInheritHandle: 1,
-    };
-    let path: Vec<u16> = OsStr::new("NUL").encode_wide().chain([0]).collect();
-    let stdin = unsafe {
+    }
+}
+
+fn open_nul_device(
+    security: &SECURITY_ATTRIBUTES,
+    path: &[u16],
+    access: u32,
+    action: &str,
+) -> Result<OwnedHandle> {
+    // SAFETY: path is NUL-terminated and the attributes stay live for the call.
+    let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
-            GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &security,
+            security,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
         )
     };
-    if stdin.is_null() || stdin == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Err(io_error(
-            "open update daemon null input",
-            std::io::Error::last_os_error(),
-        ));
+    if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(io_error(action, std::io::Error::last_os_error()));
     }
-    let stdin = unsafe { OwnedHandle::from_raw_handle(stdin) };
-    let stdout = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &security,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
-    };
-    if stdout.is_null() || stdout == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Err(io_error(
-            "open update daemon null output",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    Ok((stdin, unsafe { OwnedHandle::from_raw_handle(stdout) }))
+    // SAFETY: CreateFileW returned a uniquely owned handle on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn terminate_suspended(process: &OwnedHandle) -> Result<()> {

@@ -32,8 +32,7 @@ use windows_sys::Win32::System::SystemServices::{
 
 pub fn data_dir_acl_report(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
     check_no_reparse_components(path)?;
-    let handle = open_security_handle(path, READ_CONTROL, true)?;
-    Ok(inspect_current_user_acl(path, &handle, true, false)?.entries)
+    Ok(inspected_acl(path, true, false)?.entries)
 }
 
 pub fn check_acl_write_access(path: &Path, problem: &Error) -> Result<()> {
@@ -44,8 +43,7 @@ pub fn check_acl_write_access(path: &Path, problem: &Error) -> Result<()> {
 }
 
 pub fn validate_current_user_acl(path: &Path, directory: bool) -> Result<()> {
-    let handle = open_security_handle(path, READ_CONTROL, directory)?;
-    let acl = inspect_current_user_acl(path, &handle, directory, true)?;
+    let acl = inspected_acl(path, directory, true)?;
     match acl.problem(path, directory) {
         Some(error) => Err(error),
         None => Ok(()),
@@ -53,14 +51,18 @@ pub fn validate_current_user_acl(path: &Path, directory: bool) -> Result<()> {
 }
 
 pub fn validate_store_file_acl(path: &Path) -> Result<()> {
-    let handle = open_security_handle(path, READ_CONTROL, false)?;
-    let acl = inspect_current_user_acl(path, &handle, false, true)?;
+    let acl = inspected_acl(path, false, true)?;
     if let Some(error) = acl.problem(path, false)
         && !acl.is_unprotected_inherited_owner_only()
     {
         return Err(error);
     }
     Ok(())
+}
+
+fn inspected_acl(path: &Path, directory: bool, require_owner: bool) -> Result<PrivateAcl> {
+    let handle = open_security_handle(path, READ_CONTROL, directory)?;
+    inspect_current_user_acl(path, &handle, directory, require_owner)
 }
 
 pub fn acl_repair_failed(problem: &Error, error: &Error) -> Error {

@@ -40,3 +40,16 @@ pub use rpc::{
 fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {
     eliot_core::Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }
+
+/// Metadata for an optional private path: a missing path is `Ok(None)` and
+/// any other failure keeps the caller's action.
+pub(crate) fn symlink_probe(
+    path: &std::path::Path,
+    action: &str,
+) -> eliot_core::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(action, error)),
+    }
+}

@@ -155,21 +155,13 @@ pub async fn client_call_with_explicit_agent_mcp_tool(
     token: &str,
 ) -> Result<Value> {
     validate_client_call(method, &params)?;
-    if Ulid::from_string(call.id).is_err()
-        || agent_id.trim().is_empty()
-        || generation <= 0
-        || token.is_empty()
-    {
+    if Ulid::from_string(call.id).is_err() {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "invalid Agent MCP request identity",
         ));
     }
-    let identity = ClientIdentity::Agent {
-        id: agent_id.to_owned(),
-        generation,
-        token: token.to_owned(),
-    };
+    let identity = explicit_agent_identity(agent_id, generation, token)?;
     client_call_with_identity_measured(
         path,
         method,
@@ -189,20 +181,26 @@ pub async fn verify_explicit_agent_identity(
     generation: i64,
     token: &str,
 ) -> Result<()> {
+    let identity = explicit_agent_identity(agent_id, generation, token)?;
+    client_call_with_identity(path, "api.identity", json!({}), identity)
+        .await
+        .map(|_| ())
+}
+
+/// Build the Agent identity carried by one MCP request, rejecting blank or
+/// non-positive fields before any daemon contact.
+fn explicit_agent_identity(agent_id: &str, generation: i64, token: &str) -> Result<ClientIdentity> {
     if agent_id.trim().is_empty() || generation <= 0 || token.is_empty() {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "invalid Agent MCP request identity",
         ));
     }
-    let identity = ClientIdentity::Agent {
+    Ok(ClientIdentity::Agent {
         id: agent_id.to_owned(),
         generation,
         token: token.to_owned(),
-    };
-    client_call_with_identity(path, "api.identity", json!({}), identity)
-        .await
-        .map(|_| ())
+    })
 }
 
 fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
@@ -267,20 +265,12 @@ async fn harness_ui_snapshot(path: &Path, fetch: bool) -> Result<Option<Arc<Harn
         ));
     }
     let mut cache = HARNESS_UI_CACHE.lock().await;
-    let (data_dir, info) = match open_client_daemon_info(path).await {
-        Ok(value) => value,
-        Err(error) => {
-            *cache = None;
-            return Err(error);
-        }
-    };
-    let key = match harness_ui_cache_key(path, &data_dir, &info) {
-        Ok(key) => key,
-        Err(error) => {
-            *cache = None;
-            return Err(error);
-        }
-    };
+    let (data_dir, info) = open_client_daemon_info(path).await.inspect_err(|_| {
+        *cache = None;
+    })?;
+    let key = harness_ui_cache_key(path, &data_dir, &info).inspect_err(|_| {
+        *cache = None;
+    })?;
     if let Some(cached) = cache.as_ref()
         && cached.key == key
     {

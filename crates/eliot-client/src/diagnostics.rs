@@ -215,27 +215,24 @@ fn read_log_failures(data_dir: &Path) -> Vec<DaemonStartupFailure> {
     failures
 }
 
+/// Pick the connect-hint wording for one presence check.
+fn presence(is_present: bool, present: &'static str, absent: &'static str) -> &'static str {
+    if is_present { present } else { absent }
+}
+
 /// Bounded connect hint for an unreachable daemon. Names only lock/log
 /// presence and the last sanitized `daemon.failed` code; never secrets.
 fn daemon_connect_hint(data_dir: &Path) -> String {
     let metadata = data_dir.join("daemon.json");
     let lock = data_dir.join("daemon.lock");
     let log = data_dir.join("logs").join("daemon.log");
-    let metadata_state = if metadata.is_file() {
-        "daemon metadata present"
-    } else {
-        "no daemon metadata"
-    };
-    let lock_state = if lock.is_file() {
-        "daemon lock present"
-    } else {
-        "no daemon lock"
-    };
-    let log_state = if log.is_file() {
-        "daemon log present"
-    } else {
-        "no daemon log"
-    };
+    let metadata_state = presence(
+        metadata.is_file(),
+        "daemon metadata present",
+        "no daemon metadata",
+    );
+    let lock_state = presence(lock.is_file(), "daemon lock present", "no daemon lock");
+    let log_state = presence(log.is_file(), "daemon log present", "no daemon log");
     let failure_state = match last_daemon_failure(data_dir) {
         Some(failure) => format!("last failure {}", failure.error_code),
         None => "no daemon.failed record".to_owned(),
@@ -247,10 +244,7 @@ fn daemon_connect_hint(data_dir: &Path) -> String {
 }
 
 pub(crate) fn with_connect_hint(path: &Path, mut error: Error) -> Error {
-    if !matches!(
-        error.code.as_str(),
-        "unavailable" | "platform_io" | "data_dir_unavailable"
-    ) {
+    if !crate::startup::unreachable_before_admission(error.code.as_str()) {
         return error;
     }
     let hint = daemon_connect_hint(path);

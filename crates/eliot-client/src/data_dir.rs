@@ -60,8 +60,6 @@ pub fn chats_root_error(reason: &str) -> Error {
 }
 
 pub fn resolve_chat_directory(root: &Path) -> Result<PathBuf> {
-    use std::path::Component;
-
     let text = root
         .to_str()
         .ok_or_else(|| chats_root_error("must be valid UTF-8"))?;
@@ -100,25 +98,18 @@ pub fn resolve_chat_directory(root: &Path) -> Result<PathBuf> {
             }
             _ => prefix.push(component),
         }
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink()
-                    || crate::platform::is_reparse_point(&metadata) =>
-            {
-                return Err(chats_root_error("traverses a link or reparse point"));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(chats_root_error(
-                    "contains a component that is not a directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(chats_root_error(&format!(
-                    "could not be inspected: {error}"
-                )));
-            }
+        let metadata = match crate::symlink_probe(&prefix, "could not be inspected") {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => continue,
+            Err(error) => return Err(chats_root_error(&error.message)),
+        };
+        if metadata.file_type().is_symlink() || crate::platform::is_reparse_point(&metadata) {
+            return Err(chats_root_error("traverses a link or reparse point"));
+        }
+        if !metadata.is_dir() {
+            return Err(chats_root_error(
+                "contains a component that is not a directory",
+            ));
         }
     }
 
@@ -205,12 +196,8 @@ impl DataDir {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = absolute_path(path.as_ref())?;
         refuse_package_redirected(&path)?;
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(unavailable("data directory does not exist"));
-            }
-            Err(error) => return Err(io_error("inspect existing data directory", error)),
-            Ok(_) => {}
+        if crate::symlink_probe(&path, "inspect existing data directory")?.is_none() {
+            return Err(unavailable("data directory does not exist"));
         }
         validate_private_root(&path).map_err(|error| {
             if error.code == ErrorCode::UnsafeDataDir {
@@ -238,10 +225,8 @@ impl DataDir {
     /// Read daemon.json without taking or changing the daemon lock.
     pub fn read_daemon_info(&self) -> Result<Option<DaemonInfo>> {
         let path = self.path.join(DAEMON_INFO_FILE);
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io_error("inspect daemon metadata", error)),
-            Ok(_) => {}
+        if crate::symlink_probe(&path, "inspect daemon metadata")?.is_none() {
+            return Ok(None);
         }
         validate_private_file(&path)?;
         let bytes = fs::read(&path).map_err(|error| io_error("read daemon metadata", error))?;
@@ -341,12 +326,8 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
 
 pub fn read_existing_owner_token(root: &Path) -> Result<String> {
     let path = root.join(OWNER_TOKEN_FILE);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(unavailable("owner.token does not exist"));
-        }
-        Err(error) => return Err(io_error("inspect owner token", error)),
-        Ok(_) => {}
+    if crate::symlink_probe(&path, "inspect owner token")?.is_none() {
+        return Err(unavailable("owner.token does not exist"));
     }
     validate_private_file(&path)?;
     let token = fs::read_to_string(&path).map_err(|error| io_error("read owner token", error))?;
@@ -533,10 +514,9 @@ fn resolve_selected_root() -> Result<Option<PathBuf>> {
         Ok(_) => validate_private_root(&pointer_dir)?,
     }
     let pointer = pointer_dir.join("selected-data-dir");
-    match fs::symlink_metadata(&pointer) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error("inspect selected-root pointer", error)),
-        Ok(_) => {
+    match crate::symlink_probe(&pointer, "inspect selected-root pointer")? {
+        None => Ok(None),
+        Some(_) => {
             validate_private_file(&pointer)?;
             let bytes = read_private_bytes(&pointer, MAX_SELECTED_ROOT_BYTES).map_err(|_| {
                 Error::new(
