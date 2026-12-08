@@ -1503,8 +1503,9 @@ impl Store {
     }
 
     fn migrate_after_42(&mut self, current: i64) -> Result<()> {
-        if current < 43 {
-            self.migrate_sql(
+        for (version, sql) in [
+            (
+                43,
                 "ALTER TABLE commands ADD COLUMN assignment_busy INTEGER NOT NULL DEFAULT 0
                      CHECK(assignment_busy IN (0,1));
                  DROP INDEX commands_assignment;
@@ -1598,68 +1599,52 @@ impl Store {
                    ) AND verb='launch';
                  END;
                  INSERT INTO schema_migrations(version) VALUES (43);",
-                None,
-            )?;
-        }
-        if current < 44 {
-            self.migrate_sql(
+            ),
+            (
+                44,
                 "CREATE INDEX commands_turn_unknown
                     ON commands(target, generation, turn_id, state, id)
                     WHERE state IN ('accepted','queued','dispatched','unknown');
                   INSERT INTO schema_migrations(version) VALUES (44);",
-                None,
-            )?;
-        }
-        if current < 45 {
-            self.migrate_sql(
+            ),
+            (
+                45,
                 "ALTER TABLE turns ADD COLUMN preceded_by TEXT;
                   INSERT INTO schema_migrations(version) VALUES (45);",
-                None,
-            )?;
-        }
-        if current < 46 {
-            self.migrate_sql(
+            ),
+            (
+                46,
                 "CREATE TABLE artifacts (id TEXT PRIMARY KEY, agent INTEGER NOT NULL REFERENCES agents(id), generation INTEGER NOT NULL, path TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
                  CREATE INDEX artifacts_owner ON artifacts(agent,generation);
                  CREATE TABLE cleanup_plans (id TEXT PRIMARY KEY, principal TEXT NOT NULL, body TEXT NOT NULL, apply_id TEXT UNIQUE);
                  INSERT INTO schema_migrations(version) VALUES (46);",
-                None,
-            )?;
-        }
-        if current < 47 {
-            self.migrate_sql(
+            ),
+            (
+                47,
                 "CREATE INDEX writes_principal_method ON writes(principal, method);
                  INSERT INTO schema_migrations(version) VALUES (47);",
-                None,
-            )?;
-        }
-        if current < 48 {
-            self.migrate_sql(
+            ),
+            (
+                48,
                 "ALTER TABLE agents ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1));
                 ALTER TABLE agents ADD COLUMN chat INTEGER NOT NULL DEFAULT 0 CHECK(chat IN (0,1));
                 CREATE INDEX agents_list_archived ON agents(archived,id);
                 INSERT INTO schema_migrations(version) VALUES (48);",
-                None,
-            )?;
-        }
-        if current < 49 {
-            self.migrate_sql(
+            ),
+            (
+                49,
                 "CREATE INDEX events_heavy_agent_generation
                      ON events(agent, generation, seq) WHERE kind = 'activity.heavy';
                  INSERT INTO schema_migrations(version) VALUES (49);",
-                None,
-            )?;
-        }
-        if current < 50 {
-            self.migrate_sql(
+            ),
+            (
+                50,
                 "CREATE INDEX processes_live_owner ON processes(owner)
                      WHERE state IN ('running','unknown');
                  INSERT INTO schema_migrations(version) VALUES (50);",
-                None,
-            )?;
-        }
-        if current < 51 {
-            self.migrate_sql(
+            ),
+            (
+                51,
                 "CREATE INDEX events_git_hints ON events(agent, generation, seq)
                  WHERE kind = 'tool.completed' AND native_id IS NOT NULL
                    AND source NOT IN ('git', 'os', 'daemon')
@@ -1670,11 +1655,9 @@ impl Store {
                         OR json_type(data, '$.changed_paths_truncated') = 'true'
                         OR json_type(data, '$.redacted') = 'true');
                  INSERT INTO schema_migrations(version) VALUES (51);",
-                None,
-            )?;
-        }
-        if current < 52 {
-            self.migrate_sql(
+            ),
+            (
+                52,
                 "CREATE TABLE custody_binding (
                      singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                      store_id TEXT NOT NULL, data_dir BLOB NOT NULL, namespace TEXT NOT NULL
@@ -1687,29 +1670,23 @@ impl Store {
                        AND seq > (SELECT since_seq FROM store_identity WHERE singleton = 1)
                    );
                  INSERT INTO schema_migrations(version) VALUES (52);",
-                None,
-            )?;
-        }
-        if current < 53 {
-            self.migrate_sql(
+            ),
+            (
+                53,
                 "ALTER TABLE agents ADD COLUMN project_scope TEXT;
                  CREATE INDEX agents_list_project_scope
                    ON agents(COALESCE(project_scope, project), id);
                  INSERT INTO schema_migrations(version) VALUES (53);",
-                None,
-            )?;
-        }
-        if current < 54 {
-            self.migrate_sql(
+            ),
+            (
+                54,
                 "ALTER TABLE rule_state ADD COLUMN source_present INTEGER NOT NULL DEFAULT 1
                    CHECK(source_present IN (0, 1));
                  CREATE TABLE paused_assignment_timers (rule TEXT NOT NULL PRIMARY KEY);
                  INSERT INTO schema_migrations(version) VALUES (54);",
-                None,
-            )?;
-        }
-        if current < 55 {
-            self.migrate_sql(
+            ),
+            (
+                55,
                 "CREATE TABLE project_assignments (
                      project TEXT PRIMARY KEY,
                      manager INTEGER,
@@ -1722,8 +1699,11 @@ impl Store {
                  ALTER TABLE commands ADD COLUMN assignment_binding TEXT;
                  ALTER TABLE cleanup_plans ADD COLUMN assignment_binding TEXT;
                  INSERT INTO schema_migrations(version) VALUES (55);",
-                None,
-            )?;
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, None)?;
+            }
         }
         if current < 58 {
             // v58 adds the four store performance indexes. Databases
@@ -1830,24 +1810,21 @@ impl Store {
                 None,
             )?;
         }
-        if current < 59 {
-            self.migrate_sql(
+        for (version, sql) in [
+            (
+                59,
                 "ALTER TABLE turns ADD COLUMN effective_model TEXT;
                  ALTER TABLE turns ADD COLUMN native_error_message TEXT;
                  INSERT INTO schema_migrations(version) VALUES (59);",
-                None,
-            )?;
-        }
-        if current < 60 {
-            self.migrate_sql(
+            ),
+            (
+                60,
                 "ALTER TABLE artifacts ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;
                  UPDATE artifacts SET seq = (SELECT COUNT(*) FROM artifacts AS older WHERE older.id <= artifacts.id);
                  INSERT INTO schema_migrations(version) VALUES (60);",
-                None,
-            )?;
-        }
-        if current < 61 {
-            self.migrate_sql(
+            ),
+            (
+                61,
                 "CREATE TABLE IF NOT EXISTS project_transfers (
                      project TEXT PRIMARY KEY,
                      intent TEXT NOT NULL UNIQUE,
@@ -1856,11 +1833,9 @@ impl Store {
                  );
                  ALTER TABLE workspaces ADD COLUMN original_preparation TEXT;
                  INSERT INTO schema_migrations(version) VALUES (61);",
-                None,
-            )?;
-        }
-        if current < 62 {
-            self.migrate_sql(
+            ),
+            (
+                62,
                 "CREATE TABLE launch_intents (
                      id TEXT PRIMARY KEY REFERENCES writes(id),
                      project TEXT NOT NULL,
@@ -1892,22 +1867,18 @@ impl Store {
                      priority INTEGER NOT NULL
                  );
                 INSERT INTO schema_migrations(version) VALUES (62);",
-                None,
-            )?;
-        }
-        if current < 63 {
+            ),
             // The sidebar's recent order reads one activity key the Store
             // already maintains on the same writes: `updated_at` is bumped
             // by the core reducer on every native event, so no new column
             // is needed, only the index the ordering seeks.
-            self.migrate_sql(
+            (
+                63,
                 "CREATE INDEX IF NOT EXISTS agents_recent ON agents(updated_at DESC, id DESC);
                  INSERT INTO schema_migrations(version) VALUES (63);",
-                None,
-            )?;
-        }
-        if current < 64 {
-            self.migrate_sql(
+            ),
+            (
+                64,
                 "CREATE TABLE chat_organization (
                      agent INTEGER PRIMARY KEY REFERENCES agents(id),
                      project_link TEXT,
@@ -1945,35 +1916,24 @@ impl Store {
                      SELECT single.chat_id, single.project, '[]'
                      FROM single;
                 INSERT INTO schema_migrations(version) VALUES (64);",
-                None,
-            )?;
-        }
-        if current < 65 {
+            ),
             // Menu writes carry the overlay revision they observed; the
             // Store refuses a write whose revision moved (k184b P2).
-            self.migrate_sql(
+            (
+                65,
                 "ALTER TABLE chat_organization ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
                  INSERT INTO schema_migrations(version) VALUES (65);",
-                None,
-            )?;
-        }
-        if current < 66 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // The continue-in-project overlay pointer: which switch source an
             // Agent continues. Plain display text, never a foreign key, so a
             // deleted source leaves it dangling without faulting the writer.
-            tx.execute_batch(
+            (
+                66,
                 "ALTER TABLE chat_organization ADD COLUMN continued_from TEXT;
                  INSERT INTO schema_migrations(version) VALUES (66);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 67 {
-            self.migrate_sql(
+            ),
+            (
+                67,
                 "ALTER TABLE turns ADD COLUMN tool_calls INTEGER NOT NULL DEFAULT 0 CHECK(tool_calls >= 0);
                  ALTER TABLE turns ADD COLUMN messages INTEGER NOT NULL DEFAULT 0 CHECK(messages >= 0);
                  CREATE TABLE IF NOT EXISTS git_work_state (
@@ -1992,54 +1952,31 @@ impl Store {
                      updated_at INTEGER NOT NULL
                  );
                  INSERT INTO schema_migrations(version) VALUES (67);",
-                None,
-            )?;
-        }
-        if current < 68 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // Exited child pruning seeks the oldest rows first; the partial
             // index holds only that set, not live, plugin or harness rows.
-            tx.execute_batch(
+            (
+                68,
                 "CREATE INDEX processes_exited_child_updated ON processes(updated_at)
                      WHERE state = 'exited' AND role = 'child';
                  INSERT INTO schema_migrations(version) VALUES (68);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 69 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // A manager's strict pause of new admissions, bound to its epoch
             // through the same row as its delegated limit.
-            tx.execute_batch(
+            (
+                69,
                 "ALTER TABLE manager_budgets ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
                  INSERT INTO schema_migrations(version) VALUES (69);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 70 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // The code that skipped or rejected a timer's last scheduled
             // slot; NULL once a slot admits its action.
-            tx.execute_batch(
+            (
+                70,
                 "ALTER TABLE timers ADD COLUMN last_outcome TEXT;
                  INSERT INTO schema_migrations(version) VALUES (70);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 71 {
-            self.migrate_sql(
+            ),
+            (
+                71,
                 "ALTER TABLE provider_holds ADD COLUMN next_probe_at INTEGER
                      CHECK(next_probe_at IS NULL OR next_probe_at >= 0);
                  ALTER TABLE provider_holds ADD COLUMN probe_attempts INTEGER NOT NULL DEFAULT 0
@@ -2068,27 +2005,19 @@ impl Store {
                      WHERE retry_after IS NOT NULL AND state = 'held'
                        AND kind IN ('rate_limit','quota');
                  INSERT INTO schema_migrations(version) VALUES (71);",
-                None,
-            )?;
-        }
-        if current < 72 {
-            self.migrate_sql(
+            ),
+            (
+                72,
                 "ALTER TABLE provider_holds ADD COLUMN held_since INTEGER NOT NULL DEFAULT 0
                      CHECK(held_since >= 0);
                  UPDATE provider_holds SET held_since = updated_at;
                  INSERT INTO schema_migrations(version) VALUES (72);",
-                None,
-            )?;
-        }
-        if current < 73 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let limit = core::MAX_AUTOMATIC_PROVIDER_PROBES;
+            ),
             // Old retry counters include pre-admission deferrals. Charge them
             // conservatively rather than grant a fresh budget on upgrade.
-            tx.execute_batch(&format!(
+            (
+                73,
+                &format!(
                 "ALTER TABLE provider_holds ADD COLUMN automatic_probes INTEGER NOT NULL DEFAULT 0
                      CHECK(automatic_probes BETWEEN 0 AND {limit});
                  ALTER TABLE provider_holds ADD COLUMN probe_outcome_unknown INTEGER NOT NULL DEFAULT 0
@@ -2096,31 +2025,27 @@ impl Store {
                  UPDATE provider_holds
                  SET automatic_probes = MIN({limit}, probe_attempts + CASE WHEN state='probing' THEN 1 ELSE 0 END),
                      next_probe_at = CASE WHEN probe_attempts >= {limit} THEN NULL ELSE next_probe_at END;
-                 INSERT INTO schema_migrations(version) VALUES (73);"
-            )).map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 74 {
-            self.migrate_sql(
+                 INSERT INTO schema_migrations(version) VALUES (73);",
+                    limit = core::MAX_AUTOMATIC_PROVIDER_PROBES,
+                ),
+            ),
+            (
+                74,
                 "CREATE INDEX source_state_open_gap_seq ON source_state(gap_seq)
                      WHERE state = 'open' AND gap_seq IS NOT NULL AND gap_from IS NOT NULL;
                  INSERT INTO schema_migrations(version) VALUES (74);",
-                None,
-            )?;
-        }
-        if current < 75 {
-            self.migrate_sql(
+            ),
+            (
+                75,
                 "CREATE INDEX messages_presentation_command ON messages(presentation_command)
                      WHERE presentation_command IS NOT NULL;
                  CREATE INDEX mail_notices_open_notice_command ON mail_notices(open_notice_command)
                      WHERE open_notice_command IS NOT NULL;
                  CREATE INDEX writes_created_at ON writes(created_at, id);
                  INSERT INTO schema_migrations(version) VALUES (75);",
-                None,
-            )?;
-        }
-        if current < 76 {
-            self.migrate_sql(
+            ),
+            (
+                76,
                 "ALTER TABLE turns ADD COLUMN start_command_id TEXT;
                  WITH event_facts AS (
                      SELECT e.agent, e.generation,
@@ -2176,11 +2101,9 @@ impl Store {
                        AND u.turn_id = turns.turn_id
                  );
                  INSERT INTO schema_migrations(version) VALUES (76);",
-                None,
-            )?;
-        }
-        if current < 77 {
-            self.migrate_sql(
+            ),
+            (
+                77,
                 "CREATE TABLE git_committed_oids (
                      agent INTEGER NOT NULL,
                      generation INTEGER NOT NULL,
@@ -2215,11 +2138,9 @@ impl Store {
                      WHERE agent = OLD.id AND generation = OLD.generation;
                  END;
                  INSERT INTO schema_migrations(version) VALUES (77);",
-                None,
-            )?;
-        }
-        if current < 78 {
-            self.migrate_sql(
+            ),
+            (
+                78,
                 "ALTER TABLE turns ADD COLUMN insertion_seq INTEGER NOT NULL DEFAULT 0;
                  UPDATE turns SET insertion_seq = rowid;
                  CREATE TABLE turn_insertion_sequence (
@@ -2259,11 +2180,9 @@ impl Store {
                      END
                  FROM (SELECT DISTINCT agent, generation FROM turns) t;
                  INSERT INTO schema_migrations(version) VALUES (78);",
-                None,
-            )?;
-        }
-        if current < 79 {
-            self.migrate_sql(
+            ),
+            (
+                79,
                 "CREATE INDEX events_monitoring_agent
                  ON events(agent, kind, seq)
                  WHERE kind IN ('session.growth', 'x.user.agent.attention_step');
@@ -2297,17 +2216,11 @@ impl Store {
                  ALTER TABLE provider_holds ADD COLUMN attention_notified INTEGER NOT NULL DEFAULT 0
                      CHECK(attention_notified IN (0,1));
                  INSERT INTO schema_migrations(version) VALUES (79);",
-                None,
-            )?;
-        }
-        if current < 80 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // A legacy cursor preserves only the latest name. Recover older
             // names from surviving launches before command retention runs.
-            tx.execute_batch(
+            (
+                80,
                 "CREATE TABLE assignment_admissions (
                      assignment_key TEXT NOT NULL,
                      brief TEXT NOT NULL,
@@ -2328,12 +2241,9 @@ impl Store {
                    AND set_by='owner' AND note='automation assignment cursor'
                    AND json_type(value,'$.cursor')='text';
                  INSERT INTO schema_migrations(version) VALUES (80);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 81 {
-            self.migrate_sql(
+            ),
+            (
+                81,
                 "CREATE TABLE assignment_legacy_floors (
                      assignment_key TEXT PRIMARY KEY,
                      cursor TEXT NOT NULL
@@ -2346,11 +2256,9 @@ impl Store {
                    AND set_by='owner' AND note='automation assignment cursor'
                    AND json_type(value,'$.cursor')='text';
                  INSERT INTO schema_migrations(version) VALUES (81);",
-                None,
-            )?;
-        }
-        if current < 82 {
-            self.migrate_sql(
+            ),
+            (
+                82,
                 "CREATE TABLE agent_wakes (
                      id TEXT PRIMARY KEY,
                      agent INTEGER NOT NULL REFERENCES agents(id),
@@ -2377,33 +2285,30 @@ impl Store {
                      ON agent_wakes(agent, generation)
                      WHERE state IN ('waiting','satisfied','delivery_pending');
                  INSERT INTO schema_migrations(version) VALUES (82);",
-                None,
-            )?;
-        }
-        if current < 83 {
-            self.migrate_sql(
+            ),
+            (
+                83,
                 "ALTER TABLE agents ADD COLUMN instruction_delivery TEXT;
                  INSERT INTO schema_migrations(version) VALUES (83);",
-                None,
-            )?;
-        }
-        if current < 84 {
-            self.migrate_sql(
+            ),
+            (
+                84,
                 "ALTER TABLE agents ADD COLUMN policy_applied INTEGER NOT NULL DEFAULT 0
                      CHECK(policy_applied IN (0,1));
                  ALTER TABLE agents ADD COLUMN policy_opt_out_reason TEXT;
                  CREATE INDEX agents_project_policy_window ON agents(project, created_at, id)
                      WHERE origin = 'eliot';
                  INSERT INTO schema_migrations(version) VALUES (84);",
-                None,
-            )?;
-        }
-        if current < 85 {
-            self.migrate_sql(
+            ),
+            (
+                85,
                 "ALTER TABLE launch_intents ADD COLUMN owner_process TEXT;
                  INSERT INTO schema_migrations(version) VALUES (85);",
-                None,
-            )?;
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, None)?;
+            }
         }
         if current < 86 {
             let tx = self
@@ -2437,8 +2342,9 @@ impl Store {
             .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
-        if current < 88 {
-            self.migrate_sql(
+        for (version, sql) in [
+            (
+                88,
                 "CREATE TABLE context_notes_cursor (id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL);
                  INSERT INTO context_notes_cursor VALUES(1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'), 0));
                  CREATE TABLE context_noted_paths (
@@ -2449,11 +2355,9 @@ impl Store {
                  ) WITHOUT ROWID;
                  CREATE INDEX context_noted_paths_turn ON context_noted_paths(agent,generation,turn_id,note_id);
                  INSERT INTO schema_migrations(version) VALUES(88);",
-                None,
-            )?;
-        }
-        if current < 89 {
-            self.migrate_sql(
+            ),
+            (
+                89,
                 "CREATE TABLE git_integration_custody (
                      command_id TEXT PRIMARY KEY REFERENCES commands(id) ON DELETE CASCADE,
                      scratch_id TEXT NOT NULL UNIQUE,
@@ -2469,21 +2373,17 @@ impl Store {
                  CREATE INDEX git_integration_cleanup
                      ON git_integration_custody(common_dir) WHERE cleaned = 0;
                  INSERT INTO schema_migrations(version) VALUES (89);",
-                None,
-            )?;
-        }
-        if current < 91 {
-            self.migrate_sql(
+            ),
+            (
+                91,
                 "ALTER TABLE launch_intents ADD COLUMN owner_automation INTEGER NOT NULL
                      DEFAULT 0 CHECK(owner_automation IN (0,1));
                  ALTER TABLE assignment_waits ADD COLUMN owner_automation INTEGER NOT NULL
                      DEFAULT 1 CHECK(owner_automation IN (0,1));
                  INSERT INTO schema_migrations(version) VALUES(91);",
-                None,
-            )?;
-        }
-        if current < 92 {
-            self.migrate_sql(
+            ),
+            (
+                92,
                 "CREATE TABLE owner_inbox_snoozes (
                      kind TEXT NOT NULL,
                      subject TEXT NOT NULL,
@@ -2510,11 +2410,9 @@ impl Store {
                  CREATE INDEX owner_inbox_unknown_turns ON turns(agent,generation,turn_id)
                      WHERE state='unknown';
                  INSERT INTO schema_migrations(version) VALUES (92);",
-                None,
-            )?;
-        }
-        if current < 94 {
-            self.migrate_sql(
+            ),
+            (
+                94,
                 "CREATE TABLE goal_check_history (
                      id INTEGER PRIMARY KEY AUTOINCREMENT,
                      project_id TEXT NOT NULL,
@@ -2531,17 +2429,11 @@ impl Store {
                      WHERE kind = 'source.gap' OR kind = 'x.user.agent.attention'
                         OR kind = 'command.dispatched';
                  INSERT INTO schema_migrations(version) VALUES (94);",
-                None,
-            )?;
-        }
-        if current < 95 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+            ),
             // Grandfather reservations already duplicated by older daemons.
             // Preserve every custody record. Admission still checks all rows.
-            tx.execute_batch(
+            (
+                95,
                 "ALTER TABLE workspaces ADD COLUMN branch_reservation INTEGER NOT NULL
                      DEFAULT 1 CHECK(branch_reservation IN (0,1));
                  UPDATE workspaces SET branch_reservation = 0 WHERE agent IN (
@@ -2555,12 +2447,9 @@ impl Store {
                      ON workspaces(repo_common_dir, requested_branch)
                      WHERE phase <> 'removed' AND branch_reservation = 1;
                  INSERT INTO schema_migrations(version) VALUES (95);",
-            )
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
-        }
-        if current < 96 {
-            self.migrate_sql(
+            ),
+            (
+                96,
                 "ALTER TABLE rule_state ADD COLUMN suppressed_count INTEGER NOT NULL DEFAULT 0
                      CHECK(suppressed_count >= 0);
                  CREATE TABLE rule_once_keys (
@@ -2584,18 +2473,14 @@ impl Store {
                  CREATE INDEX rule_key_usage_window
                      ON rule_key_usage(principal, rule, key_digest, used_at);
                  INSERT INTO schema_migrations(version) VALUES (96);",
-                None,
-            )?;
-        }
-        if current < 97 {
-            self.migrate_sql(
+            ),
+            (
+                97,
                 "ALTER TABLE agents ADD COLUMN owner_rules_delivery TEXT;
                  INSERT INTO schema_migrations(version) VALUES (97);",
-                None,
-            )?;
-        }
-        if current < 98 {
-            self.migrate_sql(
+            ),
+            (
+                98,
                 "CREATE TABLE background_process_wakes (
                      id TEXT PRIMARY KEY,
                      agent INTEGER NOT NULL REFERENCES agents(id),
@@ -2634,11 +2519,9 @@ impl Store {
                      ON background_process_wakes(settled_at, id)
                      WHERE state IN ('delivered', 'expired', 'cancelled', 'failed', 'stale');
                  INSERT INTO schema_migrations(version) VALUES (98);",
-                None,
-            )?;
-        }
-        if current < 99 {
-            self.migrate_sql(
+            ),
+            (
+                99,
                 "CREATE INDEX IF NOT EXISTS events_turn_notice
                      ON events(agent, generation, json_extract(data, '$.turn_id'), seq DESC)
                      WHERE kind = 'turn.notice';
@@ -2659,46 +2542,36 @@ impl Store {
                      WHERE verb IN ('launch', 'resume')
                        AND state IN ('accepted', 'queued', 'dispatched');
                  INSERT INTO schema_migrations(version) VALUES (99);",
-                None,
-            )?;
-        }
-        if current < 100 {
-            self.migrate_sql(
+            ),
+            (
+                100,
                 "CREATE INDEX IF NOT EXISTS commands_turn_steer_pending
                      ON commands(target, generation, turn_id, created_at)
                      WHERE verb = 'steer' AND state IN ('accepted', 'queued');
                  INSERT INTO schema_migrations(version) VALUES (100);",
-                None,
-            )?;
-        }
-        if current < 101 {
-            self.migrate_sql(
+            ),
+            (
+                101,
                 "ALTER TABLE background_process_wakes ADD COLUMN tool_time_basis TEXT
                      CHECK (tool_time_basis IS NULL OR tool_time_basis IN ('native', 'commit'));
                  INSERT INTO schema_migrations(version) VALUES (101);",
-                None,
-            )?;
-        }
-        if current < 102 {
-            self.migrate_sql(
+            ),
+            (
+                102,
                 "ALTER TABLE turns ADD COLUMN native_trigger TEXT;
                  INSERT INTO schema_migrations(version) VALUES (102);",
-                None,
-            )?;
-        }
-        if current < 103 {
-            self.migrate_sql(
+            ),
+            (
+                103,
                 "CREATE INDEX commands_owner_control_failures
                      ON commands(target, generation, updated_at DESC)
                      WHERE principal = 'owner'
                        AND verb IN ('stop', 'interrupt')
                        AND state IN ('rejected', 'failed', 'unknown');
                  INSERT INTO schema_migrations(version) VALUES (103);",
-                None,
-            )?;
-        }
-        if current < 104 {
-            self.migrate_sql(
+            ),
+            (
+                104,
                 "DROP INDEX IF EXISTS commands_owner_control_failures;
                  CREATE INDEX commands_owner_control_results
                      ON commands(target, generation, created_at DESC)
@@ -2707,11 +2580,9 @@ impl Store {
                        AND verb IN ('stop', 'interrupt')
                        AND state IN ('applied', 'rejected', 'failed', 'unknown');
                  INSERT INTO schema_migrations(version) VALUES (104);",
-                None,
-            )?;
-        }
-        if current < 105 {
-            self.migrate_sql(
+            ),
+            (
+                105,
                 "CREATE TABLE native_session_unclassified (
                      harness TEXT NOT NULL,
                      native_scope TEXT NOT NULL,
@@ -2729,8 +2600,11 @@ impl Store {
                    AND a.native_scope IS NOT NULL AND a.native_ref IS NOT NULL
                  GROUP BY a.harness, a.native_scope, a.native_ref;
                  INSERT INTO schema_migrations(version) VALUES (105);",
-                None,
-            )?;
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, None)?;
+            }
         }
         if current < 106 {
             let tx = self
@@ -2744,25 +2618,22 @@ impl Store {
                 .map_err(sql_error!())?;
             tx.commit().map_err(sql_error!(@ "COMMIT"))?;
         }
-        if current < 107 {
-            self.migrate_sql(
+        for (version, sql) in [
+            (
+                107,
                 "ALTER TABLE goal_markers ADD COLUMN custody_closed INTEGER NOT NULL DEFAULT 0
                      CHECK (custody_closed IN (0, 1));
                  INSERT INTO schema_migrations(version) VALUES (107);",
-                None,
-            )?;
-        }
-        if current < 108 {
-            self.migrate_sql(
+            ),
+            (
+                108,
                 "ALTER TABLE native_child_registrations ADD COLUMN parent_turn_id TEXT;
                  CREATE INDEX native_child_parent_turn
                      ON native_child_registrations(parent, parent_generation, parent_turn_id);
                  INSERT INTO schema_migrations(version) VALUES (108);",
-                None,
-            )?;
-        }
-        if current < 109 {
-            self.migrate_sql(
+            ),
+            (
+                109,
                 "ALTER TABLE processes ADD COLUMN observed_as_child INTEGER
                      NOT NULL DEFAULT 0 CHECK (observed_as_child IN (0, 1));
                  CREATE TABLE child_process_counts (
@@ -2779,34 +2650,30 @@ impl Store {
                              observed = observed + 1, exited = exited + excluded.exited;
                      END;
                  INSERT INTO schema_migrations(version) VALUES (109);",
-                None,
-            )?;
-        }
-        if current < 110 {
-            self.migrate_sql(
+            ),
+            (
+                110,
                 "ALTER TABLE messages ADD COLUMN wake INTEGER NOT NULL DEFAULT 1 CHECK (wake IN (0, 1));
                  ALTER TABLE messages ADD COLUMN inline_ack_pending INTEGER NOT NULL DEFAULT 0
                      CHECK (inline_ack_pending IN (0, 1));
                  ALTER TABLE messages ADD COLUMN inline_wake_retries INTEGER NOT NULL DEFAULT 0
                      CHECK (inline_wake_retries BETWEEN 0 AND 2);
                  INSERT INTO schema_migrations(version) VALUES (110);",
-                None,
-            )?;
-        }
-        if current < 111 {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            tx.execute_batch(&format!(
+            ),
+            (
+                111,
+                &format!(
                 "CREATE INDEX messages_prune_legacy_advisory_unread
                      ON messages(admitted_at, id)
                      WHERE read_at IS NULL
                        AND {LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE};
                  INSERT INTO schema_migrations(version) VALUES (111);",
-            ))
-            .map_err(sql_error!())?;
-            tx.commit().map_err(sql_error!(@ "COMMIT"))?;
+                ),
+            ),
+        ] {
+            if current < version {
+                self.migrate_sql(sql, None)?;
+            }
         }
         if current < HARNESS_CHECK_SCHEMA_VERSION {
             self.migrate_sql(
