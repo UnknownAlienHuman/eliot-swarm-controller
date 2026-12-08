@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
 };
-pub(crate) use task::{prepare_task_field_edit, run_codex_stop_hook};
+pub(crate) use task::{TaskFieldEditPreparation, prepare_task_field_edit, run_codex_stop_hook};
 
 pub(crate) fn foreground_daemon(command: Option<&CliCommand>) -> bool {
     matches!(

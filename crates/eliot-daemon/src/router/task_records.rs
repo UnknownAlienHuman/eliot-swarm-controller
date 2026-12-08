@@ -5,12 +5,12 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskAdoptRequest, TaskAdoptResponse, TaskCancelRequest, TaskControlResponse, TaskCreateRequest,
-    TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse,
-    TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskKind,
-    TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
-    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult, TaskResumeRequest,
-    TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction, TaskTurnControlGetRequest,
-    TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
+    TaskEditGetRequest, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
+    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
+    TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest, TaskTurnAction,
+    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -60,6 +60,46 @@ impl Router {
             )
         })?;
         task_reply(Some(receipt))
+    }
+
+    pub(super) async fn task_edit_get(
+        &self,
+        params: RpcParams<'_, TaskEditGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let store = self.inner.store.lock().await;
+        let receipt = store.task_edit_receipt(&request.id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "Task edit operation was not admitted")
+        })?;
+        if receipt.method != "task.edit" {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                format!(
+                    "mutation {} is already bound to {} for task {}",
+                    request.id, receipt.method, receipt.task_id
+                ),
+            ));
+        }
+        if receipt.task_id != request.task_id {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                format!(
+                    "mutation {} is already bound to task.edit for task {}; read the original receipt with task.edit.get for that task",
+                    request.id, receipt.task_id
+                ),
+            ));
+        }
+        let response = receipt.response.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task edit receipt has no mutation response",
+            )
+        })?;
+        request.validate_response(&response)?;
+        task_reply(response)
     }
 
     pub(super) async fn task_gate_get(
