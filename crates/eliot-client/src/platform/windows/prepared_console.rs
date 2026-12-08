@@ -1,7 +1,7 @@
 //! Suspended, receipt-gated console preparation in the current Windows session.
 
 use super::{
-    ProcessAttributes, ProcessHandleList, filetime_ticks, interactive_session,
+    ProcessAttributes, ProcessHandleList, filetime_ticks, interactive_session, process_times,
     try_acquire_global_event, wide_path, windows_command_line, with_job_breakaway,
 };
 use crate::io_error;
@@ -12,7 +12,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{FILETIME, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -20,8 +20,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes, PROCESS_INFORMATION, ResumeThread,
-    STARTUPINFOEXW, STARTUPINFOW, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, ResumeThread, STARTUPINFOEXW, STARTUPINFOW,
+    WaitForSingleObject,
 };
 
 /// The exact process returned when the prepared console starts.
@@ -199,26 +199,8 @@ pub fn prepare_console(
             OwnedHandle::from_raw_handle(process.hThread),
         )
     };
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: this is the exact owned process handle and all four outputs are writable.
-    if unsafe {
-        GetProcessTimes(
-            process_handle.as_raw_handle(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
-    {
-        return Err(io_error(
-            "read console creation time",
-            std::io::Error::last_os_error(),
-        ));
-    }
+    let (creation, _, _, _) = process_times(process_handle.as_raw_handle())
+        .map_err(|error| io_error("read console creation time", error))?;
     let identity = AuthConsoleIdentity {
         pid: process.dwProcessId,
         start_time: i64::try_from(filetime_ticks(creation))

@@ -149,6 +149,13 @@ pub fn require_attempt_identity(target: &Path) -> Result<()> {
     ))
 }
 
+fn foreign_identity_scope(role: &str) -> Error {
+    Error::new(
+        ErrorCode::NotAllowed,
+        format!("{role} belong to another daemon data directory"),
+    )
+}
+
 fn caller_identity_from(
     target: &Path,
     agent_values: [Option<std::ffi::OsString>; 3],
@@ -198,10 +205,7 @@ fn caller_identity_from(
                 Error::new(ErrorCode::NotAllowed, "Task Attempt data scope is invalid")
             })?;
         if scope != identity_data_scope(target) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Task Attempt credentials belong to another daemon data directory",
-            ));
+            return Err(foreign_identity_scope("Task Attempt credentials"));
         }
         return Ok(ClientIdentity::Attempt {
             token: credential.to_owned(),
@@ -218,10 +222,7 @@ fn caller_identity_from(
         if let Some(scope) = agent_data_scope.as_deref()
             && scope != std::ffi::OsStr::new(&identity_data_scope(target))
         {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "managed Agent credentials belong to another daemon data directory",
-            ));
+            return Err(foreign_identity_scope("managed Agent credentials"));
         }
         if let Some(issuing) = agent_data_dir.as_deref() {
             if issuing.is_empty() || !Path::new(issuing).is_absolute() {
@@ -231,10 +232,7 @@ fn caller_identity_from(
                 ));
             }
             if !identity_data_dirs_equal(target, Path::new(issuing)) {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "managed Agent credentials belong to another daemon data directory",
-                ));
+                return Err(foreign_identity_scope("managed Agent credentials"));
             }
         }
         if agent_values.iter().any(Option::is_none) {

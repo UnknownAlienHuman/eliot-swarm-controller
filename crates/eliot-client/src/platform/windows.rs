@@ -99,15 +99,19 @@ pub fn interactive_session(pid: u32) -> bool {
 /// Availability is only a connect hint: another client may win the instance.
 /// This writes no request bytes and keeps the caller's original deadline.
 /// https://learn.microsoft.com/windows/win32/api/namedpipeapi/nf-namedpipeapi-waitnamedpipew
+pub(crate) fn ipc_connect_deadline_elapsed() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "daemon IPC connect deadline elapsed before any request was sent",
+    )
+}
+
 pub(crate) async fn wait_pipe_available(endpoint: &str, until: tokio::time::Instant) -> Result<()> {
     let endpoint = endpoint.to_owned();
     tokio::task::spawn_blocking(move || {
         let remaining = until.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "daemon IPC connect deadline elapsed before any request was sent",
-            ));
+            return Err(ipc_connect_deadline_elapsed());
         }
         // Zero selects the server default and MAX waits forever; use neither.
         let milliseconds = remaining.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
@@ -118,10 +122,7 @@ pub(crate) async fn wait_pipe_available(endpoint: &str, until: tokio::time::Inst
         }
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32) {
-            Err(Error::new(
-                ErrorCode::Unavailable,
-                "daemon IPC connect deadline elapsed before any request was sent",
-            ))
+            Err(ipc_connect_deadline_elapsed())
         } else {
             Err(io_error("wait for daemon named pipe", error))
         }
@@ -1226,8 +1227,10 @@ pub fn filetime_ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
 
-pub fn verified_process(pid: u32, start_time: u64, extra_access: u32) -> Result<ProcessHandle> {
-    // SAFETY: the query/synchronize handle pins the observed process identity.
+/// Open a process for observation with query/synchronize rights; the caller
+/// maps failures to identity or custody errors.
+fn open_query_process(pid: u32, extra_access: u32) -> std::io::Result<ProcessHandle> {
+    // SAFETY: no pointer arguments; request only read/synchronization rights.
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | extra_access,
@@ -1236,26 +1239,40 @@ pub fn verified_process(pid: u32, start_time: u64, extra_access: u32) -> Result<
         )
     };
     if process.is_null() {
-        return Err(io_error(
-            "open daemon process",
-            std::io::Error::last_os_error(),
-        ));
+        return Err(std::io::Error::last_os_error());
     }
-    let process = ProcessHandle(process);
+    // SAFETY: OpenProcess returned a uniquely owned handle on success.
+    Ok(ProcessHandle(process))
+}
+
+/// Creation, exit, kernel and user times of one observed process.
+fn process_times(handle: HANDLE) -> std::io::Result<(FILETIME, FILETIME, FILETIME, FILETIME)> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
-    // SAFETY: the handle stays live and all timestamp outputs are writable.
-    let valid = unsafe {
-        GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) != 0
-            && WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT
-    };
-    if !valid || filetime_ticks(creation) != start_time {
-        return Err(Error::new(
+    // SAFETY: the caller lends a live process handle; all outputs are writable.
+    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((creation, exit, kernel, user))
+}
+
+pub fn verified_process(pid: u32, start_time: u64, extra_access: u32) -> Result<ProcessHandle> {
+    // The query/synchronize handle pins the observed process identity.
+    let process = open_query_process(pid, extra_access)
+        .map_err(|error| io_error("open daemon process", error))?;
+    let identity_changed = || {
+        Error::new(
             ErrorCode::ProcessIdentity,
             "the daemon process identity changed",
-        ));
+        )
+    };
+    let (creation, _, _, _) = process_times(process.0).map_err(|_| identity_changed())?;
+    // SAFETY: the handle stays live for this zero-timeout liveness wait.
+    let valid = unsafe { WaitForSingleObject(process.0, 0) } == WAIT_TIMEOUT;
+    if !valid || filetime_ticks(creation) != start_time {
+        return Err(identity_changed());
     }
     Ok(process)
 }
@@ -1287,37 +1304,15 @@ pub fn open_observed_process(pid: u32) -> Result<(ProcessHandle, FILETIME, FILET
     }
     // Source: dc6f70aa process_group.rs process_birth_identity. Query/synchronize
     // only; the opened process handle pins GetProcessTimes across the observation.
-    // SAFETY: no pointer arguments; request only read/synchronization rights.
-    let process = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if process.is_null() {
-        let error = std::io::Error::last_os_error();
-        return Err(
-            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                Error::new(ErrorCode::ProcessGone, "recorded process no longer exists")
-            } else {
-                io_error("open process for observation", error)
-            },
-        );
-    }
-    let process = ProcessHandle(process);
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: the owned handle stays live and all four FILETIME outputs are writable.
-    if unsafe { GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
-    {
-        return Err(io_error(
-            "read process birth and CPU time",
-            std::io::Error::last_os_error(),
-        ));
-    }
+    let process = open_query_process(pid, 0).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Error::new(ErrorCode::ProcessGone, "recorded process no longer exists")
+        } else {
+            io_error("open process for observation", error)
+        }
+    })?;
+    let (creation, _, kernel, user) = process_times(process.0)
+        .map_err(|error| io_error("read process birth and CPU time", error))?;
     Ok((process, creation, kernel, user))
 }
 

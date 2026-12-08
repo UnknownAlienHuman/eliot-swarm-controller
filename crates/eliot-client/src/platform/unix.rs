@@ -121,25 +121,25 @@ pub fn check_path_components(path: &Path) -> Result<()> {
                 ));
             }
         }
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::new(
-                    ErrorCode::UnsafeDataDir,
-                    format!(
-                        "data directory path may not pass through a symlink: {} is a link; pass the resolved path (`realpath`) with --data-dir or ELIOT_HOME",
-                        current.display()
-                    ),
-                ));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(Error::new(
-                    ErrorCode::UnsafeDataDir,
-                    "a data directory path component is not a directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(io_error("inspect data directory path", error)),
+        let metadata = match crate::symlink_probe(&current, "inspect data directory path") {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => break,
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorCode::UnsafeDataDir,
+                format!(
+                    "data directory path may not pass through a symlink: {} is a link; pass the resolved path (`realpath`) with --data-dir or ELIOT_HOME",
+                    current.display()
+                ),
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(Error::new(
+                ErrorCode::UnsafeDataDir,
+                "a data directory path component is not a directory",
+            ));
         }
     }
     Ok(())

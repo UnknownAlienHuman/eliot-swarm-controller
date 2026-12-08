@@ -20,10 +20,13 @@ pub const ALREADY_RUNNING: &str = "daemon_already_running";
 /// the platform could not reach or spawn it, or another start holds the root.
 /// Configuration, identity and safety refusals are not among them.
 pub fn retryable(code: &str) -> bool {
-    matches!(
-        code,
-        "unavailable" | "platform_io" | "data_dir_unavailable" | ALREADY_RUNNING
-    )
+    unreachable_before_admission(code) || code == ALREADY_RUNNING
+}
+
+/// Whether the call never reached the daemon: nothing answered yet, or the
+/// platform could not reach the endpoint or root.
+pub(crate) fn unreachable_before_admission(code: &str) -> bool {
+    matches!(code, "unavailable" | "platform_io" | "data_dir_unavailable")
 }
 
 /// Start the supplied Swarm executable only when no daemon is reachable.
@@ -171,14 +174,7 @@ async fn probe(data_dir: &Path) -> Result<bool> {
     let until = tokio::time::Instant::now() + Duration::from_secs(2);
     match tokio::time::timeout_at(until, crate::ipc::connect(&info.endpoint, until)).await {
         Ok(Ok(_)) => Ok(true),
-        Ok(Err(error))
-            if matches!(
-                error.code.as_str(),
-                "unavailable" | "platform_io" | "data_dir_unavailable"
-            ) =>
-        {
-            Ok(false)
-        }
+        Ok(Err(error)) if unreachable_before_admission(error.code.as_str()) => Ok(false),
         Ok(Err(error)) => Err(error),
         Err(_) => Ok(false),
     }
@@ -198,14 +194,7 @@ pub async fn reachable(data_dir: &Path) -> Result<bool> {
     .await
     {
         Ok(_) => Ok(true),
-        Err(error)
-            if matches!(
-                error.code.as_str(),
-                "unavailable" | "platform_io" | "data_dir_unavailable"
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(error) if unreachable_before_admission(error.code.as_str()) => Ok(false),
         Err(error) => Err(error),
     }
 }
