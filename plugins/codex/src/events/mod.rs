@@ -2218,10 +2218,7 @@ impl EventProcessor {
         {
             self.turn_has_work_or_uncertain_effects = true;
         }
-        let native_turn_status = params
-            .pointer("/turn/status")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let native_turn_status = raw_turn_status(&params).map(str::to_owned);
         match method {
             "turn/started" => {
                 let notification: NativeTurnStartedNotification = serde_json::from_value(params)
@@ -2437,25 +2434,24 @@ impl EventProcessor {
             "error" => {
                 self.note_native_error(params).await?;
             }
-            "warning" => {
+            "warning" | "mcpServer/startupStatus/updated" => {
                 let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                if let Some(batch) =
+                let bound = self.status.thread_id.as_deref();
+                let observed = if method == "warning" {
+                    self.warnings.observe(bound, params, &policy)?
+                } else {
                     self.warnings
-                        .observe(self.status.thread_id.as_deref(), params, &policy)?
-                {
-                    self.commit_warning_batch(batch).await?;
-                }
-                self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
-                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
-            }
-            "mcpServer/startupStatus/updated" => {
-                let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                if let Some(batch) = self.warnings.observe_startup_status(
-                    self.status.thread_id.as_deref(),
-                    params,
-                    &policy,
-                )? {
-                    self.commit_warning_batch(batch).await?;
+                        .observe_startup_status(bound, params, &policy)?
+                };
+                if let Some(batch) = observed {
+                    self.stream_source()
+                        .commit_singleton_batch(
+                            NATIVE_WARNING_EVENT,
+                            batch.id,
+                            batch.data,
+                            &batch.nonce,
+                        )
+                        .await?;
                 }
                 self.status.unbound_warnings_dropped = self.warnings.unbound_dropped();
                 self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
@@ -2793,11 +2789,7 @@ impl EventProcessor {
     }
 
     async fn complete_turn(&mut self, params: Value) -> Result<()> {
-        let native_status = params
-            .pointer("/turn/status")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let native_status = raw_turn_status(&params).unwrap_or_default().to_owned();
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
@@ -3099,13 +3091,6 @@ impl EventProcessor {
         self.stream_source()
             .commit_event(kind, native_id, data)
             .await
-    }
-
-    async fn commit_warning_batch(&mut self, batch: warnings::WarningBatch) -> Result<()> {
-        self.stream_source()
-            .commit_singleton_batch(NATIVE_WARNING_EVENT, batch.id, batch.data, &batch.nonce)
-            .await
-            .map(|_| ())
     }
 
     async fn record_gap(&mut self, reason: &str) -> Result<()> {
@@ -4071,6 +4056,10 @@ fn failed_output_tail(output: &str, secrets: &[String]) -> Option<String> {
         &safe[boundary..]
     };
     (!tail.trim().is_empty()).then(|| tail.to_owned())
+}
+
+fn raw_turn_status(params: &Value) -> Option<&str> {
+    params.pointer("/turn/status").and_then(Value::as_str)
 }
 
 fn turn_status(status: &NativeTurnStatus) -> String {

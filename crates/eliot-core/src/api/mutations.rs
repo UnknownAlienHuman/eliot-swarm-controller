@@ -1,7 +1,7 @@
 //! Public grammar for the two implemented mutations. Authorization, retained
 //! bindings, hydration and effect settlement remain in the Router and Store.
 
-use super::{DrainReport, StatusBlocker};
+use super::{DrainReport, StatusBlocker, reads::validate_identifier};
 use crate::ErrorCode;
 use crate::{CommandState, Error, Result, is_coordination_verb, is_user_event_verb};
 use serde::{Deserialize, Serialize};
@@ -170,7 +170,7 @@ impl DaemonShutdownRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_shutdown_id(&self.id)?;
+        validate_identifier(&self.id, "id must be a non-empty string")?;
         if self.drain_seconds.is_some_and(|seconds| {
             self.mode != ShutdownMode::PrepareRestart
                 || !(1..=MAX_UPDATE_DRAIN_SECS).contains(&seconds)
@@ -188,7 +188,7 @@ impl DaemonShutdownRequest {
         }
         match (self.mode, &self.restart_id) {
             (ShutdownMode::Restart | ShutdownMode::CancelRestart, Some(id)) => {
-                validate_shutdown_id(id)
+                validate_identifier(id, "id must be a non-empty string")
             }
             (ShutdownMode::Restart | ShutdownMode::CancelRestart, None) | (_, Some(_)) => {
                 Err(Error::new(
@@ -244,21 +244,11 @@ pub(super) fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Option::<T>::deserialize(deserializer)
 }
 
-fn validate_shutdown_id(id: &str) -> Result<()> {
-    if id.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "id must be a non-empty string",
-        ));
-    }
-    Ok(())
-}
-
 fn shutdown_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error> {
     let id = String::deserialize(deserializer)?;
-    validate_shutdown_id(&id).map_err(serde::de::Error::custom)?;
+    validate_identifier(&id, "id must be a non-empty string").map_err(serde::de::Error::custom)?;
     Ok(id)
 }
 

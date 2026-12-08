@@ -5,6 +5,7 @@
 //! (`tree:<agent-id>`, root first, then descendants in Agent-id order) and
 //! is snapshotted to concrete members once at admission.
 
+use super::reads::validate_identifier;
 use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id};
 use schemars::JsonSchema;
@@ -116,12 +117,7 @@ impl ReparentRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "reparent id must be non-empty",
-            ));
-        }
+        validate_identifier(&self.id, "reparent id must be non-empty")?;
         parse_agent_id(self.source()?)?;
         parse_agent_id(&self.parent)?;
         if self.expected_generation < 0 || self.parent_generation < 0 {

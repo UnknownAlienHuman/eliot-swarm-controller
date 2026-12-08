@@ -9,6 +9,7 @@
 //! through the standard mail notice gate and never emits an attention
 //! incident.
 
+use super::reads::validate_identifier;
 use crate::ErrorCode;
 use crate::{Error, Result, fence_untrusted_prefix, fenced_untrusted_len, parse_agent_id};
 use serde::{Deserialize, Serialize};
@@ -68,12 +69,7 @@ impl SwarmDigestRequest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "digest id must be non-empty",
-            ));
-        }
+        validate_identifier(&self.id, "digest id must be non-empty")?;
         parse_agent_id(&self.to).map_err(|_| {
             Error::new(
                 ErrorCode::Invalid,
@@ -91,12 +87,7 @@ impl SwarmDigestRequest {
             ));
         }
         for id in &self.commands {
-            if id.trim().is_empty() {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "digest identifiers must be non-empty strings",
-                ));
-            }
+            validate_identifier(id, "digest identifiers must be non-empty strings")?;
         }
         for turn in &self.turns {
             turn.validate()?;
@@ -159,12 +150,7 @@ pub struct SwarmDigestResponse {
 
 impl SwarmDigestResponse {
     pub fn validate(&self) -> Result<()> {
-        if self.id.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "digest id must be non-empty",
-            ));
-        }
+        validate_identifier(&self.id, "digest id must be non-empty")?;
         parse_agent_id(&self.to).map_err(|_| {
             Error::new(
                 ErrorCode::Invalid,

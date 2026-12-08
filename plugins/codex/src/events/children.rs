@@ -101,16 +101,13 @@ impl ChildState {
         }
     }
 
-    async fn commit_event(
-        &mut self,
-        sink: &mut CommitSink,
-        host: &PeerClient,
-        credential: &str,
-        kind: &str,
-        native_id: String,
-        data: Value,
-    ) -> Result<()> {
-        let mut source = StreamSource {
+    fn stream_source<'a>(
+        &'a mut self,
+        sink: &'a mut CommitSink,
+        host: &'a PeerClient,
+        credential: &'a str,
+    ) -> StreamSource<'a> {
+        StreamSource {
             sink,
             host,
             credential,
@@ -125,113 +122,7 @@ impl ChildState {
             source_unknown: &mut self.source_unknown,
             batch_unknown: &mut self.batch_unknown,
             failure: &mut self.failure,
-        };
-        source.commit_event(kind, native_id, data).await
-    }
-
-    async fn commit_warning(
-        &mut self,
-        sink: &mut CommitSink,
-        host: &PeerClient,
-        credential: &str,
-        batch: warnings::WarningBatch,
-    ) -> Result<()> {
-        let mut source = StreamSource {
-            sink,
-            host,
-            credential,
-            agent_id: &self.binding.agent_id,
-            generation: self.binding.agent_generation,
-            harness: "Codex",
-            id_prefix: "codex",
-            families: crate::capabilities::NATIVE_CHILD_FAMILIES,
-            writes_blocked: &mut self.writes_blocked,
-            gap_reported: &mut self.gap_reported,
-            gap_number: &mut self.gap_number,
-            source_unknown: &mut self.source_unknown,
-            batch_unknown: &mut self.batch_unknown,
-            failure: &mut self.failure,
-        };
-        source
-            .commit_singleton_batch(NATIVE_WARNING_EVENT, batch.id, batch.data, &batch.nonce)
-            .await
-            .map(|_| ())
-    }
-
-    async fn commit_message(
-        &mut self,
-        sink: &mut CommitSink,
-        host: &PeerClient,
-        credential: &str,
-        native_id: String,
-        data: Value,
-    ) -> Result<MessageCommit> {
-        let mut source = StreamSource {
-            sink,
-            host,
-            credential,
-            agent_id: &self.binding.agent_id,
-            generation: self.binding.agent_generation,
-            harness: "Codex",
-            id_prefix: "codex",
-            families: crate::capabilities::NATIVE_CHILD_FAMILIES,
-            writes_blocked: &mut self.writes_blocked,
-            gap_reported: &mut self.gap_reported,
-            gap_number: &mut self.gap_number,
-            source_unknown: &mut self.source_unknown,
-            batch_unknown: &mut self.batch_unknown,
-            failure: &mut self.failure,
-        };
-        source.commit_message(native_id, data).await
-    }
-
-    async fn record_gap(
-        &mut self,
-        sink: &mut CommitSink,
-        host: &PeerClient,
-        credential: &str,
-        reason: &str,
-    ) -> Result<()> {
-        let mut source = StreamSource {
-            sink,
-            host,
-            credential,
-            agent_id: &self.binding.agent_id,
-            generation: self.binding.agent_generation,
-            harness: "Codex",
-            id_prefix: "codex",
-            families: crate::capabilities::NATIVE_CHILD_FAMILIES,
-            writes_blocked: &mut self.writes_blocked,
-            gap_reported: &mut self.gap_reported,
-            gap_number: &mut self.gap_number,
-            source_unknown: &mut self.source_unknown,
-            batch_unknown: &mut self.batch_unknown,
-            failure: &mut self.failure,
-        };
-        source.record_gap(reason).await
-    }
-
-    async fn record_unclassified(
-        &mut self,
-        child_thread: &str,
-        sink: &mut CommitSink,
-        host: &PeerClient,
-        credential: &str,
-        site: &'static str,
-        native_tag: &str,
-    ) -> Result<()> {
-        self.unclassified_seq = self.unclassified_seq.wrapping_add(1);
-        let item_id = format!("unclassified-{}", self.unclassified_seq);
-        let native_id = event_id(child_thread, "session", &item_id, UNCLASSIFIED_NATIVE_EVENT)?;
-        self.commit_event(
-            sink,
-            host,
-            credential,
-            UNCLASSIFIED_NATIVE_EVENT,
-            native_id,
-            unclassified(site, native_tag),
-        )
-        .await
+        }
     }
 }
 
@@ -822,39 +713,54 @@ impl EventProcessor {
         completed: bool,
         turn: &str,
     ) -> Result<()> {
-        let Some((item_id, receivers)) = spawn_call(item) else {
-            return Ok(());
-        };
         let Some(owned) = self.status.thread_id.clone() else {
             return Ok(());
         };
+        self.observe_spawn_at(&owned, item, completed, Some(turn))
+            .await
+    }
+
+    /// Track spawnAgent calls from one producer thread: the owned thread for
+    /// parent frames, the child thread for nested frames. The owned thread is
+    /// never a registered child, so its gaps still land on the parent stream.
+    async fn observe_spawn_at(
+        &mut self,
+        parent_thread: &str,
+        item: &Value,
+        completed: bool,
+        turn: Option<&str>,
+    ) -> Result<()> {
+        let Some((item_id, receivers)) = spawn_call(item) else {
+            return Ok(());
+        };
         if !completed {
-            return match self.children.spawn_started(&owned, item_id, Some(turn)) {
+            return match self.children.spawn_started(parent_thread, item_id, turn) {
                 Ok(()) => Ok(()),
-                Err(reason) => self.record_gap(reason).await,
+                Err(reason) => self.record_child_spawn_gap(parent_thread, reason).await,
             };
         }
+        let owned = self.status.thread_id.as_deref().unwrap_or(parent_thread);
         let outcome =
             self.children
-                .spawn_completed(&owned, &owned, &item_id, &receivers, Some(turn));
+                .spawn_completed(parent_thread, owned, &item_id, &receivers, turn);
         for receiver in &receivers {
             if self.children.is_bound(receiver) {
                 self.children
                     .parents
-                    .insert(receiver.clone(), owned.clone());
+                    .insert(receiver.clone(), parent_thread.to_owned());
             }
         }
         self.collect_orphan_child_state();
         match outcome {
-            Ok(()) => self.ensure_receivers_registered(&receivers).await,
+            Ok(()) => self.ensure_spawn_receivers(&receivers).await,
             Err(reason) => {
                 let confirmed: Vec<String> = receivers
                     .iter()
                     .filter(|receiver| self.children.is_bound(receiver))
                     .cloned()
                     .collect();
-                let ensure_error = self.ensure_receivers_registered(&confirmed).await.err();
-                let gap_result = self.record_gap(reason).await;
+                let ensure_error = self.ensure_spawn_receivers(&confirmed).await.err();
+                let gap_result = self.record_child_spawn_gap(parent_thread, reason).await;
                 if let Some(error) = ensure_error {
                     return Err(error);
                 }
@@ -921,10 +827,10 @@ impl EventProcessor {
         Box::pin(self.ensure_child_registered_inner(agent_thread, late)).await
     }
 
-    async fn ensure_receivers_registered(&mut self, receivers: &[String]) -> Result<()> {
+    async fn ensure_spawn_receivers(&mut self, receivers: &[String]) -> Result<()> {
         let mut first_error = None;
         for receiver in receivers {
-            if let Err(error) = self.ensure_child_registered(receiver).await
+            if let Err(error) = Box::pin(self.ensure_child_registered(receiver)).await
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -954,7 +860,35 @@ impl EventProcessor {
         let credential = self.credential.clone();
         let sink = &mut self.sink;
         // A child gap updates only the child latches.
-        let _ = state.record_gap(sink, &host, &credential, reason).await;
+        let _ = state
+            .stream_source(sink, &host, &credential)
+            .record_gap(reason)
+            .await;
+    }
+
+    async fn record_child_unclassified(
+        &mut self,
+        child_thread: &str,
+        site: &'static str,
+        native_tag: &str,
+    ) -> Result<()> {
+        let host = self.host.clone();
+        let credential = self.credential.clone();
+        let state = self
+            .child_states
+            .get_mut(child_thread)
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
+        state.unclassified_seq = state.unclassified_seq.wrapping_add(1);
+        let item_id = format!("unclassified-{}", state.unclassified_seq);
+        let native_id = event_id(child_thread, "session", &item_id, UNCLASSIFIED_NATIVE_EVENT)?;
+        state
+            .stream_source(&mut self.sink, &host, &credential)
+            .commit_event(
+                UNCLASSIFIED_NATIVE_EVENT,
+                native_id,
+                unclassified(site, native_tag),
+            )
+            .await
     }
 
     async fn handle_thread_started_error(&mut self, child_thread: &str, error: Error) {
@@ -1012,13 +946,7 @@ impl EventProcessor {
             return;
         }
         if self.child_terminal_readbacks.contains(&child_thread) {
-            self.buffer_child_frame(
-                &child_thread,
-                BufferedNativeFrame::Notification {
-                    method: method.to_owned(),
-                    params,
-                },
-            );
+            self.buffer_child_notification(&child_thread, method, params);
             return;
         }
         if method == "thread/started" {
@@ -1062,11 +990,7 @@ impl EventProcessor {
             .get(&child_thread)
             .is_some_and(|state| state.ready_committed)
         {
-            if let Some(state) = self.child_states.get(&child_thread)
-                && state.writes_blocked
-            {
-                return;
-            }
+            // writes_blocked was already admitted above; nothing between can set it.
             if self.child_pending.contains_key(&child_thread) {
                 let registered = self.ensure_child_registered(&child_thread).await.is_ok();
                 if self.unavailable_children.contains_key(&child_thread) {
@@ -1078,23 +1002,11 @@ impl EventProcessor {
                         .get(&child_thread)
                         .is_some_and(|state| state.ready_committed)
                 {
-                    self.buffer_child_frame(
-                        &child_thread,
-                        BufferedNativeFrame::Notification {
-                            method: method.to_owned(),
-                            params,
-                        },
-                    );
+                    self.buffer_child_notification(&child_thread, method, params);
                     return;
                 }
             } else {
-                self.buffer_child_frame(
-                    &child_thread,
-                    BufferedNativeFrame::Notification {
-                        method: method.to_owned(),
-                        params,
-                    },
-                );
+                self.buffer_child_notification(&child_thread, method, params);
                 return;
             }
         }
@@ -1105,6 +1017,16 @@ impl EventProcessor {
             self.note_child_event_failure(&child_thread, error, &format!("{method} notification"))
                 .await;
         }
+    }
+
+    fn buffer_child_notification(&mut self, child_thread: &str, method: &str, params: Value) {
+        self.buffer_child_frame(
+            child_thread,
+            BufferedNativeFrame::Notification {
+                method: method.to_owned(),
+                params,
+            },
+        );
     }
 
     fn buffer_child_frame(&mut self, child_thread: &str, frame: BufferedNativeFrame) {
@@ -1325,10 +1247,8 @@ impl EventProcessor {
         let native_id = format!("codex:{child_thread}:session.ready");
         let native_scope = self.native_scope.clone();
         if let Err(error) = child_state
+            .stream_source(&mut self.sink, &self.host, &self.credential)
             .commit_event(
-                &mut self.sink,
-                &self.host,
-                &self.credential,
                 "session.ready",
                 native_id,
                 json!({
@@ -1353,12 +1273,8 @@ impl EventProcessor {
             let sink = &mut self.sink;
             if let Some(state) = self.child_states.get_mut(child_thread)
                 && let Err(error) = state
-                    .record_gap(
-                        sink,
-                        &host,
-                        &credential,
-                        "Codex child early events were lost before registration",
-                    )
+                    .stream_source(sink, &host, &credential)
+                    .record_gap("Codex child early events were lost before registration")
                     .await
                 && first_error.is_none()
             {
@@ -1447,8 +1363,10 @@ impl EventProcessor {
                             let credential = self.credential.clone();
                             let sink = &mut self.sink;
                             if let Some(state) = self.child_states.get_mut(child_thread)
-                                && let Err(gap_error) =
-                                    state.record_gap(sink, &host, &credential, &reason).await
+                                && let Err(gap_error) = state
+                                    .stream_source(sink, &host, &credential)
+                                    .record_gap(&reason)
+                                    .await
                                 && first_unresolved.is_none()
                             {
                                 first_unresolved = Some(gap_error);
@@ -1504,50 +1422,42 @@ impl EventProcessor {
                             "Codex child turn/started omitted turn id",
                         )
                     })?;
-                let native_status = params
-                    .pointer("/turn/status")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::NativeProtocol,
-                            "Codex child turn/started omitted status",
-                        )
-                    })?;
+                let native_status = raw_turn_status(&params).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeProtocol,
+                        "Codex child turn/started omitted status",
+                    )
+                })?;
                 let unknown_status = (!matches!(
                     native_status,
                     "completed" | "interrupted" | "failed" | "inProgress"
                 ))
                 .then(|| native_status.to_owned());
+                {
+                    let state = self.child_states.get_mut(child_thread).ok_or_else(|| {
+                        Error::new(ErrorCode::BadState, "Codex child state missing")
+                    })?;
+                    state.lifecycle.started(turn_id);
+                    state.final_text = None;
+                    state.effective_model = None;
+                    state.turn_usage = None;
+                }
+                if let Some(native_tag) = unknown_status.as_deref() {
+                    self.record_child_unclassified(
+                        child_thread,
+                        "codex.native_rpc.turn_status",
+                        native_tag,
+                    )
+                    .await?;
+                }
+                let native_id = event_id(child_thread, turn_id, turn_id, "turn.started")?;
                 let state = self
                     .child_states
                     .get_mut(child_thread)
                     .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
-                state.lifecycle.started(turn_id);
-                state.final_text = None;
-                state.effective_model = None;
-                state.turn_usage = None;
-                if let Some(native_tag) = unknown_status.as_deref() {
-                    state
-                        .record_unclassified(
-                            child_thread,
-                            &mut self.sink,
-                            &self.host,
-                            &self.credential,
-                            "codex.native_rpc.turn_status",
-                            native_tag,
-                        )
-                        .await?;
-                }
-                let native_id = event_id(child_thread, turn_id, turn_id, "turn.started")?;
                 state
-                    .commit_event(
-                        &mut self.sink,
-                        &self.host,
-                        &self.credential,
-                        "turn.started",
-                        native_id,
-                        json!({"turn_id": turn_id}),
-                    )
+                    .stream_source(&mut self.sink, &self.host, &self.credential)
+                    .commit_event("turn.started", native_id, json!({"turn_id": turn_id}))
                     .await?;
             }
             "item/started" => {
@@ -1560,23 +1470,10 @@ impl EventProcessor {
                     return Ok(());
                 }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
-                    let host = self.host.clone();
-                    let credential = self.credential.clone();
-                    let state = self.child_states.get_mut(child_thread).ok_or_else(|| {
-                        Error::new(ErrorCode::BadState, "Codex child state missing")
-                    })?;
-                    state
-                        .record_unclassified(
-                            child_thread,
-                            &mut self.sink,
-                            &host,
-                            &credential,
-                            site,
-                            native_tag,
-                        )
+                    self.record_child_unclassified(child_thread, site, native_tag)
                         .await?;
                 }
-                self.observe_child_spawn(child_thread, &raw_item, false, turn)
+                self.observe_spawn_at(child_thread, &raw_item, false, turn)
                     .await?;
             }
             "item/completed" => {
@@ -1589,23 +1486,10 @@ impl EventProcessor {
                     return Ok(());
                 }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
-                    let host = self.host.clone();
-                    let credential = self.credential.clone();
-                    let state = self.child_states.get_mut(child_thread).ok_or_else(|| {
-                        Error::new(ErrorCode::BadState, "Codex child state missing")
-                    })?;
-                    state
-                        .record_unclassified(
-                            child_thread,
-                            &mut self.sink,
-                            &host,
-                            &credential,
-                            site,
-                            native_tag,
-                        )
+                    self.record_child_unclassified(child_thread, site, native_tag)
                         .await?;
                 }
-                self.observe_child_spawn(child_thread, &raw_item, true, turn)
+                self.observe_spawn_at(child_thread, &raw_item, true, turn)
                     .await?;
                 let item_type = raw_item
                     .get("type")
@@ -1643,42 +1527,32 @@ impl EventProcessor {
             }
             // This notification is process-account evidence, never child quota.
             "account/rateLimits/updated" => {}
-            "warning" => {
+            "warning" | "mcpServer/startupStatus/updated" => {
                 let policy = SecretPolicy::new(self.secrets.iter().cloned());
                 let state = self
                     .child_states
                     .get_mut(child_thread)
                     .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 let malformed_before = state.warnings.malformed_dropped();
-                let observed = state
-                    .warnings
-                    .observe(Some(child_thread), params, &policy)?;
-                let malformed = state.warnings.malformed_dropped() > malformed_before;
-                if let Some(batch) = observed {
-                    state
-                        .commit_warning(&mut self.sink, &self.host, &self.credential, batch)
-                        .await?;
-                }
-                if malformed {
-                    self.warnings.record_malformed_dropped();
-                }
-                self.status.malformed_warnings_dropped = self.warnings.malformed_dropped();
-            }
-            "mcpServer/startupStatus/updated" => {
-                let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                let state = self
-                    .child_states
-                    .get_mut(child_thread)
-                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
-                let malformed_before = state.warnings.malformed_dropped();
-                let observed =
+                let observed = if method == "warning" {
                     state
                         .warnings
-                        .observe_startup_status(Some(child_thread), params, &policy)?;
+                        .observe(Some(child_thread), params, &policy)?
+                } else {
+                    state
+                        .warnings
+                        .observe_startup_status(Some(child_thread), params, &policy)?
+                };
                 let malformed = state.warnings.malformed_dropped() > malformed_before;
                 if let Some(batch) = observed {
                     state
-                        .commit_warning(&mut self.sink, &self.host, &self.credential, batch)
+                        .stream_source(&mut self.sink, &self.host, &self.credential)
+                        .commit_singleton_batch(
+                            NATIVE_WARNING_EVENT,
+                            batch.id,
+                            batch.data,
+                            &batch.nonce,
+                        )
                         .await?;
                 }
                 if malformed {
@@ -1688,22 +1562,12 @@ impl EventProcessor {
             }
             _ if is_advisory_notification(method) => {}
             _ => {
-                let host = self.host.clone();
-                let credential = self.credential.clone();
-                let state = self
-                    .child_states
-                    .get_mut(child_thread)
-                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
-                state
-                    .record_unclassified(
-                        child_thread,
-                        &mut self.sink,
-                        &host,
-                        &credential,
-                        "codex.native_rpc.notification",
-                        method,
-                    )
-                    .await?;
+                self.record_child_unclassified(
+                    child_thread,
+                    "codex.native_rpc.notification",
+                    method,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -1737,14 +1601,8 @@ impl EventProcessor {
         {
             let (native_id, data) = late_turn_report(child_thread, &notification.turn_id, &usage)?;
             state
-                .commit_event(
-                    &mut self.sink,
-                    &self.host,
-                    &self.credential,
-                    "turn.usage",
-                    native_id,
-                    data,
-                )
+                .stream_source(&mut self.sink, &self.host, &self.credential)
+                .commit_event("turn.usage", native_id, data)
                 .await?;
         }
         Ok(())
@@ -1796,17 +1654,14 @@ impl EventProcessor {
             .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
         let native_id = event_id(child_thread, &turn_id, item_id, "message.completed")?;
         state
-            .commit_message(sink, &host, &credential, native_id, data)
+            .stream_source(sink, &host, &credential)
+            .commit_message(native_id, data)
             .await
             .map(|_| ())
     }
 
     async fn complete_child_turn(&mut self, child_thread: &str, params: Value) -> Result<()> {
-        let native_status = params
-            .pointer("/turn/status")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let native_status = raw_turn_status(&params).unwrap_or_default().to_owned();
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
@@ -1879,6 +1734,16 @@ impl EventProcessor {
             native_status,
             mut data,
         } = terminal;
+        // InProgress and Other are exclusive, so the diagnostic can run before
+        // the terminal state is borrowed.
+        if matches!(&status, NativeTurnStatus::Other) {
+            self.record_child_unclassified(
+                child_thread,
+                "codex.native_rpc.turn_status",
+                &native_status,
+            )
+            .await?;
+        }
         let host = self.host.clone();
         let credential = self.credential.clone();
         let sink = &mut self.sink;
@@ -1888,25 +1753,9 @@ impl EventProcessor {
             .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
         if status == NativeTurnStatus::InProgress {
             return state
-                .record_gap(
-                    sink,
-                    &host,
-                    &credential,
-                    "Codex child turn/completed carried nonterminal inProgress status",
-                )
+                .stream_source(sink, &host, &credential)
+                .record_gap("Codex child turn/completed carried nonterminal inProgress status")
                 .await;
-        }
-        if matches!(&status, NativeTurnStatus::Other) {
-            state
-                .record_unclassified(
-                    child_thread,
-                    sink,
-                    &host,
-                    &credential,
-                    "codex.native_rpc.turn_status",
-                    &native_status,
-                )
-                .await?;
         }
         let status_text = turn_status(&status);
         if let Some(model) = effective_model {
@@ -1931,7 +1780,8 @@ impl EventProcessor {
         }
         let native_id = event_id(child_thread, &turn_id, &turn_id, "turn.completed")?;
         state
-            .commit_event(sink, &host, &credential, "turn.completed", native_id, data)
+            .stream_source(sink, &host, &credential)
+            .commit_event("turn.completed", native_id, data)
             .await?;
         if state
             .late_turn_usage
@@ -1948,74 +1798,16 @@ impl EventProcessor {
         Ok(())
     }
 
-    async fn observe_child_spawn(
-        &mut self,
-        parent_thread: &str,
-        item: &Value,
-        completed: bool,
-        turn: Option<&str>,
-    ) -> Result<()> {
-        let Some((item_id, receivers)) = spawn_call(item) else {
-            return Ok(());
-        };
-        if !completed {
-            return match self.children.spawn_started(parent_thread, item_id, turn) {
-                Ok(()) => Ok(()),
-                Err(reason) => self.record_child_spawn_gap(parent_thread, reason).await,
-            };
-        }
-        let owned = self.status.thread_id.as_deref().unwrap_or(parent_thread);
-        let outcome =
-            self.children
-                .spawn_completed(parent_thread, owned, &item_id, &receivers, turn);
-        for receiver in &receivers {
-            if self.children.is_bound(receiver) {
-                self.children
-                    .parents
-                    .insert(receiver.clone(), parent_thread.to_owned());
-            }
-        }
-        self.collect_orphan_child_state();
-        match outcome {
-            Ok(()) => self.ensure_nested_receivers(&receivers).await,
-            Err(reason) => {
-                let confirmed: Vec<String> = receivers
-                    .iter()
-                    .filter(|receiver| self.children.is_bound(receiver))
-                    .cloned()
-                    .collect();
-                let ensure_error = self.ensure_nested_receivers(&confirmed).await.err();
-                let gap_result = self.record_child_spawn_gap(parent_thread, reason).await;
-                if let Some(error) = ensure_error {
-                    return Err(error);
-                }
-                gap_result
-            }
-        }
-    }
-
-    async fn ensure_nested_receivers(&mut self, receivers: &[String]) -> Result<()> {
-        let mut first_error = None;
-        for receiver in receivers {
-            if let Err(error) = Box::pin(self.ensure_child_registered(receiver)).await
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(())
-    }
-
     async fn record_child_spawn_gap(&mut self, parent_thread: &str, reason: &str) -> Result<()> {
         if self.child_states.contains_key(parent_thread) {
             let host = self.host.clone();
             let credential = self.credential.clone();
             let sink = &mut self.sink;
             if let Some(state) = self.child_states.get_mut(parent_thread) {
-                return state.record_gap(sink, &host, &credential, reason).await;
+                return state
+                    .stream_source(sink, &host, &credential)
+                    .record_gap(reason)
+                    .await;
             }
         }
         self.record_gap(reason).await
@@ -2077,18 +1869,9 @@ impl<'a> SubAgentActivity<'a> {
 /// Encoded size of one buffered child frame, shared by buffering,
 /// flushing, and overflow accounting so discarded bytes are released exactly.
 fn child_frame_size(frame: &BufferedNativeFrame) -> usize {
-    match frame {
-        BufferedNativeFrame::Notification { method, params } => {
-            serde_json::to_vec(&json!({"method": method, "params": params}))
-                .map(|bytes| bytes.len())
-                .unwrap_or(256)
-        }
-        BufferedNativeFrame::Request { id, method, params } => {
-            serde_json::to_vec(&json!({"id": id, "method": method, "params": params}))
-                .map(|bytes| bytes.len())
-                .unwrap_or(256)
-        }
-    }
+    serde_json::to_vec(frame)
+        .map(|bytes| bytes.len())
+        .unwrap_or(256)
 }
 
 /// The exact already-selected native turn id for a child message: the
