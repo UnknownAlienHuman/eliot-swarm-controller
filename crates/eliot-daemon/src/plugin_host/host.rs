@@ -5453,16 +5453,56 @@ fn add_checkout_evidence_environment(
 [ "$1" = committed ] || exit 0
 while read -r old new ref; do
     [ "$ref" = HEAD ] || continue
-    case "$new" in ref:refs/heads/*) ;; *) continue ;; esac
+    case "$new" in
+        ref:refs/heads/*) destination=${new#ref:refs/heads/}; detached=0 ;;
+        *)
+            case "${#new}:$new" in
+                40:*|64:*) ;;
+                *) continue ;;
+            esac
+            case "$new" in *[!0123456789abcdefABCDEF]*) continue ;; esac
+            destination=
+            detached=1
+            ;;
+    esac
+    if [ "$detached" = 0 ]; then [ -n "$destination" ] || continue; fi
     dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || exit 0
     expected=$(unset $(git rev-parse --local-env-vars); git -C "$ELIOT_CHECKOUT_WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
     [ "$dir" = "$expected" ] || exit 0
     row=$(git reflog show -1 --date=unix --format="%gs%x09%gD%x09%H" HEAD 2>/dev/null) || exit 0
     [ -n "$row" ] || exit 0
+    subject=${row%%$(printf '\t')*}
+    tail=${row#*$(printf '\t')}
+    selector=${tail%%$(printf '\t')*}
+    commit=${tail#*$(printf '\t')}
+    [ "$commit" != "$tail" ] || exit 0
+    case "$commit" in *$(printf '\t')*) exit 0 ;; esac
+    case "$subject" in
+        "checkout: moving from "*)
+            if [ -z "$destination" ]; then
+                case "$subject" in *" to "*) destination=${subject##* to } ;; *) exit 0 ;; esac
+                if [ "$destination" = HEAD ]; then
+                    [ "$commit" = "$new" ] || exit 0
+                    destination=$new
+                else
+                    [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
+                    case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
+                    [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
+                fi
+            fi
+            ;;
+        "commit: "*)
+            [ "$detached" = 1 ] && [ "${#old}" = "${#new}" ] || exit 0
+            case "$old" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
+            [ "$commit" = "$new" ] || exit 0
+            destination="commit:$old:$new"
+            ;;
+        *) exit 0 ;;
+    esac
     path="$dir/swarm-checkouts-$ELIOT_CHECKOUT_START"
     [ ! -L "$path" ] || exit 0
     if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge 65536 ]; then exit 0; fi
-    printf "%s\t%s\n" "${new#ref:refs/heads/}" "$row" >> "$path"
+    printf "%s\t%s\n" "$destination" "$row" >> "$path"
 done
 exit 0' --"#;
     // Git runs a simple executable path directly, but invokes sh.exe for

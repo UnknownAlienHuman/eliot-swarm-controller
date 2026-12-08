@@ -678,12 +678,15 @@ impl Store {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
-                "SELECT COALESCE(
+                "SELECT CASE WHEN json_extract(outcome, '$.verified_creation.state') = 'verified_detached'
+                              OR (json_extract(outcome, '$.stage') = 'creation'
+                                  AND json_extract(outcome, '$.result.state') = 'verified_detached')
+                         THEN NULL ELSE COALESCE(
                      json_extract(outcome, '$.verified_creation.branch'),
                      CASE WHEN json_extract(outcome, '$.stage') = 'creation'
                                AND json_extract(outcome, '$.result.state') = 'verified'
                           THEN json_extract(outcome, '$.result.branch') END,
-                     requested_branch)
+                     requested_branch) END
                  FROM workspaces
                  WHERE worktree_path = ?1 AND phase = 'ready'",
                 [workspace],

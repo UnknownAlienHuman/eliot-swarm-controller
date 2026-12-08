@@ -104,9 +104,22 @@ pub(super) fn workspace_from_row(
 
 pub(super) struct NativeBranchCheckout<'a> {
     pub branch: &'a str,
+    pub detached: bool,
     pub cwd: std::borrow::Cow<'a, str>,
     pub started_at_ms: i64,
     pub completed_at_ms: i64,
+}
+
+pub(super) fn checkout_target_matches(checkout: &NativeBranchCheckout<'_>, target: &str) -> bool {
+    if !checkout.detached {
+        return checkout.branch == target;
+    }
+    matches!(target.len(), 40 | 64)
+        && target.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (7..=target.len()).contains(&checkout.branch.len())
+        && target
+            .get(..checkout.branch.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(checkout.branch))
 }
 
 /// Both recovery discovery and the transactional workspace gate use the same
@@ -132,7 +145,7 @@ pub(super) fn native_branch_checkout<'a>(
     }
 
     let fact = &terminal["git_branch_switch"];
-    let (branch, cwd, started_at_ms, completed_at_ms) = if !fact.is_null() {
+    let (branch, detached, cwd, started_at_ms, completed_at_ms) = if !fact.is_null() {
         let cwd = fact["cwd"].as_str()?;
         if tool != "commandExecution"
             || terminal["exit_code"].as_i64() != Some(0)
@@ -144,6 +157,7 @@ pub(super) fn native_branch_checkout<'a>(
         }
         (
             fact["branch"].as_str()?,
+            false,
             cwd.into(),
             start["native_at_ms"].as_i64().unwrap_or(start_ts),
             fact["native_at_ms"].as_i64()?,
@@ -159,9 +173,10 @@ pub(super) fn native_branch_checkout<'a>(
         {
             return None;
         }
-        let (branch, cwd) = codex_git_checkout(command, start["cwd"].as_str()?)?;
+        let (branch, cwd, detached) = codex_git_checkout(command, start["cwd"].as_str()?)?;
         (
             branch,
+            detached,
             cwd,
             start["native_at_ms"].as_i64().unwrap_or(start_ts),
             terminal["native_at_ms"].as_i64()?,
@@ -175,12 +190,13 @@ pub(super) fn native_branch_checkout<'a>(
         {
             return None;
         }
-        let (branch, cwd) = direct_git_checkout(
+        let (branch, cwd, detached) = direct_git_checkout(
             start["command"].as_str()?,
             terminal["shell_execution_cwd"].as_str()?,
         )?;
         (
             branch,
+            detached,
             cwd,
             start["native_at_ms"].as_i64()?,
             terminal["native_at_ms"].as_i64()?,
@@ -191,6 +207,7 @@ pub(super) fn native_branch_checkout<'a>(
         && started_at_ms <= completed_at_ms)
         .then_some(NativeBranchCheckout {
             branch,
+            detached,
             cwd,
             started_at_ms,
             completed_at_ms,
@@ -200,7 +217,7 @@ pub(super) fn native_branch_checkout<'a>(
 fn codex_git_checkout<'a>(
     command: &'a str,
     native_cwd: &'a str,
-) -> Option<(&'a str, std::borrow::Cow<'a, str>)> {
+) -> Option<(&'a str, std::borrow::Cow<'a, str>, bool)> {
     if !cfg!(windows) {
         return direct_git_checkout(command, native_cwd);
     }
@@ -230,7 +247,7 @@ fn codex_git_checkout<'a>(
 fn direct_git_checkout<'a>(
     command: &'a str,
     native_cwd: &'a str,
-) -> Option<(&'a str, std::borrow::Cow<'a, str>)> {
+) -> Option<(&'a str, std::borrow::Cow<'a, str>, bool)> {
     let words = literal_checkout_words(command)?;
     let mut cwd = std::borrow::Cow::Borrowed(native_cwd);
     let git = match words.as_slice() {
@@ -250,7 +267,7 @@ fn direct_git_checkout<'a>(
         }
         args => args,
     };
-    let branch = match args {
+    let (branch, detached) = match args {
         ["switch" | "checkout", branch]
         | [
             "switch",
@@ -258,7 +275,7 @@ fn direct_git_checkout<'a>(
             branch,
         ]
         | ["checkout", "-b" | "-B", branch]
-        | ["branch", "-m" | "-M" | "--move" | "--force-move", branch] => *branch,
+        | ["branch", "-m" | "-M" | "--move" | "--force-move", branch] => (*branch, false),
         [
             "switch",
             "-c" | "-C" | "--create" | "--force-create",
@@ -268,18 +285,25 @@ fn direct_git_checkout<'a>(
         | ["checkout", "-b" | "-B", branch, start_point]
             if !start_point.starts_with('-') =>
         {
-            *branch
+            (*branch, false)
+        }
+        ["switch" | "checkout", "--detach", oid]
+            if (7..=64).contains(&oid.len())
+                && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            (*oid, true)
         }
         _ => return None,
     };
-    if branch
-        .chars()
-        .any(|ch| !ch.is_alphanumeric() && !matches!(ch, '.' | '-' | '_' | '/'))
-        || core::api::validate_integration_branch(branch).is_err()
+    if !detached
+        && (branch
+            .chars()
+            .any(|ch| !ch.is_alphanumeric() && !matches!(ch, '.' | '-' | '_' | '/'))
+            || core::api::validate_integration_branch(branch).is_err())
     {
         return None;
     }
-    Some((branch, cwd))
+    Some((branch, cwd, detached))
 }
 
 fn literal_checkout_words(mut rest: &str) -> Option<Vec<&str>> {
@@ -350,15 +374,25 @@ fn checkout_directory(base: &str, directory: &str) -> Option<String> {
         .ok()
 }
 
-fn valid_branch_switch_evidence(
+struct CheckoutEvidence<'a> {
+    target: &'a str,
+    git_checkout: Option<&'a core::WorkspaceGitCheckout>,
+    native_event_seq: Option<i64>,
+    native_start_seq: Option<i64>,
+    native_generation: Option<i64>,
+    native_at_ms: Option<i64>,
+    native_started_at_ms: Option<i64>,
+}
+
+fn valid_checkout_evidence(
     tx: &Transaction<'_>,
     agent: i64,
-    drift: &core::WorkspaceBranchDrift,
     workspace: &str,
+    evidence: CheckoutEvidence<'_>,
 ) -> Result<bool> {
-    if let Some(proof) = &drift.git_checkout {
+    if let Some(proof) = evidence.git_checkout {
         validate_git_oid(&proof.head)?;
-        let Some(generation) = drift.native_generation else {
+        let Some(generation) = evidence.native_generation else {
             return Ok(false);
         };
         // The workspace manager matches the live checkout and its reflog to
@@ -384,19 +418,17 @@ fn valid_branch_switch_evidence(
         Some(generation),
         Some(completed_at),
         Some(started_at),
-        Some(from_branch),
     ) = (
-        drift.native_event_seq,
-        drift.native_start_seq,
-        drift.native_generation,
-        drift.native_at_ms,
-        drift.native_started_at_ms,
-        drift.native_from_branch.as_deref(),
+        evidence.native_event_seq,
+        evidence.native_start_seq,
+        evidence.native_generation,
+        evidence.native_at_ms,
+        evidence.native_started_at_ms,
     )
     else {
         return Ok(false);
     };
-    if start_seq >= terminal_seq || from_branch == drift.observed_branch {
+    if start_seq >= terminal_seq {
         return Ok(false);
     }
     let pair: Option<(String, i64, String)> = tx
@@ -429,12 +461,102 @@ fn valid_branch_switch_evidence(
     })?;
     Ok(
         native_branch_checkout(&start, &terminal, start_ts).is_some_and(|checkout| {
-            checkout.branch == drift.observed_branch
+            checkout_target_matches(&checkout, evidence.target)
                 && core::workspace_path_key(&checkout.cwd) == core::workspace_path_key(workspace)
                 && checkout.started_at_ms == started_at
                 && checkout.completed_at_ms == completed_at
         }),
     )
+}
+
+fn valid_branch_switch_evidence(
+    tx: &Transaction<'_>,
+    agent: i64,
+    drift: &core::WorkspaceBranchDrift,
+    workspace: &str,
+) -> Result<bool> {
+    if drift.native_from_branch.as_deref() == Some(drift.observed_branch.as_str()) {
+        return Ok(false);
+    }
+    valid_checkout_evidence(
+        tx,
+        agent,
+        workspace,
+        CheckoutEvidence {
+            target: &drift.observed_branch,
+            git_checkout: drift.git_checkout.as_ref(),
+            native_event_seq: drift.native_event_seq,
+            native_start_seq: drift.native_start_seq,
+            native_generation: drift.native_generation,
+            native_at_ms: drift.native_at_ms,
+            native_started_at_ms: drift.native_started_at_ms,
+        },
+    )
+}
+
+fn prior_workspace_ready_result(workspace: &WorkspacePreparation) -> Option<&Value> {
+    let outcome = workspace
+        .outcome
+        .as_ref()?
+        .get("resume_previous")?
+        .get("outcome")?;
+    (outcome["stage"] == "creation")
+        .then(|| outcome.get("result"))
+        .flatten()
+        .filter(|result| {
+            matches!(
+                result["state"].as_str(),
+                Some("verified" | "verified_detached")
+            )
+        })
+        .or_else(|| outcome.get("verified_creation"))
+}
+
+fn prior_workspace_head_identity(
+    workspace: &WorkspacePreparation,
+) -> Option<core::WorkspaceHeadIdentity> {
+    let result = prior_workspace_ready_result(workspace)?;
+    let head = result.get("head")?.as_str()?.to_owned();
+    match result.get("state")?.as_str()? {
+        "verified" => Some(core::WorkspaceHeadIdentity::Symbolic {
+            branch: result.get("branch")?.as_str()?.to_owned(),
+            head,
+        }),
+        "verified_detached" => Some(core::WorkspaceHeadIdentity::Detached { head }),
+        _ => None,
+    }
+}
+
+fn prior_workspace_detached_drift(
+    workspace: &WorkspacePreparation,
+) -> Option<core::WorkspaceDetachedDrift> {
+    let result = prior_workspace_ready_result(workspace)?;
+    (result["state"] == "verified_detached")
+        .then(|| result.get("checkout_drift"))
+        .flatten()
+        .and_then(|drift| serde_json::from_value(drift.clone()).ok())
+}
+
+fn prior_detached_start_applied(
+    tx: &Transaction<'_>,
+    agent: i64,
+    workspace: &WorkspacePreparation,
+) -> Result<bool> {
+    let Some(start) = workspace
+        .outcome
+        .as_ref()
+        .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str())
+    else {
+        return Ok(false);
+    };
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM commands
+         WHERE id=?1 AND target=?2 AND generation=?3 AND state='applied'
+           AND verb IN ('launch','resume'))",
+        params![start, agent, workspace.target_generation.saturating_sub(1)],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
 }
 
 pub(super) fn load_workspace(
@@ -1545,14 +1667,23 @@ fn preserve_verified_creation(previous: Option<&Value>, outcome: &mut Value) {
     let current = (outcome["stage"] == "creation")
         .then(|| outcome.get("result"))
         .flatten()
-        .filter(|result| result["state"] == "verified");
+        .filter(|result| {
+            matches!(
+                result["state"].as_str(),
+                Some("verified" | "verified_detached")
+            )
+        });
     let prior = previous.and_then(|value| {
-        value.get("verified_creation").or_else(|| {
-            (value["stage"] == "creation")
-                .then(|| value.get("result"))
-                .flatten()
-                .filter(|result| result["state"] == "verified")
-        })
+        (value["stage"] == "creation")
+            .then(|| value.get("result"))
+            .flatten()
+            .filter(|result| {
+                matches!(
+                    result["state"].as_str(),
+                    Some("verified" | "verified_detached")
+                )
+            })
+            .or_else(|| value.get("verified_creation"))
     });
     if let Some(verified) = current.or(prior) {
         outcome["verified_creation"] = verified.clone();
@@ -3637,6 +3768,103 @@ impl Store {
                                 json!({"command_id": command_id, "reason": "exact_workspace_creation_readback"}),
                             )?);
                         }
+                    }
+                    WorkspaceCreationOutcome::VerifiedDetached {
+                        repo_path,
+                        repo_common_dir,
+                        worktree_path,
+                        head,
+                        worktree_identity,
+                        checkout_drift,
+                    } => {
+                        validate_git_oid(&head)?;
+                        let prior = prior_workspace_head_identity(&workspace);
+                        let prior_detached_proof = prior_workspace_detached_drift(&workspace);
+                        let owner = load_agent_by_num(&tx, agent_num)?;
+                        let owner_ready = owner.is_some_and(|agent| {
+                            command.command.generation == Some(agent.generation)
+                                && agent.is_terminal()
+                                && agent.active_turn.is_none()
+                                && agent.workspace.as_deref()
+                                    == Some(workspace.worktree_path.as_str())
+                        });
+                        let identity_valid = match checkout_drift {
+                            Some(drift) => {
+                                let reflog_target = drift.reflog_to.as_bytes();
+                                let inherited = matches!(
+                                    prior,
+                                    Some(core::WorkspaceHeadIdentity::Detached { .. })
+                                ) && prior_detached_proof.as_ref() == Some(&drift);
+                                let head_valid = if inherited {
+                                    match prior.as_ref() {
+                                        Some(core::WorkspaceHeadIdentity::Detached {
+                                            head: prior_head,
+                                        }) => {
+                                            head == *prior_head
+                                                || prior_detached_start_applied(
+                                                    &tx, agent_num, &workspace,
+                                                )?
+                                        }
+                                        _ => false,
+                                    }
+                                } else {
+                                    prior.as_ref() == Some(&drift.prior)
+                                        && (head == drift.reflog_to
+                                            || prior_detached_start_applied(
+                                                &tx, agent_num, &workspace,
+                                            )?)
+                                        && drift
+                                            .git_checkout
+                                            .as_ref()
+                                            .is_none_or(|proof| proof.head == drift.reflog_to)
+                                        && drift.native_generation == command.command.generation
+                                };
+                                drift.original_branch == workspace.requested_branch
+                                    && !drift.reflog_from.is_empty()
+                                    && drift.reflog_from != drift.reflog_to
+                                    && (7..=64).contains(&reflog_target.len())
+                                    && reflog_target.iter().all(u8::is_ascii_hexdigit)
+                                    && head_valid
+                                    && (!inherited
+                                        || drift.native_generation.is_some_and(|generation| {
+                                            generation < workspace.target_generation
+                                        }))
+                                    && valid_checkout_evidence(
+                                        &tx,
+                                        agent_num,
+                                        &workspace.worktree_path,
+                                        CheckoutEvidence {
+                                            target: &drift.reflog_to,
+                                            git_checkout: drift.git_checkout.as_ref(),
+                                            native_event_seq: drift.native_event_seq,
+                                            native_start_seq: drift.native_start_seq,
+                                            native_generation: drift.native_generation,
+                                            native_at_ms: drift.native_at_ms,
+                                            native_started_at_ms: drift.native_started_at_ms,
+                                        },
+                                    )?
+                            }
+                            None => false,
+                        };
+                        if !reuse
+                            || command.command.verb != "resume"
+                            || !matches!(
+                                command.state,
+                                CommandState::Accepted | CommandState::Queued
+                            )
+                            || !owner_ready
+                            || worktree_identity.is_some()
+                            || repo_path != workspace.repo_path
+                            || repo_common_dir != workspace.repo_common_dir
+                            || worktree_path != workspace.worktree_path
+                            || !identity_valid
+                        {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "detached Workspace readback does not match its retained custody",
+                            ));
+                        }
+                        workspace.phase = WorkspacePhase::Ready;
                     }
                     WorkspaceCreationOutcome::Failed { .. } => {
                         if old.phase == WorkspacePhase::Unknown

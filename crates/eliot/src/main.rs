@@ -25,7 +25,7 @@ fn main() -> ExitCode {
         && env::var_os("ELIOT_CHECKOUT_START").is_some()
         && env::var_os("ELIOT_CHECKOUT_WORKTREE").is_some()
     {
-        record_checkout_hook(status.to_str() == Some("committed"));
+        record_git_head_hook(status.to_str() == Some("committed"));
         return ExitCode::SUCCESS;
     }
     let mut arguments = env::args_os();
@@ -235,10 +235,10 @@ fn main() -> ExitCode {
 
 /// Git invokes the named reference-transaction hook with its phase as argv[1].
 /// Errors are advisory: a failed hook never turns a successful Git operation
-/// into a failure. Resume still requires this exact evidence or a native tool
-/// receipt for every changed checkout.
+/// into a failure. Resume requires exact checkout evidence and each detached
+/// commit's old and new OIDs bound to its reflog row.
 #[cfg(windows)]
-fn record_checkout_hook(committed: bool) {
+fn record_git_head_hook(committed: bool) {
     use std::io::Read;
 
     if !committed {
@@ -262,19 +262,27 @@ fn record_checkout_hook(committed: bool) {
     {
         return;
     }
-    let Some(branch) = input.lines().find_map(|line| {
+    let Some((old, new, receipt)) = input.lines().find_map(|line| {
         let mut fields = line.split(' ');
-        let _old = fields.next()?;
+        let old = fields.next()?;
         let new = fields.next()?;
-        (fields.next() == Some("HEAD") && fields.next().is_none())
-            .then(|| new.strip_prefix("ref:refs/heads/"))
-            .flatten()
+        if fields.next() != Some("HEAD") || fields.next().is_some() {
+            return None;
+        }
+        let receipt = if let Some(branch) = new.strip_prefix("ref:refs/heads/") {
+            (!branch.is_empty() && !branch.contains(['\t', '\r', '\n']))
+                .then(|| branch.to_owned())?
+        } else if (new.len() == 40 || new.len() == 64)
+            && new.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            String::new()
+        } else {
+            return None;
+        };
+        Some((old, new, receipt))
     }) else {
         return;
     };
-    if branch.is_empty() || branch.contains(['\t', '\r', '\n']) {
-        return;
-    }
     let Some(local) = git_hook_output(&["rev-parse", "--local-env-vars"], None, &[]) else {
         return;
     };
@@ -314,9 +322,42 @@ fn record_checkout_hook(committed: bool) {
     ) else {
         return;
     };
-    if row.is_empty() || !row.starts_with("checkout: moving from ") {
+    let Some((subject, _selector, commit)) = row.split_once('\t').and_then(|(subject, tail)| {
+        let (selector, commit) = tail.split_once('\t')?;
+        (!commit.contains(['\t', '\r', '\n'])).then_some((subject, selector, commit))
+    }) else {
         return;
-    }
+    };
+    let receipt = if subject.starts_with("checkout: moving from ") {
+        if !receipt.is_empty() {
+            receipt
+        } else {
+            let Some(destination) = subject.rsplit_once(" to ").map(|(_, token)| token) else {
+                return;
+            };
+            if destination == "HEAD" && commit == new {
+                new.to_owned()
+            } else if (7..=64).contains(&destination.len())
+                && destination.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && new.starts_with(destination)
+                && commit == new
+            {
+                destination.to_owned()
+            } else {
+                return;
+            }
+        }
+    } else if subject.starts_with("commit: ")
+        && receipt.is_empty()
+        && old.len() == new.len()
+        && matches!(new.len(), 40 | 64)
+        && old.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && commit == new
+    {
+        format!("commit:{old}:{new}")
+    } else {
+        return;
+    };
     let path = dir.join(format!("swarm-checkouts-{start}"));
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && metadata.len() < 65_536 => {}
@@ -329,12 +370,12 @@ fn record_checkout_hook(committed: bool) {
         .open(path)
     {
         use std::io::Write;
-        let _ = writeln!(file, "{branch}\t{row}");
+        let _ = writeln!(file, "{receipt}\t{row}");
     }
 }
 
 #[cfg(not(windows))]
-fn record_checkout_hook(_: bool) {}
+fn record_git_head_hook(_: bool) {}
 
 #[cfg(windows)]
 #[expect(

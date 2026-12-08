@@ -2974,6 +2974,25 @@ impl TaskControlReader<'_> {
             .map_err(sql_error!())
     }
 
+    pub fn detached_workspace_agent(&self) -> Result<Option<i64>> {
+        self.0
+            .query_row(
+                "SELECT w.agent FROM workspaces w
+                 WHERE w.phase!='removed'
+                   AND (json_extract(w.outcome,'$.verified_creation.state')='verified_detached'
+                     OR (json_extract(w.outcome,'$.stage')='creation'
+                         AND json_extract(w.outcome,'$.result.state')='verified_detached')
+                     OR json_extract(w.outcome,'$.resume_previous.outcome.verified_creation.state')='verified_detached'
+                     OR (json_extract(w.outcome,'$.resume_previous.outcome.stage')='creation'
+                         AND json_extract(w.outcome,'$.resume_previous.outcome.result.state')='verified_detached'))
+                 ORDER BY w.agent LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
+
     pub fn next_pending(&self, after: i64) -> Result<Option<(i64, String, String)>> {
         self.0
             .query_row(
