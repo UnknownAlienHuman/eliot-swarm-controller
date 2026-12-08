@@ -1227,7 +1227,7 @@ impl Router {
     ) -> Result<Option<SecretScanOutcome>> {
         let runtime = &binding.runtime;
         let scope = &runtime.scope;
-        let (intent, definition, input, registration, frozen_check_inputs) = {
+        let (intent, definition, input, registration, frozen_check_inputs, rework_present) = {
             let store = self.inner.store.lock().await;
             let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
                 Error::new(
@@ -1242,7 +1242,7 @@ impl Router {
                     "Cloud Agent result requires a change Task",
                 ));
             }
-            let (input, _) = store.task_submission_workspace(scope)?;
+            let (input, rework) = store.task_submission_workspace(scope)?;
             let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
             let registration = store
                 .get_project_registration("owner", &intent.project_id)?
@@ -1252,7 +1252,14 @@ impl Router {
                         "Cloud result Project registration is unavailable",
                     )
                 })?;
-            (intent, definition, input, registration, frozen_check_inputs)
+            (
+                intent,
+                definition,
+                input,
+                registration,
+                frozen_check_inputs,
+                rework.is_some(),
+            )
         };
         if intent.intent_kind != eliot_store::TaskIntentKind::Start
             || input.project != registration.id
@@ -1333,6 +1340,16 @@ impl Router {
                 )
             })?;
         if verification_rejection.is_none() {
+            verification_rejection = self
+                .newer_main_result_rejection(
+                    std::path::Path::new(&input.repo_path),
+                    &input.base_oid,
+                    &pinned.commit,
+                    rework_present,
+                )
+                .await?;
+        }
+        if verification_rejection.is_none() {
             verification_rejection = super::goal_scope::task_result_finding(
                 &pinned.paths,
                 &definition.scope,
@@ -1367,6 +1384,35 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&change.events);
+        Ok(None)
+    }
+
+    /// Shared frozen-base admission rule for Task results: an ordinary result
+    /// must not carry main commits newer than its frozen base. Local
+    /// submission inspects the executor worktree; cloud import inspects the
+    /// Project repository holding the pinned commit. Recorded
+    /// integration-rework carries its own publication base and is exempt.
+    async fn newer_main_result_rejection(
+        &self,
+        root: &std::path::Path,
+        base_oid: &str,
+        commit: &str,
+        rework_present: bool,
+    ) -> Result<Option<String>> {
+        if rework_present {
+            return Ok(None);
+        }
+        if self
+            .inner
+            .workspaces
+            .task_result_includes_newer_main(root, base_oid, commit)
+            .await?
+        {
+            return Ok(Some(
+                "Task result includes newer main commits after its frozen base. Reapply only the Task changes onto the frozen base before submitting done."
+                    .to_owned(),
+            ));
+        }
         Ok(None)
     }
 
@@ -1431,17 +1477,16 @@ impl Router {
                 "No committed diff against the Workspace base.".to_owned(),
             ));
         }
-        if rework.is_none()
-            && self
-                .inner
-                .workspaces
-                .task_result_includes_newer_main(&input, &workspace.commit)
-                .await?
+        if let Some(rejection) = self
+            .newer_main_result_rejection(
+                std::path::Path::new(&input.worktree_path),
+                &input.base_oid,
+                &workspace.commit,
+                rework.is_some(),
+            )
+            .await?
         {
-            return Ok(TaskDoneObservation::Unavailable(
-                "Task result includes newer main commits after its frozen base. Reapply only the Task changes onto the frozen base before submitting done."
-                    .to_owned(),
-            ));
+            return Ok(TaskDoneObservation::Unavailable(rejection));
         }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
             .into_iter()
