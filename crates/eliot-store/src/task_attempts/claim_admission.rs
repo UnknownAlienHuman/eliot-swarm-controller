@@ -868,9 +868,8 @@ impl Store {
                 crate::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
                 crate::tasks::pin_task_workflow_tx(tx, &current.task_id, workflow_rev)?;
                 events.extend(persist_task_execution_transition_tx(tx, &review, None, now)?);
-                events.push(insert_daemon_event(
-                    tx, now, "task.aggregate_report_ready", "task", None, None,
-                    json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
+                events.push(insert_task_event(
+                    tx, now, "task.aggregate_report_ready", json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
                 )?);
                 state = review.state;
             }
@@ -973,9 +972,8 @@ impl Store {
                     now,
                 )?;
             }
-            events.push(insert_daemon_event(
-                tx, now, "task.aggregate_review_admitted", "task", None, None,
-                json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
+            events.push(insert_task_event(
+                tx, now, "task.aggregate_review_admitted", json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
             )?);
             Ok(events)
         })

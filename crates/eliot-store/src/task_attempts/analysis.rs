@@ -289,8 +289,7 @@ impl Store {
                 }
             }
             let mut events = persist_task_execution_transition_tx(tx,&transition,None,now)?;
-            let recorded = insert_daemon_event(tx,now,"task.verdict_recorded","task",None,None,
-                json!({"scope":scope,"verdict":verdict}))?;
+            let recorded = insert_task_event(tx,now,"task.verdict_recorded",json!({"scope":scope,"verdict":verdict}))?;
             events.push(recorded.clone());
             if aggregate && request.kind == TaskVerdictKind::Review {
                 super::super::coordination::sync_owner_wait_tx(
@@ -307,16 +306,13 @@ impl Store {
                 super::super::tasks::record_task_queue_ticket_tx(tx, &scope.task, recorded.seq)?;
             }
             if request.verdict == TaskVerdictDecision::Accept && verdict.gate.is_none() {
-                events.push(insert_daemon_event(tx,now,"task.review_accepted","task",None,None,
-                    json!({"scope":scope,"verdict_id":request.id,"subject":request.subject,"decided_by":"auto"}))?);
+                events.push(insert_task_event(tx,now,"task.review_accepted",json!({"scope":scope,"verdict_id":request.id,"subject":request.subject,"decided_by":"auto"}))?);
             }
             if transition.state.status == TaskStatus::Done {
-                events.push(insert_daemon_event(tx,now,"task.done","task",None,None,
-                    json!({"scope":scope,"verdict_id":request.id,"subject":request.subject}))?);
+                events.push(insert_task_event(tx,now,"task.done",json!({"scope":scope,"verdict_id":request.id,"subject":request.subject}))?);
             }
             if let Some(gate) = verdict.gate.as_deref() {
-                events.push(insert_daemon_event(tx,now,"task.verdict_gate","task",None,None,
-                    json!({"scope":scope,"gate":gate,"verdict_id":request.id,"subject":request.subject}))?);
+                events.push(insert_task_event(tx,now,"task.verdict_gate",json!({"scope":scope,"gate":gate,"verdict_id":request.id,"subject":request.subject}))?);
             }
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
@@ -433,9 +429,8 @@ impl Store {
                     }),
                 )?);
             }
-            events.push(insert_daemon_event(
-                tx, now, "task.review_admitted", "task", None, None,
-                json!({"scope":scope,"subject":subject,"independence":independence}),
+            events.push(insert_task_event(
+                tx, now, "task.review_admitted", json!({"scope":scope,"subject":subject,"independence":independence}),
             )?);
             Ok(events)
         })
@@ -555,13 +550,10 @@ impl Store {
             };
             sync_analysis_route_wait_tx(tx, &subject.packet_digest, Some(&wait), now)?;
         }
-        events.push(super::super::insert_daemon_event(
+        events.push(super::super::insert_task_event(
             tx,
             now,
             "task.analysis_admitted",
-            "task",
-            None,
-            None,
             json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
                    "attempt_id": attempt_id, "independence": independence,
                    "secret_scan_receipt": scan_receipt}),
@@ -660,13 +652,10 @@ pub(super) fn record_analyst_exit_tx(
         )?;
         super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
     }
-    Ok(Some(insert_daemon_event(
+    Ok(Some(insert_task_event(
         tx,
         now,
         "task.analyst_failed",
-        "task",
-        None,
-        None,
         json!({"task_id":state.task_id,"attempt_id":analyst.id,"aux_restarts":restarts}),
     )?))
 }
@@ -1230,13 +1219,10 @@ pub(crate) fn apply_review_gate_tx(
         if let Some(verdict_id) = verdict_id {
             super::super::tasks::record_review_owner_approval_tx(tx, task, verdict_id, request)?;
         }
-        let event = insert_daemon_event(
+        let event = insert_task_event(
             tx,
             now,
             "task.review_accepted",
-            "task",
-            None,
-            None,
             json!({"task_id":task,"gate_id":request.gate_id,"verdict_id":verdict_id,"subject":subject,"decided_by":"owner"}),
         )?;
         if transition.state.status == TaskStatus::Queued {
@@ -1244,13 +1230,10 @@ pub(crate) fn apply_review_gate_tx(
         }
         events.push(event);
         if transition.state.status == TaskStatus::Done {
-            events.push(insert_daemon_event(
+            events.push(insert_task_event(
                 tx,
                 now,
                 "task.done",
-                "task",
-                None,
-                None,
                 json!({"task_id":task,"gate_id":request.gate_id,"subject":subject}),
             )?);
         }
@@ -1492,13 +1475,10 @@ pub(super) fn recover_legacy_replacement_tx(
     ));
     state.status = TaskStatus::Held;
     hold_analysis_replacement_tx(tx, &mut state, &packet, now)?;
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         "task.verdict_gate",
-        "task",
-        None,
-        None,
         json!({
             "scope": scope, "gate": "replace_executor", "verdict_id": verdict.request.id,
             "subject": verdict.request.subject,
@@ -1866,9 +1846,8 @@ fn approve_analysis_split_tx(
         },
     )?;
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-    events.push(insert_daemon_event(
-        tx, now, "task.plan_approved", "task", None, None,
-        json!({"task_id":scope.task,"scope":scope,"verdict_id":verdict.request.id,"plan_pending_id":plan.request.id}),
+    events.push(insert_task_event(
+        tx, now, "task.plan_approved", json!({"task_id":scope.task,"scope":scope,"verdict_id":verdict.request.id,"plan_pending_id":plan.request.id}),
     )?);
     Ok(events)
 }
@@ -2126,13 +2105,10 @@ fn apply_analysis_proposal_tx(
         sync_analysis_route_wait_tx(tx, &packet, None, now)?;
     }
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-    events.push(insert_daemon_event(
+    events.push(insert_task_event(
         tx,
         now,
         "task.analysis_resolved",
-        "task",
-        None,
-        None,
         json!({"scope":scope,"verdict_id":verdict.request.id,"status":transition.state.status}),
     )?);
     Ok(events)
@@ -2264,13 +2240,10 @@ pub(super) fn resolve_review_stop_tx(
         super::super::tasks::clear_task_plan_readiness_tx(tx, &scope.task)?;
     }
     let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-    let event = insert_daemon_event(
+    let event = insert_task_event(
         tx,
         now,
         "task.review_rejected",
-        "task",
-        None,
-        None,
         json!({"scope":scope,"verdict_id":verdict_id,"note":verdict.request.note,
             "evidence":verdict.request.evidence,"review_rejects":rejects,"status":transition.state.status}),
     )?;
@@ -2448,13 +2421,10 @@ pub(crate) fn enter_task_analysis_tx(
             )?);
             transition.state.held_reason
         };
-    events.push(insert_daemon_event(
+    events.push(insert_task_event(
         tx,
         now,
         "task.analysis_requested",
-        "task",
-        None,
-        None,
         json!({"scope":scope,"subject":subject,"held_reason":held_reason}),
     )?);
     Ok(events)
