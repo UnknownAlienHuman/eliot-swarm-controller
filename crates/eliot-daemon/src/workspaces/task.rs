@@ -323,12 +323,14 @@ impl WorkspaceManager {
 
     /// An ordinary Task result must not carry commits from main after its frozen base.
     /// Integration rework has a separate, explicitly recorded publication base.
+    /// Local submission inspects the executor worktree; cloud import inspects
+    /// the Project repository holding the pinned commit.
     pub(crate) async fn task_result_includes_newer_main(
         &self,
-        input: &WorkspacePreparationInput,
+        root: &Path,
+        base_oid: &str,
         commit: &str,
     ) -> Result<bool> {
-        let root = Path::new(&input.worktree_path);
         let git = GitProbe::new()?;
         for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
             let main = git
@@ -373,13 +375,13 @@ impl WorkspaceManager {
                     "Task result main ancestry is unavailable",
                 ));
             }
-            if common == input.base_oid {
+            if common == base_oid {
                 continue;
             }
             let newer = git
                 .workspace_command(
                     root,
-                    &["merge-base", "--is-ancestor", &input.base_oid, common],
+                    &["merge-base", "--is-ancestor", base_oid, common],
                     Instant::now() + CLEANUP_TIME,
                 )
                 .await?;
