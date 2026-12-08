@@ -1,6 +1,7 @@
 //! One-call Agent child launch, first input, durable wait and compact result.
 
 use super::{Principal, Router, RpcParams, RpcReply, hierarchy, principal_name};
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, Result, SubmitCommand,
@@ -69,9 +70,8 @@ impl Router {
         // SEND in the same Store transaction as child creation.
         let mut launch = SubmitCommand::new(request.id.clone(), "launch");
         launch.args = args;
-        let params = serde_json::to_value(launch).map_err(|_| {
-            Error::new(ErrorCode::Internal, "child.run launch could not be encoded")
-        })?;
+        let params = serde_json::to_value(launch)
+            .or_json_error(ErrorCode::Internal, "child.run launch could not be encoded")?;
         let submitted: CommandSubmitResponse = serde_json::from_value(
             self.submit_bound(&params, principal, Default::default())
                 .await?,
@@ -333,9 +333,8 @@ impl Router {
             vec![linked.id.clone()],
             Vec::new(),
         );
-        let params = serde_json::to_value(&request).map_err(|_| {
-            Error::new(ErrorCode::Internal, "child.run digest could not be encoded")
-        })?;
+        let params = serde_json::to_value(&request)
+            .or_json_error(ErrorCode::Internal, "child.run digest could not be encoded")?;
         let response: SwarmDigestResponse = serde_json::from_value(
             self.swarm_digest(RpcParams::new(&params), principal)
                 .await?
@@ -600,10 +599,5 @@ fn status_from_wait(entry: &WaitEntryResult) -> Result<ChildRunStatus> {
 }
 
 fn encode_child_run(response: ChildRunResponse) -> Result<RpcReply<ChildRunResponse>> {
-    RpcReply::encode(response).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "child.run response could not be encoded",
-        )
-    })
+    RpcReply::encode_internal(response, "child.run response could not be encoded")
 }

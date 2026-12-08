@@ -2,7 +2,7 @@
 //!
 //! Authentication binds a credential to its principal before RPC and command authorization.
 use super::{Principal, Router, hierarchy::bind_agent_submit};
-use crate::common::secure_eq;
+use crate::common::{OrJsonError, secure_eq};
 use crate::platform::custody::LocalPeer;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
@@ -173,9 +173,7 @@ impl Router {
                     serde_json::from_value(auth.get("remote_call").cloned().ok_or_else(|| {
                         Error::new(ErrorCode::NotAllowed, "remote MCP call context is missing")
                     })?)
-                    .map_err(|_| {
-                        Error::new(ErrorCode::NotAllowed, "invalid remote call context")
-                    })?;
+                    .or_json_error(ErrorCode::NotAllowed, "invalid remote call context")?;
                 remote.validate()?;
                 let now = crate::common::now_ms();
                 if remote.expires_at.saturating_mul(1_000) <= now.max(0) as u64 {

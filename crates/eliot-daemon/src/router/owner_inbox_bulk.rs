@@ -2,6 +2,7 @@ use super::{
     Principal, Router, RpcParams, RpcReply, SubmissionContext,
     contains_known_secret_including_keys, require_owner,
 };
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, Error, Result,
@@ -90,9 +91,8 @@ impl Router {
                     })
                 })
             } else {
-                let params = serde_json::to_value(&decision).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
-                })?;
+                let params = serde_json::to_value(&decision)
+                    .or_json_error(ErrorCode::Internal, "owner decision could not be encoded")?;
                 self.owner_decide(RpcParams::new(&params), principal, context)
                     .await
                     .map(RpcReply::into_value)
@@ -193,12 +193,7 @@ impl Router {
                 Err(error) => result.failed.push(failed_error(item, mutation_id, error)),
             }
         }
-        RpcReply::encode(result).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "owner decision batch could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(result, "owner decision batch could not be encoded")
     }
 }
 

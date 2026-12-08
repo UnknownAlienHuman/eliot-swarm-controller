@@ -8,6 +8,7 @@
 
 use super::auth::{authorize_agent_read_self, authorize_command_read_self};
 use super::*;
+use crate::common::OrJsonError;
 use eliot_core::AgentControl;
 use eliot_core::ErrorCode;
 use eliot_store::Store;
@@ -259,12 +260,10 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
             scopes.push(inherited);
         }
     }
-    serde_json::to_value(scopes).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "child capacity scopes could not be encoded",
-        )
-    })
+    serde_json::to_value(scopes).or_json_error(
+        ErrorCode::Internal,
+        "child capacity scopes could not be encoded",
+    )
 }
 
 /// Agent launch confinement (spec coordination.md "Authority": children
@@ -728,8 +727,7 @@ impl Router {
             crate::common::now_ms(),
         )?;
         self.publish_locked(&change.events);
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode reparent response"))
+        RpcReply::encode_internal(change.value, "cannot encode reparent response")
     }
 
     /// Post-admission scheduling: a selector parent schedules its admitted

@@ -703,12 +703,7 @@ pub(crate) fn checked_route(
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "cannot encode launch arbitration readback",
-        )
-    })
+    RpcReply::encode_internal(value, "cannot encode launch arbitration readback")
 }
 
 fn launch_wait_reason(

@@ -244,8 +244,7 @@ impl Router {
             store.replay_switch(&principal_name(principal), request)?
         };
         if let Some(value) = replay {
-            return RpcReply::encode(value)
-                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch replay"));
+            return RpcReply::encode_internal(value, "cannot encode switch replay");
         }
         let source = {
             let store = self.inner.store.lock().await;
@@ -273,8 +272,7 @@ impl Router {
         let change = {
             let mut store = self.inner.store.lock().await;
             if let Some(value) = store.replay_switch(&principal_name(principal), request)? {
-                return RpcReply::encode(value)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch replay"));
+                return RpcReply::encode_internal(value, "cannot encode switch replay");
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Err(Error::new(
@@ -308,8 +306,7 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch"))
+        RpcReply::encode_internal(change.value, "cannot encode switch")
     }
 
     pub(super) async fn process_switch(&self, id: &str) {

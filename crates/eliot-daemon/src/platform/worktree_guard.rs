@@ -5,6 +5,8 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::path::Path;
 
+use crate::common::OrJsonError;
+
 #[cfg(windows)]
 #[allow(
     unsafe_code,
@@ -169,9 +171,8 @@ mod windows {
                 acls,
                 entries,
             };
-            let value = serde_json::to_value(journal).map_err(|_| {
-                Error::new(ErrorCode::Internal, "worktree ACL journal encoding failed")
-            })?;
+            let value = serde_json::to_value(journal)
+                .or_json_error(ErrorCode::Internal, "worktree ACL journal encoding failed")?;
             if serde_json::to_vec(&value)
                 .map_err(|_| refused("could not serialize the ACL journal"))?
                 .len()
@@ -243,12 +244,10 @@ mod windows {
 
         /// Restore a journal left by restart. Missing entries were removed.
         pub(crate) fn recover(path: &Path, value: &serde_json::Value) -> Result<()> {
-            let journal: Journal = serde_json::from_value(value.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "worktree ACL journal is invalid",
-                )
-            })?;
+            let journal: Journal = serde_json::from_value(value.clone()).or_json_error(
+                ErrorCode::SourceIntegrity,
+                "worktree ACL journal is invalid",
+            )?;
             if serde_json::to_vec(value)
                 .map_err(|_| refused("could not serialize the retained ACL journal"))?
                 .len()

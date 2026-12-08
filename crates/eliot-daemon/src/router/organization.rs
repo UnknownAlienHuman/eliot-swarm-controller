@@ -48,12 +48,7 @@ impl Router {
             self.publish_locked(&change.events);
             change
         };
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "organization mutation could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "organization mutation could not be encoded")
     }
 
     pub(super) async fn chat_attach(

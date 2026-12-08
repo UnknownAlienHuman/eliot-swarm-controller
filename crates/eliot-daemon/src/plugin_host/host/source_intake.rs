@@ -14,7 +14,7 @@ use super::{native_children, source_handoff};
 use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
-use crate::common::{now_ms, secure_eq};
+use crate::common::{OrJsonError, now_ms, secure_eq};
 use crate::git_monitor::GitProbe;
 use crate::monitor::Monitoring;
 
@@ -650,12 +650,10 @@ async fn dispatch_agent_request(
                             serde_json::to_value(HookResponse {
                                 context: change.value,
                             })
-                            .map_err(|_| {
-                                Error::new(
-                                    ErrorCode::Internal,
-                                    "hook context response could not be encoded",
-                                )
-                            })
+                            .or_json_error(
+                                ErrorCode::Internal,
+                                "hook context response could not be encoded",
+                            )
                         }
                         Err(error) => Err(error),
                     },
@@ -951,12 +949,10 @@ pub(crate) async fn task_turn_capture(
 }
 
 fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
-    let mut value = serde_json::to_value(ack).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "events.put acknowledgement could not be encoded",
-        )
-    })?;
+    let mut value = serde_json::to_value(ack).or_json_error(
+        ErrorCode::Internal,
+        "events.put acknowledgement could not be encoded",
+    )?;
     value["batch_digest"] = json!(digest);
     Ok(value)
 }
@@ -1090,19 +1086,15 @@ async fn put_usage_sample(
             "usage.sample binding does not match the current plugin generation",
         ));
     }
-    let mut usage = serde_json::to_value(&request.usage).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "usage.sample payload could not be encoded",
-        )
-    })?;
+    let mut usage = serde_json::to_value(&request.usage).or_json_error(
+        ErrorCode::Invalid,
+        "usage.sample payload could not be encoded",
+    )?;
     SecretPolicy::new(credentials.iter()).redact_values(&mut usage);
-    request.usage = serde_json::from_value(usage).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "usage.sample payload is invalid after redaction",
-        )
-    })?;
+    request.usage = serde_json::from_value(usage).or_json_error(
+        ErrorCode::Invalid,
+        "usage.sample payload is invalid after redaction",
+    )?;
     request.validate()?;
 
     let latest = match timeout_at(until, store.lock()).await {
@@ -1119,12 +1111,10 @@ async fn put_usage_sample(
         )),
     }?;
     monitoring.record_session_usage(bound_agent, bound_generation, latest);
-    serde_json::to_value(SessionUsageSampleAck { accepted: true }).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "usage.sample acknowledgement could not be encoded",
-        )
-    })
+    serde_json::to_value(SessionUsageSampleAck { accepted: true }).or_json_error(
+        ErrorCode::Internal,
+        "usage.sample acknowledgement could not be encoded",
+    )
 }
 
 async fn put_events(

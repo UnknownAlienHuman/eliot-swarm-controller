@@ -906,45 +906,31 @@ impl Router {
             Some(TaskForgeIntent::Branch { old_oid, .. }) => old_oid.as_deref(),
             _ => None,
         };
+        let settle = |outcome| self.settle_forge(&current, outcome);
         match git.branch_tip(head_ref).await {
             Ok(Some(tip)) => match git.branch_reachability(head_ref, new_oid, &tip).await {
-                Ok((observed, true)) => {
-                    self.settle_forge(&current, TaskForgeOutcome::BranchPublished(observed))
-                        .await
-                }
-                Ok((_, false)) if lease_rejected => {
-                    self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
-                        .await
-                }
+                Ok((observed, true)) => settle(TaskForgeOutcome::BranchPublished(observed)).await,
+                Ok((_, false)) if lease_rejected => settle(TaskForgeOutcome::LeaseLost).await,
                 Ok((observed, false))
                     if observed == expected_old.unwrap_or_default()
                         && sender_gone
                         && (!current.sender_started || git.local_endpoint()) =>
                 {
-                    self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+                    settle(TaskForgeOutcome::NotSent).await
                 }
-                Ok(_) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
-                Err(_) => {
-                    self.settle_forge(&current, TaskForgeOutcome::Unreadable)
-                        .await
-                }
+                Ok(_) => settle(TaskForgeOutcome::Unknown).await,
+                Err(_) => settle(TaskForgeOutcome::Unreadable).await,
             },
-            Ok(None) if lease_rejected => {
-                self.settle_forge(&current, TaskForgeOutcome::LeaseLost)
-                    .await
-            }
+            Ok(None) if lease_rejected => settle(TaskForgeOutcome::LeaseLost).await,
             Ok(None)
                 if expected_old.is_none()
                     && sender_gone
                     && (!current.sender_started || git.local_endpoint()) =>
             {
-                self.settle_forge(&current, TaskForgeOutcome::NotSent).await
+                settle(TaskForgeOutcome::NotSent).await
             }
-            Ok(None) => self.settle_forge(&current, TaskForgeOutcome::Unknown).await,
-            Err(_) => {
-                self.settle_forge(&current, TaskForgeOutcome::Unreadable)
-                    .await
-            }
+            Ok(None) => settle(TaskForgeOutcome::Unknown).await,
+            Err(_) => settle(TaskForgeOutcome::Unreadable).await,
         }
     }
 

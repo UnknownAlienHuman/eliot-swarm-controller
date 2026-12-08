@@ -15,6 +15,7 @@
 //! goes to the Owner inbox through the `harness_check` projection.
 
 use super::*;
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use tokio::sync::watch;
 
@@ -1022,12 +1023,10 @@ impl Router {
             id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
-        let params = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "harness check cleanup request is invalid",
-            )
-        })?;
+        let params = serde_json::to_value(request).or_json_error(
+            ErrorCode::Internal,
+            "harness check cleanup request is invalid",
+        )?;
         let id = required_text(&params, "id")?;
         let agent = required_text(&params, "agent")?;
         let deadline = tokio::time::Instant::now() + CHECK_CLEANUP_WAIT;

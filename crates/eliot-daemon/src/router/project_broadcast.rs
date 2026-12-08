@@ -38,11 +38,9 @@ impl Router {
             }
             self.signal_progress();
         }
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "project broadcast response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(
+            change.value,
+            "project broadcast response could not be encoded",
+        )
     }
 }

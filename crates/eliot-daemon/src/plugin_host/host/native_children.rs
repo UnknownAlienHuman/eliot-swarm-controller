@@ -4,7 +4,7 @@
 //! receives no credential and no control verbs.
 
 use super::{Bus, StoreHandle};
-use crate::common::now_ms;
+use crate::common::{OrJsonError, now_ms};
 use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, Error, Result, SecretPolicy, SourceGap};
 use eliot_plugin::protocol::ChildParams;
@@ -34,12 +34,10 @@ pub(super) async fn register_child(
             bus.publish(&change.events);
             let ack = change.value;
             drop(store);
-            serde_json::to_value(ack).map_err(|_| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    "child acknowledgement is unavailable; settle with source.state",
-                )
-            })
+            serde_json::to_value(ack).or_json_error(
+                ErrorCode::Unknown,
+                "child acknowledgement is unavailable; settle with source.state",
+            )
         }
         Err(_) if faulted => Err(Error::new(
             ErrorCode::Unknown,
@@ -74,12 +72,10 @@ pub(super) async fn record_child_gap(
             bus.publish(&change.events);
             let ack = change.value;
             drop(store);
-            serde_json::to_value(ack).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "source.gap acknowledgement could not be encoded",
-                )
-            })
+            serde_json::to_value(ack).or_json_error(
+                ErrorCode::Internal,
+                "source.gap acknowledgement could not be encoded",
+            )
         }
         Err(_) if faulted => Err(Error::new(
             ErrorCode::Unknown,

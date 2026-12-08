@@ -1,5 +1,6 @@
 //! Bounded reads of allow-listed sections from pinned Git task commits.
 use super::*;
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition,
@@ -47,9 +48,8 @@ pub(crate) fn read_task_definition_section(
         }
         _ => {
             let mut value = match section {
-                "definition" => serde_json::to_value(definition).map_err(|_| {
-                    Error::new(ErrorCode::Internal, "Task definition encoding failed")
-                })?,
+                "definition" => serde_json::to_value(definition)
+                    .or_json_error(ErrorCode::Internal, "Task definition encoding failed")?,
                 "criteria" => serde_json::json!(definition.criteria),
                 "scope" => serde_json::json!(definition.scope),
                 "constraints" => serde_json::json!(definition.constraints),

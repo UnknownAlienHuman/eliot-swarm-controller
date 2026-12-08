@@ -29,7 +29,6 @@ impl Router {
             self.reauthorize_remote_on(&store, principal, "project.overview", params.as_value())?;
             store.project_overview(&limits, &request, &store_principal, project_only, now_ms())?
         };
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "project overview could not be encoded"))
+        RpcReply::encode_internal(response, "project overview could not be encoded")
     }
 }

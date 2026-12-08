@@ -175,12 +175,7 @@ impl Router {
             .await
             .read_project_assignment_usage(&request)?;
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "project assignment usage could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "project assignment usage could not be encoded")
     }
 
     pub(super) async fn project_assignment_release(
@@ -332,10 +327,5 @@ impl Router {
 }
 
 fn encode_assignment<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "assignment result could not be encoded",
-        )
-    })
+    RpcReply::encode_internal(value, "assignment result could not be encoded")
 }

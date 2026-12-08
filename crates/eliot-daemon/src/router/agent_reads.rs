@@ -5,7 +5,7 @@ use super::{
     patch_digest, require_owner, task_card,
 };
 use crate::{
-    common::now_ms,
+    common::{OrJsonError, now_ms},
     harness_capabilities::HarnessCapabilities,
     monitor::{Monitoring, ObservationFacts},
 };
@@ -147,12 +147,10 @@ impl Router {
                 "observation page contains unexpected fields",
             ));
         }
-        let page: ObservationPage = serde_json::from_value(raw).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "plugin returned an invalid observation page",
-            )
-        })?;
+        let page: ObservationPage = serde_json::from_value(raw).or_json_error(
+            ErrorCode::SourceIntegrity,
+            "plugin returned an invalid observation page",
+        )?;
         page.validate()?;
         if page.agent_id != agent.id
             || page.generation != agent.generation
@@ -182,9 +180,7 @@ impl Router {
                 "observation page exceeds its byte bound",
             ));
         }
-        let mut value = RpcReply::encode(page).map_err(|_| {
-            Error::new(ErrorCode::Internal, "observation page could not be encoded")
-        })?;
+        let mut value = RpcReply::encode_internal(page, "observation page could not be encoded")?;
         self.redact_native_value(value.as_value_mut());
         Ok(value)
     }
@@ -214,12 +210,10 @@ impl Router {
         };
         page.validate()?;
         serde_json::to_value(page)
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "retained observation page could not be encoded",
-                )
-            })
+            .or_json_error(
+                ErrorCode::Internal,
+                "retained observation page could not be encoded",
+            )
             .map(Some)
     }
 
@@ -1044,12 +1038,7 @@ impl Router {
             request
                 .validate_response(&response)
                 .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
-            RpcReply::encode(response).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "agent.result response could not be encoded",
-                )
-            })
+            RpcReply::encode_internal(response, "agent.result response could not be encoded")
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Agent result reader failed"))?

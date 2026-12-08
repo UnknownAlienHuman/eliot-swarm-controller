@@ -2,6 +2,7 @@
 
 use super::super::Principal;
 use super::{AttentionReport, FrozenReport, ReportPhase, Router};
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs, MailMode, MailSendRequest,
@@ -203,12 +204,10 @@ fn report_args(report: &AttentionReport) -> Result<Value> {
         data,
         key: None,
     })
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "attention event args could not be encoded",
-        )
-    })
+    .or_json_error(
+        ErrorCode::Internal,
+        "attention event args could not be encoded",
+    )
 }
 
 async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
