@@ -2053,8 +2053,15 @@ route, account or profile. They do not infer vendor account identity, entitlemen
 quota. A held scope blocks new launch/send and queued dispatch without native effects;
 plain resume, reads, request replies, interrupt and stop remain available. Resume with
 new text is gated as a linked send. Rate/quota probe and auth/model-removal correction rules are in
-[monitoring](monitoring.md#provider-holds). Holds never trigger automatic route, model
-or account fallback. Billing discovery remains unsupported; provider quota reads back through `harness.quota` and usage totals through `usage.summary`.
+[monitoring](monitoring.md#provider-holds). A hold does not rewrite an existing
+binding. Configured continuation can select another route: ordinary Agents use
+[automatic handoff](#automatic-handoff-918), while Tasks use the accepted Route's
+fallback list and the `replace_executor` Gate described in
+[routing](../swarm/implementation/routing.md#ёмкость-и-выбор). Both paths retain
+their effect and custody checks; a hold alone does not authorize replay of an
+uncertain input.
+Billing discovery remains unsupported; provider quota reads back through
+`harness.quota` and usage totals through `usage.summary`.
 
 ## Plugins
 
@@ -2112,7 +2119,19 @@ diagnosis summary; the full chain lives behind `swarm why`.
 
 Keep Windows paths short; use long-path Git arguments/environment without rewriting
 repository config. Use a separate Cargo target directory per worktree. Executable, argv,
-cwd and env remain separate. Launch/workspace admission never performs an implicit fetch.
+cwd and env remain separate. Ordinary Agent worktree admission uses local Git refs.
+Preparing a new Task workspace calls `fetch_task_base` when there is no
+handoff/rework seed or explicit base. It uses the accepted Project publication
+endpoint named `origin`; with that endpoint, the fetch also applies to report
+Tasks. In the local Task dispatcher, an unavailable origin defers preparation
+after the Attempt and capacity are reserved. The Copilot cloud dispatcher
+records a start refusal for workspace errors other than transient admission
+changes. Without the accepted origin endpoint, this path refuses change Tasks
+and uses the local base for other Task kinds.
+This is a current dependency to remove under the remote-failure boundary in
+[the target architecture](../swarm/ARCHITECTURE.md), not an offline-start guarantee.
+Source: `workspaces/task.rs::prepare_task_workspace` and `fetch_task_base` on
+main `f0814bc8`.
 All persisted fields and frames are bounded. The roadmap determines when each section
 becomes implemented; absent later features return `unsupported`, not a hidden substitute.
 

@@ -19,6 +19,7 @@
 Донор: `crates/eliot-plugin/src/`, `crates/eliot-daemon/src/platform/`, текущие per-agent плагины; конкретные переносы и удаления — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1029`, `crates/eliot/src/cli/autostart/linux.rs:290`, `crates/eliot-daemon/src/platform/custody.rs:1025`, `crates/eliot/src/cli/autostart/windows.rs:96`, `crates/eliot-daemon/src/platform/custody.rs:539`, `crates/eliot-daemon/src/platform/windows.rs:698` and `crates/eliot-daemon/src/monitor.rs:2899`.
 The Linux baseline at `811f80576` prepares drain and backup in [update.rs:285](../../../crates/eliot/src/cli/update.rs#L285), waits for the old exit in [update.rs:383](../../../crates/eliot/src/cli/update.rs#L383), and spawns the candidate in a new process group in [operator.rs:516](../../../crates/eliot/src/cli/operator.rs#L516). Host reboot and possibly escaped descendants are distinguished in [custody.rs:1084](../../../crates/eliot-daemon/src/platform/custody.rs#L1084) and [custody.rs:1095](../../../crates/eliot-daemon/src/platform/custody.rs#L1095). The foreground daemon binds the Agent MCP bridge in [daemon.rs:140](../../../crates/eliot/src/cli/daemon.rs#L140) on an ephemeral loopback port in [mcp/http.rs:168](../../../crates/eliot/src/mcp/http.rs#L168).
 Stage 8 callback and committed continuation evidence — [Current source intake at source_intake.rs:650](../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L650), [Existing Task host dispatch at task_runtime.rs:142](../../../crates/eliot-daemon/src/plugin_host/host/task_runtime.rs#L142), [host.rs:2946](../../../plugins/codex/src/host.rs#L2946), [host.rs:858](../../../plugins/codex/src/host.rs#L858).
+Unknown-send Agent adoption limitation on main `f0814bc8`: `plugins/codex/src/host.rs:2303`, `plugins/opencode/src/host.rs:643`, `crates/eliot-daemon/src/plugin_host/host.rs:561` and `crates/eliot-daemon/src/plugin_host/host/runtime_retirement.rs:74`.
 
 ## Граница отказа
 
@@ -46,6 +47,18 @@ Windows uses PID and exact creation FILETIME for process identity. The recorded 
 Windows can activate a packaged shell outside the Agent Job even with breakaway disabled. Swarm removes WindowsApps alias directories from the child PATH for command-capable Agent and Task Attempt processes, keeping the controller directory and the order of every other entry. Frozen workspace setup applies the same filter. Codex and OpenCode resolve their own shell. Swarm leaves OpenCode configuration and template expansion to OpenCode. When those adapters have neither desktop `pwsh.exe` on the child PATH nor built-in Windows PowerShell in the system directory, Swarm refuses before spawn with `native_not_dispatched`. Doctor checks the daemon PATH for the same gap. Metadata, history and recovery readers can still run. Existing Runtimes get this protection on the next generation. A `pwsh.cmd` shim or an explicit shell pin in OpenCode configuration, including managed configuration under `%ProgramData%`, can still call WindowsApps by absolute path. Execution targets that supply their own shell use the target's custody. [Codex 0.174.0 shell lookup](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/shell-command/src/shell_detect.rs#L245-L292), [MSIX execution aliases](https://devblogs.microsoft.com/insidemsix/activation-via-command-line/), [OpenCode shell selection](https://github.com/anomalyco/opencode/blob/v2.4.4/packages/core/src/shell.ts#L847-L865).
 
 For a refused detached Agent adoption, the daemon records the exact retirement intent in its private data directory before stopping the Runtime. The restart custody worker retries against the retained generation, process identity, and local namespace, with at most three failed attempts at least 30 seconds apart. It then raises the custody Owner Envelope and continues observing for exit. Proven exit can settle retirement immediately, including after escalation. Replay of a diagnostic-only batch refused by an already closed source records a rejection and preserves the original journal frame for readback. Other replay failures keep the reservation and its evidence available for the Owner. The daemon logs each retirement failure.
+
+Current limitation on main `f0814bc8`: Codex and OpenCode ordinary Agent
+`runtime.start_readback` returns the retained session only while the adapter's
+session phase is `Ready`. An uncertain native send can latch `Unknown` after a
+previously successful start. During retained detached Agent adoption that phase
+makes readback return null, which becomes `NativeReadback` and enters retirement,
+even if the original Runtime and native session still exist. Task readback does
+not use this Agent phase check. Start identity and the outcome of a later input
+must remain distinct; reattachment must preserve the Store's committed-start,
+native-binding and exact process-identity checks and must not replay that input.
+This source review is not a native crash qualification. Source anchors are in
+the donor paragraph above.
 
 Локальная identity — runtime_id, PID и время старта, на Linux также boot id. Remote runtime использует vendor/external_ref и фактическое состояние провайдера, без выдуманного локального PID.
 
