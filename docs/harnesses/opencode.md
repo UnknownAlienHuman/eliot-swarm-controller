@@ -290,8 +290,11 @@ launcher or a detached command under Agent custody. See
 An OpenCode profile with `[profiles.X.local_provider]` selects one declared
 model using `model = "<provider>/<model>"`. The table contains an `id` slug,
 a syntax-validated npm `package`, an absolute HTTP(S) `base_url`, an optional
-`api_key_env`, and a list of models. Each model has an `id` and optional integer
-`context_limit` and `output_limit`. Model IDs may contain slash segments.
+`api_key_env`, and a list of models. Each model has an `id`, optional integer
+`context_limit` and `output_limit`, and optional `efforts`. Model IDs may contain
+slash segments. Each effort becomes an OpenCode variant of the same id whose request
+body sets `reasoning_effort`; a profile `effort` must name one of the selected model's
+efforts, because OpenCode refuses an undeclared variant at turn time.
 `base_url` rejects userinfo, queries, fragments, and substitutions. The OpenCode
 adapter declares decoding and validation of this payload through its profile
 capability for save and launch admission. Retained startup uses the same decoder

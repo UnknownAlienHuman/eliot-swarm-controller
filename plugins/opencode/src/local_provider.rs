@@ -38,6 +38,15 @@ pub(crate) struct LocalModel {
         skip_serializing_if = "Option::is_none"
     )]
     pub output_limit: Option<u64>,
+    /// Reasoning efforts the endpoint accepts. Each becomes an OpenCode model
+    /// variant of the same id that sends `reasoning_effort`, so a profile
+    /// `effort` can select it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub efforts: Option<Vec<String>>,
 }
 
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -128,6 +137,21 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
             .any(|limit| limit > MAX_SAFE_INTEGER)
         {
             return Err("local provider model limits must be safe JavaScript integers".into());
+        }
+        if let Some(efforts) = &model.efforts {
+            let mut seen = HashSet::new();
+            if efforts.is_empty()
+                || efforts.iter().any(|effort| {
+                    effort.is_empty()
+                        || effort.len() > 128
+                        || effort
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control())
+                        || !seen.insert(effort)
+                })
+            {
+                return Err("local provider model efforts must be distinct non-empty tokens of at most 128 bytes".into());
+            }
         }
     }
     Ok(())
