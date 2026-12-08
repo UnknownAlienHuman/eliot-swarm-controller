@@ -9715,6 +9715,12 @@ fn terminalize_generation_commands(
         if handoff::held_successor_tx(tx, &id)? {
             continue;
         }
+        // A restart preparation owns parked input across the session end:
+        // sealing then adoption promotes it, while cancellation and recovery
+        // settle it. Cancelling here would lose an update-parked SEND.
+        if restart_queue::is_parked(tx, &id)? {
+            continue;
+        }
         let mut outcome = json!({"reason": reason});
         let record = load_command_record(tx, &id)?;
         if let Some(record) = record.filter(|record| {
