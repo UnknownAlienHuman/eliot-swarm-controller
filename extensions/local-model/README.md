@@ -39,7 +39,7 @@ Python 3.9+, standard library only.
 |---|---|---|
 | `status [--json]` | Ready, loading or down; slots, preemptions, GPU and RAM | 0 ready, 5 loading, 3 down |
 | `up [--no-wait]` | Start the server hidden in the background, wait until the model is loaded; print the doctor report on failure | 0, 1, 5 |
-| `down` | Stop this server's process tree only | 0, 1 |
+| `down` | Stop the process tree of the instance this config serves only; refuse when the identity is ambiguous (several trees, or the port held by an outside process and no instance) | 0, 1 |
 | `restart` | `down`, then `up` | as `up` |
 | `doctor [--json] [--lines N]` | Server, processes, port, GPU, config, log tails and known problems with hints | 0 OK, 1 problems |
 | `harness opencode [--apply]` | Swarm profile for OpenCode; `--apply` saves it through `swarm settings save` | 0, 1 |
