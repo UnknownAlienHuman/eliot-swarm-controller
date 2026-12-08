@@ -2237,12 +2237,13 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
-        let runtime_temp =
-            crate::update_backup::prepare_runtime_temp(&self.state.data_root, &binding)?;
+        let scratch = self
+            .ensure_agent_scratch(&agent.id, agent.generation)
+            .await?;
         if let Some(environment) = target_environment.as_object_mut() {
             crate::update_backup::apply_runtime_temp_environment(
                 environment,
-                runtime_temp.as_deref(),
+                Some(scratch.as_str()),
             );
         }
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
@@ -2292,7 +2293,7 @@ impl PluginHost {
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
         let spawned = self
-            .spawn_plugin(&agent, binding, runtime_temp.as_deref())
+            .spawn_plugin(&agent, binding, Some(scratch.as_str()))
             .await;
         let starting = match spawned {
             Ok(child) => {
@@ -3705,6 +3706,44 @@ impl PluginHost {
         Ok((instance_dir, credential))
     }
 
+    /// Managed scratch for one agent generation: `<artifact-root>/scratch`.
+    /// The artifact-root row is the custody record; the scratch directory
+    /// rides inside it and is removed with the agent's artifacts. Fails
+    /// closed when the root is missing or replaced.
+    pub(super) async fn ensure_agent_scratch(
+        &self,
+        agent_id: &str,
+        generation: i64,
+    ) -> Result<String> {
+        let root = self
+            .state
+            .store
+            .lock()
+            .await
+            .agent_artifact_root(agent_id, generation)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Agent has no Swarm-created artifact root",
+                )
+            })?;
+        let path = std::fs::canonicalize(&root.path)
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))?;
+        if crate::platform::script_file::directory_identity(&path)? != root.identity {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Agent artifact root changed",
+            ));
+        }
+        let scratch = path.join("scratch");
+        std::fs::create_dir_all(&scratch)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "agent scratch unavailable"))?;
+        let scratch = scratch
+            .to_str()
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "agent scratch path is not Unicode"))?;
+        Ok(eliot_core::display_path(scratch))
+    }
+
     async fn spawn_plugin(
         &self,
         agent: &Agent,
@@ -3768,8 +3807,13 @@ impl PluginHost {
         self.state.agent_custodies.authorize_owner(peer).await
     }
 
-    fn spawn_plugin_process(&self, harness: &str, workspace: &Path) -> Result<OwnedChild> {
-        let command = self.plugin_command(harness, workspace, false, None)?;
+    fn spawn_plugin_process(
+        &self,
+        harness: &str,
+        workspace: &Path,
+        scratch: Option<&str>,
+    ) -> Result<OwnedChild> {
+        let command = self.plugin_command(harness, workspace, false, scratch)?;
         OwnedChild::spawn(command)
     }
 
@@ -3813,6 +3857,13 @@ impl PluginHost {
             .stderr(Stdio::piped());
         for (name, value) in runtime_temp_entries(runtime_temp) {
             command.env(name, value);
+        }
+        // Rust builds inherit the managed scratch as their target dir, so
+        // agent `target/` output is removed with the agent's artifacts.
+        // An explicit profile CARGO_TARGET_DIR still wins for native
+        // children through target_environment.
+        if let Some(temp) = runtime_temp {
+            command.env("CARGO_TARGET_DIR", temp);
         }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {
