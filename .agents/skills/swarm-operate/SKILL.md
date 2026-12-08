@@ -43,6 +43,7 @@ swarm launch --parent <agent> --text-file prompt.md                  # child of 
 - **Project policy.** Launches inside a registered project become Tasks under its policy. `--no-policy "<reason>"` makes a plain Agent and records the reason.
 - **Inputs.** `--source <path>` delivers a file with its digest. `--wait` blocks until the outcome.
 - **Credentials.** Harnesses use their own native login. Swarm never asks for keys. A missing login surfaces as the harness's own error; the owner signs in.
+- **Local models.** A local model runs through a harness's local provider (an OpenCode `local_provider` profile). The owner extension `swarm extension run local -- status|up|down|doctor|check|harness opencode` manages a Basalt server ([extensions/local-model](../../../extensions/local-model/README.md)). On a refused connection, 503 or cut stream from a local route, run `doctor` and report its verdict instead of retrying blindly; do not restart a shared server unless your task says so.
 
 ## Drive Agents
 

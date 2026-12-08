@@ -1,0 +1,9 @@
+{
+  "backend": "basalt",
+  "exe": "C:/PATH/TO/basalt-vX/bin/basalt.exe",
+  "config": "C:/PATH/TO/basalt-vX/basalt_config.json",
+  "log_dir": "C:/PATH/TO/basalt-vX/logs",
+  "load_timeout_s": 300,
+  "output_limit": 32768,
+  "swarm_profile": "opencode-basalt"
+}
