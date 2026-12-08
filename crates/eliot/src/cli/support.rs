@@ -8,7 +8,8 @@ use eliot_client::{CheckedCallError, CheckedReplyShape};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     Checked, CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
-    CommandSubmitResponse, SwarmWaitRequest, SwarmWaitResponse, TurnGetRequest,
+    CommandSubmitResponse, SwarmWaitRequest, SwarmWaitResponse, TaskTurnControlGetRequest,
+    TaskTurnControlReceipt, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
@@ -459,6 +460,8 @@ pub(super) async fn call_mutation(
             | "cleanup.apply_all"
             | "swarm.handoff"
             | "swarm.switch"
+            | "task.steer"
+            | "task.interrupt"
     );
     let attempt_deadline = if has_readback {
         deadline - (budget / 3).min(Duration::from_secs(5))
@@ -520,6 +523,21 @@ async fn read_mutation(
             let value =
                 read_receipt(data_dir, "launch.intent.get", json!({"id": id}), deadline).await?;
             Ok((value["id"] == id).then_some(value))
+        }
+        "task.steer" | "task.interrupt" => {
+            // The mutation id is the turn-control op id; the receipt has
+            // the exact response shape.
+            let query = TaskTurnControlGetRequest {
+                task_id: params["task_id"].as_str().unwrap_or_default().to_owned(),
+                op_id: id.to_owned(),
+            };
+            query.validate()?;
+            let value =
+                read_receipt(data_dir, "task.turn_control.get", json!(query), deadline).await?;
+            let receipt: TaskTurnControlReceipt = serde_json::from_value(value)
+                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid turn-control readback"))?;
+            query.validate_response(&receipt)?;
+            Ok(Some(json!(receipt)))
         }
         "cleanup.apply" | "cleanup.apply_all" => {
             let value =

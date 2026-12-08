@@ -3,7 +3,7 @@ use crate::data_dir::{DaemonInfo, DataDir};
 use crate::diagnostics::{decode_reply_diagnostics, with_connect_hint};
 use crate::identity::{ClientIdentity, caller_identity_for_target};
 use eliot_core::ErrorCode;
-use eliot_core::api::discovery::is_mutation_id_method;
+use eliot_core::api::discovery::{is_mutation_id_method, method as method_metadata};
 use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
@@ -955,14 +955,10 @@ fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
 }
 
 fn call_timeout(method: &str, params: &Value) -> Duration {
-    if method == "daemon.shutdown" && params.get("backup") == Some(&Value::Bool(true)) {
-        Duration::from_secs(150)
-    } else if matches!(method, "models.catalog" | "harness.list") {
-        // Leave time for IPC and encoding after the shared inventory deadline.
-        Duration::from_secs(95)
-    } else if method == "agent.discover" {
-        // Includes bounded reader shutdown/reaping after the read deadline.
-        Duration::from_secs(45)
+    if method == "daemon.shutdown" && params.get("backup") != Some(&Value::Bool(true)) {
+        // A shutdown without backup replies promptly; only the backup
+        // path waits out the full metadata budget below.
+        DEFAULT_CALL_TIMEOUT
     } else if method == "events.subscribe" {
         let wait_ms = params
             .get("wait_ms")
@@ -976,7 +972,13 @@ fn call_timeout(method: &str, params: &Value) -> Duration {
         // killing the stream with an absolute deadline.
         Duration::from_millis(wait_ms).saturating_add(DEFAULT_CALL_TIMEOUT)
     } else {
-        DEFAULT_CALL_TIMEOUT
+        // Every other method waits out its METHODS budget plus the
+        // historical IPC slack, so the client never cuts a reply the
+        // server legitimately takes longer to produce. Unknown methods
+        // keep the standard timeout.
+        method_metadata(method).map_or(DEFAULT_CALL_TIMEOUT, |entry| {
+            Duration::from_secs(entry.deadline_s).saturating_add(Duration::from_secs(5))
+        })
     }
 }
 
