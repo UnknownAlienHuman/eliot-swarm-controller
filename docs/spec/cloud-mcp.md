@@ -40,10 +40,18 @@ a workaround. [Cloudflare's Managed OAuth documentation](https://developers.clou
 updated 2026-11-03, describes short-lived access tokens with refresh grants and
 requires IdP reauthentication after the grant expires.
 
-After reauthorization, acceptance requires a fresh MCP `initialize` followed by a
-harmless `daemon.status` call through the repaired hosted connector. A successful
-browser login, OAuth discovery response, or daemon `Running` state alone does not
-prove the connector credential works end to end.
+After reauthorization, acceptance is transport-aware and requires a successful
+tool call through the repaired hosted connector. For a client negotiating the
+stateful 2025-06-18 transport, establish a fresh `initialize`/`initialized`
+session, refresh `tools/list`, then call a harmless method allowed by the current
+Grant. A 2026-07-28-or-later stateless client uses per-request version/capability
+metadata and can discover capabilities through `server/discover`; it does not
+perform `initialize` or a persistent session lifecycle. `swarm_search` is suitable when `api.methods` and `api.help` are in
+the Grant; a project-scoped `task.list` is suitable when `task.list` is granted.
+Do not use `daemon.status` as a remote probe: the registry keeps it Owner-only
+and `remote=false`, so a remote denial is expected. A successful browser login,
+OAuth discovery response, `tools/list`, or daemon `Running` state alone does not
+prove that an authorized remote method reached the daemon.
 
 ## Boundary
 
@@ -104,19 +112,31 @@ The in-memory service snapshot is the nullable `cloud_mcp` member of Core's
 startup/running/stopping/failure state, and custody guarantee. `Running` means
 both managed child leaders are alive. It does not prove edge connectivity,
 Access policy propagation, or a successful authenticated remote MCP call. With
-no `[cloud_mcp]` table the member is `null`.
+no `[cloud_mcp]` table the member is `null`. `daemon.status` is Owner-only, so
+remote acceptance uses a granted MCP method instead of this local health view.
 The snapshot exposes no child PID and does not create a local Agent, fake
 cloud-Agent PID, persistence table, or generic service registry.
 
-Cloudflare Access authenticates the remote caller and forwards its signed assertion.
-Configure a separate Access application audience per delegated manager in
-`[cloud_mcp.manager_grants.INSTANCE]`, with `audience`, `subject`, `project`, and
-positive `revision`. The owner audience and grant audiences are distinct. The
-origin selects one configured audience from signed claims. Requests that match
-multiple configured audiences are rejected. Advance the grant revision when
-changing its authority. The Owner assigns it using the project assignment API.
+Cloudflare Access authenticates the HTTP MCP caller and forwards its signed
+assertion. The current HTTP Grant is configured with `[[cloud_mcp.grants]]`:
+each entry binds an exact `issuer` and `subject` to `projects`, `methods`, a
+`rev`, and `expires_utc`. The configured `[cloud_mcp]` origin has one
+`access_audience_tag`; the origin checks that audience along with the issuer
+and expiry, then resolves the current Grant by issuer and subject. The daemon
+also checks that each method is registered for `RemoteManager`, marked
+`remote=true`, listed in the Grant, and in the granted Project scope. `clientInfo`
+does not distinguish callers, so clients authenticated as the same Access
+identity share that identity's Grant.
 
-The HTTP verifier binds the verified subject and audience to the SDK session and carries nonsecret
+The separate `[cloud_mcp.manager_grants.INSTANCE]` setting configures the
+existing project-assignment manager identity (`project`, `audience`, `subject`,
+and positive `revision`). It is not an HTTP MCP Access Grant and cannot replace
+`[[cloud_mcp.grants]]`; its audience is not an alternate audience accepted by
+the current single-audience HTTP origin. Keep this assignment path and its
+configuration distinct from HTTP MCP access.
+
+For stateful clients, the HTTP verifier binds the verified issuer and subject to the SDK session;
+stateless calls verify the identity independently on every request. It carries nonsecret
 connection/call provenance through the existing authenticated Router path, as owned
 by [the API](api.md#mcp-streamablehttp-server). It does not derive identity from
 `clientInfo` or process metadata. The process module owns custody, not an OAuth or
