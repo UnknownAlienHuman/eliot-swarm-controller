@@ -646,7 +646,10 @@ models = [{ id = "test-model", context_limit = 32768, output_limit = 4096 }]
 segments). Swarm generates the isolated
 OpenCode provider entry from `local_provider`: `base_url` becomes
 `settings.baseURL`, `api_key_env` becomes a `{env:NAME}` runtime reference,
-and each model record supplies its native model limits. OpenCode's registered
+and each model record supplies its native model limits. A model's optional
+`efforts = ["low", "high", "xhigh"]` become OpenCode variants that send
+`reasoning_effort`, so the profile `effort` (one of them) selects the server's
+reasoning level. Without `efforts` the profile must omit `effort`. OpenCode's registered
 profile capability decodes and validates the payload, including the npm package
 name, at save and launch admission. Retained startup uses the same adapter-owned
 contract and checks the provider before each isolated config write. It refuses

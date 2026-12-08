@@ -43,6 +43,7 @@ swarm launch --parent <agent> --worktree --text-file prompt.md       # writing c
 - **Project policy.** Owner CLI launches inside a registered project enter its Task policy unless an explicit plain-Agent mode applies. `--no-policy "<reason>"` makes a plain Agent and records the reason. Ordinary Agent children inherit the parent's workspace unless a worktree is requested; use `--worktree` for parallel writers.
 - **Inputs.** `--source <path>` delivers a file with its digest. `--wait` blocks until the outcome.
 - **Credentials.** Harnesses use their native login or an explicitly configured API key. A missing login is resolved through that harness's normal sign-in flow.
+- **Local models.** OpenCode uses a `local_provider` profile. The Owner can run `swarm extension run local -- doctor` for Basalt diagnostics ([setup and commands](../../../extensions/local-model/README.md)); `extension run` rejects Agent and Task contexts. Agents report the route and native failure through their normal work channel. The extension's `check` probes the model API directly; it does not qualify a harness route. Server lifecycle belongs to the Owner's service, separately from Agent lifecycle.
 
 ## Drive Agents
 

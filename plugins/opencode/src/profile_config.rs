@@ -77,14 +77,30 @@ fn route(
         };
         let provider = crate::local_provider::decode_and_validate(payload, pass_env)
             .map_err(|message| field_error("local_provider", &message))?;
-        if !entry
+        let Some(selected) = entry
             .model
             .and_then(split_provider_model)
-            .is_some_and(|(id, model)| provider.contains_model(id, model))
-        {
+            .filter(|(id, _)| *id == provider.id)
+            .and_then(|(_, model)| provider.models.iter().find(|declared| declared.id == model))
+        else {
             return Err(field_error(
                 "model",
                 "a local provider profile must select one of its declared models",
+            ));
+        };
+        // OpenCode refuses a variant the provider does not declare at turn time.
+        if let Some(effort) = entry
+            .effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !selected
+                .efforts
+                .as_ref()
+                .is_some_and(|efforts| efforts.iter().any(|known| known == effort))
+        {
+            return Err(field_error(
+                "effort",
+                "a local provider profile effort must be one of the selected model's efforts",
             ));
         }
         if entry.auth_integration.is_some() {

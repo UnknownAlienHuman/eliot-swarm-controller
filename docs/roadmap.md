@@ -573,6 +573,7 @@ qualification is incomplete; do not describe it as feature complete.
       - A profile selects the harness's local provider and model. Catalog, readiness, limits and errors stay honest.
       - Swarm adds **no backend-specific integrations**: no Strata, Unsloth Studio, LM Studio, llama.cpp, Ollama or vLLM presets, and no management of model servers. The existing `eliot-local` OpenCode path is reduced to one generic OpenAI-compatible provider shape. #408's backend-specific scope is closed.
       - Completion: one real local-model turn per supported harness on an endpoint the owner provides.
+      - Update, 2026-12-08: an Owner extension (`extensions/local-model`) may start, stop and diagnose one local server (Basalt first) and write the OpenCode profile. The daemon still manages no model server. OpenCode with Basalt passed real multi-turn tool-calling Agent turns.
 
 - [ ] **Zed harness (#720): postponed and frozen.** Owner decision, 2026-11-18.
       - **Why:** the installed Zed (1.28.1) can't run its native agent headless, and it exposes no agent ACP server. The #720 design needs a separate host built from Zed's sources. Swarm doesn't build Zed.

@@ -290,13 +290,29 @@ launcher or a detached command under Agent custody. See
 An OpenCode profile with `[profiles.X.local_provider]` selects one declared
 model using `model = "<provider>/<model>"`. The table contains an `id` slug,
 a syntax-validated npm `package`, an absolute HTTP(S) `base_url`, an optional
-`api_key_env`, and a list of models. Each model has an `id` and optional integer
-`context_limit` and `output_limit`. Model IDs may contain slash segments.
+`api_key_env`, and a list of models. Each model has an `id`, optional integer
+`context_limit` and `output_limit`, and optional `efforts`. Model IDs may contain
+slash segments. Each effort becomes an OpenCode variant of the same id whose request
+body sets `reasoning_effort`; a profile `effort` must name one of the selected model's
+efforts, because OpenCode refuses an undeclared variant at turn time. The model
+catalogue of a local-provider profile is its declaration (`<id>/<model>` with its
+efforts): OpenCode 2.4's standalone `model.list` answers before config providers load
+and returns no entries, which left launch `--model`/`--effort` overrides refused.
 `base_url` rejects userinfo, queries, fragments, and substitutions. The OpenCode
 adapter declares decoding and validation of this payload through its profile
 capability for save and launch admission. Retained startup uses the same decoder
 and validation, including npm package grammar and JavaScript integer limits.
 The adapter validates again before each isolated-config write.
+
+Current Task-route limitation: route selection can replace the profile's model while
+retaining its `effort`. Profile save checks the original model; Task startup checks
+model membership but does not apply the Agent path's declared-effort check. A route
+that selects another declared model can therefore carry an effort that model does
+not offer. Until the effective model/effort validation is shared, keep the route model
+aligned with the profile's selected model or omit the profile effort for such routes.
+Source-reviewed on `f0814bc8`: [effective Task profile](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/crates/eliot-daemon/src/router/command/task_execution.rs#L1845-L1884),
+[Task launch](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/plugins/opencode/src/host/task.rs#L645-L652),
+and [Agent admission](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/plugins/opencode/src/host.rs#L1484-L1503).
 
 Swarm generates the OpenCode `providers.<id>` entry with `settings.baseURL`,
 the configured model limits, and `settings.apiKey = "{env:NAME}"` when a key

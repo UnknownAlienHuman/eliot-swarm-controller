@@ -1,17 +1,33 @@
 # Local model servers
 
 A local model server (llama.cpp `llama-server`, vLLM, LM Studio, Unsloth Studio, ...)
-is an inference service, not an Agent harness. Eliot treats it as an adopted or managed
-[proxy/service](../spec/configuration.md#proxies-and-services). Notes here come from v1
-and were not rechecked on 2026-10-26; verify the installed server/model/route before
-implementation.
+provides inference to an Agent harness. The harness plugin owns the session and turns.
+An already-running endpoint can also be declared as an
+[adopted proxy service](../spec/configuration.md#adopted-proxy-services). Daemon-managed
+service launch remains unsupported; the Owner or an external service manager owns the server.
+
+## Owner extension
+
+[`extensions/local-model`](../../extensions/local-model/README.md) is an Owner extension
+(`swarm extension run local -- <command>`) that starts, stops and diagnoses a Basalt server,
+checks its HTTP API with a tool-call exchange and generates an OpenCode `local_provider`
+profile. `harness opencode --apply` saves that profile through the existing settings API.
+The `check` command supplies a fixed tool result itself; it does not run OpenCode or mark
+a route qualified. Harness qualification still follows the rule below.
+
+The extension runs outside the daemon and rejects Agent/Task contexts. Its current stop
+selector matches the executable across server configurations, and its stop confirmation
+is only an unreachable health endpoint. See the [lifecycle limits](../../extensions/local-model/README.md#lifecycle-limits)
+before using it for more than one server. The separate OpenCode observations recorded in
+[PR #2124](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2124) are author-reported
+native runs; they are not results produced by the extension's `check`.
 
 ## Ownership
 
-- adopted/owner-run endpoint: health-check/read-only only; Eliot never starts, stops,
-  restarts or reconfigures it;
-- managed endpoint: separate service custody; stopped only through service lifecycle,
-  never because one Agent stops;
+- the daemon only health-checks an adopted endpoint; it does not start, stop, restart or
+  reconfigure that service;
+- the Owner's service lifecycle is separate from Agent lifecycle; stopping one Agent
+  must leave other users of the endpoint running;
 - sessions/turns remain owned by the harness plugin, not the model server;
 - models sharing one GPU/capacity pool share one proxy scope and hold.
 
@@ -21,8 +37,8 @@ implementation.
   Completions needs an explicitly selected Responses-capable proxy; Eliot never inserts
   one silently.
 - OpenCode/Kilo use their documented OpenAI-compatible provider/base URL mechanism.
-- A profile names the intended server/model/account and Eliot never substitutes a cloud
-  route when it is slow/unavailable/incompatible.
+- A local-provider profile names its intended endpoint and model. The adapter does not
+  substitute a cloud model; Task fallback uses the routes explicitly allowed by its policy.
 
 ## Qualification rules
 
