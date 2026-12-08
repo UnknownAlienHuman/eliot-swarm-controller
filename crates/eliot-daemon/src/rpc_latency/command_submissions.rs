@@ -76,6 +76,22 @@ impl OwnerDecisionBinding {
     }
 }
 
+tokio::task_local! {
+    pub(crate) static OWNER_DECISION: OwnerDecisionBinding;
+}
+
+/// An inbox choice adds this check to the ordinary mutation while it holds the
+/// Store writer. Direct calls continue to use their normal admission rules.
+pub(crate) fn check_binding(store: &Store) -> Result<()> {
+    OWNER_DECISION
+        .try_with(|binding| binding.check(store))
+        .unwrap_or(Ok(()))
+}
+
+pub(crate) fn current_binding() -> Option<OwnerDecisionBinding> {
+    OWNER_DECISION.try_with(Clone::clone).ok()
+}
+
 pub(crate) struct CommandBatchContext {
     pub(crate) mode: Arc<AtomicU8>,
     pub(crate) restart_lease: Arc<Mutex<Option<RestartLease>>>,

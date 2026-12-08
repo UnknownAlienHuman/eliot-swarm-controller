@@ -100,7 +100,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let (mut store, admission) = self.lock_after_task_controls(true).await?;
-        super::owner_inbox::check_binding(&store)?;
+        super::check_binding(&store)?;
         require_local_manager_task_on(&store, principal, &request.task_id)?;
         let change = crate::rpc_latency::measure_admission(|| {
             super::auth::store_as_task_manager(&mut store, principal, |store, name| {
@@ -240,7 +240,7 @@ impl Router {
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let (mut store, admission) = self.lock_after_task_controls(false).await?;
-        super::owner_inbox::check_binding(&store)?;
+        super::check_binding(&store)?;
         let change = crate::rpc_latency::measure_admission(|| {
             super::auth::store_as_task_manager(&mut store, principal, |store, name| {
                 store.edit_task(name, &request, scope_admission, &policy, now_ms())
@@ -278,7 +278,7 @@ impl Router {
             if let Some(receipt) = store.owner_task_action_receipt(id, action)? {
                 return Ok(receipt);
             }
-            super::owner_inbox::check_binding(&store)?;
+            super::check_binding(&store)?;
             let (task, definition) = store.task_definition(task_id)?;
             if task.rev != expected_rev {
                 return Err(Error::new(
@@ -708,7 +708,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let admission = self.inner.store.task_control_journal.admission.lock().await;
         let mut store = self.inner.store.lock().await;
-        super::owner_inbox::check_binding(&store)?;
+        super::check_binding(&store)?;
         // Owner cancellation must still reach Store when an earlier journal
         // record is pending. Store sequences the new obligation after it.
         let change = crate::rpc_latency::measure_admission(|| {

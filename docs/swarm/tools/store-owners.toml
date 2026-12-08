@@ -154,13 +154,13 @@ callers = [
 name = "assignment_admissions"
 owner = "src/assignment.rs"
 legacy_writers = []
-callers = ["src/automation/assignment.rs", "src/router/folder_intake.rs"]
+callers = ["src/router/folder_intake/assignment.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "assignment_legacy_floors"
 owner = "src/assignment.rs"
 legacy_writers = []
-callers = ["src/automation/assignment.rs", "src/router/folder_intake.rs"]
+callers = ["src/router/folder_intake/assignment.rs", "src/router/folder_intake.rs"]
 
 [[table]]
 name = "assignment_waits"

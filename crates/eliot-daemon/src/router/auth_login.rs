@@ -176,7 +176,7 @@ impl Router {
         if !supports_login(harness) {
             return false;
         }
-        let Ok(environment) = super::build_process_environment(snapshot) else {
+        let Ok(environment) = crate::config::build_process_environment(snapshot) else {
             // Invalid frozen environment is a launch error, not a native login request.
             return false;
         };
@@ -278,7 +278,7 @@ impl Router {
             }
             let now = now_ms();
             if inbox_decision {
-                super::owner_inbox::check_binding(&store)?;
+                super::check_binding(&store)?;
             }
             store.request_harness_login(
                 &request.harness,

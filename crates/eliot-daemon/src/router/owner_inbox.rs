@@ -2,6 +2,9 @@ use super::{
     DispatchTarget, Principal, Router, SubmissionContext, registered_method, require_owner,
 };
 use super::{RpcParams, RpcReply};
+use crate::rpc_latency::command_submissions::{
+    OWNER_DECISION, OwnerDecisionBinding, check_binding,
+};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
@@ -19,24 +22,6 @@ use eliot_store::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-
-use crate::rpc_latency::command_submissions::OwnerDecisionBinding as DecisionBinding;
-
-tokio::task_local! {
-    static OWNER_DECISION: DecisionBinding;
-}
-
-/// An inbox choice adds this check to the ordinary mutation while it holds the
-/// Store writer. Direct calls continue to use their normal admission rules.
-pub(crate) fn check_binding(store: &Store) -> Result<()> {
-    OWNER_DECISION
-        .try_with(|binding| binding.check(store))
-        .unwrap_or(Ok(()))
-}
-
-pub(super) fn current_binding() -> Option<DecisionBinding> {
-    OWNER_DECISION.try_with(Clone::clone).ok()
-}
 
 fn decision_reply(snoozed: bool, result: Option<Value>) -> Result<RpcReply<OwnerDecideResponse>> {
     RpcReply::encode(OwnerDecideResponse { snoozed, result })
@@ -212,7 +197,7 @@ impl Router {
         })?;
         let result = OWNER_DECISION
             .scope(
-                DecisionBinding {
+                OwnerDecisionBinding {
                     item: request.item,
                     action_id: id,
                 },

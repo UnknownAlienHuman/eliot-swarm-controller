@@ -57,7 +57,7 @@ const GIT_TIME: Duration = Duration::from_secs(60);
 const MAX_SCRATCH_RECLAIM_DIRECTORIES_PER_PASS: usize = 8;
 const PAGE_SIZE: usize = 100;
 
-use crate::rpc_latency::StoreHandle;
+use crate::rpc_latency::{StoreHandle, command_submissions::check_binding};
 
 pub(crate) struct RemovalPreflight {
     pub(crate) tip: String,
@@ -368,7 +368,7 @@ impl WorkspaceManager {
                 let git = WorkspaceGit::new()?;
                 let outcome = git.verify_absent_removal(preparation).await?;
                 let mut store = self.inner.store.lock().await;
-                crate::router::owner_inbox::check_binding(&store)?;
+                check_binding(&store)?;
                 let change = store.resolve_command_with_absent_removal(
                     request,
                     preparation,
@@ -383,7 +383,7 @@ impl WorkspaceManager {
                 let _gate = slot.gate.clone().lock_owned().await;
                 let preflight = {
                     let store = self.inner.store.lock().await;
-                    crate::router::owner_inbox::check_binding(&store)?;
+                    check_binding(&store)?;
                     store.preflight_workspace_launch_resolution(
                         "owner",
                         request,
@@ -417,7 +417,7 @@ impl WorkspaceManager {
                 ));
             }
             let mut store = self.inner.store.lock().await;
-            crate::router::owner_inbox::check_binding(&store)?;
+            check_binding(&store)?;
             if let Some(value) = store.preflight_workspace_launch_resolution(
                 "owner",
                 request,
@@ -1082,7 +1082,7 @@ impl WorkspaceManager {
         let gate = slot.gate.clone().lock_owned().await;
         if let Some(request) = resolution {
             let store = self.inner.store.lock().await;
-            crate::router::owner_inbox::check_binding(&store)?;
+            check_binding(&store)?;
             if store
                 .preflight_workspace_launch_resolution("owner", request, preparation, now_ms())?
                 .is_some()
@@ -3276,7 +3276,7 @@ fn build_setup_environment(
             "setup requires an exact Agent and positive target generation",
         ));
     }
-    let mut environment = crate::router::build_process_environment(profile)?;
+    let mut environment = crate::config::build_process_environment(profile)?;
     crate::config::verify_stand_native_route(
         stand_store_root,
         profile["harness"].as_str().unwrap_or_default(),

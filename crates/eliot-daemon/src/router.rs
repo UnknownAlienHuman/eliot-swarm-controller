@@ -34,7 +34,7 @@ mod launch_refusal;
 mod loss_recovery;
 mod organization;
 mod overview;
-pub(crate) mod owner_inbox;
+mod owner_inbox;
 mod owner_inbox_bulk;
 mod owner_rules_doctor;
 mod patch_digest;
@@ -65,7 +65,7 @@ mod worker_status;
 #[path = "plugin_host/mod.rs"]
 pub(in crate::router) mod plugin_host;
 
-pub(crate) use plugin_host::build_process_environment;
+use crate::rpc_latency::command_submissions::check_binding;
 
 use crate::harness_capabilities::HarnessCapabilities;
 use agent_reads::FleetObservationCache;
@@ -271,7 +271,7 @@ struct RouterInner {
     cloud_mcp_credential: OnceLock<String>,
     secrets: SecretSet,
     agent_credentials: AgentCredentials,
-    assignment_observations: Mutex<crate::automation::assignment::Observations>,
+    assignment_observations: Mutex<folder_intake::assignment::Observations>,
     catalog_cache: Mutex<catalog::CatalogCache>,
     allowance_reads: Mutex<quota::AllowanceReads>,
     profile_cache: Mutex<crate::config::ProfileCache>,
@@ -2238,7 +2238,7 @@ impl Router {
         request.validate()?;
         let change = {
             let mut store = self.inner.store.lock().await;
-            owner_inbox::check_binding(&store)?;
+            check_binding(&store)?;
             let change = store.clear_provider_hold("owner", &request, now_ms())?;
             self.publish_locked(&change.events);
             change

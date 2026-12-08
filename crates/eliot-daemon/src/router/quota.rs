@@ -1,7 +1,7 @@
 //! Rate-limited native allowance reads shared by the CLI, routing and maintenance.
 
 use super::{Router, now_ms};
-use crate::router::plugin_host::MetadataRoute;
+use crate::config::MetadataRoute;
 use eliot_core::ErrorCode;
 use eliot_core::api::{HARNESS_READ_TTL_MS, HarnessQuotaResponse, harness::QuotaObservation};
 use eliot_core::{Error, FailureOrigin, Result};

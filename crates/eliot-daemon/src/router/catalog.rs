@@ -319,7 +319,7 @@ impl Router {
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
-        let route = crate::router::plugin_host::metadata_route(&profile)?;
+        let route = crate::config::metadata_route(&profile)?;
         if route.identity.is_none() {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -364,7 +364,7 @@ impl Router {
             &mut profile,
             self.inner.stand_store_root.as_deref(),
         )?;
-        let route = crate::router::plugin_host::metadata_route(&profile)?;
+        let route = crate::config::metadata_route(&profile)?;
         self.inner
             .plugin_host
             .qualify_task_hook_config(profile, route.environment, deadline.into())
@@ -1263,7 +1263,7 @@ impl Router {
                     "native model catalogue executable was not discovered",
                 )
             })?;
-            let route = crate::router::plugin_host::metadata_route(&profile)?;
+            let route = crate::config::metadata_route(&profile)?;
             let unverified = || {
                 Error::new(
                     ErrorCode::Unavailable,
@@ -1636,7 +1636,7 @@ impl Router {
         let mut profile = snapshot.ok_or_else(|| {
             Error::new(ErrorCode::ProfileError, "quota requires a native profile")
         })?;
-        let route = crate::router::plugin_host::metadata_route(&profile)?;
+        let route = crate::config::metadata_route(&profile)?;
         // Universal policy, decided before any reader spawns and before any
         // cache access: an external provider route never reports CLI/keyring
         // quota for another route. The refusal flows through the same shaped
@@ -2525,7 +2525,7 @@ fn catalog_source_scope(
     stand_store_root: Option<&std::path::Path>,
 ) -> Option<ModelSourceIdentity> {
     crate::config::capture_native_store_inputs(&mut snapshot, stand_store_root).ok()?;
-    let route = crate::router::plugin_host::metadata_route(&snapshot).ok()?;
+    let route = crate::config::metadata_route(&snapshot).ok()?;
     model_source_identity(
         label,
         &snapshot,

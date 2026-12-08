@@ -43,7 +43,7 @@ impl Router {
                     "native model hold revision is unavailable",
                 )
             })?;
-        let environment = super::build_process_environment(snapshot)?;
+        let environment = crate::config::build_process_environment(snapshot)?;
         let current = tokio::task::spawn_blocking(move || revision(&environment))
             .await
             .ok()
