@@ -45,14 +45,17 @@ impl WorkspaceManager {
         &self,
         task: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let step = self
-            .inner
-            .store
-            .lock()
-            .await
-            .plan_task_cleanup(task, now_ms())?;
-        let Some(step) = step else { return Ok(()) };
+    ) -> Result<bool> {
+        let update_accepted =
+            crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
+                .unwrap_or(false);
+        let step =
+            self.inner
+                .store
+                .lock()
+                .await
+                .plan_task_cleanup(task, now_ms(), update_accepted)?;
+        let Some(step) = step else { return Ok(false) };
         let mut events = Vec::new();
         let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
         events.extend(match result {
@@ -75,7 +78,7 @@ impl WorkspaceManager {
             }
         });
         self.inner.bus.publish(&events);
-        Ok(())
+        Ok(true)
     }
 
     async fn drive_task_cleanup(
@@ -191,12 +194,16 @@ impl WorkspaceManager {
                 "Task cleanup was deferred during daemon shutdown",
             ));
         }
+        let update_accepted =
+            crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
+                .unwrap_or(false);
         let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
             &step.id,
             step.effect,
             &tip,
             &boot_id()?,
             now_ms(),
+            update_accepted,
         )?;
         events.extend(admission.events);
         if !admission.value {

@@ -8,18 +8,6 @@ use super::tasks::{
 };
 use super::*;
 
-// Reader v2 cannot resume transferred custody or an active restart-clean
-// Workspace release. Keep both writes retryable until reader v3 is deployed.
-pub(crate) const TASK_WORKSPACE_READER_V3_WRITES_ENABLED: bool = false;
-
-// A rollback-safe active release has no scheduler deadline until reader v3
-// writes are enabled. Terminal Task cleanup remains available on reader v2.
-const TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED: &str = if TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
-    "1"
-} else {
-    "task_id IN (SELECT id FROM tasks WHERE status IN ('done','cancelled'))"
-};
-
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
@@ -4694,7 +4682,6 @@ pub(super) mod runtime {
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
-                       WHERE {TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED}
                      UNION SELECT t.id FROM tasks t WHERE t.status='held'
                        AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
                        AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
@@ -4766,7 +4753,7 @@ pub(super) mod runtime {
                         UNION ALL SELECT task_id,deadline FROM ({}) WHERE ?6
                              AND task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
-                          WHERE ?4 AND {TASK_WORKSPACE_CLEANUP_WAKE_ALLOWED}
+                          WHERE ?4
                            AND task_id NOT IN (SELECT key FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
@@ -5324,12 +5311,6 @@ mod workspaces {
             }
             let predecessor = workspace_predecessor(tx, &intent)?;
             let copy_from = predecessor.as_ref().filter(|_| bound_branch.is_some());
-            if copy_from.is_some() && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Bound Workspace transfer awaits reader-v3 deployment",
-                ));
-            }
             if let Some(source) = &predecessor {
                 let matches = handoff.is_some_and(|handoff| {
                     source.scope == handoff.source
@@ -5791,12 +5772,6 @@ mod workspaces {
             )
         {
             return Err(unproven());
-        }
-        if bound_branch && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Bound Workspace transfer awaits reader-v3 deployment",
-            ));
         }
         Ok(Some(workspace))
     }

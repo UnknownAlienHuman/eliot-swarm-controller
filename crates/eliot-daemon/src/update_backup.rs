@@ -33,8 +33,9 @@ const STORE_REPLACEMENT: &str = "store-replacement";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Control compatibility version. Version 1 adds adoption frames, version 2
 /// adds bound launch frames, version 3 supports transferred Workspaces, and
-/// version 4 retains the bound launch's check policy on replay.
-pub const CONTROL_READER_VERSION: u8 = 4;
+/// version 4 retains the bound launch's check policy on replay, and version 5
+/// can finish an active restart-clean Workspace release after rollback.
+pub const CONTROL_READER_VERSION: u8 = 5;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -46,6 +47,219 @@ const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
 pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 
 const RUNTIME_RESTORE: &str = "runtime-restore";
+const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
+const UPDATE_ACCEPTED_CANDIDATE: &str = "update-accepted-candidate.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateCandidateAttempt {
+    schema: u8,
+    attempt_id: String,
+    executable_sha256: Option<String>,
+}
+
+/// Record the exact candidate before startup can launch workers. This evidence
+/// lives outside the replaceable Store and survives a daemon restart.
+pub(crate) fn record_update_candidate_attempt(
+    root: &Path,
+    attempt_id: &str,
+    executable_sha256: Option<&str>,
+) -> Result<()> {
+    update_backup_path(root, attempt_id)?;
+    // A failed successor restarts its predecessor without an upgrade attempt.
+    // Save that predecessor's accepted proof before replacing the singleton
+    // candidate marker, so its cleanup can resume after rollback.
+    if let Some(previous) = read_update_candidate_attempt(root)?
+        && previous.executable_sha256.is_some()
+        && candidate_update_accepted(root, &previous)?
+    {
+        let bytes = serde_json::to_vec(&previous)
+            .map_err(|_| Error::new(ErrorCode::Internal, "encode accepted update marker"))?;
+        replace_file_atomically(root, UPDATE_ACCEPTED_CANDIDATE, &bytes, true)?;
+    }
+    let marker = UpdateCandidateAttempt {
+        schema: 1,
+        attempt_id: attempt_id.to_owned(),
+        executable_sha256: executable_sha256.map(str::to_owned),
+    };
+    let bytes = serde_json::to_vec(&marker)
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode update candidate marker"))?;
+    replace_file_atomically(root, UPDATE_CANDIDATE_ATTEMPT, &bytes, true)
+}
+
+/// True only after this image has a durable ready decision and its own rollback
+/// point is gone. A failed successor may have replaced the candidate marker;
+/// the predecessor's accepted marker survives that rollback.
+pub(crate) fn task_workspace_update_accepted(root: &Path) -> Result<bool> {
+    let current_sha = crate::build_identity::current()
+        .executable_sha256
+        .as_deref();
+    let candidate = read_update_candidate_attempt(root)?;
+    if let Some(marker) = candidate.as_ref() {
+        if marker.executable_sha256.as_deref() == current_sha
+            && candidate_update_accepted(root, marker)?
+        {
+            return Ok(true);
+        }
+        if marker.executable_sha256.is_none() {
+            return Ok(false);
+        }
+        // A failed later attempt can have the same executable bytes as its
+        // accepted predecessor. Its own rollback authority must settle before
+        // the predecessor's proof can release cleanup.
+        if !candidate_rollback_point_gone(root, &marker.attempt_id)? {
+            return Ok(false);
+        }
+    }
+    if let Some(accepted) = read_update_marker(root, UPDATE_ACCEPTED_CANDIDATE)?
+        && accepted.executable_sha256.as_deref() == current_sha
+    {
+        return candidate_update_accepted(root, &accepted);
+    }
+    // A direct start or return to a release without retained acceptance proof
+    // stays held while any update backup may still be its rollback point.
+    no_update_backup_pending(root)
+}
+
+fn candidate_update_accepted(root: &Path, marker: &UpdateCandidateAttempt) -> Result<bool> {
+    if marker.executable_sha256.is_none() {
+        return Ok(false);
+    }
+    if matching_candidate_ready_health_decision(root, marker)?.is_none() {
+        return Ok(false);
+    }
+    candidate_rollback_point_gone(root, &marker.attempt_id)
+}
+
+fn candidate_rollback_point_gone(root: &Path, attempt_id: &str) -> Result<bool> {
+    if read_store_replacement(root)?.is_some_and(|intent| intent.id == attempt_id) {
+        return Ok(false);
+    }
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    if existing_store_file(&runtime_marker)?
+        && read_runtime_restore_id(&runtime_marker)? == attempt_id
+    {
+        return Ok(false);
+    }
+    let backup = update_backup_path(root, attempt_id)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut path = backup.as_os_str().to_os_string();
+        path.push(suffix);
+        if existing_store_file(Path::new(&path))? {
+            return Ok(false);
+        }
+    }
+    for name in [
+        backup_manifest_name(attempt_id),
+        config_backup_name(attempt_id),
+    ] {
+        if existing_store_file(&root.join(name))? {
+            return Ok(false);
+        }
+    }
+    // This exact attempt can no longer restore its predecessor Store. Other
+    // retained backups have no authority to roll back this accepted image.
+    Ok(true)
+}
+
+fn read_update_candidate_attempt(root: &Path) -> Result<Option<UpdateCandidateAttempt>> {
+    read_update_marker(root, UPDATE_CANDIDATE_ATTEMPT)
+}
+
+fn read_update_marker(root: &Path, name: &str) -> Result<Option<UpdateCandidateAttempt>> {
+    let marker_path = root.join(name);
+    if !existing_store_file(&marker_path)? {
+        return Ok(None);
+    }
+    validate_private_file(&marker_path)?;
+    let bytes = read_private_bytes(&marker_path, 4096)?;
+    let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
+        .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
+    if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
+        return Err(restore_gap("invalid update candidate attempt marker"));
+    }
+    Ok(Some(marker))
+}
+
+/// Keep every exact ready proof still named by either candidate marker.
+/// Pruning runs in the updater too, so this does not compare the current image.
+pub(crate) fn pinned_candidate_ready_health_decisions(root: &Path) -> Result<BTreeSet<String>> {
+    let mut pinned = BTreeSet::new();
+    for name in [UPDATE_CANDIDATE_ATTEMPT, UPDATE_ACCEPTED_CANDIDATE] {
+        if let Some(marker) = read_update_marker(root, name)?
+            && marker.executable_sha256.is_some()
+            && let Some(ready) = matching_candidate_ready_health_decision(root, &marker)?
+        {
+            pinned.insert(ready);
+        }
+    }
+    Ok(pinned)
+}
+
+fn matching_candidate_ready_health_decision(
+    root: &Path,
+    marker: &UpdateCandidateAttempt,
+) -> Result<Option<String>> {
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for update health decisions", error))?;
+    let mut ready = None;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read update health decision entry", error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(restart) = name
+            .strip_prefix("update-health-")
+            .and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let Ok(id) = restart.parse::<ulid::Ulid>() else {
+            continue;
+        };
+        if id.to_string() != restart {
+            continue;
+        }
+        let bytes = read_private_bytes(&entry.path(), eliot_client::MAX_RPC_FRAME_BYTES)?;
+        let decision: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid update health decision"))?;
+        let backup = decision
+            .get("backup")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Path::new(value).file_name())
+            .and_then(|value| value.to_str())
+            .and_then(update_backup_id);
+        if backup == Some(marker.attempt_id.as_str())
+            && decision.get("state").and_then(serde_json::Value::as_str) == Some("ready")
+            && decision
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|sha| marker.executable_sha256.as_deref() == Some(sha))
+        {
+            ready = Some(name.to_owned());
+        }
+    }
+    Ok(ready)
+}
+
+fn no_update_backup_pending(root: &Path) -> Result<bool> {
+    let entries = fs::read_dir(root)
+        .map_err(|error| io_error("list data root for update evidence", error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read update evidence entry", error))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == STORE_REPLACEMENT
+            || name == RUNTIME_RESTORE
+            || update_backup_id(&name).is_some()
+            || update_backup_manifest_id(&name).is_some()
+            || config_backup_id(&name).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Every Task Runtime opens the journal for its original start before spawn.
 /// Restore and journal retirement preserve that evidence until a backup can
@@ -1661,7 +1875,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     .is_none_or(serde_json::Value::is_null)
                 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1..=4 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=5 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (reader >= 4
                     || record
@@ -1900,6 +2114,16 @@ fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -
             ErrorCode::RollbackHeld,
             format!(
                 "Task {task} still owns a transferred Workspace; rollback requires control journal compatibility version 3"
+            ),
+        ));
+    }
+    if reader < 5
+        && let Some(task) = store.pending_nonterminal_restart_clean_cleanup_task()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Task {task} has a pending restart-clean Workspace release; rollback target control reader {reader} cannot finish it (requires compatibility version 5)"
             ),
         ));
     }
@@ -2247,6 +2471,19 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
     } else {
         None
     };
+    let candidate_marker = root.join(UPDATE_CANDIDATE_ATTEMPT);
+    let candidate_attempt = if existing_store_file(&candidate_marker)? {
+        validate_private_file(&candidate_marker)?;
+        let bytes = read_private_bytes(&candidate_marker, 4096)?;
+        let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
+        if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
+            return Err(restore_gap("invalid update candidate attempt marker"));
+        }
+        Some(marker.attempt_id)
+    } else {
+        None
+    };
     let health_retained = health_retained_backup_ids(root)?;
     let mut candidates = BTreeSet::new();
     let entries = fs::read_dir(root)
@@ -2272,6 +2509,7 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
         }
         if Some(id) == replacement.as_deref()
             || Some(id) == restoring.as_deref()
+            || Some(id) == candidate_attempt.as_deref()
             || health_retained.contains(id)
         {
             continue;

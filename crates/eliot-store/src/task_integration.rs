@@ -2453,9 +2453,8 @@ mod cleanup {
 
     use super::*;
     use crate::task_attempts::{
-        TASK_WORKSPACE_CLEANUPS, TASK_WORKSPACE_READER_V3_WRITES_ENABLED,
-        TaskRestartCleanReleaseAuthorization, settle_task_cleanup_workspace_tx,
-        task_cleanup_workspace_on,
+        TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
+        settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
     };
     use eliot_core::api::{
         OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
@@ -2511,16 +2510,6 @@ mod cleanup {
     impl Store {
         pub fn has_due_task_cleanup(&self, task: &str, now: i64) -> Result<bool> {
             self.ensure_committed_reads()?;
-            if !TASK_WORKSPACE_READER_V3_WRITES_ENABLED {
-                let terminal: bool = db!(self.connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status IN ('done','cancelled'))",
-                    [task],
-                    |row| row.get(0),
-                ));
-                if !terminal {
-                    return Ok(false);
-                }
-            }
             Ok(db!(self.connection.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE task_id=?1 AND deadline<=?2)"),
                 params![task, now], |row| row.get(0),
@@ -2531,6 +2520,7 @@ mod cleanup {
             &mut self,
             task: &str,
             now: i64,
+            update_accepted: bool,
         ) -> Result<Option<TaskCleanupStep>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
@@ -2543,6 +2533,12 @@ mod cleanup {
                 ).optional());
                 let Some((scope, id, state, rev)) = row else { return Ok(None) };
                 let scope: CommandScope = decode_step(&scope)?;
+                let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
+                if !terminal && !update_accepted {
+                    sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
+                    return Ok(None);
+                }
+                sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
                 if let Some(id) = id.as_deref()
                     && state.as_deref() != Some("failed")
                 {
@@ -2561,7 +2557,6 @@ mod cleanup {
                     return Ok(Some(step));
                 }
 
-                let terminal = cleanup_task_terminal_on(tx, &scope, rev)?;
                 let inherited_authorization = if let Some(id) = id.as_deref() {
                     let raw: String = db!(tx.query_row(
                         "SELECT admissions FROM integration_steps WHERE id=?1 AND kind='cleanup'",
@@ -2599,12 +2594,6 @@ mod cleanup {
                 )? {
                     return Ok(None);
                 }
-                if restart_clean_release.is_some()
-                    && !terminal
-                    && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED
-                {
-                    return Err(reader_v3_cleanup_wait());
-                }
                 let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
                 let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
                 let id = ulid::Ulid::generate().to_string();
@@ -2637,6 +2626,7 @@ mod cleanup {
             tip: &str,
             boot: &str,
             now: i64,
+            update_accepted: bool,
         ) -> Result<Change<bool>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
@@ -2646,11 +2636,11 @@ mod cleanup {
                 if step.reconciling || step.effect != effect {
                     return Ok(Change::without_events(false));
                 }
-                if step.admission.restart_clean_release.is_some()
-                    && !TASK_WORKSPACE_READER_V3_WRITES_ENABLED
+                if !update_accepted
                     && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
                 {
-                    return Err(reader_v3_cleanup_wait());
+                    let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
+                    return Ok(Change { value: false, events });
                 }
                 if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                     return Err(cleanup_integrity());
@@ -3117,13 +3107,6 @@ mod cleanup {
         )))
     }
 
-    fn reader_v3_cleanup_wait() -> Error {
-        Error::new(
-            ErrorCode::ProcessCustodyUnproven,
-            "Restart-clean Workspace release awaits reader-v3 deployment",
-        )
-    }
-
     fn cancel_unstarted_cleanup_tx(
         tx: &Transaction<'_>,
         id: &str,
@@ -3165,6 +3148,39 @@ mod cleanup {
         format!("task-cleanup:{}", step.workspace.scope.attempt_id)
     }
 
+    fn sync_cleanup_update_wait_tx(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        now: i64,
+        blocked: bool,
+    ) -> Result<()> {
+        let key = format!("task-cleanup:{}", scope.attempt_id);
+        let reason: Option<String> = db!(tx
+            .query_row(
+                "SELECT json_extract(text,'$.reason') FROM messages
+             WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional());
+        if blocked {
+            super::super::coordination::sync_owner_wait_tx(
+                tx,
+                &key,
+                Some(&OwnerWait {
+                    reason: "task_cleanup_update_acceptance".to_owned(),
+                    next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
+                    next_at_ms: Some(now.saturating_add(30000)),
+                    owner_action: Some("If this wait persists, inspect the update health decision and retained rollback backup.".to_owned()),
+                }),
+                now,
+            )?;
+        } else if reason.as_deref() == Some("task_cleanup_update_acceptance") {
+            super::super::coordination::sync_owner_wait_tx(tx, &key, None, now)?;
+        }
+        Ok(())
+    }
+
     fn wait_cleanup_tx(
         tx: &Transaction<'_>,
         step: &TaskCleanupStep,
@@ -3195,6 +3211,12 @@ mod cleanup {
             "effect_absent" => (
                 "Swarm will plan a fresh cleanup after confirming Workspace custody.",
                 None,
+            ),
+            "update_acceptance" => (
+                "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
+                Some(
+                    "If this wait persists, inspect the update health decision and retained rollback backup.",
+                ),
             ),
             _ if step.reconciling => (
                 "Swarm will read the Workspace and refs again before authorizing any further effect.",

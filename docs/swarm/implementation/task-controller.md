@@ -140,17 +140,33 @@ drain. Archive, worktree removal, and branch removal retain their sender and
 readback fences. The old custody row becomes removed only when the final branch
 removal settles in Store; a successor then recreates the branch from the frozen
 base. An admitted cleanup step remains recoverable after a later Task edit.
+During the first deployment of v3 Workspace writes, nonterminal
+`restart_clean` cleanup waits before planning or sending an effect until the
+candidate's exact update has completed: a ready health assessment names its
+backup, and that attempt's rollback backup has been discarded. Unrelated
+retained backups do not hold an accepted compatibility-version-5 image. A
+retained attempt marker binds that decision to the candidate executable across
+restarts. A later candidate saves its accepted predecessor's marker before replacing its
+own; both matching ready decisions survive health-record pruning, so rollback
+to the accepted predecessor resumes cleanup once the later attempt's exact
+rollback evidence has gone, including when both images have identical bytes.
+The wait appears in the Owner Inbox; terminal Task cleanup remains available.
+After a later update rolls back to this accepted image, cleanup resumes once
+the newer attempt's rollback backup is gone.
 
-Deploy bound launch writes only after a release with control journal compatibility version 2.
-Readers 0 and 1 reject bound controls during rollback preflight. A transferred
-Workspace requires compatibility version 3 until its successor releases custody.
-The release that introduces compatibility version 3 keeps transferred Workspace writes
-disabled. Enable them only after that release is deployed, so rollback to the
-previous release can still read every committed Workspace custody row.
-The same deployment gate holds active `restart_clean` Workspace release before
-the first cleanup journal write. Its successor Start remains retryable with a
-visible custody blocker; terminal Task cleanup remains available. Enable both
-writes only when the rollback target can finish active cleanup.
+Bound launch writes require control journal compatibility version 2. Versions 0
+and 1 reject bound controls during rollback preflight. A transferred Workspace
+requires compatibility version 3. Production release `4cb6e303` advertises
+compatibility 4 and its rollback target `24a719a4` advertises compatibility 3;
+both decode version-3 control frames. Rollback preflight refuses compatibility
+version 2 while a transferred Workspace exists.
+
+Compatibility version 5 also advertises the ability to finish an active
+`restart_clean` Workspace release. Versions 3 and 4 can decode its custody but
+cannot complete its nonterminal cleanup. Rollback preflight therefore refuses
+targets below version 5 while such a cleanup is unsettled. Once it completes,
+this condition no longer blocks rollback. This rollback boundary is checked
+against the same Store snapshot as the control journal.
 
 ### Запуск Task
 

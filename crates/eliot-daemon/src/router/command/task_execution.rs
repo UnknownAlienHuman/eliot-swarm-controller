@@ -232,16 +232,16 @@ impl Router {
                             let check_shutdown = shutdown.clone();
                             let worker = workers.spawn(async move {
                                 match work {
-                                    TaskDispatch::Runtime(scope, _) => router.dispatch_task_intent(&scope, check_shutdown).await,
-                                    TaskDispatch::CloudPoll(scope) => router.poll_cloud_runtime(&scope, check_shutdown).await,
-                                    TaskDispatch::Result => router.drive_task_result(&task, check_shutdown).await,
-                                    TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await,
+                                    TaskDispatch::Runtime(scope, _) => router.dispatch_task_intent(&scope, check_shutdown).await.map(|_| true),
+                                    TaskDispatch::CloudPoll(scope) => router.poll_cloud_runtime(&scope, check_shutdown).await.map(|_| true),
+                                    TaskDispatch::Result => router.drive_task_result(&task, check_shutdown).await.map(|_| true),
+                                    TaskDispatch::Analysis => router.claim_task_analyst(&task, check_shutdown).await.map(|_| true),
                                     TaskDispatch::Cleanup => workspaces.cleanup_task_workspace(&task, check_shutdown).await,
-                                    TaskDispatch::InfraProbe => workspaces.probe_task_infra(&task, check_shutdown).await,
+                                    TaskDispatch::InfraProbe => workspaces.probe_task_infra(&task, check_shutdown).await.map(|_| true),
                                     TaskDispatch::Steer(steer) => {
                                         let blocker = router.task_steer_disk_blocker(&steer).await?;
                                         let runtime = &router.inner.plugin_host;
-                                        runtime.dispatch_task_detector_steer(&steer, blocker).await
+                                        runtime.dispatch_task_detector_steer(&steer, blocker).await.map(|_| true)
                                     }
                                 }
                             });
@@ -262,11 +262,15 @@ impl Router {
                     let (task, dispatch) = dispatches.remove(&id).expect("a registered Task dispatch");
                     while let Some(key) = waiting.pop() { queue.push(key); }
                     match (dispatch,result) {
-                        (dispatch,Ok(())) => {
+                        (dispatch,Ok(cleanup_progress)) => {
                             let requeue = match dispatch {
                                 TaskDispatch::Analysis => self.inner.store.lock().await.next_task_runtime_intent(&task, now_ms())?.is_some(),
                                 TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(_) => self.inner.store.lock().await.has_task_result_work(&task, now_ms())?,
                                 TaskDispatch::InfraProbe => false,
+                                TaskDispatch::Cleanup if !cleanup_progress => {
+                                    deferred.insert(task.clone());
+                                    false
+                                }
                                 _ => true,
                             };
                             if requeue { queue.push(task); }
