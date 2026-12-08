@@ -13,7 +13,7 @@ allowed_violations = []
 "crates/eliot-core/src" = 0
 "crates/eliot-daemon/src" = 3
 "crates/eliot-plugin/src" = 0
-"crates/eliot-store/src" = 2
+"crates/eliot-store/src" = 0
 "plugins/claude/src" = 0
 
 [store_owners]
@@ -29,5 +29,5 @@ spec = "docs/swarm/implementation/automata.md"
 "crates/eliot-core/src" = []
 "crates/eliot-daemon/src" = [["automation", "router", "workspaces"]]
 "crates/eliot-plugin/src" = []
-"crates/eliot-store/src" = [["owner_decisions", "owner_inbox"]]
+"crates/eliot-store/src" = []
 "plugins/claude/src" = []

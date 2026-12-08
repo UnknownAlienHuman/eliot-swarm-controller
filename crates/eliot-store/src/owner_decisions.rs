@@ -849,80 +849,12 @@ pub struct WorkCommitProof {
     pub commit: String,
 }
 
-#[derive(Deserialize)]
-struct Observation {
-    head: String,
-    dirty_digest: Option<String>,
-    dirty: Vec<GitPathStatus>,
-}
-
-pub(crate) struct MissingWorkObservation {
-    pub seq: i64,
-    pub dirty: Vec<GitPathStatus>,
-    head: String,
-    digest: Option<String>,
-}
-
-impl MissingWorkObservation {
-    pub fn supports_reconciliation(&self) -> bool {
-        self.digest.is_some()
-            && !self.dirty.is_empty()
-            && self.dirty.iter().all(|entry| {
-                entry.original_path.is_none() && matches!(entry.status.as_str(), ".M" | ".D" | "??")
-            })
-    }
-}
-
 pub struct MissingWork {
     pub repo: String,
     pub common_dir: String,
     pub head: String,
     pub dirty: Vec<GitPathStatus>,
     pub digest: String,
-}
-
-pub(crate) fn recorded_missing_work(
-    db: &Connection,
-    agent: i64,
-    generation: i64,
-    workspace: &str,
-    outcome: &Value,
-) -> Result<Option<MissingWorkObservation>> {
-    let marker = &outcome["last_available_git_observation"];
-    let Some(observed_at) = marker["observed_at"].as_i64() else {
-        return Ok(None);
-    };
-    let event: Option<(i64, String)> = db
-        .query_row(
-            "SELECT seq, data FROM events INDEXED BY project_overview_git
-             WHERE kind = 'git.changed' AND agent = ?1 AND generation = ?2
-               AND ts = ?3 AND source = 'git'
-               AND json_extract(data, '$.workspace') = ?4
-               AND json_extract(data, '$.complete') = 1
-             ORDER BY seq DESC LIMIT 1",
-            params![agent, generation, observed_at, workspace],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some((seq, data)) = event else {
-        return Ok(None);
-    };
-    let Ok(observation) = serde_json::from_str::<Observation>(&data) else {
-        return Ok(None);
-    };
-    if marker["head"].as_str() != Some(&observation.head)
-        || marker["dirty_digest"].as_str() != observation.dirty_digest.as_deref()
-        || marker["dirty_path_count"].as_u64() != Some(observation.dirty.len() as u64)
-    {
-        return Ok(None);
-    }
-    Ok(Some(MissingWorkObservation {
-        seq,
-        dirty: observation.dirty,
-        head: observation.head,
-        digest: observation.dirty_digest,
-    }))
 }
 
 impl Store {
@@ -1034,7 +966,7 @@ fn missing_work(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(sql_error!())?;
-    let observed = recorded_missing_work(
+    let observed = super::owner_inbox::recorded_missing_work(
         db,
         agent,
         request.generation,
