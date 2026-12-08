@@ -85,40 +85,30 @@ pub(super) fn compute_disables(
     cloud_mcp_hostname: Option<&str>,
 ) -> Result<Vec<EffectiveMcpServer>> {
     let allowed: HashSet<&str> = allow.iter().map(String::as_str).collect();
-    let secrets = SecretPolicy::new(metadata_secrets.iter().cloned());
-    let mut disables: Vec<EffectiveMcpServer> = Vec::new();
-    for server in enumerated {
-        if server.name == own_server_name {
-            continue;
+    collect_disables(enumerated, own_server_name, metadata_secrets, |server| {
+        if !allowed.contains(server.name.as_str()) {
+            return Ok(true);
         }
-        if allowed.contains(server.name.as_str()) {
-            // An allow-listed name that carries the owner Swarm identity is
-            // rejected at launch: the allow list can never re-admit the
-            // owner's daemon identity, whatever the entry is named.
-            if eliot_core::is_owner_swarm_server(
-                server.command.as_deref(),
-                server.args.as_deref(),
-                server.url.as_deref(),
-                controller_executable,
-                cloud_mcp_hostname,
-            ) {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    format!(
-                        "mcp_allow cannot include the owner Swarm MCP server {:?}",
-                        server.name
-                    ),
-                ));
-            }
-            continue;
+        // An allow-listed name that carries the owner Swarm identity is
+        // rejected at launch: the allow list can never re-admit the
+        // owner's daemon identity, whatever the entry is named.
+        if eliot_core::is_owner_swarm_server(
+            server.command.as_deref(),
+            server.args.as_deref(),
+            server.url.as_deref(),
+            controller_executable,
+            cloud_mcp_hostname,
+        ) {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "mcp_allow cannot include the owner Swarm MCP server {:?}",
+                    server.name
+                ),
+            ));
         }
-        let entry = disable_entry(server, &secrets)?;
-        if !disables.iter().any(|kept| kept.name == entry.name) {
-            disables.push(entry);
-        }
-    }
-    disables.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(disables)
+        Ok(false)
+    })
 }
 
 /// Spawn-safe overrides for an inherit worker: every enumerated effective
@@ -136,19 +126,32 @@ pub(super) fn compute_owner_disables(
     cloud_mcp_hostname: Option<&str>,
     metadata_secrets: &[String],
 ) -> Result<Vec<EffectiveMcpServer>> {
+    collect_disables(enumerated, own_server_name, metadata_secrets, |server| {
+        Ok(eliot_core::is_owner_swarm_server(
+            server.command.as_deref(),
+            server.args.as_deref(),
+            server.url.as_deref(),
+            controller_executable,
+            cloud_mcp_hostname,
+        ))
+    })
+}
+
+/// Collect transport-carrying disables for the servers a policy selects:
+/// minus Eliot's own Agent-scoped server, deduplicated, sorted.
+fn collect_disables(
+    enumerated: &[EffectiveMcpServer],
+    own_server_name: &str,
+    metadata_secrets: &[String],
+    mut select: impl FnMut(&EffectiveMcpServer) -> Result<bool>,
+) -> Result<Vec<EffectiveMcpServer>> {
     let secrets = SecretPolicy::new(metadata_secrets.iter().cloned());
     let mut disables: Vec<EffectiveMcpServer> = Vec::new();
     for server in enumerated {
         if server.name == own_server_name {
             continue;
         }
-        if !eliot_core::is_owner_swarm_server(
-            server.command.as_deref(),
-            server.args.as_deref(),
-            server.url.as_deref(),
-            controller_executable,
-            cloud_mcp_hostname,
-        ) {
+        if !select(server)? {
             continue;
         }
         let entry = disable_entry(server, &secrets)?;
@@ -417,46 +420,33 @@ pub(super) struct StatusPage {
     pub(super) acceptable: bool,
 }
 
+fn invalid_status_page() -> Error {
+    Error::new(
+        ErrorCode::NativeReadback,
+        "Codex mcpServerStatus/list response was invalid",
+    )
+}
+
 pub(super) fn parse_status_page(
     value: &Value,
     allow: &[String],
     own_server_name: &str,
 ) -> Result<StatusPage> {
-    let object = value.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::NativeReadback,
-            "Codex mcpServerStatus/list response was invalid",
-        )
-    })?;
+    let object = value.as_object().ok_or_else(invalid_status_page)?;
     let data = object
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Codex mcpServerStatus/list response was invalid",
-            )
-        })?;
+        .ok_or_else(invalid_status_page)?;
     let allowed: HashSet<&str> = allow.iter().map(String::as_str).collect();
     let mut effective = Vec::with_capacity(data.len());
     let mut acceptable = true;
     for entry in data {
-        let entry = entry.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Codex mcpServerStatus/list response was invalid",
-            )
-        })?;
+        let entry = entry.as_object().ok_or_else(invalid_status_page)?;
         let name = entry
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty() && name.len() <= eliot_core::MAX_MCP_SERVER_NAME_LEN)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Codex mcpServerStatus/list response was invalid",
-                )
-            })?;
+            .ok_or_else(invalid_status_page)?;
         let runtime_status = entry.get("runtimeStatus").and_then(Value::as_str);
         if name == own_server_name || allowed.contains(name) {
             if runtime_status != Some("disabled") {

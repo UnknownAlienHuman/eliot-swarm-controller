@@ -119,15 +119,9 @@ fn parse_line(bytes: &[u8]) -> Result<RolloutLine> {
     std::str::from_utf8(bytes).map_err(|_| unavailable())?;
     let value: Value = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
     let object = value.as_object().ok_or_else(integrity)?;
-    let timestamp = object
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .ok_or_else(integrity)?;
+    let timestamp = required_str(object, "timestamp")?;
     validate_text(timestamp, 128)?;
-    let kind = object
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(integrity)?;
+    let kind = required_str(object, "type")?;
     let payload = object.get("payload").cloned().ok_or_else(integrity)?;
     Ok(RolloutLine {
         timestamp: timestamp.to_owned(),
@@ -141,14 +135,8 @@ fn validate_header(line: &RolloutLine, native_ref: &str) -> Result<Value> {
         return Err(integrity());
     }
     let payload = line.payload.as_object().ok_or_else(integrity)?;
-    let id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(integrity)?;
-    let version = payload
-        .get("cli_version")
-        .and_then(Value::as_str)
-        .ok_or_else(integrity)?;
+    let id = required_str(payload, "id")?;
+    let version = required_str(payload, "cli_version")?;
     validate_text(id, 256)?;
     validate_text(version, 256)?;
     if id != native_ref {
@@ -266,6 +254,13 @@ fn path_within(path: &Path, root: &Path) -> bool {
     {
         path != root && path.starts_with(root)
     }
+}
+
+fn required_str<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(integrity)
 }
 
 fn validate_text(value: &str, max_bytes: usize) -> Result<()> {
