@@ -1096,14 +1096,16 @@ pub(crate) enum TaskCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
-    /// Edit fields or replace the complete definition of a ready, claimed, running, or held Task. Applies as rev+1, except while integration is open or (with gate.dependency=owner) the edit changes dependencies: accepted as pending at the current revision. A running Attempt keeps its Attempt ID, is authorized for each applied revision, and once its prior native turn settles receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A revision mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+    /// Edit fields or replace the complete definition of a ready, claimed, running, or held Task.
+    ///
+    /// Applies as rev+1, except while integration is open or (with gate.dependency=owner) the edit changes dependencies: accepted as pending at the current revision. A running Attempt keeps its Attempt ID, is authorized for each applied revision, and once its prior native turn settles receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A revision mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
     Edit {
         #[arg(long)]
         task_id: String,
-        /// Expected Task revision. Required for --definition/--definition-json; field edits default to the revision just read. A mismatch fails with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+        /// Expected Task revision. Required for --definition/--definition-json; field edits default to the revision just read.
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: Option<i64>,
-        /// Replace the complete TaskDefinition from FILE (use - for stdin) at --expected-rev, keeping its mode; a ready Task with no Project may bind a registered one. Applies as rev+1, except while integration is open or (with gate.dependency=owner) the edit changes dependencies: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+        /// Replace the complete TaskDefinition from FILE (use - for stdin) at --expected-rev, keeping its mode; a ready Task with no Project may bind a registered one.
         #[arg(
             long,
             value_name = "FILE",
@@ -1111,7 +1113,7 @@ pub(crate) enum TaskCommand {
             requires = "expected_rev"
         )]
         definition: Option<PathBuf>,
-        /// Replace the complete TaskDefinition from inline JSON at --expected-rev, keeping its mode; a ready Task with no Project may bind a registered one. Bounded to the standard CLI input limit. Applies as rev+1, except while integration is open or (with gate.dependency=owner) the edit changes dependencies: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+        /// Replace the complete TaskDefinition from inline JSON at --expected-rev, keeping its mode; a ready Task with no Project may bind a registered one. Bounded to the standard CLI input limit.
         #[arg(long, conflicts_with = "task_edit_fields", requires = "expected_rev")]
         definition_json: Option<String>,
         #[command(flatten)]
@@ -1226,16 +1228,16 @@ pub(crate) enum TaskCommand {
 #[group(id = "task_edit_fields", multiple = true)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TaskFieldEdits {
-    /// Replace the Goal. Applies as rev+1, except while integration is open: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+    /// Replace the Goal.
     #[arg(long)]
     pub(crate) goal: Option<String>,
-    /// Append a criterion as `id: text` (IDs must be unique). Repeat to add several. Applies as rev+1, except while integration is open: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+    /// Append a criterion as `id: text` (IDs must be unique). Repeat to add several.
     #[arg(long, value_name = "CRITERION")]
     pub(crate) add_criterion: Vec<String>,
-    /// Replace the scope with these project-relative globs. Repeat for multiple globs. Applies as rev+1, except while integration is open: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+    /// Replace the scope with these project-relative globs. Repeat for multiple globs.
     #[arg(long, value_name = "GLOB")]
     pub(crate) scope: Option<Vec<String>>,
-    /// Replace the constraints with these values. Repeat for multiple constraints. Applies as rev+1, except while integration is open: accepted as pending at the current revision. A running Attempt is authorized for each applied revision and, once its prior native turn settles, receives the current applied definition as a revision input (runtimes without live-edit support need stop/resume). A mismatch is rejected with stale_revision and makes no change, unless another edit is already pending (edit_pending).
+    /// Replace the constraints with these values. Repeat for multiple constraints.
     #[arg(long, value_name = "TEXT")]
     pub(crate) constraint: Option<Vec<String>>,
 }
