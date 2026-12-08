@@ -2,17 +2,15 @@
 
 > **Заменён.** Порядок работ и критерии приёмки теперь в [docs/swarm/backlog.md](swarm/backlog.md) (этапы 0–12 по v2.6, 27.11.2026). Чекбоксы ниже — история и описание текущего кода, не список статуса.
 
-Build order: **L0 workspace → L1 core/Store/bus → L2 direct Codex → L3 monitoring and
+Historical build order: **L0 workspace → L1 core/Store/bus → L2 direct Codex → L3 monitoring and
 workspaces → L4 automation/scripts → L5 agent communication → L6 more harnesses →
 L7 qualification**. Codex alone must already be useful at L2; another vendor, proxy,
 rule engine or conformance framework must not delay that path.
 
 The owner's 2026-10-27 clarification puts automation and coordination on the first
 working harness before expanding the adapter catalogue. Requirements are unchanged.
-This page owns stage numbers; harness pages describe capabilities, not another schedule.
-
-Each checkbox is a useful increment; tick only implemented behavior.
-See AGENTS.md for the work loop.
+The stage numbers and checkboxes below are historical; current ordering and status
+belong to [the Swarm backlog](swarm/backlog.md).
 
 ## Unified settings and hot start (2026-11-15)
 
@@ -796,8 +794,8 @@ templates and compatibility layers are outside current work.
       tokens and freshness in the tooltip.
   - [ ] **M3 Context and projects.** Real diff, Agents, Details and Terminal,
     project assignment and transfer, fleet and Inbox.
-    Connect the existing `agent.diff` API to the native Changes view; the
-    backend already supplies bounded text. Follow the [donor boundary](reference/donors.md#current-orchestration-comparison-2026-11-26)
+    The native Changes view reads the existing bounded `agent.diff` API
+    (source rechecked 2026-12-08). Follow the [donor boundary](reference/donors.md#mechanism-comparisons)
     and the [Changes contract](design/fluent-design-system.md#111-changes),
     including the current-patch meaning of `Last turn`.
   - [ ] **M4 Management.** Settings, model, routing and auth, Automations and
