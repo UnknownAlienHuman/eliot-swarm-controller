@@ -1050,8 +1050,9 @@ rate-limit/quota row at or after that deadline and records `provider.hold_cleare
 An unresolved `Probing` claim is never cleared by time. When no reset is supplied, the
 Store persists `next_probe_at` and the completed-probe count. The initial probe is due
 after one minute. Known failed probes back off to five minutes and then thirty minutes.
-Each uninterrupted hold allows six automatic probe admissions. The final slot records
-`provider.hold_probe_budget_exhausted`. The Owner can see the scope in
+Probing never stops on a count: it continues at the thirty-minute backoff until
+the hold clears. Claiming the sixth automatic probe records
+`provider.hold_probe_budget_exhausted` once as an Owner attention notice. The Owner can see the scope in
 `daemon.status.provider_probe_attention` and use the existing hold controls.
 A provider-supplied reset still clears the hold when due.
 For due Muse subscription-quota holds, maintenance reads the native allowance

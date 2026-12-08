@@ -766,16 +766,11 @@ fn reschedule_task_probe_tx(
         tx.execute(
             "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
                     task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END,
-                    next_probe_at=CASE WHEN retry_after IS NULL AND automatic_probes < ?4
+                    next_probe_at=CASE WHEN retry_after IS NULL
                                          AND kind IN ('quota','rate_limit','outage','breaker')
                                        THEN ?3 ELSE next_probe_at END
              WHERE scope=?1 AND task_probe_op=?2",
-            params![
-                hold,
-                &scope.op_id,
-                next_automatic_probe_at(now, 0),
-                core::MAX_AUTOMATIC_PROVIDER_PROBES
-            ],
+            params![hold, &scope.op_id, next_automatic_probe_at(now, 0),],
         )
         .map_err(sql_error!())?;
         return super::insert_daemon_event(
@@ -2073,10 +2068,11 @@ impl Store {
                 "SELECT scope, probe_profile, task_only FROM provider_holds
                  WHERE state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL
                    AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
-                   AND next_probe_at IS NOT NULL AND next_probe_at <= ?1
+                   AND ((next_probe_at IS NOT NULL AND next_probe_at <= ?1)
+                     OR (next_probe_at IS NULL AND automatic_probes >= ?3))
                    AND ((task_only=0 AND probe_profile IS NOT NULL)
                      OR (task_only=1 AND scope IN (SELECT key FROM json_each(?5))))
-                   AND automatic_probes < ?3 AND probe_outcome_unknown = 0
+                   AND probe_outcome_unknown = 0
                    AND (updated_at < next_probe_at OR updated_at <= ?4)
                  ORDER BY next_probe_at, scope LIMIT ?2",
             )
@@ -2267,18 +2263,17 @@ impl Store {
             let changed = tx
                 .execute(
                     "UPDATE provider_holds SET updated_at=?1,
-                         next_probe_at=CASE WHEN task_only=1 AND ?5 IS NULL THEN next_probe_at ELSE ?5 END,
-                         attention_notified=MAX(attention_notified, ?5 IS NULL)
+                         next_probe_at=CASE WHEN task_only=1 AND ?4 IS NULL THEN next_probe_at ELSE ?4 END,
+                         attention_notified=MAX(attention_notified, ?4 IS NULL)
                      WHERE scope = ?2 AND state = 'held' AND probe_command IS NULL
                        AND task_probe_op IS NULL
                        AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
                        AND next_probe_at <= ?1
-                       AND automatic_probes < ?3 AND probe_outcome_unknown = 0
-                       AND (updated_at < next_probe_at OR updated_at <= ?4)",
+                       AND probe_outcome_unknown = 0
+                       AND (updated_at < next_probe_at OR updated_at <= ?3)",
                     params![
                         now,
                         scope,
-                        core::MAX_AUTOMATIC_PROVIDER_PROBES,
                         now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
                         next_probe_at,
                     ],
@@ -2808,21 +2803,13 @@ pub(super) fn admit_send_tx(
         .execute(
             "UPDATE provider_holds
              SET state = 'probing', probe_command = ?1, updated_at = ?2,
-                 automatic_probes = automatic_probes + ?4,
-                 next_probe_at = CASE WHEN ?5 THEN NULL ELSE next_probe_at END
+                 automatic_probes = automatic_probes + ?4
              WHERE scope = ?3 AND kind IN ('rate_limit','quota','outage','breaker')
                AND state = 'held' AND probe_command IS NULL
                AND task_probe_op IS NULL
                AND (retry_after IS NULL OR retry_after <= ?2)
-               AND (?4 = 0 OR (automatic_probes < ?6 AND probe_outcome_unknown = 0))",
-            params![
-                command_id,
-                now,
-                scope,
-                automatic,
-                spent,
-                core::MAX_AUTOMATIC_PROVIDER_PROBES
-            ],
+               AND (?4 = 0 OR probe_outcome_unknown = 0)",
+            params![command_id, now, scope, automatic],
         )
         .map_err(sql_error!())?;
     if changed != 1 {
@@ -3496,7 +3483,6 @@ fn record_restriction_tx(
         && state == ProviderHoldState::Held
         && !probe_outcome_unknown
         && !active_task_probe
-        && automatic_probes < core::MAX_AUTOMATIC_PROVIDER_PROBES
     {
         Some(next_automatic_probe_at(now, attempts))
     } else {
@@ -3746,7 +3732,9 @@ fn reschedule_failed_probe_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Re
 }
 
 fn automatic_probe_paused(hold: &ProviderHold) -> bool {
-    hold.probe_outcome_unknown || hold.automatic_probes >= core::MAX_AUTOMATIC_PROVIDER_PROBES
+    // No probe-count budget: unknown-outcome holds wait for the Owner, but
+    // counted probes keep resuming at the capped backoff until reset.
+    hold.probe_outcome_unknown
 }
 
 fn supports_turn_probe(kind: ProviderRestrictionKind) -> bool {
