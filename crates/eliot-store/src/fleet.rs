@@ -446,7 +446,7 @@ impl Store {
                     .map(str::to_owned)
             })
             .filter(|model| !model.trim().is_empty());
-        Ok(AgentSummary {
+        let mut summary = AgentSummary {
             archived: record.archived,
             chat: record.chat,
             id,
@@ -484,7 +484,11 @@ impl Store {
             work,
             provider_hold: status.provider_hold,
             native_notice: status.native_notice,
-        })
+        };
+        // Never emit a notice this summary cannot vouch for: one odd row
+        // must not abort a whole list or a daemon update.
+        summary.retain_bound_native_notice();
+        Ok(summary)
     }
 
     /// Augment the already filtered page with bounded seeks. Starting from

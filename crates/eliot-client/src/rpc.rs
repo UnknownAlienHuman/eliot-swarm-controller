@@ -727,8 +727,9 @@ pub async fn client_call_checked<R: eliot_core::api::Checked>(
     let mut raw = client_call(data_dir, R::METHOD, params)
         .await
         .map_err(CheckedCallError::Call)?;
-    let reply =
+    let mut reply =
         decode_reply_in_shape(R::METHOD, &mut raw, shape).map_err(CheckedCallError::Decode)?;
+    request.sanitize_reply(&mut reply);
     request
         .check_reply(&reply)
         .map_err(CheckedCallError::Reply)?;

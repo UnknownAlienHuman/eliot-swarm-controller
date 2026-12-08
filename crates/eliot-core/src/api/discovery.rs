@@ -563,6 +563,14 @@ pub trait Checked: Serialize {
     const METHOD: &'static str;
     fn check(&self) -> Result<()>;
     fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
+    /// Drop tolerated stale facts from a decoded reply before
+    /// [`Self::check_reply`] runs. The default keeps the reply as is;
+    /// `agent.list` drops native notices whose binding the row cannot
+    /// vouch for, so one odd row from an older daemon never aborts a
+    /// list, a monitor read, or a daemon update.
+    fn sanitize_reply(&self, reply: &mut Self::Reply) {
+        let _ = (self, reply);
+    }
 }
 
 macro_rules! impl_checked_method {
@@ -580,6 +588,27 @@ macro_rules! impl_checked_method {
             }
         }
     };
+}
+
+// `agent.list` opts out of the macro above only to sanitize stale native
+// notices before validation; `check`/`check_reply` stay identical.
+impl Checked for super::AgentListRequest {
+    type Reply = super::AgentListResponse;
+    const METHOD: &'static str = MethodHandler::AgentList.name();
+
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+
+    fn sanitize_reply(&self, reply: &mut Self::Reply) {
+        for row in &mut reply.agents {
+            row.summary.retain_bound_native_notice();
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -867,7 +896,7 @@ macro_rules! swarm_methods {
                 checked, "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20};
             AgentList: "agent.list", $crate::api::AgentListRequest => $crate::api::AgentListResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct agent_list(request, principal),
-                checked, "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"};
+                "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"};
             AgentResult: "agent.result", $crate::api::AgentResultRequest => $crate::api::AgentResultResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct agent_result(request, principal),
                 checked, "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20};

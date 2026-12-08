@@ -365,12 +365,19 @@ async fn agents_inner(
     };
     let mut agents = BTreeMap::new();
     loop {
-        let page: AgentListResponse = if use_stand_owner {
+        let mut page: AgentListResponse = if use_stand_owner {
             stand_owner_call_typed(data_dir, "agent.list", &request).await
         } else {
             crate::cli::support::call_typed(data_dir, "agent.list", &request).await
         }
         .map_err(Failure::for_read)?;
+        // One agent's stale native notice must never abort a daemon
+        // update: drop notices their rows cannot vouch for, mirroring
+        // the producer, before validating (older daemons still emit
+        // them).
+        for row in &mut page.agents {
+            row.summary.retain_bound_native_notice();
+        }
         request
             .validate_response(&page)
             .map_err(Failure::invalid_response)?;
