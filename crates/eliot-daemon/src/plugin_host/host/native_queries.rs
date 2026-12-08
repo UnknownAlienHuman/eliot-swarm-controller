@@ -20,11 +20,12 @@ use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, watch},
+    sync::{OwnedSemaphorePermit, oneshot, watch},
     time::Instant,
 };
 use ulid::Ulid;
@@ -65,6 +66,12 @@ enum ReaderCleanup {
     Unknown,
 }
 
+type ReaderRegistration = (
+    String,
+    watch::Receiver<Option<Instant>>,
+    watch::Sender<ReaderCleanup>,
+);
+
 struct MetadataRead<T> {
     result: Result<T>,
     cleanup: ReaderCleanup,
@@ -92,10 +99,8 @@ impl PluginHost {
             "native": native,
             "model": model,
         });
-        let (id, mut stop, done) = self.register_metadata_reader()?;
-        let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let registration = self.register_metadata_reader()?;
+        self.spawn_metadata_reader(registration, move |host, mut stop| async move {
             const METHOD: &str = "task.external_probe";
             let harness = profile["harness"].as_str().unwrap_or_default();
             let opened = host
@@ -109,7 +114,7 @@ impl PluginHost {
                     &environment,
                 )
                 .await;
-            let completion = match opened.result {
+            match opened.result {
                 Ok(mut reader) => {
                     let until = Instant::now() + READER_DEADLINE;
                     let read = async {
@@ -138,11 +143,8 @@ impl PluginHost {
                     }
                 }
                 Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
-            };
-            host.finish_metadata_reader(&id, done, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
+            }
+        })
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
     }
@@ -208,17 +210,12 @@ impl PluginHost {
         method: &'static str,
         request: NativeTurnEvidenceRequest,
     ) -> Result<TurnEvidence> {
-        let (id, stop, done) = self.register_metadata_reader()?;
-        let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host.read_historical_turn(method, request, stop).await;
-            host.finish_metadata_reader(&id, done, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "Native history reader stopped"))?
+        let registration = self.register_metadata_reader()?;
+        self.spawn_metadata_reader(registration, move |host, stop| async move {
+            host.read_historical_turn(method, request, stop).await
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Native history reader stopped"))?
     }
 
     async fn read_historical_turn(
@@ -395,29 +392,21 @@ impl PluginHost {
         // Resolved values are transported only to this owned process. No Agent
         // credentials or Store rows are created by discovery.
         let environment = Value::Object(build_process_environment(&profile)?);
-        let (id, stop_rx, done_tx) = self.register_metadata_reader()?;
-        let host = self.clone();
-        // The owner task survives a disconnected RPC caller long enough to close
-        // and reap its scoped process. Daemon force shutdown can cancel it.
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host
-                .read_subject_page(
-                    profile,
-                    environment,
-                    native_scope,
-                    cursor,
-                    archived,
-                    limit,
-                    stop_rx,
-                )
-                .await;
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
+        let registration = self.register_metadata_reader()?;
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_subject_page(
+                profile,
+                environment,
+                native_scope,
+                cursor,
+                archived,
+                limit,
+                stop_rx,
+            )
             .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery reader stopped"))?
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery reader stopped"))?
     }
 
     /// Archive one terminal native session through the harness's own
@@ -484,28 +473,22 @@ impl PluginHost {
             ));
         }
         let environment = Value::Object(build_process_environment(&profile)?);
-        let (id, stop_rx, done_tx) = self.register_metadata_reader()?;
-        let host = self.clone();
+        let registration = self.register_metadata_reader()?;
         let native_ref = native_ref.to_owned();
         let agent = agent.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host
-                .read_archive(
-                    profile,
-                    environment,
-                    native_ref,
-                    &agent,
-                    verify_retired_store,
-                    stop_rx,
-                )
-                .await;
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_archive(
+                profile,
+                environment,
+                native_ref,
+                &agent,
+                verify_retired_store,
+                stop_rx,
+            )
             .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
     }
 
     /// Reuse the native adapter's start-plan validator in a tracked reader.
@@ -591,19 +574,13 @@ impl PluginHost {
             params.effort_override = if caps.effort { overlay.effort } else { None };
             params.config_revision = Some(overlay.revision);
         }
-        let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
-        let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host
-                .read_start_plan(agent.harness, environment, params, is_resume, stop_rx)
-                .await;
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unknown, "start-plan reader stopped"))?
+        let registration = self.wait_metadata_reader().await?;
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_start_plan(agent.harness, environment, params, is_resume, stop_rx)
+                .await
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unknown, "start-plan reader stopped"))?
     }
 
     async fn read_start_plan(
@@ -707,17 +684,16 @@ impl PluginHost {
             target_environment: environment,
             workspace: workspace.to_owned(),
         };
-        let (id, stop_rx, done_tx) = self.wait_metadata_reader().await?;
-        let host = self.clone();
-        let (mut reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host.read_profile_store(params, stop_rx, &mut reply).await;
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "profile.store reader stopped"))?
+        let registration = self.wait_metadata_reader().await?;
+        self.spawn_metadata_reader_with_reply(
+            registration,
+            move |host, stop_rx, mut reply| async move {
+                let completion = host.read_profile_store(params, stop_rx, &mut reply).await;
+                (completion, reply)
+            },
+        )
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "profile.store reader stopped"))?
     }
 
     /// Read-only native model catalogue for `harness.models`. A dedicated
@@ -755,10 +731,8 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let (id, mut stop, done) = self.register_metadata_reader_slot(slot)?;
-        let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let registration = self.register_metadata_reader_slot(slot)?;
+        self.spawn_metadata_reader(registration, move |host, mut stop| async move {
             const METHOD: &str = "task.hooks.qualify";
             let harness = profile["harness"].as_str().unwrap_or_default();
             let opened = host
@@ -772,7 +746,7 @@ impl PluginHost {
                     &environment,
                 )
                 .await;
-            let completion = match opened.result {
+            match opened.result {
                 Ok(mut reader) => {
                     let read = async {
                         let manifest = reader.initialize(harness, deadline).await?;
@@ -800,11 +774,9 @@ impl PluginHost {
                         .await
                 }
                 Err(error) => failed_metadata_open(error, opened.cleanup_confirmed, METHOD),
-            };
-            host.finish_metadata_reader(&id, done, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response.await.map_err(|_| {
+            }
+        })
+        .await.map_err(|_| {
             Error::new(
                 ErrorCode::Unavailable,
                 "Task hook qualification reader stopped",
@@ -901,17 +873,12 @@ impl PluginHost {
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
         let until = deadline.min(Instant::now() + READER_DEADLINE);
-        let (id, stop_rx, done_tx) = self.register_metadata_reader_slot(slot)?;
-        let host = self.clone();
-        let (reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let completion = host.read_quota(profile, environment, stop_rx, until).await;
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
+        let registration = self.register_metadata_reader_slot(slot)?;
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_quota(profile, environment, stop_rx, until).await
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
     }
 
     async fn read_quota(
@@ -1326,13 +1293,7 @@ impl PluginHost {
         }
     }
 
-    fn register_metadata_reader(
-        &self,
-    ) -> Result<(
-        String,
-        watch::Receiver<Option<Instant>>,
-        watch::Sender<ReaderCleanup>,
-    )> {
+    fn register_metadata_reader(&self) -> Result<ReaderRegistration> {
         let slot = self
             .state
             .reader_slots
@@ -1350,13 +1311,7 @@ impl PluginHost {
     // Admitted launches wait fairly before opening any metadata process. The
     // permit stays with the reader until confirmed custody closure; unknown
     // cleanup never frees capacity. Closing admission wakes all queued waiters.
-    async fn wait_metadata_reader(
-        &self,
-    ) -> Result<(
-        String,
-        watch::Receiver<Option<Instant>>,
-        watch::Sender<ReaderCleanup>,
-    )> {
+    async fn wait_metadata_reader(&self) -> Result<ReaderRegistration> {
         let slot = self
             .state
             .launch_reader_slots
@@ -1370,11 +1325,7 @@ impl PluginHost {
     fn register_metadata_reader_slot(
         &self,
         slot: OwnedSemaphorePermit,
-    ) -> Result<(
-        String,
-        watch::Receiver<Option<Instant>>,
-        watch::Sender<ReaderCleanup>,
-    )> {
+    ) -> Result<ReaderRegistration> {
         let id = Ulid::generate().to_string();
         let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
@@ -1394,6 +1345,43 @@ impl PluginHost {
             },
         );
         Ok((id, stop_rx, done_tx))
+    }
+
+    // Keep the reader task alive after an RPC disconnect so it can close
+    // and reap its process and settle custody before replying.
+    fn spawn_metadata_reader<T, F>(
+        &self,
+        registration: ReaderRegistration,
+        read: impl FnOnce(Self, watch::Receiver<Option<Instant>>) -> F + Send + 'static,
+    ) -> oneshot::Receiver<Result<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = MetadataRead<T>> + Send + 'static,
+    {
+        self.spawn_metadata_reader_with_reply(registration, move |host, stop, reply| async move {
+            (read(host, stop).await, reply)
+        })
+    }
+
+    fn spawn_metadata_reader_with_reply<T, F>(
+        &self,
+        (id, stop, done): ReaderRegistration,
+        read: impl FnOnce(Self, watch::Receiver<Option<Instant>>, oneshot::Sender<Result<T>>) -> F
+        + Send
+        + 'static,
+    ) -> oneshot::Receiver<Result<T>>
+    where
+        T: Send + 'static,
+        F: Future<Output = (MetadataRead<T>, oneshot::Sender<Result<T>>)> + Send + 'static,
+    {
+        let host = self.clone();
+        let (reply, response) = oneshot::channel();
+        tokio::spawn(async move {
+            let (completion, reply) = read(host.clone(), stop, reply).await;
+            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let _ = reply.send(completion.result);
+        });
+        response
     }
 
     fn finish_metadata_reader(
