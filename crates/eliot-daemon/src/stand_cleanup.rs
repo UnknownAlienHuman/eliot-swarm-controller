@@ -2,7 +2,6 @@
 
 use crate::common::{now_ms, parse_positive_duration_ms};
 use crate::git_monitor::{GitProbe, canonical_root, reject_links};
-pub use crate::platform::data_dir::check_directory_chain;
 use crate::platform::data_dir::{
     DaemonLock, check_directory_chain, create_stand_root, lock_stand_removal, lock_transition,
     validate_stand_directory, write_stand_record,
