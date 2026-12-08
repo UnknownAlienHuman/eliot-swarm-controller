@@ -41,7 +41,7 @@ use std::time::Instant as StdInstant;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::{JoinError, JoinSet},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 #[cfg(windows)]
@@ -580,11 +580,7 @@ impl EventHandle {
             .await
     }
 
-    pub async fn wait_compaction(
-        &self,
-        command_id: &str,
-        deadline: Instant,
-    ) -> Result<CompactionProgress> {
+    pub async fn wait_compaction(&self, command_id: &str) -> Result<CompactionProgress> {
         let mut status = self.actor.watch().clone();
         loop {
             let snapshot = status.borrow().clone();
@@ -600,20 +596,18 @@ impl EventHandle {
                     "Codex event source became uncertain during compaction",
                 ));
             }
-            timeout_at(deadline, status.changed())
-                .await
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Codex compaction lifecycle deadline elapsed",
-                    )
-                })?
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Codex event status stream closed during compaction",
-                    )
-                })?;
+            if snapshot.stopped || snapshot.native_drained {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Codex compaction ended before its boundary was observed",
+                ));
+            }
+            status.changed().await.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Codex event status stream closed during compaction",
+                )
+            })?;
         }
     }
 

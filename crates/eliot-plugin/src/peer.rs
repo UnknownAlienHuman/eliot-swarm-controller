@@ -42,6 +42,63 @@ pub enum SnapshotDispatch<T, R = RpcRequest> {
     Preempted(Option<R>),
 }
 
+/// Outcome of one poll of a long dispatch against host control traffic.
+/// The caller loops: `Busy` answers the message and polls again, keeping
+/// the pinned dispatch alive; the other outcomes end the wait.
+pub enum ControlPoll<T, R> {
+    /// The dispatch finished.
+    Ready(T),
+    /// A control request arrived; drop the dispatch, answer it, and
+    /// retain the control request. `None` means the request channel
+    /// closed: end the loop.
+    Preempted(Option<R>),
+    /// A non-control request arrived while busy; answer it Busy and
+    /// keep waiting on the dispatch.
+    Busy(R),
+}
+
+/// Poll one long dispatch against the host request queue: agent.stop,
+/// shutdown, and agent interrupt preempt it. The caller owns responding
+/// so each adapter keeps its own client and deadlines.
+pub async fn poll_control<F, R>(
+    requests: &mut mpsc::Receiver<R>,
+    task: std::pin::Pin<&mut F>,
+    is_control: impl Fn(&R) -> bool,
+) -> ControlPoll<F::Output, R>
+where
+    F: Future,
+{
+    tokio::select! {
+        biased;
+        next = requests.recv() => match next {
+            Some(request) if is_control(&request) => ControlPoll::Preempted(Some(request)),
+            Some(request) => ControlPoll::Busy(request),
+            None => ControlPoll::Preempted(None),
+        },
+        result = task => ControlPoll::Ready(result),
+    }
+}
+
+/// Control requests that preempt a long dispatch: stop, shutdown, and
+/// interrupt. Everything else waits its turn.
+pub fn is_control_request(request: &RpcRequest) -> bool {
+    request.method == "agent.stop"
+        || request.method == "shutdown"
+        || (request.method == "agent.command"
+            && serde_json::from_value::<crate::protocol::AgentCommandParams>(
+                request.params.clone(),
+            )
+            .is_ok_and(|params| params.verb == crate::protocol::AgentCommandVerb::Interrupt))
+}
+
+/// True for an agent.command compact verb: the long dispatch that must
+/// yield to host control instead of blocking it behind a deadline.
+pub fn is_compact_command(request: &RpcRequest) -> bool {
+    request.method == "agent.command"
+        && serde_json::from_value::<crate::protocol::AgentCommandParams>(request.params.clone())
+            .is_ok_and(|params| params.verb == crate::protocol::AgentCommandVerb::Compact)
+}
+
 /// Poll one snapshot concurrently with the host request queue. A control
 /// arriving first cancels the readback future so the adapter can serve it.
 pub async fn preemptible_snapshot<F, R>(

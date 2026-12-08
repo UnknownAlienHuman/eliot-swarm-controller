@@ -1497,6 +1497,10 @@ struct AccountEntry {
     // Import once into the accepted Account policy.
     #[serde(default, rename = "max_live")]
     legacy_max_live: Option<u64>,
+    #[serde(default, rename = "quota_reserve_percent")]
+    legacy_quota_reserve: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "quota_unknown")]
+    legacy_quota_unknown: Option<serde::de::IgnoredAny>,
 }
 /// Owner-set bounds for the daemon-wide, per-project and per-assignment
 /// admission scopes (`global:swarm`, `project:<id>`, `manager_assignment:<id>`).
@@ -1597,9 +1601,9 @@ struct ProfileEntry {
     )]
     legacy_context_ceiling: bool,
     #[serde(default, rename = "quota_reserve_percent")]
-    _legacy_quota_reserve: Option<serde::de::IgnoredAny>,
+    legacy_quota_reserve: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "quota_unknown")]
-    _legacy_quota_unknown: Option<serde::de::IgnoredAny>,
+    legacy_quota_unknown: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
@@ -2372,6 +2376,7 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
             "config.toml: capacity projects exceed 256 entries",
         ));
     }
+
     for (name, budget) in &config.capacity.projects {
         if budget.manager_min_live.is_some_and(|minimum| {
             budget
@@ -2830,6 +2835,27 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
             crate::logging::record(
                 &core::SecretPolicy::default(),
                 "config.retired_session_growth_settings_ignored",
+                &[],
+                None,
+            );
+        });
+    }
+    // settings.save rejects retired capacity fields on write; the file
+    // parser keeps accepting them so old configs still boot. Report them
+    // once instead of dropping them silently.
+    let retired_capacity = config.profiles.values().any(|profile| {
+        let entry = profile.get_ref();
+        entry.legacy_quota_reserve.is_some() || entry.legacy_quota_unknown.is_some()
+    }) || config.accounts.values().any(|account| {
+        let entry = account.get_ref();
+        entry.legacy_quota_reserve.is_some() || entry.legacy_quota_unknown.is_some()
+    });
+    if retired_capacity {
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| {
+            crate::logging::record(
+                &core::SecretPolicy::default(),
+                "config.retired_capacity_settings_ignored",
                 &[],
                 None,
             );
