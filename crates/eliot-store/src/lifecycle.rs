@@ -2315,6 +2315,12 @@ pub(super) fn stop_agent_tx(
         if pending_id == command_id {
             continue;
         }
+        // A restart preparation owns parked input across the stop; sealing
+        // then adoption promotes it. Cancelling here would lose an
+        // update-parked SEND the deadline stop races with the session end.
+        if super::restart_queue::is_parked(tx, &pending_id)? {
+            continue;
+        }
         cancel_pending_command_tx(
             tx,
             agent_num,
