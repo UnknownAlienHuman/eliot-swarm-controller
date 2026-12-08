@@ -3,7 +3,7 @@
 use crate::platform::unix::{LinuxProcessSweep, enumerate_process_sweep};
 use crate::{
     bus::Bus,
-    common::{PAGE_MAX, now_ms},
+    common::{OrJsonError, PAGE_MAX, now_ms},
     fs_invalidation::WorkspaceInvalidation,
     git_monitor::{GitHistoryCursor, GitProbe, normalize_hint},
     platform::CustodyObserver,
@@ -737,12 +737,10 @@ impl Monitoring {
             )?;
             self.inner.bus.publish(&events);
         }
-        serde_json::to_value(sample.record).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "process acknowledgement could not be encoded",
-            )
-        })
+        serde_json::to_value(sample.record).or_json_error(
+            ErrorCode::Internal,
+            "process acknowledgement could not be encoded",
+        )
     }
 
     /// Sample an exiting root before its native stdout is drained. Only the OS
@@ -1265,12 +1263,10 @@ impl Monitoring {
             .find(|state| state.get("source").and_then(Value::as_str) == Some("workspace_process"))
             .map(serde_json::from_value::<SourceState>)
             .transpose()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "invalid workspace source-state projection",
-                )
-            })?;
+            .or_json_error(
+                ErrorCode::Internal,
+                "invalid workspace source-state projection",
+            )?;
         Ok(Some(WorkspaceFacts {
             generation,
             phase: preparation.phase,
@@ -2084,9 +2080,7 @@ impl Monitoring {
                         }
                     }
                     let cache_check = serde_json::to_value(&snapshot)
-                        .map_err(|_| {
-                            Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
-                        })
+                        .or_json_error(ErrorCode::Internal, "Git snapshot could not be encoded")
                         .and_then(|value| self.check_git_value(value));
                     let cache_rejected = cache_check.is_err();
                     if let Err(error) = cache_check

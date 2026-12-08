@@ -19,6 +19,7 @@ use super::{
     shutdown_and_wait_child, snapshot_future, start_deadline, validate_applied,
     validate_start_result, wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
+use crate::common::OrJsonError;
 use crate::monitor::Monitoring;
 use crate::platform::OwnedChild;
 use eliot_core::ErrorCode;
@@ -490,14 +491,14 @@ async fn run_agent_startup(
         commit_roots,
     };
     let native_started = Instant::now();
-    let start = match serde_json::to_value(start_params) {
-        // PluginClient validates the exact completed RPC frame, including its
-        // allocated request ID and newline, before any bytes reach the writer.
+    // PluginClient validates the exact completed RPC frame, including its
+    // allocated request ID and newline, before any bytes reach the writer.
+    let start = match serde_json::to_value(start_params).or_json_error(
+        ErrorCode::Internal,
+        "agent.start params could not be encoded",
+    ) {
         Ok(params) => start_with_archive_recovery(actor, client, params, start_deadline()).await,
-        Err(_) => Err(Error::new(
-            ErrorCode::Internal,
-            "agent.start params could not be encoded",
-        )),
+        Err(error) => Err(error),
     };
     crate::logging::record_debug(
         &eliot_core::SecretPolicy::new(actor.source_credentials.iter()),
@@ -755,12 +756,10 @@ async fn start_with_archive_recovery(
             "native archive refusal does not match the dispatched Resume",
         ));
     }
-    let request = serde_json::to_value(&binding).map_err(|_| {
-        Error::new(
-            ErrorCode::NativeNotDispatched,
-            "archive restore binding could not be encoded",
-        )
-    })?;
+    let request = serde_json::to_value(&binding).or_json_error(
+        ErrorCode::NativeNotDispatched,
+        "archive restore binding could not be encoded",
+    )?;
     if !archive_resume_is_current(actor).await? {
         return Err(Error::new(
             ErrorCode::NativeNotDispatched,

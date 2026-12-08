@@ -6,7 +6,7 @@ use super::{
     build_process_environment, diagnose_error, mcp_sources, open_runtime_journal,
     prepare_target_path, source_secret_snapshot,
 };
-use crate::common::now_ms;
+use crate::common::{OrJsonError, now_ms};
 use crate::platform;
 use eliot_core::{
     AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
@@ -279,12 +279,10 @@ impl PluginHost {
             })?;
         let command = admission.command(action);
         command.validate()?;
-        let params = serde_json::to_value(command).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task turn control could not be encoded",
-            )
-        })?;
+        let params = serde_json::to_value(command).or_json_error(
+            ErrorCode::Internal,
+            "Task turn control could not be encoded",
+        )?;
         tokio::time::timeout(
             super::RPC_DEADLINE + super::STOP_GRACE,
             endpoint.call_task_effect(scope, &scope.op_id, "task.turn_control", params),
@@ -371,12 +369,10 @@ impl PluginHost {
         request: &TaskRevisionChangedParams,
         value: Value,
     ) -> Result<TaskRevisionAck> {
-        let ack: TaskRevisionAck = serde_json::from_value(value).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Task revision operation omitted a valid ACK",
-            )
-        })?;
+        let ack: TaskRevisionAck = serde_json::from_value(value).or_json_error(
+            ErrorCode::NativeReadback,
+            "Task revision operation omitted a valid ACK",
+        )?;
         if ack.scope != request.scope {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
@@ -474,12 +470,10 @@ impl PluginHost {
             ));
         }
         let (client, runtime) = self.task_input_runtime(scope)?;
-        let params = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Task input params could not be encoded",
-            )
-        })?;
+        let params = serde_json::to_value(request).or_json_error(
+            ErrorCode::Internal,
+            "Task input params could not be encoded",
+        )?;
         let deadline = Instant::now() + Duration::from_secs(90);
         let result = tokio::time::timeout_at(deadline, async {
             client

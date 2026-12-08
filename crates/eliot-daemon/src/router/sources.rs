@@ -5,6 +5,7 @@
 //! Delivery proves the text reached the input, not that it was understood.
 
 use super::Router;
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, SubmitCommand,
@@ -98,12 +99,10 @@ impl SourceSnapshot {
     }
 
     pub(super) fn from_value(value: &Value) -> Result<Self> {
-        let snapshot: Self = serde_json::from_value(value.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "queued source snapshot is invalid",
-            )
-        })?;
+        let snapshot: Self = serde_json::from_value(value.clone()).or_json_error(
+            ErrorCode::SourceIntegrity,
+            "queued source snapshot is invalid",
+        )?;
         if snapshot.files.is_empty()
             || snapshot.files.len() > MAX_SOURCES
             || snapshot.files.iter().any(|file| {
@@ -303,12 +302,10 @@ impl Router {
                 status: OwnerRulesDeliveryStatus::Pending,
                 delivered: false,
             })
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "cannot encode launch owner rules receipt",
-                )
-            })?;
+            .or_json_error(
+                ErrorCode::Internal,
+                "cannot encode launch owner rules receipt",
+            )?;
             (revision, digest, text)
         };
         Ok(super::instructions::owner_rules_reservation(

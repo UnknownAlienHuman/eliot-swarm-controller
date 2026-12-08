@@ -1,6 +1,6 @@
 use super::{MODE_OPEN, Principal, Router};
 use super::{RpcParams, RpcReply};
-use crate::common::now_ms;
+use crate::common::{OrJsonError, now_ms};
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
@@ -265,12 +265,10 @@ impl Router {
         let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
             return Ok(());
         };
-        let moved: GitUpstreamMoved = serde_json::from_value(event.data.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "invalid retained Git ref movement",
-            )
-        })?;
+        let moved: GitUpstreamMoved = serde_json::from_value(event.data.clone()).or_json_error(
+            ErrorCode::SourceIntegrity,
+            "invalid retained Git ref movement",
+        )?;
         let Some(upstream_branch) = moved.upstream.branch() else {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

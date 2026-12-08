@@ -193,8 +193,7 @@ impl Router {
                 }
             }
         };
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "update health cannot be encoded"))
+        RpcReply::encode_internal(response, "update health cannot be encoded")
     }
 
     pub(super) async fn note_update_boot_request(&self, id: &str, generation: i64) {

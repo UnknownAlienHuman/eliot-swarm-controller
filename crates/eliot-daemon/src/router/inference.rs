@@ -46,8 +46,7 @@ fn scope(principal: &Principal) -> Result<(&str, i64)> {
     }
 }
 fn encode<T: Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "inference DTO could not be encoded"))
+    RpcReply::encode_internal(value, "inference DTO could not be encoded")
 }
 fn unknown() -> Error {
     Error::new(

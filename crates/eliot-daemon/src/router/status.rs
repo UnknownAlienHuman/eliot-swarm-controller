@@ -1,6 +1,7 @@
 //! Daemon status, retention and drain readbacks over the existing Router state.
 
 use super::{Router, RpcParams, RpcReply, STATUS_BLOCKER_MAX};
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, Error, Result, SecretPolicy,
@@ -36,8 +37,10 @@ impl Router {
     ) -> Result<RpcReply<DaemonSidebarResponse>> {
         params.decode()?;
         let owner_inbox = self.read_owner_inbox_counts().await?;
-        RpcReply::encode(self.sidebar_fields(owner_inbox))
-            .map_err(|_| Error::new(ErrorCode::Internal, "daemon sidebar could not be encoded"))
+        RpcReply::encode_internal(
+            self.sidebar_fields(owner_inbox),
+            "daemon sidebar could not be encoded",
+        )
     }
 
     fn sidebar_fields(
@@ -77,8 +80,7 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "autonomy reader failed"))??;
-        RpcReply::encode(report)
-            .map_err(|_| Error::new(ErrorCode::Internal, "autonomy report could not be encoded"))
+        RpcReply::encode_internal(report, "autonomy report could not be encoded")
     }
 
     pub(super) async fn rpc_status(
@@ -186,9 +188,8 @@ impl Router {
             })
             .collect::<Vec<_>>();
         let workspace_custody: WorkspaceCustodyView =
-            serde_json::from_value(crate::workspaces::custody_capability()).map_err(|_| {
-                Error::new(ErrorCode::Internal, "workspace custody view is invalid")
-            })?;
+            serde_json::from_value(crate::workspaces::custody_capability())
+                .or_json_error(ErrorCode::Internal, "workspace custody view is invalid")?;
         let policy = self.secret_policy_snapshot();
         let (plugin_crashes, plugin_crashes_truncated) = {
             let mut status = self.inner.plugin_crashes.lock_recover();

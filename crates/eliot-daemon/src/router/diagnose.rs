@@ -37,12 +37,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new(ErrorCode::Internal, "diagnose response failed validation"))?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "diagnose response could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "diagnose response could not be encoded")
     }
 
     async fn diagnose_target(&self, target: &str) -> Result<DiagnoseResponse> {

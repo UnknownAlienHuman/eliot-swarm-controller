@@ -1,4 +1,5 @@
 use super::{Bus, StoreHandle};
+use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error as CoreError, Result as CoreResult, SecretPolicy, SourceHandoff, SourceHandoffAck,
@@ -60,12 +61,10 @@ pub(super) async fn record_source_handoff(
             // The Store commit precedes publication and acknowledgement.
             bus.publish(&change.events);
             let ack: SourceHandoffAck = change.value;
-            serde_json::to_value(ack).map_err(|_| {
-                CoreError::new(
-                    ErrorCode::Unknown,
-                    "source.handoff acknowledgement is unavailable",
-                )
-            })
+            serde_json::to_value(ack).or_json_error(
+                ErrorCode::Unknown,
+                "source.handoff acknowledgement is unavailable",
+            )
         }
         Err(_) if write_faulted => Err(CoreError::new(
             ErrorCode::Unknown,
@@ -112,12 +111,10 @@ pub(super) async fn record_source_health(
     match result {
         Ok(change) => {
             bus.publish(&change.events);
-            serde_json::to_value(change.value).map_err(|_| {
-                CoreError::new(
-                    ErrorCode::Unknown,
-                    "source.health acknowledgement is unavailable",
-                )
-            })
+            serde_json::to_value(change.value).or_json_error(
+                ErrorCode::Unknown,
+                "source.health acknowledgement is unavailable",
+            )
         }
         Err(_) if faulted => Err(CoreError::new(
             ErrorCode::Unknown,

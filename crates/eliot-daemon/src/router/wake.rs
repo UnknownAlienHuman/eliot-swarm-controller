@@ -55,12 +55,7 @@ impl Router {
             .monitoring
             .release_background_wake_pin(id, *generation);
         self.signal_progress();
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Agent wake acknowledgement could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "Agent wake acknowledgement could not be encoded")
     }
 
     async fn agent_wake_page(&self, after: Option<(i64, String)>) -> Result<Vec<AgentWakeRecord>> {

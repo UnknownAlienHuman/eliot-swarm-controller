@@ -7,6 +7,20 @@ pub(crate) const PAGE_MAX: usize = 1_000;
 pub(crate) const MANAGED_LAUNCH_DEFAULT_GOAL: &str =
     "Complete the assigned project work and satisfy the Goal check.";
 
+/// Map any JSON codec failure to one daemon error. The codec error itself
+/// carries no safe detail, so call sites name the value that failed.
+/// Only free-standing blocks convert: nested and one-line sites already
+/// fit, so they keep the direct form.
+pub(crate) trait OrJsonError<T> {
+    fn or_json_error(self, code: ErrorCode, message: &str) -> Result<T, Error>;
+}
+
+impl<T, E> OrJsonError<T> for Result<T, E> {
+    fn or_json_error(self, code: ErrorCode, message: &str) -> Result<T, Error> {
+        self.map_err(|_| Error::new(code, message))
+    }
+}
+
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -54,12 +68,10 @@ pub(crate) fn task_stop_secret(
 ) -> eliot_core::Result<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
-    let scope = serde_json::to_vec(runtime).map_err(|_| {
-        eliot_core::Error::new(
-            eliot_core::ErrorCode::Internal,
-            "Task Runtime scope could not be encoded",
-        )
-    })?;
+    let scope = serde_json::to_vec(runtime).or_json_error(
+        ErrorCode::Internal,
+        "Task Runtime scope could not be encoded",
+    )?;
     let mut key = [0_u8; 64];
     if owner_token.len() > key.len() {
         key[..32].copy_from_slice(&Sha256::digest(owner_token.as_bytes()));

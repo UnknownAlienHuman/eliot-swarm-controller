@@ -10,6 +10,7 @@ use eliot_core::ErrorCode;
 use super::{Principal, hierarchy, principal_name};
 use crate::redaction::SecretSet;
 use crate::{
+    common::OrJsonError,
     git_monitor::{GitProbe, PatchRead},
     monitor::Monitoring,
     rpc_latency::StoreHandle,
@@ -293,12 +294,10 @@ fn append_patch_digest_prompt(text: &str, mut value: Value, fingerprint: &str) -
         MAX_REVIEW_PATCH_DIGEST_BYTES.min(MAX_EVENT_BYTES.saturating_sub(text.len()));
     loop {
         let encoded = serde_json::to_string(&value)
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "patch digest prompt could not be encoded",
-                )
-            })?
+            .or_json_error(
+                ErrorCode::Internal,
+                "patch digest prompt could not be encoded",
+            )?
             .replace('`', "\\u0060");
         let fenced = eliot_core::fence_untrusted_text(&encoded);
         let attachment = format!("{heading}{fenced}");

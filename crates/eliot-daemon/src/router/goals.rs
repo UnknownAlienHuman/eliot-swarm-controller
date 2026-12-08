@@ -90,8 +90,7 @@ impl Router {
                 )
             })?;
         request.validate_response(&view)?;
-        RpcReply::encode(view)
-            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+        RpcReply::encode_internal(view, "goal state could not be encoded")
     }
 
     pub(super) async fn goal_get(
@@ -117,8 +116,7 @@ impl Router {
             .await
             .goal_get(&request.agent, request.mode.as_str())?;
         request.validate_response(&view)?;
-        RpcReply::encode(view)
-            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+        RpcReply::encode_internal(view, "goal state could not be encoded")
     }
 
     pub(super) async fn goal_retirement_status(
@@ -138,12 +136,7 @@ impl Router {
         request.validate()?;
         let status = self.inner.store.lock().await.goal_retirement_status()?;
         request.validate_response(&status)?;
-        RpcReply::encode(status).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Goal retirement status could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(status, "Goal retirement status could not be encoded")
     }
 
     pub(super) async fn goal_pause(
@@ -175,8 +168,7 @@ impl Router {
         )?;
         let view = replay.ok_or_else(retired_agent_goal_mutation)?;
         request.validate_response(&view)?;
-        RpcReply::encode(view)
-            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+        RpcReply::encode_internal(view, "goal state could not be encoded")
     }
 
     pub(super) async fn goal_clear(
@@ -204,8 +196,7 @@ impl Router {
         )?;
         let view = replay.ok_or_else(retired_agent_goal_mutation)?;
         request.validate_response(&view)?;
-        RpcReply::encode(view)
-            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+        RpcReply::encode_internal(view, "goal state could not be encoded")
     }
 
     pub(super) async fn goal_resume(
@@ -233,8 +224,7 @@ impl Router {
         )?;
         let view = replay.ok_or_else(retired_agent_goal_mutation)?;
         request.validate_response(&view)?;
-        RpcReply::encode(view)
-            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
+        RpcReply::encode_internal(view, "goal state could not be encoded")
     }
 
     pub(super) async fn goal_round_close(
@@ -259,12 +249,7 @@ impl Router {
             .goal_round_close_replay(&request)?;
         let response = replay.ok_or_else(retired_agent_goal_mutation)?;
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Goal round close receipt could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "Goal round close receipt could not be encoded")
     }
 
     pub(super) async fn goal_round(
@@ -291,11 +276,6 @@ impl Router {
             .goal_round_replay(&principal, &request, now_ms())?
             .ok_or_else(retired_agent_goal_mutation)?;
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "goal.round result could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(response, "goal.round result could not be encoded")
     }
 }

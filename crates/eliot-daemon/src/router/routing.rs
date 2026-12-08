@@ -337,8 +337,7 @@ impl Router {
         };
         let reply = eliot_core::api::RoutingPreviewResponse { decision };
         request.validate_response(&reply)?;
-        RpcReply::encode(reply)
-            .map_err(|_| Error::new(ErrorCode::Internal, "routing preview could not be encoded"))
+        RpcReply::encode_internal(reply, "routing preview could not be encoded")
     }
 
     pub(super) async fn route_launch_profile(

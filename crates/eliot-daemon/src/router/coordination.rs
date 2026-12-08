@@ -94,8 +94,7 @@ impl Router {
                     .await?
             }
         };
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "mail delivery could not be encoded"))
+        RpcReply::encode_internal(response, "mail delivery could not be encoded")
     }
 
     pub(super) async fn mail_send_from(
@@ -208,8 +207,7 @@ impl Router {
             }
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "mail inbox could not be encoded"))
+        RpcReply::encode_internal(response, "mail inbox could not be encoded")
     }
 
     pub(super) async fn mail_read(
@@ -233,8 +231,7 @@ impl Router {
                 .await
                 .mail_read(&name, &request, now_ms())?;
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "mail delivery could not be encoded"))
+        RpcReply::encode_internal(response, "mail delivery could not be encoded")
     }
 
     pub(super) async fn mail_ack(
@@ -259,12 +256,7 @@ impl Router {
         };
         self.signal_progress();
         request.validate_response(&change.value)?;
-        RpcReply::encode(change.value).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "mail acknowledgement could not be encoded",
-            )
-        })
+        RpcReply::encode_internal(change.value, "mail acknowledgement could not be encoded")
     }
 
     pub(super) async fn var_set(
@@ -335,8 +327,7 @@ impl Router {
             );
         }
         request.validate_response(&response.value)?;
-        RpcReply::encode(response.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "variable write could not be encoded"))
+        RpcReply::encode_internal(response.value, "variable write could not be encoded")
     }
 
     /// Audit an Owner variable write that never reached the worker queue, so
@@ -388,8 +379,7 @@ impl Router {
             .lock()
             .await
             .var_list(&principal_name(principal), &request)?;
-        RpcReply::encode(page)
-            .map_err(|_| Error::new(ErrorCode::Internal, "variable list could not be encoded"))
+        RpcReply::encode_internal(page, "variable list could not be encoded")
     }
 
     pub(super) async fn var_get(
@@ -437,8 +427,7 @@ impl Router {
         };
         let response = read?;
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "variable read could not be encoded"))
+        RpcReply::encode_internal(response, "variable read could not be encoded")
     }
 
     async fn wake_recipients(&self, response: &MailSendResponse) {

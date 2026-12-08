@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::OrJsonError;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -84,12 +85,10 @@ pub(crate) fn render_task_input_context(
             recorded.rev == scope.rev && recorded.execution_scope() == scope.execution_scope()
         })
         .map(|result| {
-            let encoded = serde_json::to_string(result).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Task context evidence could not be encoded",
-                )
-            })?;
+            let encoded = serde_json::to_string(result).or_json_error(
+                ErrorCode::Internal,
+                "Task context evidence could not be encoded",
+            )?;
             Ok::<_, Error>(format!(
                 "\n\n# Current Task result evidence excerpt\n{}",
                 policy.redact_bounded(&encoded, EVIDENCE_BYTES)

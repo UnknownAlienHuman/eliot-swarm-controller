@@ -181,8 +181,7 @@ impl Router {
             truncated: diff.truncated,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "diff could not be encoded"))
+        RpcReply::encode_internal(response, "diff could not be encoded")
     }
 }
 

@@ -92,8 +92,7 @@ impl Router {
             )
             .await;
         }
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "claim could not be encoded"))
+        RpcReply::encode_internal(change.value, "claim could not be encoded")
     }
 
     pub(super) async fn claim_list(
@@ -117,8 +116,7 @@ impl Router {
                 .lock()
                 .await
                 .claim_list(&name, &request, now_ms())?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "claim list could not be encoded"))
+        RpcReply::encode_internal(response, "claim list could not be encoded")
     }
 
     pub(super) async fn claim_release(
@@ -143,8 +141,7 @@ impl Router {
         };
         self.signal_progress();
         // The Store proves the response binding before retaining it.
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new(ErrorCode::Internal, "claim release could not be encoded"))
+        RpcReply::encode_internal(change.value, "claim release could not be encoded")
     }
 
     pub(super) async fn who(
@@ -235,8 +232,7 @@ impl Router {
             truncated,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "who response could not be encoded"))
+        RpcReply::encode_internal(response, "who response could not be encoded")
     }
 
     /// Roster, live claims, ownership counts and worker Agents under one
