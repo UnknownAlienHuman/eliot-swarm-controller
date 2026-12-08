@@ -2901,19 +2901,17 @@ impl Store {
                         )
                 },
             );
+        // Ended trees quiesce for cleanup without archive; the residue rule
+        // below replaces unknown/dispatched gating with queued-input, live
+        // process, and open-attempt checks. Live agents keep the strict rule.
+        let ended_tree = cleanup_terminal(agent.state) || agent.state == AgentState::Lost;
         if artifact.generation > agent.generation
             || (agent.generation != artifact.generation && !owned_child && !workspace_bound)
-            || !(cleanup_terminal(agent.state)
-                || archived_idle_cargo
-                || ((probe || (owned_child && agent.archived)) && agent.state == AgentState::Lost))
+            || !(ended_tree || archived_idle_cargo)
         {
             return Ok(false);
         }
         let agent_num = parse_agent_id(&agent.id)?;
-        if artifact.kind == ArtifactKind::Worktree && has_unknown_gate(&self.connection, agent_num)?
-        {
-            return Ok(false);
-        }
         if owned_child {
             let held: bool = self
                 .connection
@@ -2942,6 +2940,13 @@ impl Store {
                 return Ok(false);
             }
         }
+        if ended_tree {
+            return self.cleanup_ended_tree_residue_clear(artifact, &agent, agent_num);
+        }
+        if artifact.kind == ArtifactKind::Worktree && has_unknown_gate(&self.connection, agent_num)?
+        {
+            return Ok(false);
+        }
         let sources: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM source_state WHERE agent=?1 AND state='open' AND source NOT IN ('daemon','os','git','workspace_process'))",[parse_agent_id(&agent.id)?],|r|r.get(0)).map_err(sql_error!())?;
         let pending: bool = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1
@@ -2950,6 +2955,48 @@ impl Store {
             params![parse_agent_id(&agent.id)?,probe], |r|r.get(0)).map_err(sql_error!())?;
         let live_process: bool = self.connection.query_row("SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state != 'exited')",params![format!("agent:{}#{}",agent.id,agent.generation),format!("workspace:{}#{}",agent.id,agent.generation)],|r|r.get(0)).map_err(sql_error!())?;
         Ok(!sources && !pending && !live_process)
+    }
+
+    /// Residue rule for ended agent trees: quiescent unless queued input, a
+    /// live process, or an open Task Attempt holds the artifact path.
+    /// Dispatched and unknown residue on a dead agent stays in the ledger
+    /// for audit; worktree dirt is still kept by preflight and apply
+    /// rechecks, and live agents never reach this path.
+    fn cleanup_ended_tree_residue_clear(
+        &self,
+        artifact: &ArtifactView,
+        agent: &Agent,
+        agent_num: i64,
+    ) -> Result<bool> {
+        let queued_input: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE target=?1 AND (generation>=?2 OR generation IS NULL) AND state IN ('accepted','queued'))",
+                params![agent_num, agent.generation],
+                |r| r.get(0),
+            )
+            .map_err(sql_error!())?;
+        if queued_input {
+            return Ok(false);
+        }
+        let live_running: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM processes WHERE owner IN (?1,?2) AND state='running')",
+                params![
+                    format!("agent:{}#{}", agent.id, agent.generation),
+                    format!("workspace:{}#{}", agent.id, agent.generation)
+                ],
+                |r| r.get(0),
+            )
+            .map_err(sql_error!())?;
+        if live_running {
+            return Ok(false);
+        }
+        Ok(!open_task_attempt_holds_path(
+            &self.connection,
+            &artifact.path,
+        )?)
     }
 
     /// An offline writable stand must also have settled its internal custody.
@@ -3657,6 +3704,46 @@ fn cleanup_path(path: &str) -> std::path::PathBuf {
 
 fn cleanup_terminal(state: AgentState) -> bool {
     matches!(state, AgentState::Stopped | AgentState::Failed)
+}
+
+/// True when an open Task Attempt holds workspace custody on `path`. Task
+/// attempts never reference Swarm agent rows, so ended-tree cleanup checks
+/// the custody registry by path instead of by agent. Stores without Task
+/// execution tables hold no such attempt.
+fn open_task_attempt_holds_path(connection: &Connection, path: &str) -> Result<bool> {
+    for table in ["task_attempts", "task_attempt_custody"] {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if !exists {
+            return Ok(false);
+        }
+    }
+    let wanted = cleanup_path(path);
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT json_extract(c.workspace_json,'$.worktree_path')
+             FROM task_attempts a
+             JOIN task_attempt_custody c
+               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+             WHERE a.status <> 'stopped'
+               AND c.workspace_state NOT IN ('not_reserved','removed')
+               AND json_extract(c.workspace_json,'$.worktree_path') IS NOT NULL",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sql_error!())?;
+    for row in rows {
+        if cleanup_path(&row.map_err(sql_error!())?) == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";

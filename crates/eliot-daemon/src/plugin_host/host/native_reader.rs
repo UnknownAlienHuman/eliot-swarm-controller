@@ -147,7 +147,14 @@ impl PluginHost {
         }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
-        let mut child = match self.spawn_plugin_process(harness, &instance_dir) {
+        // Readers without an agent artifact root keep the inherited
+        // environment; managed scratch applies where it resolves.
+        let scratch = self
+            .ensure_agent_scratch(&key.id, key.generation)
+            .await
+            .ok();
+        let mut child = match self.spawn_plugin_process(harness, &instance_dir, scratch.as_deref())
+        {
             Ok(child) => child,
             Err(error) => {
                 remove_empty_instance_dir(&instance_dir);

@@ -2671,6 +2671,21 @@ impl Router {
                     }
                     return;
                 }
+                if !early_reclaim
+                    && let Err(error) = self
+                        .clean_worktree_push_proof(&candidate.artifact, &tip)
+                        .await
+                {
+                    candidate.reason = error.code.as_str().to_owned();
+                    candidate.detail = Some(
+                        self.secret_policy_snapshot()
+                            .redact_bounded(&error.message, 512),
+                    );
+                    if measure_bytes {
+                        candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
+                    }
+                    return;
+                }
                 if let Some(git) = candidate.artifact.git.as_mut() {
                     git.planned_tip = Some(tip);
                 }
@@ -2827,6 +2842,33 @@ impl Router {
         let git = crate::workspace_git::WorkspaceGit::new()?;
         require_stopped_worktree_retirement(&git, &self.inner.data_root, workspace, tip, deadline)
             .await
+    }
+
+    /// Retention-aged worktree removal still requires proof that the tip is
+    /// merged into the remote default branch or pushed upstream, so an
+    /// unpushed commit keeps the worktree with a report instead of deleting
+    /// it. Same proof as stopped retirement, applied to every worktree
+    /// verdict past retention.
+    async fn clean_worktree_push_proof(
+        &self,
+        artifact: &ArtifactView,
+        expected_tip: &str,
+    ) -> Result<()> {
+        let preparation = {
+            let store = self.inner.store.lock().await;
+            store.workspace_removal_eligibility(&artifact.agent, now_ms())?
+        };
+        check_worktree_artifact(artifact, &preparation)?;
+        let git = crate::workspace_git::WorkspaceGit::new()?;
+        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+        require_stopped_worktree_retirement(
+            &git,
+            &self.inner.data_root,
+            &preparation,
+            expected_tip,
+            deadline,
+        )
+        .await
     }
 
     /// Reclaiming a worktree before its retention period still requires a
