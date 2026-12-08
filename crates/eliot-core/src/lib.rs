@@ -1389,6 +1389,12 @@ pub struct TurnUsage {
     /// A provider-reported charge for this exact turn in its original unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<SessionCost>,
+    /// Generation speed over the turn's assistant messages: output plus
+    /// reasoning tokens divided by completed-minus-created seconds. The
+    /// window includes time to first token. Unknown when any message lacks
+    /// tokens or timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_per_second: Option<f64>,
 }
 
 impl TurnUsage {
@@ -1405,6 +1411,9 @@ impl TurnUsage {
             self.cache_read_tokens = late.cache_read_tokens.or(self.cache_read_tokens);
             self.cache_write_tokens = late.cache_write_tokens.or(self.cache_write_tokens);
             self.total_tokens = late.total_tokens.or(self.total_tokens);
+            self.output_tokens_per_second = late
+                .output_tokens_per_second
+                .or(self.output_tokens_per_second);
             self.first_call_input_tokens = late
                 .first_call_input_tokens
                 .or(self.first_call_input_tokens);

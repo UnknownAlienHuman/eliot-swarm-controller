@@ -1378,6 +1378,13 @@ pub(crate) async fn run_result(
                     .or(turn.status.as_deref())
                     .unwrap_or("pending")
             );
+            let speed = turn
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.output_tokens_per_second);
+            if let Some(rate) = speed {
+                outln!("Generation speed: {rate:.1} output tok/s");
+            }
         }
         if response.turns.len() > 1 || response.next.is_some() {
             outln!("Use --json to read additional turns and the page cursor.");

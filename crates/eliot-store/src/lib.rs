@@ -8005,6 +8005,7 @@ fn session_fallback_usage(snapshot: &SessionUsage) -> Option<TurnUsage> {
         total_tokens: None,
         first_call_input_tokens: None,
         provider_cost: None,
+        output_tokens_per_second: None,
     })
 }
 

@@ -1064,6 +1064,10 @@ the first native main-thread assistant response. OpenCode uses the earliest assi
 message in the exact user-to-idle slice. Missing counters, including OpenCode's
 cache-write input, leave the first-call value unavailable.
 Session snapshots and whole-turn usage supply their own counters.
+`output_tokens_per_second` reports generation speed over the turn's assistant
+messages: output plus reasoning tokens divided by completed-minus-created
+seconds, including time to first token. It stays null unless every message
+supplies both counters and both timestamps with a positive total span.
 
 `session_usage` retains the latest serialized `SessionUsage` snapshot per
 Agent generation. Intermediate samples from an active turn update live

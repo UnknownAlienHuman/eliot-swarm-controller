@@ -3857,6 +3857,7 @@ pub(crate) async fn read_turn_messages(
     let user_position = history.input_position;
     let mut assistant_messages = Vec::new();
     let mut usages = HashMap::new();
+    let mut timings = HashMap::new();
     for (position, assistant) in history.assistants {
         let mut message_text = Vec::new();
         for part in assistant.content {
@@ -3867,6 +3868,9 @@ pub(crate) async fn read_turn_messages(
             }
         }
         assistant_messages.push((position, message_text));
+        timings
+            .entry(assistant.id.clone())
+            .or_insert((assistant.time.created, assistant.time.completed));
         usages
             .entry(assistant.id)
             .or_insert((position, assistant.tokens));
@@ -3874,6 +3878,11 @@ pub(crate) async fn read_turn_messages(
     // The newest assistant message strictly between our input and selected
     // idle supplies final_text; earlier messages remain separate events.
     let final_text = project_terminal_text(assistant_messages, idle_position, user_position);
+    let mut usage = main_loop_usage(&usages, idle_position, user_position);
+    if let Some(usage) = usage.as_mut() {
+        usage.output_tokens_per_second =
+            turn_output_tokens_per_second(&usages, &timings, idle_position, user_position);
+    }
     Ok(TurnReadback::Terminal(Box::new(TerminalReadback {
         idle_id: history.terminal.id,
         outcome: match history.terminal.outcome.as_str() {
@@ -3889,7 +3898,7 @@ pub(crate) async fn read_turn_messages(
         },
         idle_error: history.terminal.error,
         final_text,
-        usage: main_loop_usage(&usages, idle_position, user_position),
+        usage,
         context_used_tokens: latest_call_context_tokens(&usages, idle_position, user_position),
     })))
 }
@@ -3955,6 +3964,37 @@ fn main_loop_usage(
         user_position,
         messages,
     )
+}
+
+/// Generation speed over the exact user-to-idle slice: summed output plus
+/// reasoning tokens divided by summed completed-minus-created seconds. The
+/// window includes time to first token. Every assistant message in the slice
+/// must supply both counters and both timestamps with a nonnegative span,
+/// and the total span must be positive; otherwise the speed stays unknown.
+fn turn_output_tokens_per_second(
+    usages: &HashMap<String, (usize, Option<AssistantTokens>)>,
+    timings: &HashMap<String, (i64, Option<i64>)>,
+    idle_position: usize,
+    user_position: usize,
+) -> Option<f64> {
+    let mut total_tokens = 0i64;
+    let mut total_ms = 0i64;
+    for (id, (position, assistant_tokens)) in usages {
+        if *position <= idle_position || *position >= user_position {
+            continue;
+        }
+        let sample = assistant_tokens.as_ref()?;
+        let output = sample.output.filter(|value| *value >= 0)?;
+        let reasoning = sample.reasoning.filter(|value| *value >= 0)?;
+        let (created, completed) = *timings.get(id)?;
+        let span_ms = completed?.checked_sub(created).filter(|span| *span >= 0)?;
+        total_tokens = total_tokens.checked_add(output)?.checked_add(reasoning)?;
+        total_ms = total_ms.checked_add(span_ms)?;
+    }
+    if total_ms <= 0 {
+        return None;
+    }
+    Some(total_tokens as f64 / (total_ms as f64 / 1000.0))
 }
 
 /// The newest assistant message in the exact input-to-idle slice supplies one
