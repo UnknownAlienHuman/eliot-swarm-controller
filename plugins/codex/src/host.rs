@@ -42,8 +42,8 @@ use eliot_plugin::{
     native_transport::NATIVE_QUEUE_OVERFLOW_AT_EOF,
     native_transport::NativeFrameReceiver,
     protocol::{
-        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
-        ProfileStoreParams, stream_sources,
+        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeDeleteParams,
+        NativeTurnEvidenceRequest, ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
     retry::{Readiness, Retry, RetryFact, RetryOperation, settle_readiness},
@@ -2295,6 +2295,7 @@ impl CodexPlugin {
             "quota.read" => self.quota_read(&request.params).await,
             "native.archive" => self.native_archive(&request.params).await,
             "native.unarchive" => self.native_unarchive(&request.params).await,
+            "native.delete" => self.native_delete(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
             "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
@@ -2591,6 +2592,30 @@ impl CodexPlugin {
         )
         .await?;
         Ok(json!({"archived": true}))
+    }
+
+    /// Delete one thread through the documented `codex delete` CLI. A
+    /// dedicated reader plugin instance performs the call with no turn and
+    /// no inference; raw session files are never touched. A missing thread
+    /// counts as deleted so cleanup replays stay idempotent. Used by Swarm
+    /// cleanup for terminal Swarm-created Codex Agents.
+    async fn native_delete(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Codex",
+            "native.delete",
+        )?;
+        let params: NativeDeleteParams = decode(raw, "Codex native.delete params are invalid")?;
+        let profile = &params.profile;
+        ensure_reader_harness(profile, "codex", "Codex", "native.delete")?;
+        let environment = params.target_environment.unwrap_or_else(|| json!({}));
+        let (launch, _, metadata_secrets) = self.reader_launch(profile, &environment)?;
+        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
+            Error::new(ErrorCode::ProfileError, "delete requires a frozen profile")
+        })?)?;
+        crate::discovery::delete_thread(launch, &binding, params.native_ref, &metadata_secrets)
+            .await?;
+        Ok(json!({"deleted": true}))
     }
 
     fn reader_launch(

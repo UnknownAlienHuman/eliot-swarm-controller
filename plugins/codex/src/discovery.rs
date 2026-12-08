@@ -31,6 +31,7 @@ use eliot_core::{
 use eliot_plugin::quota::projection::{usage_bound, window_facts};
 use eliot_plugin::{
     DiscoverParams, MAX_EVENT_BYTES,
+    native_cli::BoundedReadLabels,
     retry::{StartupAttempt, StartupFailure, StartupFailureFact, start_read_only_native},
 };
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,8 @@ const MAX_CURSOR_BYTES: usize = 16 * 1024;
 const MAX_NATIVE_CURSOR_BYTES: usize = 8 * 1024;
 const MAX_REFERENCE_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4096;
+const MAX_DELETE_BYTES: usize = 64 * 1024;
+const DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 const CURSOR_PREFIX: &str = "codex-discover-v2:";
 // Codex rust-v0.173.0, codex-rs/state/src/sqlite.rs, STATE_DB_FILENAME.
 const STATE_DB: &str = "state_5.sqlite";
@@ -560,6 +563,85 @@ pub(crate) async fn archive_thread(
     let probe_result = probe_result.map_err(|error| probe.client().diagnostic_error(error));
     drop(probe);
     probe_result
+}
+
+/// Delete one thread through the documented `codex delete --force` CLI,
+/// which removes active and archived sessions alike. A dedicated reader
+/// plugin instance performs the call with no turn and no inference. A
+/// missing thread counts as deleted so cleanup replays stay idempotent.
+/// Raw session files are never touched: the harness owns the store.
+pub(crate) async fn delete_thread(
+    launch: NativeLaunch,
+    binding: &NativeStoreBinding,
+    thread_id: String,
+    metadata_secrets: &[String],
+) -> Result<()> {
+    if thread_id.is_empty() || thread_id.len() > 512 || thread_id.chars().any(char::is_control) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Codex thread delete reference is invalid",
+        ));
+    }
+    if !eliot_plugin::turn_readback::is_native_uuid(&thread_id) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Codex thread delete needs a UUID thread reference",
+        ));
+    }
+    verify_archive_scope(binding)?;
+    let policy = SecretPolicy::new(metadata_secrets.iter().cloned());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "This statement constructs the owned Codex thread-delete child."
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "This command deletes one retained Codex thread."
+    )]
+    let mut command = tokio::process::Command::new(&launch.program);
+    command
+        .args(["delete", "--force"])
+        .arg(&thread_id)
+        .envs(launch.environment.iter().map(|(name, value)| (name, value)))
+        .current_dir(&launch.cwd);
+    let outcome = eliot_plugin::native_cli::run_bounded_status(
+        command,
+        MAX_DELETE_BYTES,
+        Instant::now() + DELETE_TIMEOUT,
+        &BoundedReadLabels {
+            start: "Codex thread delete could not start",
+            deadline: "Codex thread delete did not finish before its deadline",
+            unreadable: "Codex thread delete output was unreadable",
+            status: "Codex thread delete did not return a status",
+        },
+        &policy,
+    )
+    .await
+    .map_err(|error| {
+        if error.code == ErrorCode::NativeSpawn
+            && error.message.as_str() != "Codex thread delete could not start"
+        {
+            // Deadline: the delete may have taken effect.
+            Error::new(ErrorCode::Unknown, (*error.message).clone())
+        } else if error.code == ErrorCode::NativeReadback {
+            Error::new(ErrorCode::Unknown, (*error.message).clone())
+        } else {
+            error
+        }
+    })?;
+    if outcome.success {
+        return Ok(());
+    }
+    if outcome
+        .stderr
+        .contains("No active or archived session found")
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::NativeDeleteFailed,
+        "Codex thread delete did not confirm the session",
+    ))
 }
 
 fn archive_acknowledgement(response: &Value, metadata_secrets: &[String]) -> Result<()> {

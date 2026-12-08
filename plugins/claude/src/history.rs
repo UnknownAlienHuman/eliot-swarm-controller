@@ -3,7 +3,7 @@
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::TurnResolveStatus};
 use eliot_plugin::{
-    protocol::NativeTurnEvidenceRequest,
+    protocol::{NativeDeleteParams, NativeTurnEvidenceRequest},
     turn_readback::{find_exact_history, is_native_uuid, read_history_records},
 };
 use serde_json::{Value, json};
@@ -54,6 +54,105 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
     })
     .await
     .map_err(|_| Error::new(ErrorCode::Unavailable, "Claude history reader stopped"))?
+}
+
+/// Delete the retained transcript file for exactly one native session id.
+/// Resolution mirrors the read path: the retained scope must match the
+/// resolved config root, the `{uuid}.jsonl` file must resolve under that
+/// root, and absence (before or after removal) counts as deleted so
+/// cleanup replays stay idempotent. Never touches transcripts for
+/// sessions this binding did not name.
+pub(crate) async fn delete(raw: &Value) -> Result<Value> {
+    let params: NativeDeleteParams = serde_json::from_value(raw.clone())
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Claude delete binding"))?;
+    tokio::task::spawn_blocking(move || {
+        delete_transcript(&params)?;
+        Ok(json!({"deleted": true}))
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Unavailable, "Claude delete reader stopped"))?
+}
+
+fn delete_transcript(params: &NativeDeleteParams) -> Result<()> {
+    if params.profile["harness"] != "claude" || !is_native_uuid(&params.native_ref) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Claude delete needs a UUID session reference",
+        ));
+    }
+    let environment = params.target_environment.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Claude delete needs its target environment",
+        )
+    })?;
+    let scope = params.native_scope.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Claude delete needs the retained native scope",
+        )
+    })?;
+    let get_env = |key: &str| environment[key].as_str().filter(|s| !s.is_empty());
+    let config = get_env("CLAUDE_CONFIG_DIR");
+    if claude_scope(config) != scope {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "Claude delete scope differs from the retained native scope",
+        ));
+    }
+    let roots = if let Some(config) = config {
+        vec![PathBuf::from(config)]
+    } else {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(get_env)
+            .map(|home| PathBuf::from(home).join(".claude"))
+            .collect()
+    };
+    let roots: Vec<_> = roots
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let filename = format!("{}.jsonl", params.native_ref);
+    let resolve = || {
+        find_exact_history(
+            roots.iter().map(|root| root.join("projects")),
+            1,
+            |name| name == filename,
+            deadline,
+        )
+    };
+    let Some(path) = resolve()? else {
+        return Ok(());
+    };
+    if !roots
+        .iter()
+        .any(|root| path.starts_with(root.join("projects")))
+    {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "Claude delete resolved outside the retained projects root",
+        ));
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::NativeDeleteFailed,
+                "Claude transcript delete did not confirm the session",
+            ));
+        }
+    }
+    if resolve()?.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "Claude transcript is still present after delete",
+        ));
+    }
+    Ok(())
 }
 
 /// Compact message link: the interrupt walk follows parent links and matches

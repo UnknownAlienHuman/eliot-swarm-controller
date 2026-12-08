@@ -353,6 +353,9 @@ pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, Strin
         "native_archive_pending" if item.artifact.purpose == "opencode" => {
             "delete the finished OpenCode session".to_owned()
         }
+        "native_delete_pending" => {
+            format!("delete the finished {} session", harness)
+        }
         "no_native_archive" => format!("{harness} keeps its chat history"),
         other => reason_words(other),
     };

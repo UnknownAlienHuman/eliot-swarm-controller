@@ -5339,6 +5339,15 @@ why = "Expose common ACP wire types and the Antigravity-specific native translat
 src = "checked"
 
 [[entry]]
+path = "plugins/antigravity/src/native/delete.rs"
+fate = "keep"
+stage = 12
+target = "plugins/antigravity.md"
+take = "Delete one retained conversation through agy conversations clean."
+why = "Delete one retained conversation through agy conversations clean."
+src = "checked"
+
+[[entry]]
 path = "plugins/antigravity/src/native/models.rs"
 fate = "keep"
 stage = 12

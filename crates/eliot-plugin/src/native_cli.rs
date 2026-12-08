@@ -233,7 +233,45 @@ pub async fn run_bounded_with_stderr(
     policy: &SecretPolicy,
 ) -> Result<Vec<u8>> {
     let (result, stderr) = read_bounded_output(command, cap, deadline, false, Some(policy)).await;
-    result.map_err(|error| harness_diagnostic(read_error(error, labels), policy, stderr))
+    result
+        .map(|(stdout, _)| stdout)
+        .map_err(|error| harness_diagnostic(read_error(error, labels), policy, stderr))
+}
+
+/// Outcome of one bounded one-shot child whose non-success status the
+/// caller interprets itself: idempotent native deletes treat a "not
+/// found" status as proven absence. Spawn, deadline and unreadable
+/// failures still raise; only the exit status is returned, never raised.
+pub struct BoundedChildStatus {
+    /// Whether the child exited successfully.
+    pub success: bool,
+    /// Raw stdout bytes (within cap).
+    pub stdout: Vec<u8>,
+    /// Redacted stderr tail, present on every settled read.
+    pub stderr: String,
+}
+
+/// Run a bounded one-shot child like [`run_bounded_with_stderr`], but
+/// return the exit status instead of requiring success. Stderr is
+/// captured on every path so the caller can classify refusal text.
+#[expect(
+    clippy::disallowed_types,
+    reason = "This helper bounds output and custody for a native CLI child."
+)]
+pub async fn run_bounded_status(
+    command: Command,
+    cap: usize,
+    deadline: Instant,
+    labels: &BoundedReadLabels,
+    policy: &SecretPolicy,
+) -> Result<BoundedChildStatus> {
+    let (result, stderr) = read_bounded_output(command, cap, deadline, true, Some(policy)).await;
+    let (stdout, success) = result.map_err(|error| read_error(error, labels))?;
+    Ok(BoundedChildStatus {
+        success,
+        stdout,
+        stderr: stderr.map(|snapshot| snapshot.text).unwrap_or_default(),
+    })
 }
 
 fn read_error(error: BoundedReadError, labels: &BoundedReadLabels) -> Error {
@@ -268,6 +306,7 @@ pub async fn read_bounded_stdout(
     read_bounded_output(command, cap, deadline, accept_non_success, None)
         .await
         .0
+        .map(|(stdout, _)| stdout)
 }
 
 /// Grace for reaping a metadata reader child after the kill signal.
@@ -341,7 +380,7 @@ async fn read_bounded_output(
     accept_non_success: bool,
     policy: Option<&SecretPolicy>,
 ) -> (
-    std::result::Result<Vec<u8>, BoundedReadError>,
+    std::result::Result<(Vec<u8>, bool), BoundedReadError>,
     Option<StderrSnapshot>,
 ) {
     let stderr = if policy.is_some() {
@@ -391,7 +430,9 @@ async fn read_bounded_output(
     });
     let result = read_child_stdout(&mut child, cap, deadline, accept_non_success).await;
     let stderr = match stderr {
-        Some(stderr) if result.is_err() => Some(stderr.finish(deadline).await),
+        Some(stderr) if result.is_err() || accept_non_success => {
+            Some(stderr.finish(deadline).await)
+        }
         _ => None,
     };
     (result, stderr)
@@ -402,7 +443,7 @@ async fn read_child_stdout(
     cap: usize,
     deadline: Instant,
     accept_non_success: bool,
-) -> std::result::Result<Vec<u8>, BoundedReadError> {
+) -> std::result::Result<(Vec<u8>, bool), BoundedReadError> {
     let Some(mut stdout) = child.stdout.take() else {
         kill_and_reap(child).await;
         return Err(BoundedReadError::Unreadable);
@@ -441,7 +482,7 @@ async fn read_child_stdout(
     if !status.success() && !accept_non_success {
         return Err(BoundedReadError::Status);
     }
-    Ok(buffer)
+    Ok((buffer, status.success()))
 }
 
 /// Run one bounded one-shot child and decode its stdout as UTF-8, mapping

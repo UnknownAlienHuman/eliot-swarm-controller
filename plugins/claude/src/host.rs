@@ -554,6 +554,7 @@ impl ClaudePlugin {
             "agent.command" => self.command(request).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
+            "native.delete" => crate::history::delete(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(

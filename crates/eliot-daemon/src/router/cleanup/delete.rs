@@ -94,12 +94,18 @@ impl Router {
         let mut items = Vec::new();
         for agent in agents {
             if let Some(artifact) = self.agent_delete_session(agent).await? {
+                let delete = agent.state.is_terminal() && native_delete_supported(&agent.harness);
                 items.push(CleanupCandidate {
                     stopped_retirement: None,
                     artifact,
                     bytes: None,
                     verdict: "safe".to_owned(),
-                    reason: "native_archive_pending".to_owned(),
+                    reason: if delete {
+                        "native_delete_pending"
+                    } else {
+                        "native_archive_pending"
+                    }
+                    .to_owned(),
                     detail: None,
                 });
             }
@@ -209,7 +215,8 @@ impl Router {
 
     async fn agent_delete_session(&self, agent: &Agent) -> Result<Option<ArtifactView>> {
         if !swarm_created_session_agent(agent)
-            || !native_archive_supported(&agent.harness)
+            || !(native_archive_supported(&agent.harness)
+                || (agent.state.is_terminal() && native_delete_supported(&agent.harness)))
             || agent.native_ref.is_none()
         {
             return Ok(None);
@@ -240,7 +247,11 @@ impl Router {
                     "native session custody is absent",
                 )
             })?;
-        frozen_archive_profile(agent, &artifact)?;
+        if agent.state.is_terminal() && native_delete_supported(&agent.harness) {
+            frozen_delete_profile(agent, &artifact)?;
+        } else {
+            frozen_archive_profile(agent, &artifact)?;
+        }
         Ok(Some(artifact))
     }
 

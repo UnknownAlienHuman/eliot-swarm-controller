@@ -622,6 +622,10 @@ pub struct HarnessCapabilities {
     pub task_external_adoption: bool,
     /// Native archive support and the binding required by its reader.
     pub native_archive: Option<NativeArchiveBinding>,
+    /// Native session delete support through the harness's own mechanism.
+    /// Unlike archive, delete frees the retained session; only terminal
+    /// Swarm-created agents' sessions are ever deleted.
+    pub native_delete: bool,
     /// Read quota evidence retained from an actual turn.
     pub retained_quota: Option<RetainedQuotaReadback>,
     /// Native shapes accepted for read-only quota projection.

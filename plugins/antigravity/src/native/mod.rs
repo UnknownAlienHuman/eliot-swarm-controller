@@ -1,7 +1,9 @@
+mod delete;
 mod frames;
 mod models;
 mod updates;
 
+pub(crate) use delete::{DELETE_TIMEOUT, run_conversation_clean};
 pub(crate) use eliot_plugin::acp::{
     ConfigOption, InitializeResult, LoadSessionResult, SessionResult, prompt_params,
 };

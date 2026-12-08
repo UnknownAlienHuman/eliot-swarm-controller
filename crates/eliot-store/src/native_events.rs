@@ -69,6 +69,43 @@ pub(super) struct NativeNoticeRead {
     pub(super) provider_failure: bool,
 }
 
+/// Native sessions recorded for one Agent across all its generations: the
+/// retained projection plus every `session.ready` identity in events.
+/// Ended-tree cleanup deletes exactly these through each harness's own
+/// mechanism — never live agents, never scanned stores. Returns
+/// `(native_scope, native_ref)` pairs, deduplicated, blanks dropped.
+pub(crate) fn agent_native_sessions(
+    connection: &Connection,
+    agent_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let agent_num = eliot_core::parse_agent_id(agent_id)?;
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT native_scope, native_ref FROM agents WHERE id = ?1
+               AND native_scope IS NOT NULL AND native_ref IS NOT NULL
+             UNION
+             SELECT DISTINCT json_extract(data, '$.native_scope'),
+                             json_extract(data, '$.native_ref')
+               FROM events WHERE agent = ?1 AND kind = 'session.ready'
+               AND json_extract(data, '$.native_scope') IS NOT NULL
+               AND json_extract(data, '$.native_ref') IS NOT NULL",
+        )
+        .map_err(sql_error!())?;
+    let rows = statement
+        .query_map(params![agent_num], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error!())?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let (scope, reference) = row.map_err(sql_error!())?;
+        if !scope.trim().is_empty() && !reference.trim().is_empty() {
+            sessions.push((scope, reference));
+        }
+    }
+    Ok(sessions)
+}
+
 /// Resolve each requested Agent's latest relevant notice in one page-scoped
 /// query over the existing `(agent, seq)` event index.
 pub(super) fn agent_native_notices(
