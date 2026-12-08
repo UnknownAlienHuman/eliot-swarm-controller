@@ -536,9 +536,7 @@ impl GitProbe {
             read_index(stdout, gitlinks)
         })
         .await?;
-        if code != 0 {
-            return Err(unavailable("Git index readback failed"));
-        }
+        require_git_success(code, "Git index readback failed")?;
         Ok(index)
     }
 
@@ -689,9 +687,8 @@ impl GitProbe {
                 )
                 .await?;
             match ancestor.code {
-                0 => format!("{previous}..{head}"),
-                1 => {
-                    gap = true;
+                0 | 1 => {
+                    gap = ancestor.code == 1;
                     format!("{previous}..{head}")
                 }
                 // Only exit 1 proves non-ancestry. A failed read must retry
@@ -835,6 +832,7 @@ impl GitProbe {
         deadline: Instant,
     ) -> Result<GitWorkProbe> {
         let dirty = status.dirty.as_slice();
+        let has_dirty = !dirty.is_empty();
         let unavailable_work =
             |error: &str, dirty_digest: Option<String>, has_changes: bool| GitWorkProbe {
                 available: false,
@@ -848,36 +846,22 @@ impl GitProbe {
                 has_changes,
             };
         if !complete {
-            return Ok(unavailable_work("partial_status", None, !dirty.is_empty()));
+            return Ok(unavailable_work("partial_status", None, has_dirty));
         }
         let dirty_result = dirty_worktree_digest(root, dirty, &status.staged_index, deadline);
         let dirty_digest = dirty_result.as_ref().ok().map(|(digest, _)| digest.clone());
         let Some(base) = base else {
-            return Ok(unavailable_work(
-                "no_base_oid",
-                dirty_digest,
-                !dirty.is_empty(),
-            ));
+            return Ok(unavailable_work("no_base_oid", dirty_digest, has_dirty));
         };
         let Some(head) = head else {
-            return Ok(unavailable_work(
-                "unborn_head",
-                dirty_digest,
-                !dirty.is_empty(),
-            ));
+            return Ok(unavailable_work("unborn_head", dirty_digest, has_dirty));
         };
         if !is_git_oid(base) || !is_git_oid(head) {
-            return Ok(unavailable_work(
-                "invalid_oid",
-                dirty_digest,
-                !dirty.is_empty(),
-            ));
+            return Ok(unavailable_work("invalid_oid", dirty_digest, has_dirty));
         }
         let (dirty_digest, untracked_lines) = match dirty_result {
             Ok(value) => value,
-            Err(reason) => {
-                return Ok(unavailable_work(reason, None, !dirty.is_empty()));
-            }
+            Err(reason) => return Ok(unavailable_work(reason, None, has_dirty)),
         };
         if head == base && dirty.is_empty() {
             return Ok(GitWorkProbe {
@@ -969,6 +953,10 @@ impl GitProbe {
                 return Ok(unavailable(reason));
             }
         };
+        let has_work_changes = has_dirty || commits_ahead > 0;
+        let unavailable_diff = |has_changes| {
+            unavailable_work("git_unavailable", Some(dirty_digest.clone()), has_changes)
+        };
         let diff_out = match self
             .run(
                 root,
@@ -990,64 +978,35 @@ impl GitProbe {
         {
             Ok(output) if output.code == 0 => output,
             Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
-            _ => {
-                return Ok(unavailable_work(
-                    "git_unavailable",
-                    Some(dirty_digest),
-                    !dirty.is_empty() || commits_ahead > 0,
-                ));
-            }
+            _ => return Ok(unavailable_diff(has_work_changes)),
         };
         let mut changed_paths = BTreeSet::new();
         let mut insertions = 0_u64;
         let mut deletions = 0_u64;
         let mut diff_hasher = Sha256::new();
-        let records = match nul_records(&diff_out.stdout) {
-            Ok(records) => records,
-            Err(_) => {
-                return Ok(unavailable_work(
-                    "git_unavailable",
-                    Some(dirty_digest),
-                    !dirty.is_empty() || commits_ahead > 0,
-                ));
-            }
+        let Ok(records) = nul_records(&diff_out.stdout) else {
+            return Ok(unavailable_diff(has_work_changes));
         };
         for record in records {
             let mut parts = record.splitn(3, '\t');
             let (Some(added), Some(removed), Some(raw_path)) =
                 (parts.next(), parts.next(), parts.next())
             else {
-                return Ok(unavailable_work(
-                    "git_unavailable",
-                    Some(dirty_digest),
-                    !dirty.is_empty() || commits_ahead > 0,
-                ));
+                return Ok(unavailable_diff(has_work_changes));
             };
             let Ok(path) = git_path(raw_path) else {
-                return Ok(unavailable_work(
-                    "git_unavailable",
-                    Some(dirty_digest),
-                    !dirty.is_empty() || commits_ahead > 0,
-                ));
+                return Ok(unavailable_diff(has_work_changes));
             };
             changed_paths.insert(path.clone());
             if added != "-" {
                 let Ok(value) = added.parse::<u64>() else {
-                    return Ok(unavailable_work(
-                        "git_unavailable",
-                        Some(dirty_digest),
-                        true,
-                    ));
+                    return Ok(unavailable_diff(true));
                 };
                 insertions = insertions.saturating_add(value);
             }
             if removed != "-" {
                 let Ok(value) = removed.parse::<u64>() else {
-                    return Ok(unavailable_work(
-                        "git_unavailable",
-                        Some(dirty_digest),
-                        true,
-                    ));
+                    return Ok(unavailable_diff(true));
                 };
                 deletions = deletions.saturating_add(value);
             }
@@ -1398,11 +1357,11 @@ impl GitProbe {
             Err(_) => (String::new(), false),
         };
         let mut diff = diff;
-        if !complete {
-            // Over the bound: keep the changed paths so the digest still
-            // names every file and package.
-            // Even the name list may exceed the bound: then no paths.
-            if let Ok(names) = self
+        // Over the bound: keep the changed paths so the digest still
+        // names every file and package.
+        // Even the name list may exceed the bound: then no paths.
+        if !complete
+            && let Ok(names) = self
                 .checked(
                     root,
                     &["diff", "--name-only", "--no-renames", "-z", from, "--"],
@@ -1411,10 +1370,9 @@ impl GitProbe {
                     deadline,
                 )
                 .await
-            {
-                for path in parse_paths(&names)? {
-                    diff.push_str(&format!("diff --git a/{path} b/{path}\n"));
-                }
+        {
+            for path in parse_paths(&names)? {
+                diff.push_str(&format!("diff --git a/{path} b/{path}\n"));
             }
         }
         Ok((diff, complete))
@@ -1429,15 +1387,12 @@ impl GitProbe {
     ) -> Result<Vec<String>> {
         let deadline = Instant::now() + PROBE_TIME;
         let overrides = self.safe_overrides(root, deadline).await?;
-        match self
+        let (paths, complete) = self
             .committed_paths(root, Some(base), Some(head), &overrides, deadline)
-            .await?
-        {
-            (paths, true) => Ok(paths),
-            (_, false) => Err(unavailable(
-                "Git could not compare the starting commit with HEAD",
-            )),
-        }
+            .await?;
+        complete
+            .then_some(paths)
+            .ok_or_else(|| unavailable("Git could not compare the starting commit with HEAD"))
     }
 
     /// Read actual workspace identity without masking it with frozen bindings.
@@ -1562,9 +1517,7 @@ impl GitProbe {
             bounded_read(stdout, OUTPUT_BYTES)
         })
         .await?;
-        if code != 0 {
-            return Err(unavailable("private Git garbage collection failed"));
-        }
+        require_git_success(code, "private Git garbage collection failed")?;
         Ok(())
     }
 
@@ -1645,9 +1598,7 @@ impl GitProbe {
         let overrides = self.safe_overrides(root, deadline).await?;
         let command = self.build_command(root, args, &overrides, binding)?;
         let (code, paths) = Self::capture_git(command, &[], deadline, read_path_listing).await?;
-        if code != 0 {
-            return Err(unavailable("Git path listing failed"));
-        }
+        require_git_success(code, "Git path listing failed")?;
         Ok(paths)
     }
 
@@ -1684,9 +1635,7 @@ impl GitProbe {
             bounded_read(stdout, NUL_LISTING_TOTAL_BYTES)
         })
         .await?;
-        if code != 0 {
-            return Err(unavailable("work-truth task ref inventory failed"));
-        }
+        require_git_success(code, "work-truth task ref inventory failed")?;
         Ok(output)
     }
 
@@ -1847,15 +1796,8 @@ impl GitProbe {
         binding: GitBinding<'_>,
         deadline: Instant,
     ) -> Result<Command> {
-        let overrides = self
-            .safe_overrides_for(root, deadline, Some(binding))
-            .await?;
-        if Instant::now() >= deadline {
-            return Err(unavailable(
-                "workspace command preparation deadline elapsed",
-            ));
-        }
-        self.build_command(root, args, &overrides, Some(binding))
+        self.prepare_workspace_command_with_config_roots(root, args, binding, &[], deadline)
+            .await
     }
 
     /// Prepare a workspace mutation with executable Git configuration disabled
@@ -1914,9 +1856,7 @@ impl GitProbe {
         deadline: Instant,
     ) -> Result<Vec<u8>> {
         let output = self.run(root, args, overrides, input, deadline).await?;
-        if output.code != 0 {
-            return Err(unavailable("Git local readback failed"));
-        }
+        require_git_success(output.code, "Git local readback failed")?;
         Ok(output.stdout)
     }
 
@@ -1937,9 +1877,7 @@ impl GitProbe {
             parse_status_stream(stdout).await
         })
         .await?;
-        if code != 0 {
-            return Err(unavailable("Git local readback failed"));
-        }
+        require_git_success(code, "Git local readback failed")?;
         Ok(snapshot)
     }
 
@@ -2323,7 +2261,7 @@ async fn parse_status_stream(stdout: ChildStdout) -> Result<(Status, [u8; 32])> 
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 8192];
     let mut record: Vec<u8> = Vec::new();
-    let mut builder = StatusBuilder::new();
+    let mut builder = StatusBuilder::default();
     loop {
         let read = reader
             .read(&mut buffer)
@@ -2355,6 +2293,7 @@ async fn parse_status_stream(stdout: ChildStdout) -> Result<(Status, [u8; 32])> 
     Ok((status, digest.finalize().into()))
 }
 
+#[derive(Default)]
 struct StatusBuilder {
     head: Option<String>,
     branch: Option<String>,
@@ -2377,19 +2316,6 @@ struct PendingRename {
 }
 
 impl StatusBuilder {
-    fn new() -> Self {
-        Self {
-            head: None,
-            branch: None,
-            seen_head: false,
-            seen_branch: false,
-            dirty: Vec::new(),
-            staged_index: BTreeMap::new(),
-            renamed_from: BTreeSet::new(),
-            pending_rename: None,
-        }
-    }
-
     fn push(&mut self, record: &str) -> Result<()> {
         if let Some(pending) = self.pending_rename.take() {
             let original = git_path(record)?;
@@ -2760,9 +2686,7 @@ pub(crate) fn git_path_argument(path: &Path) -> Result<String> {
         Ok(text.strip_prefix("//?/").unwrap_or(&text).to_owned())
     }
     #[cfg(not(windows))]
-    {
-        Ok(text.to_owned())
-    }
+    Ok(text.to_owned())
 }
 
 pub(crate) use eliot_plugin::edit_path::{canonical_root, reject_links};
@@ -2777,6 +2701,13 @@ fn null_device() -> &'static str {
 
 fn unavailable(message: &str) -> Error {
     Error::new(ErrorCode::Unavailable, message)
+}
+
+fn require_git_success(code: i32, message: &str) -> Result<()> {
+    if code != 0 {
+        return Err(unavailable(message));
+    }
+    Ok(())
 }
 
 /// A fingerprint failure that must stay pending and retried instead of
