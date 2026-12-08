@@ -138,16 +138,13 @@ pub(crate) async fn run_project_checks(
         return Ok(());
     }
     loop {
-        let deadline = if driver.tasks.len() >= MAX_CONCURRENT_CHECKS {
-            Instant::now() + Duration::from_secs(24 * 60 * 60)
-        } else {
-            driver
-                .pending
-                .values()
-                .map(|entry| entry.deadline)
-                .min()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60))
-        };
+        let deadline = driver
+            .pending
+            .values()
+            .map(|entry| entry.deadline)
+            .min()
+            .filter(|_| driver.tasks.len() < MAX_CONCURRENT_CHECKS)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(24 * 60 * 60));
         let timer = sleep_until(deadline);
         tokio::pin!(timer);
 
@@ -170,18 +167,17 @@ pub(crate) async fn run_project_checks(
             Some(joined) = driver.tasks.join_next(), if !driver.tasks.is_empty() => match joined {
                 Ok(completion) => {
                     driver.in_flight.remove(&completion.key);
+                    driver.review_event_count = driver
+                        .review_event_count
+                        .saturating_sub(completion.review_event_count);
                     if !is_live_generation(&*router.inner.store.lock().await, &completion.key) {
                         settle_project_check_obligations(&router, &completion.review_events, "stale").await;
                         sync_fingerprint_wait(&router, &completion.key, FingerprintWait::Clear).await;
-                        driver.review_event_count = driver
-                            .review_event_count
-                            .saturating_sub(completion.review_event_count);
                         if let Some(pending) = driver.pending.remove(&completion.key) {
                             driver.review_event_count = driver.review_event_count.saturating_sub(pending.review.len());
                         }
                         continue;
                     }
-                    driver.review_event_count = driver.review_event_count.saturating_sub(completion.review_event_count);
                     let state = driver.check_states.entry(completion.key.clone()).or_default();
                     if !completion.retry {
                         state.checked_seq = state.checked_seq.max(completion.event_seq);
@@ -199,11 +195,11 @@ pub(crate) async fn run_project_checks(
                         // The fingerprint tripped its deadline before the
                         // check finished: nothing was recorded, so keep the
                         // check pending and retry it instead of refusing it.
+                        driver.review_event_count = driver
+                            .review_event_count
+                            .saturating_add(completion.review_events.len());
                         match driver.pending.entry(completion.key.clone()) {
                             Entry::Vacant(slot) => {
-                                driver.review_event_count = driver
-                                    .review_event_count
-                                    .saturating_add(completion.review_events.len());
                                 slot.insert(PendingEdit {
                                     seq: completion.event_seq,
                                     deadline: Instant::now() + FINGERPRINT_RETRY_DEBOUNCE,
@@ -216,9 +212,6 @@ pub(crate) async fn run_project_checks(
                                 // check ran; fold the unretried review events
                                 // into it instead of dropping them.
                                 let fresh = slot.get_mut();
-                                driver.review_event_count = driver
-                                    .review_event_count
-                                    .saturating_add(completion.review_events.len());
                                 fresh.review.extend(completion.review_events);
                                 fresh.seq = fresh.seq.max(completion.event_seq);
                             }
@@ -265,33 +258,48 @@ async fn recover_project_check_obligations(
         return;
     }
     if *abandon_started {
-        match router
-            .inner
-            .store
-            .lock()
-            .await
-            .abandon_started_project_check_obligations(now_ms())
-        {
-            Ok(()) => *abandon_started = false,
-            Err(error) => {
-                log_worker(
-                    router,
-                    "daemon.project_check_recovery_failed",
-                    None,
-                    &error.to_string(),
-                );
-                return;
-            }
+        let abandoned = attempt_recovery(router, |store| {
+            store.abandon_started_project_check_obligations(now_ms())
+        })
+        .await
+        .is_some();
+        if abandoned {
+            *abandon_started = false;
+        } else {
+            return;
         }
     }
-    let mut obligations = match router
-        .inner
-        .store
-        .lock()
+    let Some(mut obligations) = attempt_recovery(router, |store| {
+        store.pending_project_check_obligations(*recovered_through, available as i64)
+    })
+    .await
+    else {
+        return;
+    };
+    if obligations.is_empty() && *recovered_through != 0 {
+        *recovered_through = 0;
+        let Some(retry) = attempt_recovery(router, |store| {
+            store.pending_project_check_obligations(0, available as i64)
+        })
         .await
-        .pending_project_check_obligations(*recovered_through, available as i64)
-    {
-        Ok(obligations) => obligations,
+        else {
+            return;
+        };
+        obligations = retry;
+    }
+    for event in obligations {
+        *recovered_through = (*recovered_through).max(event.seq);
+        schedule_edit(router, event, driver).await;
+    }
+}
+
+async fn attempt_recovery<T>(
+    router: &Router,
+    op: impl FnOnce(&mut eliot_store::Store) -> Result<T>,
+) -> Option<T> {
+    let mut guard = router.inner.store.lock().await;
+    match op(&mut guard) {
+        Ok(value) => Some(value),
         Err(error) => {
             log_worker(
                 router,
@@ -299,33 +307,8 @@ async fn recover_project_check_obligations(
                 None,
                 &error.to_string(),
             );
-            return;
+            None
         }
-    };
-    if obligations.is_empty() && *recovered_through != 0 {
-        *recovered_through = 0;
-        obligations = match router
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_project_check_obligations(0, available as i64)
-        {
-            Ok(obligations) => obligations,
-            Err(error) => {
-                log_worker(
-                    router,
-                    "daemon.project_check_recovery_failed",
-                    None,
-                    &error.to_string(),
-                );
-                return;
-            }
-        };
-    }
-    for event in obligations {
-        *recovered_through = (*recovered_through).max(event.seq);
-        schedule_edit(router, event, driver).await;
     }
 }
 
@@ -334,22 +317,18 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
         (&event.agent, event.generation, &event.subject)
         && (subject.state.is_terminal() || event.kind == "session.ready")
     {
-        let stale_reviews = driver
-            .pending
-            .iter()
-            .filter(|(key, _)| {
-                &key.agent == agent
-                    && (key.generation < generation
-                        || (key.generation == generation && subject.state.is_terminal()))
-            })
-            .flat_map(|(_, edit)| edit.review.iter().cloned())
-            .collect::<Vec<_>>();
-        settle_project_check_obligations(router, &stale_reviews, "stale").await;
         let retained = |key: &WorkKey| {
             &key.agent != agent
                 || key.generation > generation
                 || (key.generation == generation && !subject.state.is_terminal())
         };
+        let stale_reviews = driver
+            .pending
+            .iter()
+            .filter(|(key, _)| !retained(key))
+            .flat_map(|(_, edit)| edit.review.iter().cloned())
+            .collect::<Vec<_>>();
+        settle_project_check_obligations(router, &stale_reviews, "stale").await;
         driver.check_states.retain(|key, _| retained(key));
         let removed = driver
             .pending
@@ -421,19 +400,10 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
         }) {
             settle_project_check_obligations(router, std::slice::from_ref(&event), "stale").await;
             return;
-        } else if state.unknown_fingerprints.is_empty()
-            || event.source != "git"
-            || !matches!(event.kind.as_str(), "file.changed" | "git.changed")
-        {
+        } else {
+            // Unresolved here; a later review event may still resolve it.
             return;
         }
-    }
-    if driver
-        .check_states
-        .get(&key)
-        .is_some_and(|state| state.uncertain)
-    {
-        return;
     }
     if !driver.pending.contains_key(&key) && driver.pending.len() >= MAX_PENDING_CHECKS {
         log_worker(
@@ -457,12 +427,9 @@ async fn schedule_edit(router: &Router, event: Event, driver: &mut CheckDriver) 
 }
 
 fn is_live_generation(store: &eliot_store::Store, key: &WorkKey) -> bool {
-    match store.get_agent(&key.agent) {
-        Ok(agent) => {
-            agent.is_some_and(|agent| agent.generation == key.generation && !agent.is_terminal())
-        }
-        Err(_) => true,
-    }
+    store.get_agent(&key.agent).map_or(true, |agent| {
+        agent.is_some_and(|agent| agent.generation == key.generation && !agent.is_terminal())
+    })
 }
 
 async fn start_due_checks(
@@ -577,20 +544,18 @@ async fn start_due_checks(
                 task_shutdown,
             )
             .await;
-            let mut unknown_fingerprints = if disposition.uncertain {
-                review_events
-                    .iter()
-                    .filter_map(|event| event.data["worktree"]["fingerprint"].as_str())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            if disposition.uncertain
-                && let Some(fingerprint) = disposition.fingerprint.as_ref()
-                && !unknown_fingerprints.contains(fingerprint)
-            {
-                unknown_fingerprints.push(fingerprint.clone());
+            let mut unknown_fingerprints = Vec::new();
+            if disposition.uncertain {
+                unknown_fingerprints.extend(review_events.iter().filter_map(|event| {
+                    event.data["worktree"]["fingerprint"]
+                        .as_str()
+                        .map(str::to_owned)
+                }));
+                if let Some(fingerprint) = disposition.fingerprint.as_ref()
+                    && !unknown_fingerprints.contains(fingerprint)
+                {
+                    unknown_fingerprints.push(fingerprint.clone());
+                }
             }
             WorkCompletion {
                 key: task_key,
@@ -1157,6 +1122,15 @@ async fn record_worktree_check_outcome(
     changed_fingerprint: Option<&str>,
 ) {
     let mut store = router.inner.store.lock().await;
+    let log_settlement = |error: &Error| {
+        log_error(
+            router,
+            "daemon.project_worktree_obligation_settlement_failed",
+            key,
+            event.seq,
+            error,
+        );
+    };
     match store.record_project_worktree_check_outcome(event, project, changed_fingerprint, now_ms())
     {
         Ok(change) => {
@@ -1168,13 +1142,7 @@ async fn record_worktree_check_outcome(
             if !published
                 && let Err(error) = store.settle_project_check_obligation(event, "stale", now_ms())
             {
-                log_error(
-                    router,
-                    "daemon.project_worktree_obligation_settlement_failed",
-                    key,
-                    event.seq,
-                    &error,
-                );
+                log_settlement(&error);
             }
         }
         Err(error) => {
@@ -1188,13 +1156,7 @@ async fn record_worktree_check_outcome(
             if let Err(settlement_error) =
                 store.settle_project_check_obligation(event, "unknown", now_ms())
             {
-                log_error(
-                    router,
-                    "daemon.project_worktree_obligation_settlement_failed",
-                    key,
-                    event.seq,
-                    &settlement_error,
-                );
+                log_settlement(&settlement_error);
             }
         }
     }
@@ -1204,14 +1166,10 @@ async fn settle_project_check_obligations(router: &Router, events: &[Event], out
     let mut store = router.inner.store.lock().await;
     for event in events {
         if let Err(error) = store.settle_project_check_obligation(event, outcome, now_ms()) {
-            log_error(
+            log_obligation_error(
                 router,
                 "daemon.project_worktree_obligation_settlement_failed",
-                &WorkKey {
-                    agent: event.agent.clone().unwrap_or_default(),
-                    generation: event.generation.unwrap_or_default(),
-                },
-                event.seq,
+                event,
                 &error,
             );
         }
@@ -1224,19 +1182,28 @@ async fn release_project_check_obligations(router: &Router, events: &[Event]) ->
     for event in events {
         if let Err(error) = store.release_project_check_obligation(event) {
             released = false;
-            log_error(
+            log_obligation_error(
                 router,
                 "daemon.project_worktree_obligation_release_failed",
-                &WorkKey {
-                    agent: event.agent.clone().unwrap_or_default(),
-                    generation: event.generation.unwrap_or_default(),
-                },
-                event.seq,
+                event,
                 &error,
             );
         }
     }
     released
+}
+
+fn log_obligation_error(router: &Router, code: &str, event: &Event, error: &Error) {
+    log_error(
+        router,
+        code,
+        &WorkKey {
+            agent: event.agent.clone().unwrap_or_default(),
+            generation: event.generation.unwrap_or_default(),
+        },
+        event.seq,
+        error,
+    );
 }
 
 /// Any fingerprint failure anywhere in the check. A deadline trip leaves the
@@ -1405,8 +1372,7 @@ fn format_failure(kind: &str, exit_code: i32, output: &str, policy: &SecretPolic
     let message = policy.redact_text(&format!(
         "Project {kind} failed with exit code {exit_code}.\n{output}"
     ));
-    let (message, _) = eliot_core::api::truncate_bytes(&message, MAX_FAILURE_CONTEXT_BYTES);
-    message
+    eliot_core::api::truncate_bytes(&message, MAX_FAILURE_CONTEXT_BYTES).0
 }
 
 async fn update_failure_context(
