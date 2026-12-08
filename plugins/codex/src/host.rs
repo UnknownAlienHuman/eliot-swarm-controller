@@ -3731,6 +3731,19 @@ impl CodexPlugin {
                 ));
             }
             if let Some(turn_id) = &existing.turn_id {
+                // A prior attempt may have dispatched the native turn before
+                // its correction receipt was retained: re-retain before
+                // reporting success so a transient journal failure cannot
+                // silently drop the correction handshake. Store double-settle
+                // of the same receipt is idempotent.
+                session
+                    .fact_sink
+                    .retain_correction_receipt(
+                        &params.scope,
+                        params.corrections.as_ref(),
+                        turn_id,
+                    )
+                    .await?;
                 return Ok(json!({"turn_id": turn_id}));
             }
             return Err(Error::new(
