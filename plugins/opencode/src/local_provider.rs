@@ -63,6 +63,19 @@ impl LocalProvider {
     pub fn contains_model(&self, provider: &str, model: &str) -> bool {
         self.id == provider && self.models.iter().any(|entry| entry.id == model)
     }
+
+    /// Whether the selected model declares this effort. The declaration is
+    /// authoritative: OpenCode refuses any other variant at turn time.
+    pub fn declares_effort(&self, provider: &str, model: &str, effort: &str) -> bool {
+        self.id == provider
+            && self.models.iter().any(|entry| {
+                entry.id == model
+                    && entry
+                        .efforts
+                        .as_ref()
+                        .is_some_and(|efforts| efforts.iter().any(|known| known == effort))
+            })
+    }
 }
 
 pub(super) const PROFILE: LocalProviderProfile = LocalProviderProfile {
@@ -140,7 +153,9 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
         }
         if let Some(efforts) = &model.efforts {
             let mut seen = HashSet::new();
+            // The catalogue reader treats more variants per model as a corrupt read.
             if efforts.is_empty()
+                || efforts.len() > crate::native::models::MAX_VARIANTS_PER_MODEL
                 || efforts.iter().any(|effort| {
                     effort.is_empty()
                         || effort.len() > 128
@@ -150,7 +165,7 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
                         || !seen.insert(effort)
                 })
             {
-                return Err("local provider model efforts must be distinct non-empty tokens of at most 128 bytes".into());
+                return Err("local provider model efforts must be 1–64 distinct non-empty tokens of at most 128 bytes".into());
             }
         }
     }

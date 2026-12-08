@@ -1482,6 +1482,26 @@ impl OpenCodePlugin {
         // without a model fails closed instead of falling back to the native
         // default.
         let local_provider = start_local_provider(profile)?;
+        // Profile save checks only the profile's own model; a launch-selected
+        // model, an older snapshot or a configure overlay is checked here.
+        if let Some(provider) = local_provider.as_ref() {
+            let effective_ref = override_model_ref.as_ref().or(model_ref.as_ref());
+            let undeclared = |model: Option<&ModelRef>, effort: Option<&str>| {
+                effort.is_some_and(|effort| {
+                    !model.is_some_and(|model| {
+                        provider.declares_effort(&model.provider_id, &model.id, effort)
+                    })
+                })
+            };
+            if undeclared(model_ref.as_ref(), requested_effort.as_deref())
+                || undeclared(effective_ref, override_effort.as_deref())
+            {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "OpenCode local provider model does not declare the selected effort",
+                ));
+            }
+        }
         let workspace = frozen_start_workspace(params, "OpenCode")?;
         let program = frozen_start_program(profile, "OpenCode")?;
         let TargetEnvironment {
@@ -2537,6 +2557,14 @@ impl OpenCodePlugin {
                 )
             })?
         };
+        if let (Some(provider), Some(effort)) = (parsed.local_provider.as_ref(), target_variant)
+            && !provider.declares_effort(&validation_ref.provider_id, &validation_ref.id, effort)
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode local provider model does not declare the retained effort",
+            ));
+        }
         let id = format!("{}/{}", validation_ref.provider_id, validation_ref.id);
         let selection = ModelSelection::new(
             &id,
@@ -3447,6 +3475,15 @@ impl OpenCodePlugin {
         );
         if let Err(error) = validate_catalogue_effort(&selection, requested.effort.as_deref()) {
             return Ok(json!({"state": "rejected", "reason": error.message}));
+        }
+        if let (Some(provider), Some(effort)) =
+            (session.local_provider.as_ref(), requested.effort.as_deref())
+            && !provider.declares_effort(&target_ref.provider_id, &target_ref.id, effort)
+        {
+            return Ok(json!({
+                "state": "rejected",
+                "reason": "OpenCode local provider model does not declare the requested effort",
+            }));
         }
         // A model switch without an effort runs the server default
         // variant; otherwise the retained variant carries over.

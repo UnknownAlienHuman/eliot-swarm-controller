@@ -81,7 +81,7 @@ fn route(
             .model
             .and_then(split_provider_model)
             .filter(|(id, _)| *id == provider.id)
-            .and_then(|(_, model)| provider.models.iter().find(|entry| entry.id == model))
+            .and_then(|(_, model)| provider.models.iter().find(|declared| declared.id == model))
         else {
             return Err(field_error(
                 "model",
