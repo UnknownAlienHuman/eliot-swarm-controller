@@ -810,6 +810,20 @@ pub fn check_update_store_copy(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read-only pre-cutover gate for daemon update: the live Store and every
+/// retained update backup must have no pre-cutover journal turn left to
+/// export. The previous release cannot drain an offline backup, so a pending
+/// backup refuses the update naming its id while the old daemon still
+/// serves. Backup manifests, proofs, and control append/replay coordinates
+/// are only read here, never rewritten or discarded.
+pub fn require_update_journal_drain(root: &Path) -> Result<()> {
+    let data = DataDir::open_existing(root)?;
+    Store::open_read_only(&data.path().join("eliot.db"))?
+        .require_legacy_journal_drained()
+        .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
+    require_legacy_journal_backups_drained(data.path())
+}
+
 pub(crate) fn require_legacy_journal_backups_drained(root: &Path) -> Result<()> {
     for entry in fs::read_dir(root).map_err(journal_io)? {
         let entry = entry.map_err(journal_io)?;
