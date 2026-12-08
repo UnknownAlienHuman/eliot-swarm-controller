@@ -72,6 +72,7 @@ struct WorkCompletion {
     workspace: String,
 }
 
+#[derive(Default)]
 struct CheckDriver {
     pending: HashMap<WorkKey, PendingEdit>,
     in_flight: HashSet<WorkKey>,
@@ -80,6 +81,7 @@ struct CheckDriver {
     review_event_count: usize,
 }
 
+#[derive(Default)]
 struct CheckDisposition {
     uncertain: bool,
     fingerprint: Option<String>,
@@ -119,13 +121,7 @@ pub(crate) async fn run_project_checks(
 ) -> Result<()> {
     router.note_worker_task_running("project_checks");
     let mut events = router.inner.bus.subscribe();
-    let mut driver = CheckDriver {
-        pending: HashMap::new(),
-        in_flight: HashSet::new(),
-        check_states: HashMap::new(),
-        tasks: JoinSet::new(),
-        review_event_count: 0,
-    };
+    let mut driver = CheckDriver::default();
     let mut recovered_through = 0;
     let mut abandon_started = true;
     recover_project_check_obligations(
@@ -503,13 +499,12 @@ async fn start_due_checks(
                             .any(|unknown| unknown == fingerprint)
                     })
             });
-            (state.uncertain
-                && if edit.review.is_empty() {
-                    state.unknown_fingerprints.is_empty()
-                } else {
-                    !has_independent_review
-                })
-                || (edit.review.is_empty() && edit.seq <= state.checked_seq)
+            if edit.review.is_empty() {
+                (state.uncertain && state.unknown_fingerprints.is_empty())
+                    || edit.seq <= state.checked_seq
+            } else {
+                state.uncertain && !has_independent_review
+            }
         }) {
             if let Some(edit) = driver.pending.remove(&key) {
                 if !edit.review.is_empty()
@@ -561,14 +556,9 @@ async fn start_due_checks(
         let Some(edit) = driver.pending.remove(&key) else {
             continue;
         };
-        let prior_fingerprint = driver
-            .check_states
-            .get(&key)
-            .and_then(|state| state.fingerprint.clone());
-        let prior_pass = driver
-            .check_states
-            .get(&key)
-            .and_then(|state| state.passed.clone());
+        let prior = driver.check_states.get(&key);
+        let prior_fingerprint = prior.and_then(|state| state.fingerprint.clone());
+        let prior_pass = prior.and_then(|state| state.passed.clone());
         let task_router = router.clone();
         let task_shutdown = shutdown.clone();
         let task_key = key.clone();
@@ -633,12 +623,7 @@ async fn check_after_edit(
     let _permit = tokio::select! {
         biased;
         _ = wait_for_cancellation(&mut shutdown) => {
-            return CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: false,
-            };
+            return CheckDisposition::default();
         }
         permit = lock.lock_owned() => permit,
     };
@@ -663,12 +648,7 @@ async fn check_after_edit(
             }
         }
         if claimed.is_empty() {
-            return CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: false,
-            };
+            return CheckDisposition::default();
         }
         edit = PendingEdit {
             review: claimed,
@@ -679,12 +659,7 @@ async fn check_after_edit(
         Ok(Some(work)) => work,
         Ok(None) => {
             settle_project_check_obligations(router, &edit.review, "refused").await;
-            return CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: false,
-            };
+            return CheckDisposition::default();
         }
         Err(error) => {
             settle_project_check_obligations(router, &edit.review, "refused").await;
@@ -695,12 +670,7 @@ async fn check_after_edit(
                 event_seq,
                 &error,
             );
-            return CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: false,
-            };
+            return CheckDisposition::default();
         }
     };
     let before = match work_fingerprint(&work.workspace).await {
@@ -731,8 +701,7 @@ async fn check_after_edit(
             return CheckDisposition {
                 uncertain: true,
                 fingerprint: Some(before),
-                passed: None,
-                retry: false,
+                ..Default::default()
             };
         }
         Err(error) => {
@@ -747,8 +716,7 @@ async fn check_after_edit(
             return CheckDisposition {
                 uncertain: true,
                 fingerprint: Some(before),
-                passed: None,
-                retry: false,
+                ..Default::default()
             };
         }
         Ok(false) => {}
@@ -758,20 +726,11 @@ async fn check_after_edit(
         .iter()
         .find(|event| event.data["worktree"]["fingerprint"] == before && work.check.is_some());
     if !edit.review.is_empty() && review.is_none() {
-        for event in &edit.review {
-            if event.data["worktree"]["fingerprint"] != before {
-                record_worktree_check_outcome(router, key, event, &work.config.id, Some(&before))
-                    .await;
-            } else {
-                settle_project_check_obligations(router, std::slice::from_ref(event), "refused")
-                    .await;
-            }
-        }
+        record_mismatched_review_outcomes(router, key, &edit.review, &work.config.id, &before)
+            .await;
         return CheckDisposition {
-            uncertain: false,
             fingerprint: Some(before),
-            passed: None,
-            retry: false,
+            ..Default::default()
         };
     }
     let prior_pass = prior_pass
@@ -784,31 +743,13 @@ async fn check_after_edit(
                 record_worktree_check_outcome(router, key, event, &work.config.id, changed).await;
             }
         } else {
-            for event in &edit.review {
-                if event.data["worktree"]["fingerprint"] != before {
-                    record_worktree_check_outcome(
-                        router,
-                        key,
-                        event,
-                        &work.config.id,
-                        Some(before.as_str()),
-                    )
-                    .await;
-                } else {
-                    settle_project_check_obligations(
-                        router,
-                        std::slice::from_ref(event),
-                        "refused",
-                    )
-                    .await;
-                }
-            }
+            record_mismatched_review_outcomes(router, key, &edit.review, &work.config.id, &before)
+                .await;
         }
         return CheckDisposition {
-            uncertain: false,
             fingerprint: Some(before),
             passed: prior_pass,
-            retry: false,
+            ..Default::default()
         };
     }
 
@@ -891,8 +832,7 @@ async fn check_after_edit(
                 return CheckDisposition {
                     uncertain: true,
                     fingerprint: Some(before.clone()),
-                    passed: None,
-                    retry: false,
+                    ..Default::default()
                 };
             }
             Err(error) => {
@@ -904,12 +844,7 @@ async fn check_after_edit(
                     event_seq,
                     &error,
                 );
-                return CheckDisposition {
-                    uncertain: false,
-                    fingerprint: None,
-                    passed: None,
-                    retry: false,
-                };
+                return CheckDisposition::default();
             }
         }
     }
@@ -923,9 +858,7 @@ async fn check_after_edit(
             settle_project_check_obligations(router, &edit.review, "unknown").await;
             return CheckDisposition {
                 uncertain: true,
-                fingerprint: None,
-                passed: None,
-                retry: false,
+                ..Default::default()
             };
         };
         let dispatch_fingerprint = match pre_dispatch_fingerprint(
@@ -1006,8 +939,7 @@ async fn check_after_edit(
                 return CheckDisposition {
                     uncertain: true,
                     fingerprint: Some(dispatch_fingerprint),
-                    passed: None,
-                    retry: false,
+                    ..Default::default()
                 };
             }
             Err(error) => {
@@ -1020,10 +952,8 @@ async fn check_after_edit(
                     &error,
                 );
                 return CheckDisposition {
-                    uncertain: false,
                     fingerprint: checked_fingerprint,
-                    passed: None,
-                    retry: false,
+                    ..Default::default()
                 };
             }
         }
@@ -1079,7 +1009,7 @@ async fn check_after_edit(
         uncertain,
         fingerprint: checked_fingerprint,
         passed,
-        retry: false,
+        ..Default::default()
     }
 }
 
@@ -1108,10 +1038,8 @@ async fn pre_dispatch_fingerprint(
         }
         settle_project_check_obligations(router, review, "stale").await;
         return Err(CheckDisposition {
-            uncertain: false,
             fingerprint: Some(dispatch_fingerprint),
-            passed: None,
-            retry: false,
+            ..Default::default()
         });
     }
     if router
@@ -1126,8 +1054,7 @@ async fn pre_dispatch_fingerprint(
         return Err(CheckDisposition {
             uncertain: true,
             fingerprint: Some(dispatch_fingerprint),
-            passed: None,
-            retry: false,
+            ..Default::default()
         });
     }
     Ok(dispatch_fingerprint)
@@ -1149,20 +1076,17 @@ enum FingerprintWait {
 }
 
 async fn sync_fingerprint_wait(router: &Router, key: &WorkKey, state: FingerprintWait) {
-    let wait = match state {
+    let text = match state {
         FingerprintWait::Clear => None,
-        FingerprintWait::Retry => Some(eliot_core::api::OwnerWait {
-            reason: format!(
+        FingerprintWait::Retry => Some((
+            format!(
                 "Project check could not start yet: the workspace fingerprint for {} generation {} exceeded its time bound",
                 key.agent, key.generation
             ),
-            next_step: "The check stays pending and Swarm retries the fingerprint automatically; it runs once a fingerprint completes. No edit is needed."
-                .to_owned(),
-            next_at_ms: None,
-            owner_action: None,
-        }),
-        FingerprintWait::Refused { detail, check_ran } => Some(eliot_core::api::OwnerWait {
-            reason: format!(
+            "The check stays pending and Swarm retries the fingerprint automatically; it runs once a fingerprint completes. No edit is needed.",
+        )),
+        FingerprintWait::Refused { detail, check_ran } => Some((
+            format!(
                 "Project check refused: workspace fingerprint failed for {} generation {}{}: {detail}",
                 key.agent,
                 key.generation,
@@ -1172,26 +1096,26 @@ async fn sync_fingerprint_wait(router: &Router, key: &WorkKey, state: Fingerprin
                     ""
                 },
             ),
-            next_step: if check_ran {
+            if check_ran {
                 "The check ran and its reported exit was recorded, but the post-state readback failed, so no pass was recorded and it will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
             } else {
                 "The check did not run and will not retry automatically. Resolve the workspace read failure, then make a Git-visible edit to retry."
-            }
-            .to_owned(),
-            next_at_ms: None,
-            owner_action: None,
-        }),
-        FingerprintWait::Stuck => Some(eliot_core::api::OwnerWait {
-            reason: format!(
+            },
+        )),
+        FingerprintWait::Stuck => Some((
+            format!(
                 "Project check stuck: the obligation release failed for {} generation {}; no automatic retry can claim it",
                 key.agent, key.generation
             ),
-            next_step: "The check did not run. The stuck obligation is settled unknown at the next daemon restart; no edit will retry it before then."
-                .to_owned(),
-            next_at_ms: None,
-            owner_action: None,
-        }),
+            "The check did not run. The stuck obligation is settled unknown at the next daemon restart; no edit will retry it before then.",
+        )),
     };
+    let wait = text.map(|(reason, next_step)| eliot_core::api::OwnerWait {
+        reason,
+        next_step: next_step.to_owned(),
+        next_at_ms: None,
+        owner_action: None,
+    });
     let result = router
         .inner
         .store
@@ -1206,6 +1130,22 @@ async fn sync_fingerprint_wait(router: &Router, key: &WorkKey, state: Fingerprin
             0,
             &error,
         );
+    }
+}
+
+async fn record_mismatched_review_outcomes(
+    router: &Router,
+    key: &WorkKey,
+    review: &[Event],
+    project: &str,
+    before: &str,
+) {
+    for event in review {
+        if event.data["worktree"]["fingerprint"] != before {
+            record_worktree_check_outcome(router, key, event, project, Some(before)).await;
+        } else {
+            settle_project_check_obligations(router, std::slice::from_ref(event), "refused").await;
+        }
     }
 }
 
@@ -1326,12 +1266,7 @@ async fn handle_fingerprint_error(
         // claim, so say the check is stuck instead of promising one.
         if !release_project_check_obligations(router, review).await {
             sync_fingerprint_wait(router, key, FingerprintWait::Stuck).await;
-            return CheckDisposition {
-                uncertain: false,
-                fingerprint: None,
-                passed: None,
-                retry: false,
-            };
+            return CheckDisposition::default();
         }
         sync_fingerprint_wait(router, key, FingerprintWait::Retry).await;
         log_error(
@@ -1342,10 +1277,8 @@ async fn handle_fingerprint_error(
             error,
         );
         return CheckDisposition {
-            uncertain: false,
-            fingerprint: None,
-            passed: None,
             retry: true,
+            ..Default::default()
         };
     }
     let check_ran = failure.is_some() || fast_check.is_some();
@@ -1370,12 +1303,7 @@ async fn handle_fingerprint_error(
         event_seq,
         error,
     );
-    CheckDisposition {
-        uncertain: false,
-        fingerprint: None,
-        passed: None,
-        retry: false,
-    }
+    CheckDisposition::default()
 }
 
 async fn load_project_work(

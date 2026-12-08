@@ -110,6 +110,52 @@ enum Gitlinks<'a> {
     NamesOnly,
 }
 
+fn read_deadline(deadline: Instant) -> Instant {
+    deadline
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(deadline)
+}
+
+fn sorted_unique_paths(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn diff_tree_name_only_args(oid: &str) -> [&str; 12] {
+    [
+        "diff-tree",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-commit-id",
+        "--name-only",
+        "-z",
+        "-r",
+        "-m",
+        "--root",
+        "--no-renames",
+        oid,
+        "--",
+    ]
+}
+
+fn bounded_config(pairs: BTreeMap<String, String>) -> Result<Vec<(String, String)>> {
+    if pairs.len() > CONFIG_PAIRS
+        || pairs
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum::<usize>()
+            > CONFIG_BYTES
+    {
+        return Err(unavailable(
+            "Git executable configuration exceeds the observation bound",
+        ));
+    }
+    Ok(pairs.into_iter().collect())
+}
+
 fn status_args(untracked: &'static str) -> [&'static str; 8] {
     [
         "status",
@@ -296,15 +342,11 @@ impl GitProbe {
             Gitlinks::Reject
         };
         // Cleanup streams untracked and ignored paths separately.
-        let mut status_args = status_args(if for_cleanup {
+        let status_args = status_args(if for_cleanup {
             "--untracked-files=no"
         } else {
             "--untracked-files=all"
-        })
-        .to_vec();
-        if for_cleanup {
-            status_args.push("--no-ahead-behind");
-        }
+        });
         let (index_digest, index) = self
             .index_snapshot(root, &overrides, deadline, gitlinks)
             .await?;
@@ -608,18 +650,7 @@ impl GitProbe {
             }
             overrides.insert(format!("{filter}.required"), "false".to_owned());
         }
-        if overrides.len() > CONFIG_PAIRS
-            || overrides
-                .iter()
-                .map(|(key, value)| key.len() + value.len())
-                .sum::<usize>()
-                > CONFIG_BYTES
-        {
-            return Err(unavailable(
-                "Git executable configuration exceeds the observation bound",
-            ));
-        }
-        Ok(overrides.into_iter().collect())
+        bounded_config(overrides)
     }
 
     async fn history(
@@ -703,9 +734,7 @@ impl GitProbe {
         }
         let mut complete = ids.len() <= HISTORY_COMMITS;
         let mut commits = Vec::new();
-        let history_deadline = deadline
-            .checked_sub(Duration::from_secs(2))
-            .unwrap_or(deadline);
+        let history_deadline = read_deadline(deadline);
         for oid in ids.into_iter().take(HISTORY_COMMITS) {
             if Instant::now() >= history_deadline {
                 complete = false;
@@ -714,20 +743,7 @@ impl GitProbe {
             let paths = match self
                 .checked(
                     root,
-                    &[
-                        "diff-tree",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--no-commit-id",
-                        "--name-only",
-                        "-z",
-                        "-r",
-                        "-m",
-                        "--root",
-                        "--no-renames",
-                        oid,
-                        "--",
-                    ],
+                    &diff_tree_name_only_args(oid),
                     overrides,
                     &[],
                     history_deadline,
@@ -745,11 +761,7 @@ impl GitProbe {
             };
             commits.push(GitCommit {
                 oid: oid.to_owned(),
-                paths: paths
-                    .into_iter()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
+                paths: sorted_unique_paths(paths),
             });
         }
         let next = (!complete && !gap).then(|| GitHistoryCursor {
@@ -779,9 +791,7 @@ impl GitProbe {
         if head == base {
             return Ok((Vec::new(), true));
         }
-        let read_deadline = deadline
-            .checked_sub(Duration::from_secs(2))
-            .unwrap_or(deadline);
+        let read_deadline = read_deadline(deadline);
         let output = match self
             .run(
                 root,
@@ -807,14 +817,7 @@ impl GitProbe {
             _ => return Ok((Vec::new(), false)),
         };
         let paths = parse_paths(&output.stdout)?;
-        Ok((
-            paths
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect(),
-            true,
-        ))
+        Ok((sorted_unique_paths(paths), true))
     }
 
     #[allow(
@@ -889,9 +892,7 @@ impl GitProbe {
                 has_changes: false,
             });
         }
-        let read_deadline = deadline
-            .checked_sub(Duration::from_secs(2))
-            .unwrap_or(deadline);
+        let read_deadline = read_deadline(deadline);
         let commits_ahead = if head == base {
             0_u64
         } else {
@@ -1531,34 +1532,12 @@ impl GitProbe {
             return Ok(None);
         }
         let paths = self
-            .workspace_command_bound(
-                root,
-                &[
-                    "diff-tree",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-commit-id",
-                    "--name-only",
-                    "-z",
-                    "-r",
-                    "-m",
-                    "--root",
-                    "--no-renames",
-                    oid,
-                    "--",
-                ],
-                binding,
-                deadline,
-            )
+            .workspace_command_bound(root, &diff_tree_name_only_args(oid), binding, deadline)
             .await?;
         if paths.code != 0 {
             return Ok(None);
         }
-        let mut paths = parse_paths(&paths.stdout)?
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut paths = sorted_unique_paths(parse_paths(&paths.stdout)?);
         let truncated = paths.len() > MAX_WHO_PATHS;
         paths.truncate(MAX_WHO_PATHS);
         Ok(Some((
@@ -1923,18 +1902,7 @@ impl GitProbe {
                 merged.insert(key, value);
             }
         }
-        if merged.len() > CONFIG_PAIRS
-            || merged
-                .iter()
-                .map(|(key, value)| key.len() + value.len())
-                .sum::<usize>()
-                > CONFIG_BYTES
-        {
-            return Err(unavailable(
-                "Git executable configuration exceeds the observation bound",
-            ));
-        }
-        Ok(merged.into_iter().collect())
+        bounded_config(merged)
     }
 
     async fn checked(
