@@ -21,8 +21,10 @@ const WITHHELD_SCAN_LIMIT: i64 = 64;
 const WITHHELD_ROUTE_HISTORY_LIMIT: i64 = 32;
 const WITHHELD_ROUTE_TTL_MS: i64 = 60 * 60 * 1_000;
 const WITHHELD_FRESH_SESSION_WINDOW_MS: i64 = 30 * 60 * 1_000;
-const MAX_SWITCHES_PER_TASK: i64 = 3;
-type HandoffBudgetState = (i64, Option<i64>, Option<i64>, Option<String>, Option<i64>);
+// No counter cap on automatic handoffs: loop protection comes from the
+// successor/already-switched checks below plus the retry backoffs and the
+// withheld-route TTLs. `automatic_attempts` is only telemetry.
+type HandoffBudgetState = (Option<i64>, Option<i64>, Option<String>, Option<i64>);
 
 #[derive(Clone, Debug)]
 pub struct AutomaticHandoff {
@@ -319,27 +321,16 @@ fn switch_budget_available(connection: &Connection, agent: &Agent, now: i64) -> 
         .map_or(agent_num, |(lineage_agent, _)| lineage_agent);
     let budget: Option<HandoffBudgetState> = connection
         .query_row(
-            "SELECT automatic_attempts, last_agent, last_generation, last_state, last_updated_at
+            "SELECT last_agent, last_generation, last_state, last_updated_at
              FROM automatic_handoff_budgets WHERE lineage_agent = ?1",
             [lineage_agent],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    let Some((charged_switches, last_agent, last_generation, state, updated_at)) = budget else {
+    let Some((last_agent, last_generation, state, updated_at)) = budget else {
         return Ok(true);
     };
-    if charged_switches >= MAX_SWITCHES_PER_TASK {
-        return Ok(false);
-    }
     if last_agent != Some(agent_num) || last_generation != Some(agent.generation) {
         return Ok(true);
     }
@@ -517,14 +508,13 @@ impl Store {
                  SET automatic_attempts = automatic_attempts + 1,
                      last_agent = ?1, last_generation = ?2,
                      last_switch_command = ?3, last_state = 'reserved', last_updated_at = ?4
-                 WHERE lineage_agent = ?5 AND automatic_attempts < ?6",
+                 WHERE lineage_agent = ?5",
                 params![
                     agent_num,
                     agent.generation,
                     switch_command,
                     now,
                     lineage_agent,
-                    MAX_SWITCHES_PER_TASK
                 ],
             )
             .map_err(sql_error!())?;

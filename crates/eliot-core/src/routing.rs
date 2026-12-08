@@ -725,7 +725,6 @@ impl ProviderHold {
             .retry_after
             .is_some_and(|at| at < 0 || at > latest_reset)
             || self.next_probe_at.is_some_and(|at| at < 0)
-            || self.automatic_probes > MAX_AUTOMATIC_PROVIDER_PROBES
             || self.held_since < 0
             || self.held_since > self.updated_at
             || (self.retry_after.is_some() && self.next_probe_at.is_some())
