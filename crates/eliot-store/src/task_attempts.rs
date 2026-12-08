@@ -2871,7 +2871,11 @@ pub(super) mod runtime {
                         .current_attempt
                         .as_ref()
                         .is_none_or(|attempt| attempt.id != scope.attempt_id)
-                    || (state.status != TaskStatus::Running && now >= intent.attempt.deadline_ms)
+                    || (state.status != TaskStatus::Running
+                        && now >= intent.attempt.deadline_ms
+                        && state.current_attempt.as_ref().is_none_or(|attempt| {
+                            attempt.status != AttemptStatus::Running
+                        }))
                 {
                     return Ok(None);
                 }
@@ -4556,21 +4560,23 @@ pub(super) mod runtime {
                             stop_op_id: stop_op_id.to_owned(),
                         }
                     }
-                    (
-                        TaskStatus::Review,
-                        AttemptRole::Reviewer,
-                        AttemptStatus::Starting | AttemptStatus::Running,
-                    ) => TaskExecutionEvent::ReviewExpired {
-                        scope: scope.clone(),
-                        stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
-                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
-                        runtime_exited: false,
-                    },
-                    (
-                        TaskStatus::Held,
-                        AttemptRole::Analyst,
-                        AttemptStatus::Starting | AttemptStatus::Running,
-                    ) if state.held_reason.as_deref() == Some("analysis") => {
+                    // Wall-clock TTL expires only unstarted auxiliary work. A Running
+                    // Reviewer or Analyst is ended by failure detection, process
+                    // observation, or Owner Stop — never by its claim deadline.
+                    (TaskStatus::Review, AttemptRole::Reviewer, AttemptStatus::Starting) => {
+                        TaskExecutionEvent::ReviewExpired {
+                            scope: scope.clone(),
+                            stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
+                            exhausted: super::super::tasks::record_review_restart_tx(
+                                tx,
+                                &scope.task,
+                            )?,
+                            runtime_exited: false,
+                        }
+                    }
+                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
+                        if state.held_reason.as_deref() == Some("analysis") =>
+                    {
                         TaskExecutionEvent::AnalystExpired {
                             scope: scope.clone(),
                             stop_op_id: stop_op_id.to_owned(),
