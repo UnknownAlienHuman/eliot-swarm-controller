@@ -29,8 +29,8 @@ use eliot_daemon::operator::{
     STORE_REPLACEMENT_PROTOCOL, binary_sha256, check_rollback_readers, continue_after_restart,
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
     lock_offline, lock_transition, record_update_health_decision, replacement_data_dir,
-    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
-    verify_update_unpublished,
+    require_update_journal_drain, restore_update_backup, running_binary, update_backup_path,
+    verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -309,6 +309,12 @@ async fn run_update(
         preflight_store(&startup_path, &previous_binary, None).await?;
     }
     preflight_store(&startup_path, &launch_binary, None).await?;
+    // Refuse before quiesce while the old daemon still serves: it cannot
+    // drain an offline retained backup, so pending journal turns there would
+    // fail the candidate at startup after cutover. Read-only; backup proofs
+    // and append/replay coordinates are untouched.
+    require_update_journal_drain(&startup_path)
+        .map_err(|error| Failure::new(2, format!("Store update refused: {}", error.message)))?;
     if binary_sha256(&previous_binary).map_err(Failure::for_read)? != previous_hash {
         return Err(Failure::new(2, "previous binary changed during preflight"));
     }
