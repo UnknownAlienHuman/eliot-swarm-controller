@@ -24,13 +24,14 @@ use eliot_plugin::session::ModelSelection;
 use eliot_plugin::{
     AgentStartParams, CommitSink, PeerClient,
     session::{
-        ResumeSubject, TargetEnvironment, optional_profile_text, parse_resume_subject,
-        target_environment, validate_source_plan,
+        ResumeSubject, TargetEnvironment, agent_resume_subject, frozen_start_profile,
+        frozen_start_program, frozen_start_workspace, optional_profile_text, target_environment,
+        validate_source_plan,
     },
     skill,
 };
 use serde_json::Value;
-use std::{ffi::OsString, path::PathBuf};
+use std::path::PathBuf;
 use tokio::time::Instant;
 
 pub(super) struct PreparedStart {
@@ -56,25 +57,12 @@ pub(super) fn prepare_profile(
             "Muse start does not accept input; send it as a separate command",
         ));
     }
-    let resume_subject = params
-        .resume_from
-        .as_ref()
-        .map(|resume| {
-            parse_resume_subject(
-                resume,
-                params.source_state.as_ref(),
-                &params.agent_id,
-                params.generation,
-                "Muse",
-            )
-        })
-        .transpose()
-        .map_err(|mut error| {
-            if error.code == ErrorCode::Unknown {
-                error.code = ErrorCode::NativeReadback;
-            }
-            error
-        })?;
+    let resume_subject = agent_resume_subject(params, "Muse").map_err(|mut error| {
+        if error.code == ErrorCode::Unknown {
+            error.code = ErrorCode::NativeReadback;
+        }
+        error
+    })?;
     if !uses_task_source {
         validate_source_plan(
             "Muse",
@@ -82,24 +70,7 @@ pub(super) fn prepare_profile(
             params.source_plan.as_ref(),
         )?;
     }
-    let frozen_profile = params.profile.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProfileError,
-            "Muse requires a frozen profile object",
-        )
-    })?;
-    let profile = frozen_profile.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProfileError,
-            "Muse requires a frozen profile object",
-        )
-    })?;
-    if profile.get("harness").and_then(Value::as_str) != Some("muse") {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Muse plugin received a profile for another harness",
-        ));
-    }
+    let profile = frozen_start_profile(params, "Muse", "muse")?;
     if uses_task_source
         && profile
             .get("pass_agent_identity_to_shell")
@@ -157,37 +128,8 @@ pub(super) fn prepare_profile(
             "Muse profile permissions must be workspace-write or danger-full-access",
         ));
     }
-    let workspace = params
-        .workspace
-        .as_deref()
-        .filter(|path| !path.trim().is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Muse requires an existing workspace",
-            )
-        })?;
-    if !workspace.is_dir() {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Muse workspace must be an existing directory",
-        ));
-    }
-    // No PATH default: resolving `muse` would land on the `muse.cmd`
-    // launcher wrapper, whose PID would orphan the real `muse serve`
-    // host on stop. The frozen profile must name the native binary.
-    let program = profile
-        .get("cmd")
-        .and_then(Value::as_str)
-        .filter(|program| !program.trim().is_empty())
-        .map(OsString::from)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Muse profile requires an explicit cmd naming one executable path",
-            )
-        })?;
+    let workspace = frozen_start_workspace(params, "Muse")?;
+    let program = frozen_start_program(profile, "Muse")?;
     let TargetEnvironment {
         variables: environment,
         mut secrets,

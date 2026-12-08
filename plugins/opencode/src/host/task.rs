@@ -622,7 +622,7 @@ impl OpenCodePlugin {
             ));
         }
         let workspace = PathBuf::from(&params.workspace);
-        let program = open_code_program(profile)?;
+        let program = frozen_start_program(profile, "OpenCode")?;
         let data_root = PathBuf::from(&params.task_data_root);
         if !workspace.is_absolute()
             || !workspace.is_dir()

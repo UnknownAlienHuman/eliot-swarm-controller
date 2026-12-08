@@ -13,7 +13,11 @@
 //! [`StreamSource`].
 
 use eliot_core::ErrorCode;
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use eliot_core::limits::{MAX_SOURCE_BATCH_BYTES, MAX_TOOL_EVENTS_PER_BATCH};
 use eliot_core::{
@@ -113,7 +117,7 @@ pub fn attach_failure_origin(
 }
 
 use crate::{
-    AgentSnapshotParams, CommitSink, MAX_EVENT_BYTES, MAX_TEXT_BYTES, PeerClient,
+    AgentSnapshotParams, AgentStartParams, CommitSink, MAX_EVENT_BYTES, MAX_TEXT_BYTES, PeerClient,
     protocol::MAX_COMMAND_ID_BYTES,
 };
 
@@ -605,6 +609,26 @@ pub struct ResumeSubject {
     pub retained_turn_unknown: bool,
 }
 
+/// Read the optional retained subject from an Agent start.
+pub fn agent_resume_subject(
+    params: &AgentStartParams,
+    harness: &str,
+) -> Result<Option<ResumeSubject>> {
+    params
+        .resume_from
+        .as_ref()
+        .map(|resume| {
+            parse_resume_subject(
+                resume,
+                params.source_state.as_ref(),
+                &params.agent_id,
+                params.generation,
+                harness,
+            )
+        })
+        .transpose()
+}
+
 /// Validate the retained resume subject and its generation continuity. The
 /// retained source must bind this Agent's stream. The daemon can supply an
 /// earlier source after proving intervening resumes never spawned. The
@@ -940,11 +964,74 @@ pub fn attach_reply_diagnostics(
 /// The frozen native command in a profile snapshot, or `profile_error` with
 /// the adapter's own `message`.
 pub fn required_native_cmd<'a>(snapshot: &'a Value, message: &str) -> Result<&'a str> {
-    snapshot
-        .get("cmd")
-        .and_then(Value::as_str)
-        .filter(|cmd| !cmd.trim().is_empty())
+    nonblank_native_cmd(snapshot.get("cmd"))
         .ok_or_else(|| Error::new(ErrorCode::ProfileError, message))
+}
+
+fn nonblank_native_cmd(cmd: Option<&Value>) -> Option<&str> {
+    cmd.and_then(Value::as_str)
+        .filter(|cmd| !cmd.trim().is_empty())
+}
+
+pub fn frozen_start_profile<'a>(
+    params: &'a AgentStartParams,
+    harness: &str,
+    harness_id: &str,
+) -> Result<&'a serde_json::Map<String, Value>> {
+    let profile = params
+        .profile
+        .as_ref()
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                format!("{harness} requires a frozen profile object"),
+            )
+        })?;
+    if profile.get("harness").and_then(Value::as_str) != Some(harness_id) {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            format!("{harness} plugin received a profile for another harness"),
+        ));
+    }
+    Ok(profile)
+}
+
+pub fn frozen_start_workspace(params: &AgentStartParams, harness: &str) -> Result<PathBuf> {
+    let workspace = params
+        .workspace
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                format!("{harness} requires an existing workspace"),
+            )
+        })?;
+    if !workspace.is_dir() {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            format!("{harness} workspace must be an existing directory"),
+        ));
+    }
+    Ok(workspace)
+}
+
+/// A frozen start names the native executable explicitly. PATH resolution can
+/// interpose a launcher script between the Runtime and the process it owns.
+pub fn frozen_start_program(
+    profile: &serde_json::Map<String, Value>,
+    harness: &str,
+) -> Result<OsString> {
+    nonblank_native_cmd(profile.get("cmd"))
+        .map(OsString::from)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                format!("{harness} profile requires an explicit cmd naming one executable path"),
+            )
+        })
 }
 
 /// Register the owned native process as the `harness` role under this
