@@ -304,13 +304,10 @@ pub(super) fn task_gate_event(
     kind: &str,
     now: i64,
 ) -> Result<Event> {
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         kind,
-        "task",
-        None,
-        None,
         json!({"task_id":gate.task_id,"gate_id":gate.id,"rev":gate.rev,"gen":gate.r#gen,"subject":gate.subject}),
     )
 }
@@ -796,7 +793,7 @@ impl<'a> TaskAdmission<'a> {
                 event_data["reason"] = reason.clone();
             }
         }
-        let event = insert_daemon_event(tx, now, event_kind, "task", None, None, event_data)?;
+        let event = insert_task_event(tx, now, event_kind, event_data)?;
         // Correction order and the pause lookup need the admission position
         // after event retention. A pausing Stop receipt is a wrapper object;
         // other Stop receipts are replayed whole and stay unchanged.
@@ -1020,13 +1017,10 @@ impl DelegatedTaskFence {
                 if method != "task.create" {
                     record_project_manager_receipt_tx(tx, id, method, actor, lease)?;
                 }
-                insert_daemon_event(
+                insert_task_event(
                     tx,
                     now,
                     LOCAL_MANAGER_MUTATION,
-                    "task",
-                    None,
-                    None,
                     json!({"request_id": id, "actor": actor, "project_id": project, "method": method,
                         "epoch": lease.epoch, "revision": lease.revision, "outcome": outcome}),
                 )
@@ -1449,13 +1443,10 @@ impl RemoteFence {
         project: &str,
         outcome: Value,
     ) -> Result<Event> {
-        insert_daemon_event(
+        insert_task_event(
             tx,
             now,
             "remote.mutation",
-            "task",
-            None,
-            None,
             json!({
                 "request_id": request_id,
                 "principal_type": "remote_manager",
@@ -1705,13 +1696,10 @@ impl Store {
             tasks
                 .into_iter()
                 .map(|task| {
-                    insert_daemon_event(
+                    insert_task_event(
                         tx,
                         now,
                         "task.review_reservation_expired",
-                        "task",
-                        None,
-                        None,
                         json!({"task_id":task}),
                     )
                 })
@@ -1805,13 +1793,10 @@ impl Store {
                 Some(&wait),
                 now,
             )?;
-            Ok(vec![insert_daemon_event(
+            Ok(vec![insert_task_event(
                 tx,
                 now,
                 "task.child_cancelled",
-                "task",
-                None,
-                None,
                 json!({"task_id":task_id,"child_task_id":child}),
             )?])
         })
@@ -2642,13 +2627,10 @@ pub(super) fn settle_task_plan_admission_tx(
         wait.reason = format!("Task plan {} was not applied. {reason}", plan_id);
         super::coordination::sync_owner_wait_tx(tx, &format!("task:{task_id}"), Some(&wait), now)?;
     }
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         "task.plan_settled",
-        "task",
-        None,
-        None,
         json!({"task_id":task_id,"receipt":receipt}),
     )
 }
@@ -2832,13 +2814,10 @@ fn insert_task_plan_child_tx(
     ));
     insert_revision(tx, child_id, 1, None, &definition)?;
     sync_task_wait_tx(tx, child_id, held_reason, now)?;
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         "task.created",
-        "task",
-        None,
-        None,
         json!({"task_id":child_id,"parent_id":parent.task_id,"rev":1,"status":status}),
     )
 }
@@ -4291,15 +4270,7 @@ pub(super) fn bind_dependency_gate_tx(
         Some(&wait),
         now,
     )?;
-    insert_daemon_event(
-        tx,
-        now,
-        "task.dependency_proposed",
-        "task",
-        None,
-        None,
-        json!(view),
-    )
+    insert_task_event(tx, now, "task.dependency_proposed", json!(view))
 }
 
 pub(crate) fn dependency_task_gate_on(
@@ -5299,13 +5270,10 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 params![edit_id, encode_json(&receipt)?],
             ));
             db!(tx.execute("UPDATE tasks SET pending_edit_id=NULL WHERE id=?1", [task]));
-            rejected_edit = Some(insert_daemon_event(
+            rejected_edit = Some(insert_task_event(
                 tx,
                 now,
                 "task.dependency_edit_rejected",
-                "task",
-                None,
-                None,
                 json!({"task_id":task,"edit_id":edit_id,"reason":error.message}),
             )?);
             pending_edit = None;
@@ -5329,26 +5297,20 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 "UPDATE tasks SET pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
                 params![task, now],
             ));
-            return insert_daemon_event(
+            return insert_task_event(
                 tx,
                 now,
                 "task.integration_cancel_suppressed",
-                "task",
-                None,
-                None,
                 json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
             )
             .map(Some);
         }
         let Some(edit_id) = pending_edit else {
             db!(tx.execute("UPDATE tasks SET pending='[]' WHERE id=?1", [task]));
-            return insert_daemon_event(
+            return insert_task_event(
                 tx,
                 now,
                 "task.integration_stop_after_merge",
-                "task",
-                None,
-                None,
                 json!({"task_id":task}),
             )
             .map(Some);
@@ -5379,13 +5341,10 @@ pub(super) fn settle_deferred_integration_controls_tx(
             "UPDATE tasks SET pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
             params![task, now],
         ));
-        return insert_daemon_event(
+        return insert_task_event(
             tx,
             now,
             "task.integration_follow_up_created",
-            "task",
-            None,
-            None,
             json!({"task_id":task,"edit_id":edit_id,"follow_up_task_id":child_id}),
         )
         .map(Some);
@@ -5400,26 +5359,20 @@ pub(super) fn settle_deferred_integration_controls_tx(
             params![task, now],
         ));
         sync_task_wait_tx(tx, task, None, now)?;
-        return insert_daemon_event(
+        return insert_task_event(
             tx,
             now,
             "task.integration_cancel_applied",
-            "task",
-            None,
-            None,
             json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
         )
         .map(Some);
     }
     let Some(edit_id) = pending_edit else {
         apply_deferred_owner_stop_tx(tx, task, "queued", now)?;
-        return insert_daemon_event(
+        return insert_task_event(
             tx,
             now,
             "task.integration_stop_applied",
-            "task",
-            None,
-            None,
             json!({"task_id":task}),
         )
         .map(Some);
@@ -5453,13 +5406,10 @@ pub(super) fn settle_deferred_integration_controls_tx(
         "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
         params![edit_id, encode_json(&receipt)?]
     ));
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         "task.integration_edit_applied",
-        "task",
-        None,
-        None,
         json!({"task_id":task,"edit_id":edit_id,"rev":rev}),
     )
     .map(Some)

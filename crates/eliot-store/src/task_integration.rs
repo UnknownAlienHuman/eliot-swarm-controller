@@ -775,7 +775,7 @@ impl Store {
                 secret_scan: Some(Box::new(scan.clone())),
             }))?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
-            let event = insert_daemon_event(tx, now, "task.step_rebased", "task", None, None, json!({
+            let event = insert_task_event(tx, now, "task.step_rebased", json!({
                 "task_id":scope.task,"step_id":id,"base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
                 "review_required":review,"carried_review":admission.carried_review.as_ref().map(|review| &review.receipt),
                 "original_patch":rebuild.original_patch,"rebuilt_patch":rebuild.rebuilt_patch,
@@ -1262,8 +1262,7 @@ impl Store {
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
             let event = if let Some(detail) = detail {
-                insert_daemon_event(tx, now, event_kind, "task", None, None,
-                    json!({"task_id":task,"step_id":id,"detail":detail}),
+                insert_task_event(tx, now, event_kind, json!({"task_id":task,"step_id":id,"detail":detail}),
                 )?
             } else {
                 integration_event(tx, task, id, event_kind, now)?
@@ -1984,13 +1983,10 @@ fn retry_rebuild_check(
          WHERE id=?1 AND kind='merge_test' AND state='sending'",
         params![step.id, encode_json(&step.rebuild_checks)?, now],
     ));
-    insert_daemon_event(
+    insert_task_event(
         tx,
         now,
         "task.rebuild_check_recovered",
-        "task",
-        None,
-        None,
         json!({"task_id":scope.task,"step_id":step.id,"interrupted_check_id":id,"check_id":retry}),
     )
     .map(Some)
@@ -2428,15 +2424,7 @@ fn integration_event(
     kind: &str,
     now: i64,
 ) -> Result<Event> {
-    insert_daemon_event(
-        tx,
-        now,
-        kind,
-        "task",
-        None,
-        None,
-        json!({"task_id":task,"step_id":id}),
-    )
+    insert_task_event(tx, now, kind, json!({"task_id":task,"step_id":id}))
 }
 
 fn require_sender_write(count: usize) -> Result<()> {
@@ -3232,13 +3220,10 @@ mod cleanup {
             return Ok(Vec::new());
         }
         let scope = &step.workspace.scope;
-        Ok(vec![insert_daemon_event(
+        Ok(vec![insert_task_event(
             tx,
             now,
             "task.workspace_cleanup_wait",
-            "task",
-            None,
-            None,
             json!({"task_id":scope.task,"step_id":step.id,"workspace_id":scope.attempt_id,"reason":reason}),
         )?])
     }

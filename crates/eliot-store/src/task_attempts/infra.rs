@@ -215,8 +215,7 @@ impl Store {
                 id: Ulid::generate().to_string(), task_id: probe.scope.task.clone(), expected_rev: probe.scope.rev,
             };
             let response = recover_task_infra_tx(tx, &request, Some(InfraRetryKind::Launch), now)?;
-            let event = insert_daemon_event(tx, now, TASK_INFRA_FIXED_METHOD, "task", None, None,
-                json!({"task_id":response.task_id,"rev":response.rev,"status":response.status,"probe":probe.scope.op_id}))?;
+            let event = insert_task_event(tx, now, TASK_INFRA_FIXED_METHOD, json!({"task_id":response.task_id,"rev":response.rev,"status":response.status,"probe":probe.scope.op_id}))?;
             Ok(vec![event])
         })
     }
@@ -275,13 +274,10 @@ impl Store {
                 expected_rev: retry.rev,
             };
             let response = recover_task_infra_tx(tx, &request, Some(retry.kind), now)?;
-            Ok(vec![insert_daemon_event(
+            Ok(vec![insert_task_event(
                 tx,
                 now,
                 TASK_INFRA_FIXED_METHOD,
-                "task",
-                None,
-                None,
                 json!({"task_id":task,"rev":retry.rev,"status":response.status,"probe":retry.kind}),
             )?])
         })

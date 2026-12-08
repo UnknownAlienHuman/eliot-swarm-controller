@@ -179,8 +179,7 @@ impl Store {
                 vendor,repository_owner,repository_name,repository_id as i64,forge_binding,
                     intent.attempt.route_binding.account_id,launch_marker,now,now],
             ));
-            insert_daemon_event(tx,now,"task.remote_start_sending","task",None,None,
-                json!({"swarm_task_id":scope.task,"scope":scope,"launch_marker":launch_marker,"vendor":vendor,
+            insert_task_event(tx,now,"task.remote_start_sending",json!({"swarm_task_id":scope.task,"scope":scope,"launch_marker":launch_marker,"vendor":vendor,
                     "repository_owner":repository_owner,"repository_name":repository_name,
                     "repository_id":repository_id}))?;
             Ok(true)
@@ -413,8 +412,7 @@ impl Store {
                     if before.task_id.is_none() {
                         settle_remote_start_intent_tx(tx, scope, "unknown", None, now)?;
                     }
-                    events.push(insert_daemon_event(tx,now,"task.remote_poll_unconfirmed","task",None,None,
-                        json!({"scope":scope,"poll_cursor":poll_cursor,"reason":provider_state}))?);
+                    events.push(insert_task_event(tx,now,"task.remote_poll_unconfirmed",json!({"scope":scope,"poll_cursor":poll_cursor,"reason":provider_state}))?);
                 }
                 return Ok(Change { value: true, events });
             }
@@ -477,8 +475,7 @@ impl Store {
                     }
                 }
             }
-            events.push(insert_daemon_event(tx,now,"task.remote_observed","task",None,None,
-                json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
+            events.push(insert_task_event(tx,now,"task.remote_observed",json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
                     "poll_cursor":poll_cursor,"provider_state":provider_state,
                     "state_class":state_class.as_str(),"orphan":before.orphan}))?);
             Ok(Change { value: true, events })
@@ -538,8 +535,7 @@ impl Store {
                     tx,&format!("task-cloud:{}",scope.task),Some(&wait),now,
                 )?;
             }
-            events.push(insert_daemon_event(tx,now,"task.remote_orphaned","task",None,None,
-                json!({"task_id":scope.task,"scope":scope,"detail":detail,"provider_task_id":runtime.task_id,
+            events.push(insert_task_event(tx,now,"task.remote_orphaned",json!({"task_id":scope.task,"scope":scope,"detail":detail,"provider_task_id":runtime.task_id,
                     "session_id":runtime.session_id}))?);
             Ok(Change { value: (), events })
         })
@@ -641,8 +637,7 @@ impl Store {
                     tx,&format!("task-cloud:{}",scope.task),None,now,
                 )?;
             }
-            events.push(insert_daemon_event(tx,now,"task.remote_terminal","task",None,None,
-                json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
+            events.push(insert_task_event(tx,now,"task.remote_terminal",json!({"scope":scope,"task_id":scope.task,"provider_task_id":task_id,"session_id":session_id,
                     "terminal_id":terminal_id,"state_class":state_class.as_str(),
                     "result_branch":branch,"result_oid":oid,"orphan":runtime.orphan}))?);
             Ok(Change { value: (), events })
@@ -760,8 +755,7 @@ impl Store {
                 })?;
                 events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
             }
-            events.push(insert_daemon_event(tx,now,"task.remote_start_refused","task",None,None,
-                json!({"scope":scope,"reason":reason}))?);
+            events.push(insert_task_event(tx,now,"task.remote_start_refused",json!({"scope":scope,"reason":reason}))?);
             Ok(Change {value:(),events})
         })
     }
@@ -996,7 +990,7 @@ impl Store {
             )?;
             let mut events =
                 persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            events.push(insert_daemon_event(
+            events.push(insert_task_event(
                 tx,
                 now,
                 if secret_found {
@@ -1004,9 +998,6 @@ impl Store {
                 } else {
                     "task.remote_result_unavailable"
                 },
-                "task",
-                None,
-                None,
                 json!({
                     "scope":scope,
                     "session_id":runtime.session_id,

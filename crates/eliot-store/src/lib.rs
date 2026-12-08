@@ -7495,6 +7495,10 @@ fn insert_daemon_event(
     )
 }
 
+fn insert_task_event(tx: &Transaction<'_>, ts: i64, kind: &str, data: Value) -> Result<Event> {
+    insert_daemon_event(tx, ts, kind, "task", None, None, data)
+}
+
 fn insert_daemon_event_input(tx: &Transaction<'_>, event: DaemonEventInput<'_>) -> Result<Event> {
     let subject = match (event.agent, event.generation) {
         (Some(agent), Some(generation)) => event_subject_for_generation(tx, agent, generation)?,

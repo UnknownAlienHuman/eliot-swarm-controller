@@ -180,13 +180,10 @@ impl Store {
                 return Ok(continue_without_write());
             }
             let blocked = matches!(decision, TaskStopDecision::Block { .. });
-            let event = insert_daemon_event(
+            let event = insert_task_event(
                 tx,
                 stop_now_ms(),
                 "task.stop_callback",
-                "task",
-                None,
-                None,
                 json!({
                     "scope":scope, "runtime_id":callback.runtime.op_id,
                     "turn_id":callback.turn_id, "invocation_id":callback.invocation_id,
@@ -480,13 +477,10 @@ fn settle_task_detector_steer_tx(
     if steer.state == TaskDispatchState::Unknown && outcome == TaskDispatchState::Unknown {
         return Ok(Vec::new());
     }
-    events.push(insert_daemon_event(
+    events.push(insert_task_event(
         tx,
         now,
         "task.detector_steer",
-        "task",
-        None,
-        None,
         json!({"scope":steer.scope,"steer_id":steer.op_id,"state":outcome,"turn_id":turn_id}),
     )?);
     Ok(events)
@@ -858,13 +852,10 @@ pub(crate) fn record_task_turn_observation_tx(
     let Some(action) = action else {
         return Ok(Vec::new());
     };
-    let stop = insert_daemon_event(
+    let stop = insert_task_event(
         tx,
         now,
         "task.stop",
-        "task",
-        None,
-        None,
         json!({
             "scope":scope, "reason":"no_progress", "action":action, "source_seq":event.seq,
             "no_progress_turns":counters.no_progress_turns,
@@ -982,13 +973,10 @@ pub(super) fn settle_missing_submission_tx(
         },
     )?;
     let analysis = transition.state.held_reason.as_deref() == Some("analysis");
-    let stop = insert_daemon_event(
+    let stop = insert_task_event(
         tx,
         now,
         "task.stop",
-        "task",
-        None,
-        None,
         json!({
             "scope": scope, "reason": "false_done", "source_seq": source_seq,
             "action": if analysis { "analysis" } else { "steer" },
