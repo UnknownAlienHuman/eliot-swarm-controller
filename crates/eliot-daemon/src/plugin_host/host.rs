@@ -1871,7 +1871,15 @@ impl PluginHost {
             stderr,
         };
         let owner = tokio::spawn(async move {
-            let _ = actor::run_ready_agent(actor, Some(child), client, event_task, messages).await;
+            let _ = actor::run_ready_agent(
+                actor,
+                Some(child),
+                client,
+                event_task,
+                messages,
+                Vec::new(),
+            )
+            .await;
             drop(capture);
         });
         adopt_source_reader(&self.state, &key, owner.abort_handle());

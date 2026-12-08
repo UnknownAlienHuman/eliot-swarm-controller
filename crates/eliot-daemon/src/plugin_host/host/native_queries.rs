@@ -680,13 +680,9 @@ impl PluginHost {
             workspace: workspace.to_owned(),
         };
         let registration = self.wait_metadata_reader().await?;
-        self.spawn_metadata_reader_with_reply(
-            registration,
-            move |host, stop_rx, mut reply| async move {
-                let completion = host.read_profile_store(params, stop_rx, &mut reply).await;
-                (completion, reply)
-            },
-        )
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_profile_store(params, stop_rx).await
+        })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "profile.store reader stopped"))?
     }
@@ -807,28 +803,12 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let (id, stop_rx, done_tx) = self.register_metadata_reader_slot(slot)?;
-        let host = self.clone();
-        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
-        let (mut reply, response) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let read = host.read_model_catalogue(request, stop_rx);
-            tokio::pin!(read);
-            let completion = tokio::select! {
-                completion = &mut read => completion,
-                _ = reply.closed() => {
-                    stop_tx.send_if_modified(|stop| {
-                        if stop.is_some() { return false; }
-                        *stop = Some(Instant::now() + READER_CLOSE_BUDGET);
-                        true
-                    });
-                    read.await
-                }
-            };
-            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
-            let _ = reply.send(completion.result);
-        });
-        response.await.map_err(|_| {
+        let registration = self.register_metadata_reader_slot(slot)?;
+        self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
+            host.read_model_catalogue(request, stop_rx).await
+        })
+        .await
+        .map_err(|_| {
             Error::new(
                 options
                     .interruption_code
@@ -1308,37 +1288,39 @@ impl PluginHost {
     }
 
     // Keep the reader task alive after an RPC disconnect so it can close
-    // and reap its process and settle custody before replying.
+    // and reap its process and settle custody before replying. When the
+    // caller future itself goes away (launch cancel, shutdown), fire the
+    // reader stop so the read aborts instead of running unbounded, then
+    // release the slot once its cleanup settles.
     fn spawn_metadata_reader<T, F>(
         &self,
-        registration: ReaderRegistration,
+        (id, stop_rx, done_tx): ReaderRegistration,
         read: impl FnOnce(Self, watch::Receiver<Option<Instant>>) -> F + Send + 'static,
     ) -> oneshot::Receiver<Result<T>>
     where
         T: Send + 'static,
         F: Future<Output = MetadataRead<T>> + Send + 'static,
     {
-        self.spawn_metadata_reader_with_reply(registration, move |host, stop, reply| async move {
-            (read(host, stop).await, reply)
-        })
-    }
-
-    fn spawn_metadata_reader_with_reply<T, F>(
-        &self,
-        (id, stop, done): ReaderRegistration,
-        read: impl FnOnce(Self, watch::Receiver<Option<Instant>>, oneshot::Sender<Result<T>>) -> F
-        + Send
-        + 'static,
-    ) -> oneshot::Receiver<Result<T>>
-    where
-        T: Send + 'static,
-        F: Future<Output = (MetadataRead<T>, oneshot::Sender<Result<T>>)> + Send + 'static,
-    {
+        let stop_tx = self.state.readers.lock_recover()[&id].stop.clone();
         let host = self.clone();
-        let (reply, response) = oneshot::channel();
+        let (mut reply, response) = oneshot::channel();
         tokio::spawn(async move {
-            let (completion, reply) = read(host.clone(), stop, reply).await;
-            host.finish_metadata_reader(&id, done, completion.cleanup);
+            let read = read(host.clone(), stop_rx);
+            tokio::pin!(read);
+            let completion = tokio::select! {
+                completion = &mut read => completion,
+                _ = reply.closed() => {
+                    stop_tx.send_if_modified(|stop| {
+                        if stop.is_some() {
+                            return false;
+                        }
+                        *stop = Some(Instant::now() + READER_CLOSE_BUDGET);
+                        true
+                    });
+                    read.await
+                }
+            };
+            host.finish_metadata_reader(&id, done_tx, completion.cleanup);
             let _ = reply.send(completion.result);
         });
         response
@@ -1358,9 +1340,8 @@ impl PluginHost {
         &self,
         params: ProfileStoreParams,
         mut stop: watch::Receiver<Option<Instant>>,
-        reply: &mut tokio::sync::oneshot::Sender<Result<ProfileStoreResult>>,
     ) -> MetadataRead<ProfileStoreResult> {
-        if stop.borrow().is_some() || reply.is_closed() {
+        if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
                     ErrorCode::Cancelled,
@@ -1392,14 +1373,14 @@ impl PluginHost {
                 return failed_metadata_open(error, opened.cleanup_confirmed, "profile.store");
             }
         };
-        if reply.is_closed() {
+        if stop.borrow().is_some() {
             return self
                 .close_metadata_reader(
                     reader,
                     &stop,
                     Err(Error::new(
                         ErrorCode::Cancelled,
-                        "profile.store caller was cancelled",
+                        "profile.store was cancelled",
                     )),
                     "profile.store",
                 )
@@ -1444,7 +1425,6 @@ impl PluginHost {
         let result = tokio::select! {
             result = read => result,
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "profile.store was cancelled")),
-            _ = reply.closed() => Err(Error::new(ErrorCode::Cancelled, "profile.store caller was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "profile.store")
             .await
