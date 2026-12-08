@@ -1,8 +1,8 @@
 use super::super::support::{Failure, print_value};
-use eliot_daemon::DataDir;
+use super::{MAX_OUTPUT_BYTES, canonical_data_dir, canonical_path, io_failure, safe_output};
 use serde_json::Value;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 #[expect(
     clippy::disallowed_types,
@@ -13,7 +13,6 @@ use tokio::time::{sleep, timeout};
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 // Fixed code only. Canonical paths and the already-quoted action arguments enter
 // through the child environment, never through script interpolation.
@@ -214,7 +213,7 @@ try {
 }
 "##;
 
-pub(super) async fn install(
+pub(crate) async fn install(
     data_dir: &Path,
     json_output: bool,
     dry_run: bool,
@@ -338,7 +337,7 @@ fn owner_stop_changed(root: &Path, before: Option<SystemTime>) -> Result<bool, F
     Ok(after.is_some() && after != before)
 }
 
-pub(super) async fn uninstall(
+pub(crate) async fn uninstall(
     data_dir: &Path,
     json_output: bool,
     dry_run: bool,
@@ -355,100 +354,22 @@ pub(super) async fn uninstall(
 }
 
 fn uninstall_data_root(data_dir: &Path) -> Result<PathBuf, Failure> {
-    match fs::symlink_metadata(data_dir) {
-        Ok(_) => {
-            let private_dir = eliot_client::DataDir::open_existing(data_dir).map_err(|error| {
-                Failure::new(
-                    1,
-                    format!(
-                        "cannot validate the private data directory for autostart: {} ({})",
-                        error.message, error.code
-                    ),
-                )
-            })?;
-            canonical_path(private_dir.path(), "data directory")
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            canonical_missing_path(data_dir)
-        }
-        Err(error) => Err(io_failure("inspect the private data directory", error)),
-    }
-}
-
-fn canonical_missing_path(path: &Path) -> Result<PathBuf, Failure> {
-    if !path.is_absolute() {
-        return Err(Failure::new(2, "data directory must be an absolute path"));
-    }
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(Failure::new(
-            2,
-            "data directory paths may not contain parent traversal",
-        ));
-    }
-
-    let mut ancestor = path.to_path_buf();
-    let mut missing = Vec::new();
-    loop {
-        match fs::metadata(&ancestor) {
-            Ok(metadata) => {
-                if !metadata.is_dir() {
-                    return Err(Failure::new(
-                        2,
-                        "the existing data-directory ancestor is not a directory",
-                    ));
-                }
-                let mut resolved = canonical_path(&ancestor, "existing data-directory ancestor")?;
-                for component in missing.iter().rev() {
-                    resolved.push(component);
-                }
-                return validate_task_path(&resolved, "data directory");
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = ancestor.file_name().ok_or_else(|| {
-                    Failure::new(
-                        2,
-                        "cannot resolve a missing data directory without an existing ancestor",
-                    )
-                })?;
-                missing.push(name.to_os_string());
-                ancestor = ancestor
-                    .parent()
-                    .ok_or_else(|| {
-                        Failure::new(
-                            2,
-                            "cannot resolve a missing data directory without an existing ancestor",
-                        )
-                    })?
-                    .to_path_buf();
-            }
-            Err(error) => return Err(io_failure("inspect a data-directory ancestor", error)),
-        }
-    }
+    canonical_data_dir(data_dir, false, true, |error| {
+        Failure::new(
+            1,
+            format!(
+                "cannot validate the private data directory for autostart: {} ({})",
+                error.message, error.code
+            ),
+        )
+    })
 }
 
 fn canonical_action(
     data_dir: &Path,
     create_data_dir: bool,
 ) -> Result<(PathBuf, PathBuf, String), Failure> {
-    let root = if create_data_dir {
-        let private_dir = DataDir::open(data_dir).map_err(data_dir_failure)?;
-        canonical_path(private_dir.path(), "data directory")?
-    } else {
-        match fs::symlink_metadata(data_dir) {
-            Ok(_) => {
-                let private_dir =
-                    eliot_client::DataDir::open_existing(data_dir).map_err(data_dir_failure)?;
-                canonical_path(private_dir.path(), "data directory")?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                canonical_missing_path(data_dir)?
-            }
-            Err(error) => return Err(io_failure("inspect the private data directory", error)),
-        }
-    };
+    let root = canonical_data_dir(data_dir, create_data_dir, true, data_dir_failure)?;
     let current_executable =
         std::env::current_exe().map_err(|error| io_failure("locate Swarm executable", error))?;
     let executable = canonical_path(&current_executable, "Swarm executable")?;
@@ -487,13 +408,7 @@ fn data_dir_failure(error: eliot_core::Error) -> Failure {
     )
 }
 
-fn canonical_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| io_failure(&format!("canonicalize {label}"), error))?;
-    validate_task_path(&canonical, label)
-}
-
-fn validate_task_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
+pub(super) fn validate_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
     if !path.is_absolute() {
         return Err(Failure::new(2, format!("{label} must be an absolute path")));
     }
@@ -673,22 +588,6 @@ fn powershell_executable() -> Result<PathBuf, Failure> {
     Ok(executable)
 }
 
-fn safe_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .take(400)
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
 fn report_result(result: &Value, json_output: bool) {
     if json_output {
         print_value(result, true);
@@ -743,8 +642,4 @@ fn report_result(result: &Value, json_output: bool) {
         }
         _ => outln!("Windows Task Scheduler returned state {state} for {task}"),
     }
-}
-
-fn io_failure(action: &str, error: std::io::Error) -> Failure {
-    Failure::new(1, format!("{action}: {error}"))
 }
