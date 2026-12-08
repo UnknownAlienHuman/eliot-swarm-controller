@@ -3461,47 +3461,76 @@ impl CodexPlugin {
         mut launch: TaskAttemptStartParams,
         peer: &PeerClient,
     ) -> Result<&mut TaskSession> {
-        let session = self
-            .task_session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex Task has no retained Runtime"))?;
-        session.require_deadline_turn_authority()?;
-        let retained_turn = match &*session.event_turn.borrow() {
-            TaskEventTurn::Idle => None,
-            TaskEventTurn::Bound { turn_id, .. }
-                if session.completed_turn.borrow().as_ref() == Some(turn_id) =>
-            {
-                Some(turn_id.clone())
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "Codex Task replacement requires an acknowledged terminal turn",
-                ));
-            }
+        let (retained_turn, native_session, start_scope) = {
+            let session = self.task_session.as_mut().ok_or_else(|| {
+                Error::new(ErrorCode::BadState, "Codex Task has no retained Runtime")
+            })?;
+            session.require_deadline_turn_authority()?;
+            let retained_turn = match &*session.event_turn.borrow() {
+                TaskEventTurn::Idle => None,
+                TaskEventTurn::Bound { turn_id, .. }
+                    if session.completed_turn.borrow().as_ref() == Some(turn_id) =>
+                {
+                    Some(turn_id.clone())
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::NativeNotDispatched,
+                        "Codex Task replacement requires an acknowledged terminal turn",
+                    ));
+                }
+            };
+            (
+                retained_turn,
+                TaskNativeSession {
+                    native_scope: session.native_scope.clone(),
+                    native_ref: session.native_ref.clone(),
+                },
+                session.start_scope.clone(),
+            )
         };
-        launch.native_session = Some(TaskNativeSession {
-            native_scope: session.native_scope.clone(),
-            native_ref: session.native_ref.clone(),
-        });
+        launch.native_session = Some(native_session);
         launch.validate()?;
-        let start_scope = session.start_scope.clone();
-        let mut replacement = Self::open_task_session(
+        // Own the previous slot so a failed replacement can release a retired
+        // previous instead of wedging it.
+        let mut previous = self
+            .task_session
+            .take()
+            .expect("previous session was checked above");
+        let mut replacement = match Self::open_task_session(
             self.initialized.as_ref(),
             self.daemon_peer.as_ref(),
             launch,
             &start_scope,
             retained_turn.as_deref(),
-            Some(&mut *session),
+            Some(&mut previous),
             peer,
         )
-        .await?;
+        .await
+        {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                // A replacement retires the previous native and drops its fact
+                // actor midway (event_actor=None is only assigned there):
+                // retaining that dead slot would wedge sends and replaces,
+                // which require deadline turn authority, and would lie in
+                // start readback. A previous the failure never reached is
+                // restored with its live native.
+                if previous.event_actor.is_some() {
+                    self.task_session = Some(previous);
+                }
+                return Err(error);
+            }
+        };
         replacement.start_scope = start_scope;
-        replacement.resumed = session.resumed;
-        replacement.last_turn = session.last_turn.take();
-        replacement.last_detector_steer = session.last_detector_steer.take();
-        *session = replacement;
-        Ok(session)
+        replacement.resumed = previous.resumed;
+        replacement.last_turn = previous.last_turn.take();
+        replacement.last_detector_steer = previous.last_detector_steer.take();
+        self.task_session = Some(replacement);
+        Ok(self
+            .task_session
+            .as_mut()
+            .expect("replacement was just installed"))
     }
 
     async fn restart_task_for_input(
@@ -3796,6 +3825,15 @@ impl CodexPlugin {
                 ));
             }
             if let Some(turn_id) = &existing.turn_id {
+                // A prior attempt may have dispatched the native turn before
+                // its correction receipt was retained: re-retain before
+                // reporting success so a transient journal failure cannot
+                // silently drop the correction handshake. Store double-settle
+                // of the same receipt is idempotent.
+                session
+                    .fact_sink
+                    .retain_correction_receipt(&params.scope, params.corrections.as_ref(), turn_id)
+                    .await?;
                 return Ok(json!({"turn_id": turn_id}));
             }
             return Err(Error::new(
@@ -6747,8 +6785,18 @@ impl CodexPlugin {
         best_effort: bool,
     ) -> Result<Value> {
         if let Some(mut session) = self.task_session.take() {
-            if let Some(stop) = stop {
-                session.settle_turn_for_shutdown(stop).await?;
+            if let Some(stop) = stop
+                && let Err(error) = session.settle_turn_for_shutdown(stop).await
+            {
+                // A hung or unacknowledged turn must not keep the native
+                // process alive past shutdown: escalate to a forceful
+                // terminate, but keep single-writer custody unless the
+                // process death is confirmed.
+                let until = Instant::now() + RPC_TIMEOUT;
+                if session.terminate_native(true, until).await.is_err() {
+                    self.task_session = Some(session);
+                }
+                return Err(error);
             }
             let until = Instant::now() + RPC_TIMEOUT;
             let result = session.terminate_native(best_effort, until).await;
