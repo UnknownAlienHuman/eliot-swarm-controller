@@ -233,7 +233,26 @@ pub(crate) enum CliCommand {
     Reparent(ReparentArgs),
     /// Transfer task inputs, claims, paused Goal and children to an existing Agent.
     Handoff(HandoffArgs),
-    /// Launch a new session and hand off task inputs, claims, Goal and children (Owner only).
+    /// Launch a new session and hand off task inputs, claims, Goal and children.
+    ///
+    /// Who: Owner, or a manager Agent for another worker in its controlled scope.
+    /// Accepts: an existing source Agent at its exact --generation, with transferable
+    /// queued SENDs (positional COMMANDS, at most 64, plus --task-command): plain
+    /// Accepted/Queued SENDs with no turn, including provider-held and stopped-source
+    /// inputs that never took effect; further transferable SENDs are picked up
+    /// automatically. An exact-ID retry by the same caller reads back the current
+    /// retained result and never starts another launch.
+    /// Refuses: stale generation; a busy source: not idle, a pending request, or a
+    /// dispatched/unknown command or running/unknown turn that may still affect the
+    /// live source (queued SENDs transfer instead of blocking; stop the source and
+    /// retry); an ended source still writing; a switch already in progress or a source
+    /// that already handed off; a move to a different checkout (outside assignments)
+    /// unless the source worktree is fully verified clean; a checkout owned elsewhere
+    /// or with a competing live writer; a containing managed workspace that is not
+    /// ready or was removed; a missing or changed target project, or a workspace
+    /// outside it; a reused switch id bound to another call; manager scope, profile or
+    /// override violations; drain; and, for manager-requested switches only, an
+    /// exhausted task-continuation budget or an unresolved previous reservation.
     Switch(SwitchArgs),
     /// Group chats into projects, move placement, or tag chats and Agents (Owner only).
     Chat(ChatArgs),
@@ -1936,7 +1955,19 @@ pub(crate) enum CmdCommand {
     },
     /// Preview or settle historical stops, linked Owner interrupt fallbacks and exact native reply receipts.
     SettleStopped(CmdSettleStoppedArgs),
-    /// Withdraw one undispatched handoff input with no native effect.
+    /// Withdraw one undispatched SEND with no native effect.
+    ///
+    /// Who: Owner, or the manager Agent that issued the SEND in its controlled scope.
+    /// Accepts (Owner): only handoff SEND children (parent swarm.handoff). Accepts
+    /// (manager): own handoff SEND children, own ordinary SENDs and own selector SEND
+    /// children. The target must be verb send in Accepted/Queued state, undispatched,
+    /// with no turn. An exact-ID retry by the same caller replays the stored result.
+    /// Refuses: Owner calls on ordinary SENDs and launch/resume inputs (supports only
+    /// handoff SEND children); already dispatched or settled inputs; missing inputs;
+    /// a reused cancel id bound to another call. Agent callers are additionally
+    /// refused for launch/resume inputs, for inputs they did not issue, for targets
+    /// outside their controlled scope (including observer Agents), and for retired
+    /// targets.
     Cancel(CmdShowArgs),
 }
 
