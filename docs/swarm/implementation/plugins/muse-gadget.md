@@ -1,14 +1,22 @@
 # Muse Gadget SDK и Home Link
 
-**Зачем.** Зафиксировать проверенные границы SDK и возможный вход Muse в Swarm, отдельно от нативного харнесса Muse Code.
+**Зачем.** Зафиксировать границы Home Link/Gadget SDK и рабочий выбор входа Muse Agent в Swarm, отдельно от нативного харнесса Muse Code.
 
-**Владеет.** Оценкой Linux Gadget SDK, SDK-командами Muse и сетевым туннелем Home Link. Это заметка о кандидате на интеграцию, не контракт реализованного плагина.
+**Владеет.** Оценкой Linux Gadget SDK, SDK-командами Muse и ролью Home Link в доступе к машине. Вход менеджера использует существующий [удалённый MCP](../remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи); отдельный Gadget-плагин здесь не объявляется реализованным.
 
 **Вход / выход.** SDK либо отправляет текст в чат владельца Muse, либо принимает команды от Muse на Linux-гаджете. Swarm сохраняет владение Task, Runtime, результатом и допуском эффектов.
 
 **Инварианты.** SDK-токен не является Swarm credential. Нативный plugin/runtime contract и реестр Swarm остаются единственными путями запуска Task; неопределённый результат не повторяется с новым id.
 
-**Статус проверки.** Source review по [facebookincubator/muse-gadget-sdk `7e79a38c6d8a0444b112fddb7847396bccc06e96`](https://github.com/facebookincubator/muse-gadget-sdk/commit/7e79a38c6d8a0444b112fddb7847396bccc06e96), fetched 2026-12-04. Live pairing, VM, device и Swarm integration не запускались.
+**Статус проверки.** SDK source review по [facebookincubator/muse-gadget-sdk `7e79a38c6d8a0444b112fddb7847396bccc06e96`](https://github.com/facebookincubator/muse-gadget-sdk/commit/7e79a38c6d8a0444b112fddb7847396bccc06e96), fetched 2026-12-04. Эксплуатационный отчёт владельца от 2026-12-08 сообщает о работающем stock Home Link/LAN/SSH и отдельных MCP-подключениях. Это не запуск Linux Gadget SDK и не полная квалификация Swarm Task lifecycle; [сводка доказательств](../../STATUS.md#always-on-доступ-2026-12-08).
+
+## Выбранный вход Muse Agent
+
+Для управления задачами использовать **Muse Agent → Swarm MCP → общий METHODS/демон**. Существующие `swarm_search`, `swarm_run` и `swarm_read` покрывают этот вход без локального HTTP facade и без повторной регистрации ПК как Linux-гаджета. Auth и Project scope задаёт Swarm Grant; инструкция менеджеру — в [remote-mcp.md](../remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи).
+
+Home Link обеспечивает отдельный сетевой путь из Muse VM в LAN. В сообщённом развёртывании он используется для SSH-восстановления ПК; обычный Swarm MCP идёт своим HTTPS-маршрутом. Отказ Link сам по себе не доказывает отказ Swarm/Windows MCP, а отсутствие GUI-сессии не доказывает остановку независимого демона. Прямые операции с ПК выполняются через отдельно настроенный Windows MCP или SSH; наличие этих каналов не превращает Muse Agent в локальный Muse Code harness.
+
+Добавлять Gadget SDK/новый facade имеет смысл только для отдельной потребности, которую этот вход не покрывает. Сначала зафиксировать её; результаты старого SDK source review ниже не являются требованием усложнять уже подключённую систему.
 
 ## Продукт и доступ
 
@@ -16,7 +24,7 @@
 
 Только в открытом tunnel-enabled ESP32 source build описан L3 IPv4-канал между Muse VM (10.42.0.2) и устройством (10.42.0.1/24) поверх Noise-сеанса: обычный туннельный трафик идёт от VM в LAN. Команда `net.forward` открывает порт на LAN-интерфейсе гаджета: трафик от LAN-клиента к `device:port` доставляется в `10.42.0.2:to_port` на Muse VM. Это направление LAN → VM, отдельное от обычного VM → LAN трафика. У него TTL до 3600 секунд, лимиты 8 TCP и 16 UDP forwards; forwards закрываются вместе с туннелем. Нельзя выводить из этого, что те же команды или свойства доступны на штатном Home Link. Это не готовый Swarm API или проверенная точка входа в Swarm.
 
-Отдельный кандидат для штатного Home Link — Muse → локальный HTTP facade в LAN → eliot-client → существующий METHODS. Facade не становится новой системой Task и не открывает Store/RPC напрямую; он может быть только узким переводчиком к выбранным методам. Его маршрут должен доказать достижимость на конкретной прошивке Home Link и устойчивую аутентификацию на стороне приложения. Не передавать owner credentials в тексте чата и не отключать действующую проверку полномочий Swarm.
+Исследовательская альтернатива для локального сетевого входа — Muse → HTTP facade в LAN → eliot-client → существующий METHODS. Она не выбрана для действующего MCP-сценария. Если появится отдельная потребность, facade может быть только переводчиком к существующим методам; его достижимость и аутентификация проверяются отдельно. Новая очередь Task или прямой доступ к Store не нужны.
 
 Открытые сообщения сообщества дают два тестовых сценария, не универсальный вывод о продукте: [issue #396](https://github.com/facebookincubator/muse-gadget-sdk/issues/396), открыт 2026-11-12, сообщал о Home Link 1.0.0, который обнаруживал LAN-устройство, но не отправлял одобренные пакеты; [issue #438](https://github.com/facebookincubator/muse-gadget-sdk/issues/438), открыт 2026-11-18, сообщал, что IP-доступ работал на Home Link 1.0.8 + Home Assistant 2026.11.2, но secure vault требовал hostname, а .local и DNS-to-LAN resolution не работали. Эти версии и обстоятельства требуют повторной проверки на текущей конфигурации.
 
@@ -33,9 +41,9 @@
 
 ## Узкая команда Swarm
 
-Если владельцу нужен вход Muse в очередь Swarm, первый ограниченный срез — команда или HTTP facade вроде swarm.task.submit, которая принимает краткую цель, связывает её с заранее выбранным Project и шаблоном, вызывает публичный task.create с устойчивым caller id и сразу возвращает Task id. TaskCreateRequest.id — caller-retained ULID и одновременно id новой Task, отдельную сущность/идентификатор придумывать не нужно. Статус и исход читаются через существующий task.get; успешный ответ команды означает только приём команды/Task, не завершение работы. В стандартном Linux SDK system.run возвращает ok=true вместе с exit_code в payload, поэтому top-level ok не означает успешный процесс или готовую Task.
+Для существующего MCP-входа вызывать `task.create` непосредственно через `swarm_run`, связывая цель с разрешённым Project. `TaskCreateRequest.id` — caller-retained ULID и одновременно id новой Task; отдельная сущность `swarm.task.submit` не нужна. Статус и исход читаются через `task.get`; ответ create означает приём Task, не завершение работы. Если позднее выбран SDK command adapter, он переводит в тот же вызов без второго lifecycle. В стандартном Linux SDK system.run возвращает ok=true вместе с exit_code в payload, поэтому top-level ok не означает успешный процесс или готовую Task.
 
-В коде по base d64326130aebc3ff1508689036b16824c283eac4 task.create, task.get и task.list разрешены Owner/RemoteManager; remote handler task.create проверяет identity и Project Grant. task.cancel, task.stop, task.resume, task.steer, task.interrupt и task.gate.decide разрешены только Owner. Это отличается от target-текста cli-mcp.md, где для task.create упомянут project trigger; текущий реестр такого principal не показывает. Публичный Gadget SDK не создаёт Swarm identity или Grant. До реализации нужно выбрать действующий путь полномочий и не выдавать пользовательский SDK token за Swarm authentication. Нельзя принимать от Muse произвольный Project, route, workspace, shell-команду или Owner action.
+По [сверке текущего METHODS](../../STATUS.md#always-on-доступ-2026-12-08) `task.create/get/list`, `task.edit/cancel/stop/resume/steer/interrupt`, `task.manager.start`, чтение Gate/turn control и `task.gate.decide` допускают RemoteManager в пределах Grant. Gate решения ограничены review/analysis/dependency; остальные Owner-only операции остаются закрыты. Это исправляет устаревший список по base d6432613. Полный [набор менеджера](../remote-mcp.md#набор-менеджера) принадлежит remote-mcp.md; SDK сам не создаёт Swarm identity/Grant и не разрешает произвольный Project, route, workspace или shell-команду.
 
 Стандартный Linux Device SDK дополнительно рекламирует system.run, file.read и file.write. Все команды работают с правами настроенного run_as аккаунта; если ему доступен sudo, тот же доступ есть и у Muse. Drop-in executable не использует shell сам по себе, но он не отключает встроенный system.run. В source SDK Service.describe() строит каталог через executor.specs(), а Service.run_command() передаёт команды Executor; обе точки требуется явно переопределить в собственном Service, если интеграция должна рекламировать и исполнять только узкие Swarm verbs. При этом OS account остаётся границей полномочий, а не sandbox. Для root-run службы SDK проверяет, что каталог и JSON definitions принадлежат root и не writable by group/world; это защищает настройки регистрации, но не изолирует executable от доступов run_as.
 
@@ -55,10 +63,12 @@
 
 ## Критерии будущей квалификации
 
-Этот срез ещё не выбран и не реализован. В backlog добавлен один bounded пункт этапа 12: сначала выбрать ровно один маршрут — stock Home Link → LAN HTTP facade или отдельно спаренный Linux Gadget client. Для Home Link проверить достижимость на текущей прошивке, DNS/hostname и app-level auth; для Linux client — отсутствие callable system.run/file.* в выбранном custom Service и права его OS account. Для выбранного маршрута доказать: вызовы идут только через eliot-client/METHODS; ограничены одним Project и только admission/readback (task.create, task.get); не дают Owner-only отмены/gate/config writes; TaskCreateRequest.id повторяется при неизвестном ответе, а Task читается по тому же id; разрыв gadget и потеря HTTP/SDK ответа не создают дубль. Отдельно подтвердить допустимость SDK token terms для personal pilot; для коммерческого сценария нужен другой разрешённый доступ к Muse service.
+Необязательный SDK/LAN facade остаётся отдельным пунктом этапа 12 и не блокирует существующий MCP-вход. Выбирать его только после выявления отдельной потребности. Для Home Link facade проверить достижимость и app-level auth; для Linux client — callable-поверхность custom Service и права OS account. Сохранить `eliot-client`/METHODS, заранее выбранный Project, текущий Grant, исходный Task ULID и readback после потери ответа. Лимиты узкого admission/readback адаптера задаются явно и не подменяют полный manager Grant существующего MCP. Условия SDK token проверяются только при выборе SDK; они не являются основанием объявить неподдержанным независимый MCP-коннектор.
 
 **Зависит от.** [Общий контракт плагинов](README.md), [Muse Code](muse-code.md), [CLI и METHODS](../cli-mcp.md), [удалённый MCP](../remote-mcp.md), [security](../security.md).
 
-## Вердикт 2026-12-04: оба пути unsupported
+## Изменение основания 2026-12-08
 
-Проверено на машине владельца 2026-12-04. Stock Home Link отсутствует: нет устройства и прошивки для проверки достижимости маршрута и app-level аутентификации. Linux Gadget client отсутствует: нет Linux+BLE хоста, спаривание не выполнялось. Установленный Muse Code 1.4.25 не содержит gadget/home-link команд (только native harness: sessions, exec, MCP, auth), а изолированный signed-in Muse home содержит только CLI-login без Gadget pairing. Ни одна граница из backlog (достижимость маршрута, устойчивая аутентификация приложения, callable-поверхность custom Service, OS account boundary) не доказуема на имеющихся активах. Оба пути помечены unsupported и остаются вне обязательного Task execution path; нового кода интейка не строилось. Повторная оценка — только при наличии реального устройства/клиента из Needs пункта.
+Вердикт 2026-12-04 относился к отсутствовавшему тогда устройству и неспаренному Linux Gadget client. По новому отчёту владельца stock Home Link уже установлен, LAN/SSH работают; прежнее «нет устройства» больше не является блокером. Отдельные Linux Gadget client и LAN facade не квалифицированы и не требуются выбранному Swarm MCP-маршруту. Доказательства по ПК и discovery не повышают статус полного manager lifecycle: создание, продолжение, результат и восстановление Task проверяются именно через подключённый Swarm-клиент.
+
+**Донор:** реестр remote methods — `crates/eliot-core/src/api/discovery.rs`; действующая HTTP-поверхность — `crates/eliot/src/mcp.rs`. Версия сверки и пределы наблюдений — в STATUS.

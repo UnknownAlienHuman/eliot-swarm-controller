@@ -8,22 +8,70 @@
 
 **Выход.** Вызов разрешённого метода от principal remote_manager; Event для каждой принятой удалённой мутации; стандартный MCP result/error.
 
-**Статус проверки.** Origin и Grant подключены к супервизору и общему реестру. Реальный Access/cloudflared tunnel и Managed OAuth с внешним клиентом требуют квалификации владельцем.
+**Статус проверки.** Origin и Grant подключены к супервизору и общему реестру. Обезличенный эксплуатационный отчёт владельца от 2026-12-08 подтверждает отдельные подключения Muse и ChatGPT к Windows MCP и discovery Swarm MCP. Это наблюдение конкретного развёртывания, а не квалификация всех методов, клиентов и сценариев восстановления; границы доказательств — в [STATUS](../STATUS.md#always-on-доступ-2026-12-08).
 
 Remote MCP выключен в локальном профиле одной машины. Это необязательный удалённый вход, независимый от security_mode локального проекта: его включение требует конкретной конфигурации Access, tunnel и Grant. Он не нужен для локальных Task, проверок или публикации.
+
+## Always ON: вход менеджера и продолжение задачи
+
+Для Muse Agent и ChatGPT Dot выбран существующий путь: внешний MCP-клиент → Access → origin Swarm → `eliot-client` → METHODS → демон/Store. Новый Gadget-плагин, HTTP facade, копия очереди или обязательный Home Link на этом пути не нужны. Доступ каждого клиента подтверждается его собственным разрешённым вызовом Swarm; Windows MCP другого клиента его не доказывает. Демон принимает универсальную Task, выбирает разрешённый route, организует Workspace и ведёт исполнение через плагины; внешний менеджер не собирает команды конкретного харнесса.
+
+| Канал | Назначение | Что его доступность доказывает |
+| --- | --- | --- |
+| Swarm MCP | Постановка, чтение и разрешённое управление Task/Agents | Только успешно вызванный метод под текущим Grant |
+| Windows MCP | Отдельные операции с консолью, файлами и GUI | Доступ к указанному инструменту ПК; не регистрацию менеджера в Swarm |
+| Home Link → LAN → SSH | Отдельный ремонтный доступ из Muse VM | Работу этого сетевого/SSH-пути; не работу Swarm MCP |
+| Native Muse Code | Исполнение через локальный плагин Swarm | Квалифицированные capability харнесса; это не Muse Agent/Home Link |
+
+Always ON означает предполагаемую доступность внешнего менеджера, а не непрерывное исполнение модели. Принятая Task хранится в Store и живёт независимо от чата. Исчезновение клиента не отменяет Task; её исполнение по-прежнему зависит от демона, маршрута, квоты и нужных допусков. MCP не обещает разбудить спящий облачный агент: пока конкретный клиент не доказал push/wake, при его следующем запуске менеджер читает сохранённые Task id и состояние. Фоновые триггеры Swarm остаются механизмом демона.
+
+### Подключение без привязки к устройству
+
+1. Владелец задаёт endpoint и существующий зарегистрированный Project в приватной карточке подключения, а в локальном `[[cloud_mcp.grants]]` — текущие identity, методы, Projects и срок. Агент получает логический `project_id`, а не путь к checkout или credentials. Формат и обновление Grant — в [config.md](config.md).
+2. Клиент проходит собственный штатный OAuth-flow. Сохраняет состояние своей авторизации штатными средствами, не переносит cookies/token из другого клиента. Access OAuth grant и **Swarm Grant** — разные сущности: первый позволяет получить токен подключения, второй допускает методы/проекты в Swarm.
+3. Обнаруживает инструменты по поддерживаемой версии MCP. Для клиента, согласующего `2025-06-18`, это `initialize` → `notifications/initialized` → `tools/list`. В [протоколе 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning) клиент может узнать версии/capabilities через `server/discover`, передаёт версию и capabilities с запросами и не выполняет `initialize`/session lifecycle. Транспортное поведение реализации — в [API](../../spec/api.md#mcp-streamablehttp-server).
+4. Читает методы текущего Grant через `swarm_search` или `api.methods`, затем схемы нужных методов. `swarm_search` ограничен десятью результатами: для полного каталога листать `api.methods` по `next`/`after`. Каталог одного клиента или старый отчёт не описывают права другого подключения.
+5. Проверяет без мутации разрешённый `api.methods` и при необходимости `task.list` своего Project. `daemon.status` — Owner-only и для этого не подходит. Только последующее создание и чтение конкретной Task подтверждают её приём; статус `done` и результат подтверждают завершение.
+
+Текущий код предоставляет `swarm_search`, `swarm_run` и `swarm_read`; набор, увиденный клиентом, зависит также от установленной версии и обновления каталога инструментов. Если клиент показывает прежние два инструмента, сначала сверить версию сервера и обновить discovery. Разрешённое чтение может идти через `swarm_run`, если этот инструмент доступен клиенту; само наличие `swarm_read` не разрешает мутации.
+
+Примеры аргументов `swarm_read`; при доступном `swarm_run` те же read-методы имеют тот же Grant и scope:
+
+```json
+{"command":"api.methods","args":{"limit":20,"full":true}}
+```
+
+```json
+{"command":"api.help","args":{"method":"task.create","full":true}}
+```
+
+```json
+{"command":"task.get","args":{"task_id":"<retained Task ULID>","section":"detail"}}
+```
+
+Для постановки используется `swarm_run` с `command="task.create"` и `args={"id": "<new retained ULID>", "definition": {...}}`. `definition` берётся из возвращённой схемы: зарегистрированный `project_id`, исходный запрос, цель, критерии с уникальными `id: текст`, scope и kind. Агент сохраняет ULID и точные аргументы **до** отправки; JSON-RPC request id и MCP session id его не заменяют. Не копировать демонстрационный ULID из документа и не создавать новый id после таймаута.
+
+### Работа, разрыв связи и полномочия
+
+- Два независимых разговора могут обращаться от одного человека. В текущей реализации Grant привязан к `issuer + subject`, а не к `clientInfo`, названию Dot или OAuth client id. Два клиента с одной Access identity получают один набор прав; это не два изолированных менеджера. Проектный менеджер/assignment — отдельное состояние Swarm; вход по OAuth сам его не назначает.
+- Для простого приёма достаточно discovery и `task.create/get/list`. Для управления нужны выбранные методы [набора менеджера](#набор-менеджера); каждый метод добавляется в Grant явно. `task.get(section=detail)` показывает ожидания и историю Attempt, поэтому менеджер может объяснить остановку без `daemon.status`.
+- После неизвестного результата сначала читать Task по сохранённому id. Для восстановления квитанции допускается точный повтор исходного метода с тем же id/аргументами и действующим Grant, согласно общему контракту. Нельзя автоматически повторять внешний эффект или создавать вторую Task. `not_allowed`, ошибка сервера и потеря авторизации не доказывают, что первой Task нет.
+- После reconnect перечитать методы/схемы и Task rev. Команды edit/stop/resume/gate посылать с требуемыми схемой предикатами актуальности; `stale_revision` требует нового чтения. Закрывшийся чат и новый MCP-сеанс не обнуляют уже принятые id.
+- `401` может быть OAuth challenge или отказом origin; слой определяется по заголовкам и контексту ответа. Сам код не подтверждает готовность origin. `403` при проверенной identity может означать отсутствие действующего Swarm Grant. `not_allowed` в tool-result означает отказ метода/scope; не лечить его повторным OAuth, перезапуском демона или исполнением той же запрещённой операции через Windows shell.
+- Прямой Windows MCP/SSH — отдельно предоставленная владельцем возможность работы с машиной. Она не наследует ограничений remote Grant; если нужен строгий предел полномочий менеджера, выдача общего shell должна оцениваться отдельно. Внешний менеджер не использует этот канал как автоматический обход отказа Swarm.
 
 ## Сущности и схема
 
 - RemoteIdentity = {issuer, subject} для human identity. `subject` обязан быть непустой строкой; ключ строится из точной пары JWT iss + sub, email — только отображаемый атрибут. Сервер не принимает principal identity из body запроса.
 - Cloudflare Access указывает пустой `sub`, когда запрос аутентифицирован service token. Такой запрос не представляет человека и получает `unsupported_principal`; пустой `sub` не используется как RemoteIdentity и не превращается в выдуманный subject. См. [Access application token claims](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/).
 - Grant = {principal: RemoteIdentity, projects: [ProjectId], methods: [MethodId], rev: u64, expires_utc: timestamp}. Владелец задаёт Grant в конфигурации секции [[cloud_mcp.grants]] по [config.md](config.md). Изменение или отзыв увеличивает rev.
-- MCP session binding = {session_id, identity: RemoteIdentity}. После первого валидированного запроса сессия навсегда привязывается к этой паре.
+- MCP session binding = {session_id, identity: RemoteIdentity} для stateful клиента. После первого валидированного запроса такая сессия навсегда привязывается к этой паре. У stateless клиента session id нет; identity проверяется на каждом запросе.
 - В реестре каждый метод имеет principals и отдельный флаг remote. Для вызова нужны оба условия: principals содержит закрытое значение remote_manager, remote = true, а текущий Grant разрешает MethodId и ProjectId. remote — свойство транспорта/доступа, не новый Principal variant.
 - При удалённой мутации Event хранит request id, principal type = remote_manager, SHA-256 от пары issuer и subject, method, ProjectId и outcome. SHA-256 позволяет сопоставлять события одной identity без записи значений Access. JWT, access token и аргументы вызова в Event не сохраняются.
 
 ## Набор менеджера
 
-Owner decision of 2026-12-04: ChatGPT Dot and the muse.ai Muse Agent are general project managers over Swarm. They lead Projects through Tasks and Agents (give, check, review, control) and also act as auditors. Muse Agent has only this remote path; Dot also has the local CLI with full Owner power. A remote manager therefore acts with delegated Owner authority, narrowed per call by its Grant's methods and Projects.
+Owner decision of 2026-12-04: ChatGPT Dot and the muse.ai Muse Agent are general project managers over Swarm. They lead Projects through Tasks and Agents (give, check, review, control) and also act as auditors. Their Swarm MCP calls act with delegated Owner authority, narrowed per call by the Grant's methods and Projects. Separately configured Windows/SSH access does not change that MCP principal or automatically register either client as an Agent or assigned project manager.
 
 The registry marks these methods `remote = true` with principal `RemoteManager`. The Grant still lists the methods it allows:
 
@@ -59,13 +107,13 @@ Owner-only, never remote:
 
 1. Клиент проходит Cloudflare Access. Наш MCP origin независимо проверяет подпись JWT по официальному JWKS команды, `aud` включает AUD приложения, `iss` совпадает с доменом команды, `exp` не истёк, `nbf` наступил, а `sub` непустой. Access документирует `aud`, `iss`, `exp`, `nbf` и `kid`; ключи публикуются на `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`. См. [валидацию JWT](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
 2. JWKS кэшируется с ограниченным положительным TTL; время жизни учитывает HTTP cache metadata и настроенный максимальный срок. Запросы refresh объединяются; неизвестный `kid` вызывает не больше одного refresh за настроенный интервал на issuer, после чего неизвестный ключ отклоняется. Ошибка получения ключа без действующего кэшированного ключа даёт 503. Невалидный токен, не тот `aud`/`iss`, пустой `sub`, истёкший или ещё не действующий токен дают 401/unsupported principal.
-3. Origin проверяет привязку сессии и читает текущий Grant до передачи запроса в MCP. Другой `sub` или `iss` в существующей MCP-сессии даёт HTTP 401. Проверенная Access identity без действующего Grant получает HTTP 403 с теми же `not_allowed` и `remote access is not allowed`. Это также относится к истёкшему Grant и Grant без методов.
+3. Origin проверяет привязку существующей stateful сессии и читает текущий Grant до передачи запроса в MCP; stateless запрос проходит ту же проверку identity/Grant без сессионной привязки. Другой `sub` или `iss` в существующей MCP-сессии даёт HTTP 401. Проверенная Access identity без действующего Grant получает HTTP 403 с теми же `not_allowed` и `remote access is not allowed`. Это также относится к истёкшему Grant и Grant без методов.
 4. Daemon проверяет реестр, principal, флаг `remote`, текущий Grant и область Project до вызова метода. При действующем Grant запрос за пределами области метода или проекта получает структурированную ошибку MCP tool с `code = not_allowed`. Project для Task определяется по Store. Явный `project_id` вне Grant отклоняется, а `task.list` без фильтра возвращает только Tasks разрешённых проектов. Отказ не создаёт изменений в Store.
 5. Клиент передаёт id мутации до эффекта. Store фиксирует результат и Event в одной транзакции. Повтор от той же identity с тем же id и аргументами возвращает сохранённый результат после проверки действующего Grant. Изменённые аргументы для собственной операции того же метода дают `id_conflict`.
 
 ## Инструмент только чтения
 
-Клиент с read-only доступом к custom MCP не может вызывать `swarm_run`: его дескриптор помечен `readOnlyHint=false`, а ограниченный Grant дескриптор не меняет. Пример — персональный ChatGPT Pro: по справке OpenAI полный MCP доступен только Business и Enterprise/Edu, а Pro подключает custom MCP-серверы «with read/fetch permissions» ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), сверено 2026-12-04; поведение клиента ChatGPT Pro с этим инструментом не запускалось).
+Клиент с read-only доступом к custom MCP не может вызывать `swarm_run`: его дескриптор помечен `readOnlyHint=false`, а ограниченный Grant дескриптор не меняет. Справка OpenAI описывает ограничение read/fetch для custom MCP в Pro и полный MCP для Business/Enterprise/Edu ([Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt), сверено 2026-12-08). Применимость проверяется на конкретном подключении и его [разрешениях инструментов](https://help.openai.com/en/articles/20001495-managing-app-permissions-in-chatgpt): наличие Windows MCP в другом разговоре, успешное чтение или название тарифа сами по себе не доказывают доступность мутации `swarm_run`. Не обещать такой доступ и не объявлять наблюдаемое подключение неработающим только по общей таблице тарифов.
 
 `swarm_run` marks `destructiveHint=true`, `idempotentHint=false` and `openWorldHint=true`. It can stop Tasks and start work that contacts a provider. For remote mutations, callers supply an id they can reuse if they lose the reply.
 
@@ -95,7 +143,7 @@ Owner-only, never remote:
 
 - Проверка JWT и `kid` использует официальный Access certs endpoint и проверяет issuer/audience/сроки по документу Cloudflare [Validate JWTs](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). Токен service token имеет пустой `sub`; поэтому такой токен не может быть ключом human RemoteIdentity ([Application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/)). Эти сведения сверены 2026-12-01; поведение приложения не запускалось.
 - Tunnel URL normalization applies to ingress matching. The origin still receives the original path and independently verifies the identity on every accepted request. [Cloudflare Tunnel changelog](https://developers.cloudflare.com/changelog/post/2026-11-12-cloudflared-matrix-path-parameters/)
-- Совместимость конкретного MCP клиента, Access и cloudflared не подтверждена.
+- Совместимость наблюдавшихся подключений описана в [STATUS](../STATUS.md#always-on-доступ-2026-12-08). Полный manager lifecycle, отзыв Grant, потерянный ответ и автоматическое пробуждение облачного клиента не следуют из discovery или доступа к ПК и требуют своей квалификации.
 
 ## Приёмка
 

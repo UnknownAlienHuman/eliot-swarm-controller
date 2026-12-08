@@ -420,29 +420,30 @@ has literal loopback Host/Origin guards, no Owner credential path, no session
 state, and no persistent registry; Store's generation token remains the
 authority for admission and retirement.
 
-The private owner credential authenticates the bridge's typed
-[`RemoteCallContext`](../../crates/eliot-core/src/remote_call.rs) to Router. Router
-revalidates its configured issuer/AUD, expiry and RPC call-id binding, applies the
-existing Owner authority, and echoes the context with the RPC result; HTTP tool
-results expose it as `structuredContent.remote_call`. This is provenance for the
-existing owner-only app, not additional roles or per-user permissions. Standard
-`command.submit` admission persists the context in the existing command cause and
-every associated new admission event (including `agent.created`)
-before commit and publication. Direct, live-rule, catch-up and script admission use
-the same event-cause annotator; derived events inherit their verified child command,
-rule, depth and remote cause. Retried admissions retain their original cause. Reads
-do not create an audit event, and other RPC results carry call context without
-claiming command-cause attribution. JWTs, OAuth tokens, cookies and owner credentials
-never enter that context or semantic data.
+The private supervisor credential admits the bridge's typed
+[`RemoteCallContext`](../../crates/eliot-core/src/remote_call.rs) to Router. The
+HTTP origin has already verified the Access assertion; Router checks the context,
+expiry and RPC call-id binding, then reloads the current `[[cloud_mcp.grants]]`
+entry for its issuer and subject. A remote call is authorized as `RemoteManager`
+only when its registered METHOD has `remote=true`, the Grant permits the method,
+and any required Project scope is allowed. Remote mutations are fenced and audited by Store as
+`remote.mutation`, outside the local Owner control journal. Router echoes the
+context only in its internal daemon reply so the client can verify the binding;
+`eliot-client` removes that wrapper before the MCP handler returns
+`structuredContent`. The remote MCP result contains the method result and any
+caller mutation ID, not `structuredContent.remote_call`. This route grants no
+local Agent identity, generation or turn binding. JWTs, OAuth tokens, cookies
+and the supervisor credential never enter the remote call context or semantic
+data.
 
-Each authenticated Owner mutation records an `owner.submitted` event with
+Each authenticated local Owner mutation records an `owner.submitted` event with
 its method, mutation ID when available, and the PID and executable path
 reported by the OS in `data.owner_process`. The image path is bounded to
 4096 UTF-8 bytes and marked if shortened. Fields are null when unavailable.
-For cloud MCP the process is the local bridge, and `remote_call` identifies
-the cloud caller. Commands and queued launches retain the original submission
-metadata on admission. A retry has its own submission event and preserves
-earlier admission events.
+Remote MCP mutations use the separate `remote.mutation` event described above;
+they are not Owner mutations and do not produce `owner.submitted` events.
+Commands and queued launches retain the original submission metadata on
+admission. A retry has its own submission event and preserves earlier admission events.
 If the Store cannot accept the event, the daemon records a bounded diagnostic
 with the submission's process metadata.
 
@@ -465,14 +466,16 @@ implements it.
 
 ## Mutation ids
 
-External writes carry a ULID generated/printed before send, except that MCP callers
-may omit `params.id` and the MCP server mints and returns one per the
-[MCP stdio server](#mcp-stdio-server) contract. Bind the id to principal,
-method and canonical semantic payload. Exclude JSON-RPC id, output format, paging and
-wait timeout. Same binding returns the retained result; different binding is
-`id_conflict`; absent expired id is `id_expired`. A ULID more than the allowed
-clock skew ahead of the daemon clock is `invalid`. Retry a lost client reply with the
-same id, never a new native effect.
+External writes carry a caller-retained ULID before send. Local MCP stdio callers
+may omit the operation's `id`; that server mints and returns one per the
+[MCP stdio server](#mcp-stdio-server) contract. Remote StreamableHTTP callers
+must supply their own mutation ID in `args.id` to `swarm_run`; the HTTP bridge
+does not mint it. Bind the id to principal, method and canonical semantic
+payload. Exclude JSON-RPC id, output format, paging and wait timeout. Same
+binding returns the retained result; different binding is `id_conflict`; absent
+expired id is `id_expired`. A ULID more than the allowed clock skew ahead of
+the daemon clock is `invalid`. Retry a lost client reply with the same id,
+never a new native effect.
 
 The CLI validates supplied ULIDs and sends them in uppercase. A direct RPC ID is used
 literally by Router and Store as the mutation key; retry that same spelling.
