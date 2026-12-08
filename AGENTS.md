@@ -19,6 +19,7 @@
 2. Контекст — рецепт для типа задачи в [docs/swarm/INDEX.md](docs/swarm/INDEX.md#рецепт-контекста-задачи): 1–3 файла из `docs/swarm/implementation/` (контекст этапа в backlog.md — до 5). В шапке каждого: зачем, чем владеет, вход, выход, инварианты, зависимости, статус проверки.
 3. Опираешься на механизм — посмотри метку в [docs/swarm/STATUS.md](docs/swarm/STATUS.md): «измерено» и «гипотеза» — разные вещи; гипотезу за факт не выдавать.
 4. Добавляешь зависимость, таблицу, модуль или сущность — сверься с [docs/swarm/GRAPH.md](docs/swarm/GRAPH.md).
+5. Эксплуатация и разработка — навыки в [.agents/skills/](.agents/skills/): `swarm-operate` (запуск моделей, управление Agents), `swarm-automate` (Task, routes, triggers, workflow), `swarm-repair` (диагностика и ремонт), `swarm-build-test` (сборка, проверки, стенд, релиз).
 
 Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает текущий код до миграции. Им можно пользоваться, чтобы понять нынешнее поведение; где оно расходится с `docs/swarm/`, права `docs/swarm/`. Отменённые решения помечены в [docs/decisions.md](docs/decisions.md). Контракт desktop — [Fluent](docs/design/fluent-design-system.md), он действует.
 
@@ -95,6 +96,6 @@ Lint-правила workspace проверяются обязательным `c
 
 - Свежий стенд: `swarm stand up --root <qa-directory> --profile <private-config>`. Перед этим очистить унаследованные `ELIOT_*`, на Windows — приватные пути app-data. Для всех команд демона использовать напечатанный каталог; боевые данные, сессии и глобальная настройка харнессов остаются вне стенда.
 - Простые имена репозиториев в одном каталоге QA. QA-desktop запускать свёрнутым без активации, управлять его PID через UI Automation; чёрный скриншот — проверить, не выключен ли дисплей консоли. Закрыть QA-desktop после снимка.
-- Процесс, запущенный в обход демона (WMI `Win32_Process.Create`, `Start-Process`, планировщик), не открывает окон на рабочем столе владельца: передавать `Win32_ProcessStartup` с `ShowWindow = 0` и `CreateFlags = 0x08000000` (`CREATE_NO_WINDOW`), для PowerShell — `-WindowStyle Hidden`. Видимое окно консоли или Windows Terminal — дефект.
+- Процесс, запущенный в обход демона (WMI `Win32_Process.Create`, `Start-Process`, планировщик), не открывает окон на рабочем столе владельца: передавать `Win32_ProcessStartup` с `ShowWindow = 0` (флаг `CREATE_NO_WINDOW` WMI отклоняет кодом 21), для PowerShell — `-WindowStyle Hidden`. Видимое окно консоли или Windows Terminal — дефект.
 - Протокол харнесса и API GitHub сверяются с датированной документацией и с настоящим потребителем на стенде. Изменение поведения при сбое прогоняет сценарии [scenarios.md](docs/swarm/implementation/scenarios.md) с kill -9 и потерянным ответом и проверяет отсутствие дублей.
 - Артефакты регистрировать под `ELIOT_ARTIFACT_ROOT`. Стенд разобрать `swarm stand down <qa-directory>` в том же ходе; убирать только свои файлы и процессы.
