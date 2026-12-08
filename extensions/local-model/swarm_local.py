@@ -31,6 +31,7 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW if WIN else 0
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # localhost never via proxy
 PS_PROCS = ("Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine"
             " | ConvertTo-Json -Compress")
+CONFIG_ARG = re.compile(r'--config(?:=|\s+)(?:"([^"]+)"|([^\s"]+))')
 PROBLEM_RULES = [
     ("oom", r"out of memory|cuda error|\boom\b", "raise vram-reserve-mib or lower max-running/max-context"),
     ("ssd", r"experts on ssd", "RAM budget too small: lower ram-reserve-mib or free RAM"),
@@ -135,12 +136,64 @@ def processes():
     return result
 
 
-def server_pids(cfg):
-    """The server's processes: the configured exe, and its Python server wrapper even when orphaned."""
-    want = os.path.normcase(os.path.abspath(cfg["exe"]))
-    return sorted(pid for pid, _, path, cmdline in processes()
-                  if (path and os.path.normcase(os.path.abspath(path)) == want)
-                  or ("serve.server" in cmdline and want in os.path.normcase(cmdline)))
+def serves_config(exe, cmdline, want_exe, want_cfg):
+    """True when this process belongs to the server started from the configured file: the launcher
+    `<exe> serve --config <file>`, or this install's Python server wrapper; both carry the config path."""
+    if want_cfg not in {os.path.normcase(os.path.abspath(m.group(1) or m.group(2)))
+                        for m in CONFIG_ARG.finditer(cmdline)}:
+        return False
+    if exe and os.path.normcase(os.path.abspath(exe)) == want_exe:
+        return "serve" in cmdline.split()
+    return "serve.server" in cmdline and want_exe in os.path.normcase(cmdline.replace("/", "\\"))
+
+
+def instance_pids(cfg, bs):
+    """(pids, problem, note) of the configured instance: the process tree that serves this config.
+
+    The launcher and the install's Python server wrapper carry the config path in their command
+    line; everything below them in the process tree (the engine included) belongs to the instance.
+    Ownership is checked against the listener on the configured port: a listener outside the
+    instance is reported in `note` and left alone; a listener with no instance behind it, or
+    several instance trees for one config, is a `problem` and stops nothing. `pids` is empty when
+    no instance runs and `problem` is None.
+    """
+    want_exe = os.path.normcase(os.path.abspath(cfg["exe"]))
+    want_cfg = os.path.normcase(os.path.abspath(cfg["config"]))
+    procs = processes()
+    by_pid = {pid: ppid for pid, ppid, _, _ in procs}
+    children = {}
+    for pid, ppid, _, _ in procs:
+        children.setdefault(ppid, []).append(pid)
+    matches = {pid for pid, _, exe, cmdline in procs if serves_config(exe, cmdline, want_exe, want_cfg)}
+    roots = sorted(pid for pid in matches if by_pid.get(pid) not in matches)
+    trees = []
+    for root in roots:
+        members, stack = {root}, [root]
+        while stack:
+            for child in children.get(stack.pop(), ()):
+                if child not in members:
+                    members.add(child)
+                    stack.append(child)
+        trees.append(members)
+    lst = port_listener(bs["port"])
+    if len(trees) > 1:
+        return [], (f"ambiguous: {len(trees)} process trees serve {cfg['config']} "
+                    f"(roots {', '.join(map(str, roots))}); nothing stopped"), None
+    if not trees:
+        if lst:
+            return [], (f"port {bs['port']} is held by PID {lst[0]} ({lst[1]}), which is not a "
+                        f"process of this config; nothing stopped"), None
+        return [], None, None
+    note = None
+    if lst and lst[0] not in trees[0]:
+        note = (f"note: port {bs['port']} is held by PID {lst[0]} ({lst[1]}), outside this "
+                "instance; it is left alone")
+    return sorted(trees[0]), None, note
+
+
+def server_pids(cfg, bs):
+    """The configured instance's process pids; empty when no instance runs (see instance_pids)."""
+    return instance_pids(cfg, bs)[0]
 
 
 def port_listener(port):
@@ -278,7 +331,7 @@ def build_report(cfg, bs, lines):
     ok = state == "ready" and not problems
     return {
         "ok": ok, "verdict": "OK" if ok else f"PROBLEMS: {len(problems)}", "status": sm,
-        "server_pids": server_pids(cfg),
+        "server_pids": server_pids(cfg, bs),
         "listener": {"pid": lst[0], "image": lst[1]} if lst else None,
         "gpu": gpu_info(),
         "config": {"exe": cfg["exe"], "config": cfg["config"], "log_dir": cfg["log_dir"],
@@ -352,7 +405,7 @@ def spawn(cfg):
 def cmd_up(cfg, bs, no_wait):
     st = probe(bs)
     if st["state"] == "ready":
-        print_block(summarize(st), server_pids(cfg))
+        print_block(summarize(st), server_pids(cfg, bs))
         return EXIT_OK
     proc = None
     if st["state"] == "down":
@@ -371,7 +424,7 @@ def cmd_up(cfg, bs, no_wait):
     while True:
         st = probe(bs)
         if st["state"] == "ready":
-            print_block(summarize(st), server_pids(cfg))
+            print_block(summarize(st), server_pids(cfg, bs))
             return EXIT_OK
         if proc is not None and proc.poll() is not None:
             print(f"server process exited early (code {proc.returncode}); doctor report:")
@@ -407,18 +460,25 @@ def stop_tree(pids):
 
 
 def cmd_down(cfg, bs):
-    pids = server_pids(cfg)
+    pids, problem, note = instance_pids(cfg, bs)
+    if problem:
+        print(problem)
+        return EXIT_FAIL
+    if note:
+        print(note)
     if not pids:
-        print(f"no process runs {cfg['exe']}")
+        print(f"not running: no process serves {cfg['config']}")
+        return EXIT_OK
+    print(f"stopping the instance of {cfg['config']}: pids {', '.join(map(str, pids))}")
     stop_tree(pids)
-    deadline = time.monotonic() + 15
+    wait, deadline = 15, time.monotonic() + 15
     while True:
-        st = probe(bs, want_status=False)
-        if st["state"] == "down":
-            print("stopped; /health unreachable")
+        alive = set(pids) & {pid for pid, _, _, _ in processes()}
+        if not alive:
+            print("stopped; every instance process exited")
             return EXIT_OK
         if time.monotonic() >= deadline:
-            print(f"still answering at {st['url']} (state {st['state']}); not stopped")
+            print(f"still running after {wait} s: pids {', '.join(map(str, sorted(alive)))}; not stopped")
             return EXIT_FAIL
         time.sleep(1)
 
@@ -559,7 +619,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="one compact status block").add_argument("--json", action="store_true")
     sub.add_parser("up", help="start the server and wait until ready").add_argument("--no-wait", action="store_true")
-    sub.add_parser("down", help="stop this server's processes")
+    sub.add_parser("down", help="stop the configured instance's processes")
     sub.add_parser("restart", help="down, then up")
     p = sub.add_parser("doctor", help="report for the Owner or an Agent")
     p.add_argument("--json", action="store_true")
@@ -581,7 +641,7 @@ def main(argv=None):
 
     if args.cmd == "status":
         st = probe(bs)
-        sm, pids = summarize(st), server_pids(cfg)
+        sm, pids = summarize(st), server_pids(cfg, bs)
         if args.json:
             print(json.dumps({"summary": sm, "server_pids": pids}, indent=2))
         else:
