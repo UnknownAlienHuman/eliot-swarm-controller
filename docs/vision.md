@@ -8,6 +8,8 @@ Original product statement, given on 2026-10-25, preserved verbatim. The require
 remain binding; later explicit owner clarifications determine current implementation
 order. No architecture document may silently remove a requirement.
 
+**Owner clarification, 2026-12-09: Pure Rust.** The bring-up allowance in point 11 below has ended. All Eliot-owned executable code, extensions, hooks, build and development tools must use Rust. Existing Python, TypeScript and generated shell/PowerShell implementations are migration work, not an exception for new code. External Git, native harnesses, Basalt and system libraries keep their own implementations. The current implementation queue and migration criteria are in [backlog](swarm/backlog.md); [PLAN](swarm/PLAN.md) records the scope and reduction decisions.
+
 > 1. Проект модульный, довольно легкий.
 > 2. Он запускает чужие (вендорские) harness и управляет ими.
 > 3. В том числе поддерживает прокси OpenCodex и ему подобные (то есть может запускать harness с прокси).
@@ -96,7 +98,7 @@ vendor-owned. Eliot is not another coding harness.
 | R8 | One command language and event bus; caller never translates vendor terms. | 8 | L1 |
 | R9 | Indexed logical fleet and hierarchical children, configurable fanout guards rather than arbitrary architecture limits. | 9 | L1, L5, L7 |
 | R10 | Addressed messages, shared variables and Git-backed `who`. | 10 | L3, L5 |
-| R11 | Rust core; other-language plugin/script bring-up allowed. | 11 | all |
+| R11 | Pure Rust for all Eliot-owned executable code and tooling; retire the former other-language bring-up paths. External vendor runtimes remain external. | 11; clarification 2026-12-09 | [current backlog](swarm/backlog.md) |
 
 ## Non-goals
 

@@ -62,6 +62,6 @@
 
 **Зависит от.** [README.md](README.md), [acp.md](acp.md), [runtime.md](../runtime.md), [hooks.md](../hooks.md), [routing.md](../routing.md), [security.md](../security.md).
 
-**Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
+**Этап.** [Этап 12: вторая волна, эксплуатация и сокращение](../../backlog.md#этап-12-вторая-волна-эксплуатация-и-сокращение).
 
 **Донор:** профиль запуска и границы timeout в `plugins/antigravity/src/{profile.rs,host.rs}`.

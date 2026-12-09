@@ -23,11 +23,26 @@
 | Занятость Account / очередь Project | проекции TaskAttempt/Runtime и Task/IntegrationStep; обычный чат учитывается по Agent key; отдельного изменяемого счётчика нет | [core](implementation/core.md), [routing](implementation/routing.md) |
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
-| Команда runtime | controller записывает намерение в Store, runtime подтверждает по op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
+| Команда runtime | Один Store-владелец durable операции для обоих ExecutionScope; controller допускает действие, Runtime подтверждает native-эффект по исходному op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
 | Remote ref/main | отдельный forge-процесс по допущенному IntegrationStep; local — текущий владелец, hardened — изолированная identity | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
 | Remote Runtime binding | Store Task Attempt owner; provider ref, marker and terminal evidence are fenced by the original Runtime start intent | [cloud agents](implementation/plugins/cloud-agents.md) |
 
 Outbox и export_pending — служебные записи атомарного перехода, не новые независимые сущности с собственной политикой. Store не вызывает Git или харнесс в транзакции. Grant и Route не требуют отдельного второго записываемого источника рядом с конфигурацией.
+
+Обобщение Runtime operation сохраняет атомарность: переход Task, соответствующий command intent и admission receipt фиксируются в одной Store-транзакции. Разделение владельцев по смыслу не разрешает COMMIT Task без её операции или операцию без допущенного перехода. Native dispatch происходит после COMMIT; native receipt уточняет исход этой же операции.
+
+### Границы объединения
+
+Это целевой граф. Наличие общего supervisor и WorkspaceManager не доказывает, что все их callers уже используют одно durable состояние. Срезы сокращения в [backlog](backlog.md) переносят оставшиеся параллельные пути и удаляют их после settlement старых операций.
+
+| Объединяется | Сохраняется отдельно по смыслу |
+| --- | --- |
+| Admission/dispatch/readback/settlement native-операций Agent и Task, общий intake и publisher | Task reducer, rev/gen/attempt fences, результат работы и native turn outcome |
+| Одна Workspace-запись и create/recover/archive/cleanup по ExecutionScope | Task handoff, WIP, quarantine и чужой либо ещё живой writer |
+| Общие transport, journal, retry и progress в SDK | Native session identity, wire protocol и реально различные capabilities адаптера |
+| Одна принятая конфигурация и проекции для CLI/MCP/desktop | Сохранённый запрос, запрошенная настройка и подтверждённое effective значение |
+
+Проверка Git относится к границе операции: создать worktree от локального OID, зафиксировать результат, объединить и опубликовать. Пересечение имён файлов в разных worktree не создаёт общего писателя. Process custody отвечает на другой вопрос — закончил ли прежний процесс писать в тот же Workspace; его Git не заменяет.
 
 ## Связи и инварианты
 

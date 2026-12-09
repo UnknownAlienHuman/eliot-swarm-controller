@@ -69,6 +69,6 @@ Task и обычный чат наследуют нативную конфигу
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [core.md](../core.md), [routing.md](../routing.md), [security.md](../security.md), [hooks.md](../hooks.md).
 
-**Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
+**Этап.** [Этап 12: вторая волна, эксплуатация и сокращение](../../backlog.md#этап-12-вторая-волна-эксплуатация-и-сокращение).
 
 **Донор:** сверить MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback в plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}, порог Muse в plugins/muse/src/capabilities.rs, сравнение версий в crates/eliot-daemon/src/harness_capabilities.rs и решение doctor в crates/eliot-daemon/src/router/catalog.rs. Окружение Attempt в `plugins/muse/src/host.rs:877`, подсказка CLI в `plugins/muse/src/host/task.rs:279`. Записи stderr в `crates/eliot-plugin/src/debug.rs:107` и `crates/eliot-daemon/src/crash.rs:339`. [MSP session/start](https://meta-models.github.io/muse-code-sdk/1.4/generated/msp/methods/session-start/), [настройки MCP](https://meta-models.github.io/muse-code-sdk/1.4/guides/extend/mcp-servers/).

@@ -16,6 +16,16 @@ owned Runtime PID 88648 ran `serve` as child PID 53076. The Attempt recorded
 session `ses_dbdd06879ffeZOfGlfEy97hsQc` in the native default store and read
 back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family.
 
+## Целевой срез Pure Rust
+
+[P6 в backlog](../../backlog.md#p6-opencode-без-ts-контекстного-плагина) удаляет собственный OpenCode context plugin и связанный с ним RPC/polling bridge. Это запланированный переход, не свойство квалифицированных выше бинарников. Остаются Rust HTTP/SSE, native session/readback, prompt и поддержанные native steer/interrupt. Новый MCP tool не подменяет callback перед model call.
+
+После перехода OpenCode объявляет NextInput без TurnSafePoint. NextInput добавляет контекст только к следующему реальному SEND; завершение хода не создаёт новый prompt. Без SEND запрос остаётся queued либо истекает по своему сроку; ограниченное ожидание ответа не считается доставкой. Явный новый запрос turn_safe_point получает unsupported, soonest выбирает NextInput. Mail и background wakes сохраняют существующий durable SEND. Если attention question требует active point, адаптер не обещает её доставку внутрь живого хода; manager notice сохраняется. Возможности других адаптеров не меняются.
+
+Старые принятые requests сохраняют digest и точную turn-привязку. После terminal settlement только сохранённый fallback позволяет перейти к NextInput; explicit point получает предусмотренный исход. Dispatched claim без receipt остаётся unknown до обычной сверки. Удаление shim не даёт права объявить его прежний эффект отсутствующим или повторить ввод.
+
+Старый shim уже находится в per-Agent config root и может быть загружен живым server. Завершение миграции требует управляемого cutover только Eliot-owned экземпляра после settlement его работы, с существующей custody и exact-session resume. Удаляется только подтверждённый собственный artifact; пользовательские plugins и чужие server остаются на месте. Неопределённый исход откладывает cutover этого экземпляра. Обычный рестарт daemon продолжает сохранять native server. После P6 собственный TS/JS не остаётся ни исходником, ни генерируемой строкой, ни загружаемым старым artifact.
+
 ## Контракт API
 
 - describe объявляет start, send, interrupt, status и resume только если закреплённая версия server API их поддерживает.
