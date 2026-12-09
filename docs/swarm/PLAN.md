@@ -67,6 +67,32 @@ P7b заменяет именно recursive deny-create `WorktreeWriteGuard` и�
 
 Общий Runtime intent по-прежнему фиксируется в одной Store-транзакции с соответствующим переходом Task и admission receipt. Разные предметные факты не требуют разрыва COMMIT; внешний dispatch идёт только после него. Это обязательная граница P2, уже заданная в automata.
 
+### Границы сокращений и настоящие зависимости
+
+P2 разделён по эффектам: P2a — send, P2b — start/stop. Task start и first input уже имеют разные identity/receipts, как Agent launch и linked SEND; объединение внутренней механики их не склеивает. Общими становятся native-effect факты, а не весь `TaskRuntimeIntent` с его Task revision, custody и recovery. P8 ждёт готового владельца своего семейства, не удаления всех compatibility readers других адаптеров.
+
+P7 не нуждается в новом Runtime API из P2: `reserve_task_workspace`/`confirm_task_workspace` уже отделены от native dispatch, а `TaskRuntimeIntent.workspace` материализуется из существующей custody. Общая Workspace-запись требует переноса этого чтения и adoption callers, но не второго supervisor. Одновременные правки одних колонок/методов согласуются; это причина упорядочить конкретные PR, не заблокировать всю область. P9a1/P9a2, causal triggers P9b и checkpoint recovery P9c также исправляют нынешних владельцев независимо от P2/P7.
+
+Нынешняя Task reservation сохраняет custody Attempt и исключает cache reclamation; это ещё не общий registry исключительного владения любым путём. До P7a сохраняются детерминированные отдельные Task paths/branches, Git collision checks и существующий Workspace slot там, где он применяется. Снятие glob gate не удаляет эти фактические ограничения места.
+
+| Срез | Точные источники на f0814bc8 и граница удаления |
+| --- | --- |
+| P7a1: local base и независимые worktrees | `workspaces/task.rs:539–545,660–707,779–803`: fetch используется при launch и infra retry. Перенести оба callers и убрать их helper, не fetch публикации. `task_attempts.rs:7507–7547`: glob blocker вызывается из edit/resume/retry/claim; рядом с claim есть отдельное сравнение с Agent. Удаление одного вызова не закрывает срез |
+| P7a2/P7a3: child и повторное использование checkout | Writing child использует существующее создание managed worktree. Settled checkout fence снимается в текущей cleanup transaction вместе с прежним Agent; successor lineage и незавершённая custody сохраняются. Это отдельные небольшие PR, не prerequisites общего lifecycle |
+| P7b1: убрать фоновое обнаружение cache | `cleanup/worktree_cache.rs:389–401`, `cleanup.rs:3128–3136,132–133`: 24 LF с атрибутами. Явный preview, disk-pressure reclaim, их `CachePass` и terminal scratch retirement остаются. Повторные Git reads сокращаются только внутри одной операции без промежуточного эффекта |
+| P7b: ordinary ACL guard | `worktree_guard.rs` — 850 LF, но `stand_cleanup.rs:2854,2908` также использует prepare/recover. Эти 850 строк нельзя записать как удаление P7b. Сначала убрать ordinary callers и разрешить прежние journals; stand caller остаётся до собственного переноса |
+| P8c2: Muse publisher | `events/task.rs:255–311`: локальный цикл — 57 LF, весь файл — 312. Общий `peer/task_source` уже обслуживает OpenCode/Antigravity. Уведомления `watch::Sender<()>` и `bool`, а также `Ok`/`TransportClosed` при закрытии отличаются: перенести и явно согласовать их, сохранив pending/ACK semantics |
+| P8d3: Claude helpers | `history::{delete_transcript,interrupted}` делят один exact path resolver; `native/client.rs` — одно encoding control success. Transcript recovery и decoder старых Store events не удаляются по возрасту native CLI |
+| P10c: конкретный typed caller | CLI Task edit уже checked. В `mcp.rs:330–342` тот же известный DTO превращается в `Value`/`RunArgs` — 13 LF bridge. Перенести на checked client с нынешним output/error boundary; generic MCP остаётся динамическим. Это не исправляет отдельный field-patch intent из P9a2 |
+
+LF в таблице — размеры текущих участков, не обещанная чистая экономия. Замена и адаптация callers входят в тот же diff. Ни 850 строк shared guard, ни большие файлы Task/Runtime нельзя списать целиком по имени.
+
+`dirty_worktree_digest` — не только UI-индикатор: `store/git.rs:731–757` использует его для наблюдения записи, `owner_inbox.rs:2055–2115` — для доказательства потерянной работы; project check делает exact fingerprint. Дешёвый status может не читать изменённые bytes, только если эти consumers сохраняют точный snapshot/честное отсутствие данных. Удалить хэширование везде или подставить пустой digest — регрессия, а не оптимизация.
+
+Retired Goal mutation router уже replay-only. Его удаление требует нулевого drain **и** фактического prune обычных receipts с учётом retention, clock skew и rollback; `retention.rs:1308–1309` отдельно удерживает `goal.round` с Running. Для него остаётся минимальный ID/digest→unknown reader до settlement. `goal.get`, Task Goal/result, project-check worker и Git work-truth — действующие consumers. Retired checkpoint reset RPC уже удалён; P9c проверяет оставшиеся старые intents и совместимость, не обещает ещё раз удалить отсутствующий код.
+
+P3 объединяет реальные повторные source scans: code-map, SCC и Store-owner scripts отдельно читают Rust и разбирают комментарии/строки. Один source index в dev executable обслуживает эти проверки; их разные предметные правила сохраняются. Построчный перенос 3 028 Python LF в Rust оставит повторные парсеры и не докажет сокращение.
+
 ## Дополнение после проверки локального аудита
 
 Повторная проверка того же main отделяет дефект от наличия похожего кода. Ни метка FULL у файла, ни число просмотренных строк не доказывают работоспособность цепочки. Ниже основания изменений существующей очереди; это статические выводы, без нового запуска harness или тестов.
@@ -80,7 +106,7 @@ P7b заменяет именно recursive deny-create `WorktreeWriteGuard` и�
 | [Chat completion](../../apps/swarm-desktop/src/ui/chat_ui.rs) снимает текущий in-flight key даже для sign-in; [Triggers](../../apps/swarm-desktop/src/ui/triggers_ui.rs) меняет ID при повторе того же save | P10f: привязать completion/retry к своей mutation в текущем ledger. Revision fence уже предотвращает двойную запись Triggers; проблема — потеря исходного readback |
 | [Assignment dialog](../../apps/swarm-desktop/src/ui/assignment_ui.rs) хранит индекс и заново строит список адресатов при submit | P10g: сохранять выбранную identity. Server проверки сохраняются, но не заменяют правильный выбор пользователя |
 | [Reveal](../../apps/swarm-desktop/src/ui/reveal.rs) и receipt folder intake делают filesystem IO в UI handler | P10h: существующие фоновые задачи; receipt сохраняется до SEND. Число вызовов block_on не является измерением задержки или числом одновременных runtimes |
-| [Switch](../../crates/eliot-store/src/switch.rs) пропускает отсутствующего checkout owner при plain launch, но блокирует последующий switch | P7a: завершать settled fence при delete/reuse, сохраняя successor lineage. Сценарий относится к повторно используемому unmanaged checkout; удалённый managed worktree сюда не относится |
+| [Switch](../../crates/eliot-store/src/switch.rs) пропускает отсутствующего checkout owner при plain launch, но блокирует последующий switch | P7a3: завершать settled fence при delete/reuse, сохраняя successor lineage. Сценарий относится к повторно используемому unmanaged checkout; удалённый managed worktree сюда не относится |
 | [Agent snapshot](../../crates/eliot-daemon/src/plugin_host/host.rs) не ограничивает ожидание ответа plugin; force ограничивает reply, но не mailbox send | P1b: один владелец завершает readback и освобождает attention/recovery slot; timeout не означает смерть native процесса |
 
 P9f/P9g, P8d2 и P10e–P10h независимы от больших миграций. P8a также может исправлять текущие resolver/eligibility без ожидания P2; согласование нужно лишь для одновременно изменяемых callers. Малые удаления и исправления не должны месяцами ждать общего переписывания.
@@ -95,8 +121,8 @@ P9f/P9g, P8d2 и P10e–P10h независимы от больших мигра
 | --- | --- | --- |
 | [Codex](implementation/plugins/codex.md) | stable 0.175.0, `e238de1b`; hooks в Swarm квалифицированы до 0.174.0 | P8a передаёт одну effective config snapshot store/route вместо двух RPC. P9e1 заменяет особый CLI delete общим pinned app-server путём. Active-turn inject уже идёт через turn/steer; новый history-edit API не нужен |
 | [OpenCode](implementation/plugins/opencode.md) | server v2.4.6; Rust client preview.3 не меняет server API | P6 удаляет 381 строку TS и связанный Rust bind/poll/resolve, сохраняя native prompt/steer/interrupt и честные capabilities. Persistent instructions не эмулируют удалённый callback |
-| [Muse](implementation/plugins/muse-code.md) | SDK/source 1.4.28, `98e9647d`; live evidence остаётся 1.4.25 | P8c1 сводит terminal normalization live/readback; P8c удаляет собственный Task publisher, используя уже общий. Официальный Rust SDK не добавляет второго владельца процесса и повторов |
-| [Claude](implementation/plugins/claude-code.md) | CLI 2.1.340; специальная qualification остаётся 2.1.335 | P8d1 читает native plugin load diagnostics. P8d объединяет exact transcript resolver и encoding control success; саму transcript recovery и чтение прежних Store событий сохраняет |
+| [Muse](implementation/plugins/muse-code.md) | SDK/source 1.4.28, `98e9647d`; live evidence остаётся 1.4.25 | P8c1 сводит terminal normalization live/readback; независимый P8c2 удаляет собственный Task publisher, используя уже общий. Официальный Rust SDK не добавляет второго владельца процесса и повторов |
+| [Claude](implementation/plugins/claude-code.md) | CLI 2.1.340; специальная qualification остаётся 2.1.335 | P8d1 читает native plugin load diagnostics. Независимый P8d3 объединяет exact transcript resolver и encoding control success; саму transcript recovery и чтение прежних Store событий сохраняет |
 | [Antigravity](implementation/plugins/antigravity.md), [ACP](implementation/plugins/acp.md) | CLI 1.5.27; v1 schema 1.36.1, v2 beta.5 Preview; live CLI 1.5.24 | P8e сохраняет v1, убирает неподтверждённый alias load и vendor metadata из общего ACP. V2 потребует другого преобразования событий; второй Runtime не нужен |
 | [Copilot remote](implementation/plugins/cloud-agents.md) | Agent Tasks REST 2026-03-10, public preview | P8f использует общий operation/polling. Документированного stop endpoint нет; local Copilot CLI не подменяет этот API |
 

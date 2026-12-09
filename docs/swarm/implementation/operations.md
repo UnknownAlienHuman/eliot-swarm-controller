@@ -200,7 +200,7 @@ Worktree-private refs, unverified work, and transferred custody keep the
 checkout. Removal uses the existing worktree receipt and leaves branch refs
 and Agent history available.
 
-**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement retired with its writer: startup checks for outstanding resets before opening dispatch, and settling one needs a compatible previous daemon. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
+**Донор:** `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-store/src/task_attempts.rs` and `crates/eliot-daemon/src/work_truth_repo.rs` supply the Stage 12 Task detail paths. Legacy reset settlement and its startup check were retired; current startup does not prove that old reset intents are drained. P9c verifies supported upgrade/rollback paths and resolves remaining obligations under their original checkout identity, without new reset admission. `crates/eliot-daemon/src/router/cleanup/worktree_cache.rs` owns the cache pass and preview; P7b1 removes only its periodic discovery, keeping explicit preview and disk-pressure reclamation. `crates/eliot-store/src/cleanup.rs` and Task Attempt custody verify that writers are settled.
 
 ### Рестарт, обновление, откат, упаковка
 
