@@ -67,6 +67,26 @@ P7b заменяет именно recursive deny-create `WorktreeWriteGuard` и�
 
 Общий Runtime intent по-прежнему фиксируется в одной Store-транзакции с соответствующим переходом Task и admission receipt. Разные предметные факты не требуют разрыва COMMIT; внешний dispatch идёт только после него. Это обязательная граница P2, уже заданная в automata.
 
+## Дополнение после проверки локального аудита
+
+Повторная проверка того же main отделяет дефект от наличия похожего кода. Ни метка FULL у файла, ни число просмотренных строк не доказывают работоспособность цепочки. Ниже основания изменений существующей очереди; это статические выводы, без нового запуска harness или тестов.
+
+| Достижимый сценарий или граница | Минимальная работа и существующий владелец |
+| --- | --- |
+| [CheckRun](../../crates/eliot-store/src/check_runs.rs) ставит blocked:secret_scan или infra:secret_scan, но эти состояния не допускаются к повторному scan; resume/infra_fixed их не снимают | P9g: подключить исправление/повтор к нынешним Task controls и CheckRun. Целевой unblocked в automata не считать уже работающим wire API |
+| [Session usage](../../crates/eliot-store/src/usage.rs) вычитает общий baseline Agent, хотя fresh restart допускает другую native session | P9f: baseline по сохранённому native subject и namespace; generation-only тоже неверен, потому что обычный resume продолжает прежнюю сессию |
+| [Claude events](../../plugins/claude/src/events.rs) принимают terminal exact compact input без boundary, а waiter продолжает ждать | P8d2: донести settlement этой identity, unknown без compaction evidence. Такой trace допускает decoder; выдача его установленным CLI ещё не проверена |
+| [Goal UI](../../apps/swarm-desktop/src/ui/goal_ui.rs) показывает fresh mutations для [retired backend](../../crates/eliot-daemon/src/router/goals.rs) | P10e: удалить неработающие действия, сохранить историю; второй Goal writer не возвращать |
+| [Chat completion](../../apps/swarm-desktop/src/ui/chat_ui.rs) снимает текущий in-flight key даже для sign-in; [Triggers](../../apps/swarm-desktop/src/ui/triggers_ui.rs) меняет ID при повторе того же save | P10f: привязать completion/retry к своей mutation в текущем ledger. Revision fence уже предотвращает двойную запись Triggers; проблема — потеря исходного readback |
+| [Assignment dialog](../../apps/swarm-desktop/src/ui/assignment_ui.rs) хранит индекс и заново строит список адресатов при submit | P10g: сохранять выбранную identity. Server проверки сохраняются, но не заменяют правильный выбор пользователя |
+| [Reveal](../../apps/swarm-desktop/src/ui/reveal.rs) и receipt folder intake делают filesystem IO в UI handler | P10h: существующие фоновые задачи; receipt сохраняется до SEND. Число вызовов block_on не является измерением задержки или числом одновременных runtimes |
+| [Switch](../../crates/eliot-store/src/switch.rs) пропускает отсутствующего checkout owner при plain launch, но блокирует последующий switch | P7a: завершать settled fence при delete/reuse, сохраняя successor lineage. Сценарий относится к повторно используемому unmanaged checkout; удалённый managed worktree сюда не относится |
+| [Agent snapshot](../../crates/eliot-daemon/src/plugin_host/host.rs) не ограничивает ожидание ответа plugin; force ограничивает reply, но не mailbox send | P1b: один владелец завершает readback и освобождает attention/recovery slot; timeout не означает смерть native процесса |
+
+P9f/P9g, P8d2 и P10e–P10h независимы от больших миграций. P8a также может исправлять текущие resolver/eligibility без ожидания P2; согласование нужно лишь для одновременно изменяемых callers. Малые удаления и исправления не должны месяцами ждать общего переписывания.
+
+**Не добавлять механизмы по опровергнутым основаниям.** WriterFault уже восстанавливает maintenance worker; [replay admission](../../crates/eliot-store/src/admission.rs) возвращает пустой список событий; [quota](../../crates/eliot-daemon/src/router/quota.rs) уже объединяет чтения по harness/account; [cleanup](../../crates/eliot-store/src/cleanup.rs) сохраняет lookahead; [autonomy](../../crates/eliot-store/src/autonomy.rs) проверяет и удалённые полосы временного окна. Новые Bus dedup, quota flights, recovery service и cache layer для этих претензий не нужны. Проблема lifetime зависшего quota read из P1b при этом сохраняется. Разные правила пустого текста и непустой native identity — разные значения, а не основание сделать один универсальный validator.
+
 ## Сверка native контрактов 09.12.2026
 
 Версии ниже проверены по upstream; запускные результаты сохраняют собственные версии в документах адаптеров. Минимальный номер, источник схемы и работа на настоящем CLI — разные свидетельства.

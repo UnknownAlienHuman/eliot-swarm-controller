@@ -264,7 +264,7 @@ Fluent opens individual Task decisions in the same Task detail from the Project 
 
 For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
 
-Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Owner cancel/stop/resume используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Универсального wire-метода task.unblock сейчас нет; восстановление конкретных причин описано в [task-controller.md](task-controller.md). Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Subcommand index
 
