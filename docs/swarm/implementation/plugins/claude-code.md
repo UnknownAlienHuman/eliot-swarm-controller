@@ -8,14 +8,18 @@
 
 **Verification.** The installed Claude Code reports 2.1.335, released 2026-12-03. Context7 served rolling documentation. The prior 2.1.332 run observed Stop response and PostToolUse additionalContext. Stage 8 has no execution evidence for callbacks on 2.1.335. [Release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335)
 
+**Сверка upstream 09.12.2026.** [Claude Code 2.1.340](https://github.com/anthropics/claude-code/releases/tag/v2.1.340) опубликован 08.12.2026. Это обновление документации, не перенос квалификации 2.1.335 на новый бинарник. Native stream-json/control остаётся прямым протоколом Rust-адаптера; установка TypeScript/Python Agent SDK для его сопровождения не требуется.
+
 ## Контракт API
 
 - describe объявляет resume, interrupt, hooks, current-turn context и secret_mask только при подтверждении на закреплённой версии ОС/харнесса.
 - start запускает локальную сессию и возвращает native session id. send передаёт Envelope через поддерживаемый API; accepted в Claude означает, что API принял ввод, а не что модель его выполнила.
+- Native событие инициализации сообщает plugins и plugin_errors для загруженных plugin-dir. Наличие materialized каталога не доказывает загрузку Eliot skill. Адаптер сохраняет ограниченный диагностический результат native loader и явно показывает отсутствие/ошибку своего плагина; optional ошибка не запрещает обычный чат, но загрузка Eliot skill остаётся неподтверждённой. Неизвестное дополнительное поле игнорируется. Это текущий долг реализации, а не уже полученная readiness-проверка. [Headless initialization](https://code.claude.com/docs/en/headless)
 - Swarm не предлагает для Claude нативное действие входа, не отслеживает файлы учётной записи и не запускает `claude auth status` перед start. Start запускает выбранный CLI напрямую; structured `assistant.error.error = "authentication_failed"` on a turn maps to `AuthenticationFailed`. Free-text errors are not treated as signed-out evidence. Explicit `CLAUDE_CONFIG_DIR` остаётся поддержанным; alternate provider environment остаётся явным через профиль, с текущими route/shell-protection правилами.
 - Claude uses daemon-owned process custody pending detached Runtime qualification. A daemon restart can interrupt the active turn. Recovery can load the same retained native session in a new process after confirming exit and reconciling the source. [Runtime custody](../runtime.md)
 - Ordinary context callbacks claim a bounded reply against the exact native request, Agent generation and active turn. Timeout, stale binding or uncertain callback delivery takes the existing pass path. Task Stop and post-compaction Task context require separate Task Runtime qualification., [hooks.md](../hooks.md)
 - The current vendor docs describe PostToolBatch after a full tool batch and SessionStart with a compact source. These are vendor capabilities to qualify. Swarm's installed callback configuration uses its existing per-tool callbacks. [Vendor events](https://code.claude.com/docs/en/hooks#posttoolbatch)
+- Новые ultracode/dynamic workflows и hosted Managed Agents не добавляются в обычный effort enum или локальный lifecycle ради соответствия release notes. Native capabilities отражают поддержанный сценарий. Повторяющееся разрешение transcript scope/root можно объединить; чтение старых сохранённых событий не удаляется только из-за нового минимального выпуска CLI.
 - Match a structured rate-limit refusal to the native session and turn before using the existing provider restriction path. Text supplies diagnostics. StopFailure's error category supplies evidence for qualification of a future adapter path., [StopFailure](https://code.claude.com/docs/en/hooks#stopfailure)
 
 ## Инварианты безопасности

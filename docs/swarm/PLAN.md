@@ -42,6 +42,8 @@ P4 требует единственной сохранённой instance ident
 
 [OpenCode server plugin API](https://opencode.ai/docs/build/plugins/server/) исполняет JS/TS внутри server; [MCP tools](https://opencode.ai/docs/mcp-servers/) не заменяют callback, изменяющий контекст перед model call. Проверено по публичным docs и текущим native callers 09.12.2026. Поэтому собственный TS shim не сохраняется как скрытое исключение. Цель P6 — Rust HTTP/SSE adapter с `NextInput`, без заявленного `TurnSafePoint` для OpenCode. Direct native steer и interrupt сохраняются там, где они поддержаны текущим scope.
 
+Перепроверка v2.4.6 подтверждает: upstream context hook существует, а наш shim передаёт правильные `{type: "text", text}`. P6 — явный выбор Pure Rust и меньшего собственного bridge, не исправление исчезнувшего native API. `opencode-native` preview.3 — Rust terminal client к тому же server; отдельный `opencode-rune` также не доказан как совместимая замена `serve`. Persistent session instructions и их HTTP 204 означают сохранение состояния, а не receipt о применении transient контекста в конкретном ходе; ими этот hook не подменяется.
+
 `NextInput` означает следующий SEND. Завершение текущего хода само по себе не создаёт SEND: запрос остаётся queued до следующего ввода либо своего срока. План не добавляет синтетический prompt. Явный новый запрос `turn_safe_point` получает unsupported, `soonest` выбирает доступную точку. Это конкретное изменение возможностей, не обещание равной задержки доставки.
 
 Уже принятые requests сохраняют исходный digest и привязку к turn. Только сохранённый fallback `soonest` позволяет перевести запрос после terminal settlement в NextInput; explicit point завершается своим предусмотренным исходом. Неизвестный исход старого хода сначала сверяется. Общая поддержка TurnSafePoint других адаптеров остаётся. Attention question без active point больше не обещается живому OpenCode Agent; manager notice сохраняется. Mail/background wakes уже используют обычный durable SEND, их не заменяют пустыми prompt.
@@ -64,6 +66,23 @@ P4 требует единственной сохранённой instance ident
 P7b заменяет именно recursive deny-create `WorktreeWriteGuard` из `platform/worktree_guard.rs` и его journal/recovery callers в `workspaces.rs`; адресный `repair_managed_worktree_acl` — другой механизм. Вместо полного ACL-обхода обычный local cleanup использует запрет нового writer в Store, подтверждённое завершение старого семейства и drain, последний Git/WIP readback и identity корня. Старые незавершённые ACL journals сначала разрешаются. Это не обещает остановить внешнего same-user писателя, работающего в том же worktree в обход Swarm; неизвестная custody по-прежнему откладывает удаление.
 
 Общий Runtime intent по-прежнему фиксируется в одной Store-транзакции с соответствующим переходом Task и admission receipt. Разные предметные факты не требуют разрыва COMMIT; внешний dispatch идёт только после него. Это обязательная граница P2, уже заданная в automata.
+
+## Сверка native контрактов 09.12.2026
+
+Версии ниже проверены по upstream; запускные результаты сохраняют собственные версии в документах адаптеров. Минимальный номер, источник схемы и работа на настоящем CLI — разные свидетельства.
+
+| Адаптер | Проверенный upstream | Удаление или исправление |
+| --- | --- | --- |
+| [Codex](implementation/plugins/codex.md) | stable 0.175.0, `e238de1b`; hooks в Swarm квалифицированы до 0.174.0 | P8a передаёт одну effective config snapshot store/route вместо двух RPC. P9e1 заменяет особый CLI delete общим pinned app-server путём. Active-turn inject уже идёт через turn/steer; новый history-edit API не нужен |
+| [OpenCode](implementation/plugins/opencode.md) | server v2.4.6; Rust client preview.3 не меняет server API | P6 удаляет 381 строку TS и связанный Rust bind/poll/resolve, сохраняя native prompt/steer/interrupt и честные capabilities. Persistent instructions не эмулируют удалённый callback |
+| [Muse](implementation/plugins/muse-code.md) | SDK/source 1.4.28, `98e9647d`; live evidence остаётся 1.4.25 | P8c1 сводит terminal normalization live/readback; P8c удаляет собственный Task publisher, используя уже общий. Официальный Rust SDK не добавляет второго владельца процесса и повторов |
+| [Claude](implementation/plugins/claude-code.md) | CLI 2.1.340; специальная qualification остаётся 2.1.335 | P8d1 читает native plugin load diagnostics. P8d объединяет exact transcript resolver и encoding control success; саму transcript recovery и чтение прежних Store событий сохраняет |
+| [Antigravity](implementation/plugins/antigravity.md), [ACP](implementation/plugins/acp.md) | CLI 1.5.27; v1 schema 1.36.1, v2 beta.5 Preview; live CLI 1.5.24 | P8e сохраняет v1, убирает неподтверждённый alias load и vendor metadata из общего ACP. V2 потребует другого преобразования событий; второй Runtime не нужен |
+| [Copilot remote](implementation/plugins/cloud-agents.md) | Agent Tasks REST 2026-03-10, public preview | P8f использует общий operation/polling. Документированного stop endpoint нет; local Copilot CLI не подменяет этот API |
+
+Конкретные callers на базе f0814bc8: Codex `discovery::verify_initialized_store` теряет уже прочитанный config, затем `CodexRoute::verify_effective_config` читает его заново; `discovery::delete_thread` не применяет frozen store pin и отбрасывает launch args. Muse `events::complete_turn` принимает `Other` как terminal с unknown outcome, а `latest_native_turn_status_in_events`/Task preflight/`observe_view_event` отвергают его. Muse `events/task.rs::publish` повторяет общий `peer/task_source.rs::publish`, уже используемый OpenCode/Antigravity. Claude `observe_system` пропускает plugins/plugin_errors; `history::{delete_transcript,interrupted}` повторяют разрешение одного native root. Это границы удаления, не распоряжение переписать целые файлы.
+
+В Codex handwritten DTO занимают 1 107 физических строк и содержат 73 публичных объявления struct/enum/type, включая ограниченную видимость; тот же подсчёт по 52 файлам v1/v2 stable upstream даёт 915 объявлений. Это сравнение размера контрактной поверхности, не процент семантического покрытия. Полная генерация увеличит поверхность сопровождения. У Muse wire types официального SDK занимают 17 548 физических строк; их wholesale-копирование не сокращает наш адаптер. Используются только реально нужные типы и методы; собственные lifecycle/receipt дубли удаляются независимо от выбора библиотеки. Выигрыш подтверждается удалёнными callers и RPC, без обещанных заранее миллисекунд или числа процессов.
 
 ## Размер и способ сокращения
 

@@ -1,8 +1,10 @@
 # OpenCode
 
-The HTTP/SSE shapes below were verified against OpenCode v2.2.7 on 2026-11-23.
-The manifest reports the adapter package version. A newer CLI is attempted
-with compatibility unverified until live qualification. Select one installed
+The original HTTP/SSE shape review below used OpenCode v2.2.7 on 2026-11-23.
+Later private Windows Agent/Task, adoption and native-login evidence on v2.4.3–v2.4.4
+is recorded in the [current adapter contract](../swarm/implementation/plugins/opencode.md).
+The 2026-12-09 v2.4.6 source/doc review is not a new live qualification.
+The manifest reports the adapter package version. Select one installed
 HTTP/SSE API generation from its
 OpenAPI document (`GET /openapi.json`); do not mix generations after a 404. Source:
 [anomalyco/opencode](https://github.com/anomalyco/opencode).

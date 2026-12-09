@@ -16,6 +16,10 @@
 
 ## Контракт API
 
+**Upstream 09.12.2026.** Официальный [GitHub release 1.5.27](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.27) новее CLI 1.5.16, показанного веб-каталогом Google на момент сверки; последняя версия не определяется по этому каталогу в одиночку. [1.5.26](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.26) добавил HTTP MCP в обычный single-process ACP и ленивую загрузку client MCP tools. Это не новая запускная квалификация Swarm: выше подтверждён 1.5.24. Предложенный MCP server и пустой/ленивый список tools не доказывают ни подключение, ни его отсутствие; наблюдение аутентифицированного Swarm tool call остаётся отдельным фактом. В текущем адаптере сохраняется ACP v1, без неявного перехода на [v2](acp.md).
+
+Общие ACP формы уже обслуживаются общей библиотекой. Antigravity system-prompt append и autoReview — vendor metadata и принадлежат адаптеру. Стандартный systemPrompt допускается только при объявленной capability; похожее имя поля не разрешает заменить vendor extension. Optional media/fork/metadata из новых выпусков не требуют новой сущности Swarm или немедленного расширения продукта. Старый workaround удаляется после сопоставления конкретного исправления vendor с поддерживаемыми и ещё живыми версиями, без постоянного второго пути.
+
 - Linux x64: Owner запускает `swarm routes qualify <route>`. Doctor следует по `agy` до канонического файла и сверяет SHA-256 с содержимым актуального официального CLI-архива Google после проверки SHA-512 архива. Store сохраняет digest, inode и время изменения метаданных в квалификации маршрута. Запуск сверяет этот файл с сохранённой квалификацией. После замены бинарника Owner повторяет квалификацию.
 - describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
 - Antigravity exposes no Swarm login action or native signed-in check. Route qualification sends a bounded ACP `initialize` only. Launch and resume use the native `agy` CLI identity and surface its typed result.

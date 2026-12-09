@@ -1,6 +1,6 @@
 # Нативный адаптер Codex app-server
 
-**Зачем.** Даёт функции Codex, которых нет в ACP v1: steer активного хода, точный interrupt и добавление элементов в историю треда.
+**Зачем.** Использует native app-server Codex для steer активного хода, точного interrupt, hooks и продолжения сохранённого thread.
 
 **Владеет.** JSON-RPC транспорт к app-server; привязка native thread/turn ids к Runtime; отображение hooks и ошибок на общий контракт runtime.
 
@@ -14,7 +14,9 @@ The Windows Task stand on Swarm `9aa9b7d54` observed Stop and PostCompact on the
 
 ## Контракт API
 
-- describe публикует resume, steer, interrupt, hooks и inject_items только для закреплённой версии, где каждую возможность подтвердили.
+**Upstream 09.12.2026.** Последний stable — [Codex 0.175.0](https://github.com/openai/codex/releases/tag/rust-v0.175.0), source `e238de1bcd1053af0d24da373a37391f5dd4df63`; 0.176 alpha не подменяет stable. Ни этот выпуск, ни текущий upstream main не переносят на себя запускную квалификацию hooks 0.174.0. [App-server](https://learn.chatgpt.com/docs/app-server) уже имеет thread/delete; особый CLI delete путь заменяется общим app-server вызовом при переносе всех callers и settlement; сам native процесс для операции может по-прежнему требоваться. Удаление и архивирование root затрагивают spawned descendants; успешный archive может не включать отдельного descendant. Учёт результатов ведётся по фактическим native эффектам, без предположения «один root = один artifact».
+
+- describe публикует resume, steer, interrupt, hooks и общие inject points только для подтверждённых путей. Общая capability inject не является обещанием одноимённого native метода.
 - Native start creates or resumes the thread. Task Runtime start and the first business turn have distinct intents. Bind the first send to its original Envelope, revision and native thread/turn evidence.
 - For current-turn steer, send the captured expectedTurnId. The adapter returns the original operation's applied, refused, unsupported or unknown outcome. The controller owns a later next-input continuation only after proven absence under the same Delivery fence. The adapter issues no automatic turn/start on a failed steer.
 - turn/interrupt вызывается с {threadId, turnId}. Завершение turn со статусом interrupted и дочитанный event stream подтверждают прерывание хода. Runtime остаётся живым; stopped при mode=stop требует также выхода принадлежащих runtime процессов/custody.
@@ -22,7 +24,8 @@ The Windows Task stand on Swarm `9aa9b7d54` observed Stop and PostCompact on the
 - thread/resume восстанавливает сохранённый тред по thread_id. Возможность продолжения должна быть объявлена; если она исчезла, нужен явный replace_executor, а не новая сессия под старым Attempt.
 - Codex uses the native environment and sign-in selected by its owner. Swarm does not inspect `auth.json`, probe login status, start a login command, or refuse a launch when the native identity cannot be read. Before an automatic app-server replacement resumes the exact retained thread, the replacement must prove the retained provider Account: Direct ChatGPT compares the non-secret user+workspace digest from `account/read`, and an adopted Responses route carries its frozen credential-selector marker. A different proven principal refuses with `NativeNotDispatched` at the account fence before thread or input dispatch. A Task revision that needs an app-server replacement enters the existing provider Hold and route admission path on a proven mismatch or when the original session retained no Account proof. Revision readback reports the missing original proof even if the refusal reply was lost, so the controller settles the revision without re-arming it. The account read retries Codex JSON-RPC `-32603` with `workspace routing discovery timed out` using the bounded session-binding policy. An exhausted read remains a provider timeout in diagnostics and missing proof leaves the replacement undispatched. Native store selection is still verified against the frozen home and SQLite binding before start/resume, and the exact retained thread is read back on resume. The exact network-permission-revoked terminal failure can request app-server replacement; an already accepted turn keeps its original outcome and is never replayed. Explicit Responses routes still verify their frozen endpoint, authentication mode, and credential selector against Codex's effective configuration before input.
 - Direct-launch private stands use the Owner's native Codex home and pin SQLite state to the stand. Codex v0.174.0 keeps rollout files in its native home. Adopted proxy stands use their own Codex home and SQLite state.
-- thread/inject_items может добавить записи в историю без нового хода. Поведение при активном ходе в документации не определено; адаптер не использует его для текущей доставки и не объявляет steer на этом основании.
+- Active-turn inject уже использует turn/steer с captured expectedTurnId; NextInput присоединяет контекст к следующему durable SEND. Native thread/inject_items — отдельное добавление raw history без нового user turn; оно не требуется этому пути и не добавляется ради симметрии названий.
+- Цель P8a: после initialize одна effective config snapshot обслуживает проверку retained store и route для того же cwd; текущий код ещё делает два чтения. Отдельный configRequirements/read сохраняет свою семантику. Повторный config/read без промежуточного изменения удаляется; разные native процессы или конфигурационные ревизии не делят эту snapshot.
 - Stage 8 qualifies and wires Task callbacks through the existing Runtime and [hook contract](../hooks.md). The current Task observer retains native facts on its authenticated source. The existing ordinary Agent hook context admission is a separate scope.
 
 ## Инварианты и отказы
@@ -46,7 +49,7 @@ Ordinary Agent app-server stdout uses a 64-frame queue. When the queue fills, th
 
 ## Внешние факты и проверка
 
-Документация app-server указывает, что turn/steer требует expectedTurnId и завершается ошибкой, когда активного хода нет; turn/interrupt завершает ход interrupted; thread/resume продолжает thread по id. thread/inject_items добавляет в историю, но работа во время активного хода не описана. Источник: https://learn.chatgpt.com/docs/app-server.md, сверено 2026-12-01; запуском в этой проверке не подтверждено.
+Документация app-server и source stable повторно сверены 09.12.2026: turn/steer требует expectedTurnId; turn/interrupt подтверждается terminal событиями исходного хода; thread/resume продолжает тот же thread. Start/resume уже подключают native события к тому же соединению. Дополнительный опрос не заменяет stream; чтение сохранённой истории используется при восстановлении. Эта сверка source не является новым live-прогоном.
 
 Адрес подтверждён переходом с официального [developers.openai.com/codex/app-server](https://developers.openai.com/codex/app-server/), который перенаправляет на ChatGPT Learn. Схемы генерируются установленным `codex app-server generate-json-schema`, как указано в [карте доноров](../../../reference/donors.md); имя поля/error subtype не выводится только из текста старого приложения.
 
@@ -58,7 +61,7 @@ The Windows Task Runtime enables the same Stop and PostCompact adapter for the e
 
 - Qualify native steer, interrupt and resume through their existing receipt paths. Exercise refused and uncertain steer without issuing another turn. Qualify Stop and post-compaction callbacks separately., [hooks.md](../hooks.md)
 - При потерянном ответе нет второй отправки; общий Delivery остаётся unknown до сверки.
-- Расширение capability inject_items допускается только после фактической проверки поведения в активном ходе.
+- Сохраняется существующий inject → turn/steer / NextInput путь. Новый native history-edit API требует отдельного пользовательского сценария, а не нового обязательного слоя доставки.
 - Проверка доверия/песочницы Codex выполняется до первого claim, как описано в [security.md](../security.md).
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [routing.md](../routing.md), [hooks.md](../hooks.md), [security.md](../security.md).

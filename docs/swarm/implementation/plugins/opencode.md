@@ -28,6 +28,10 @@ back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family
 
 ## Контракт API
 
+**Upstream 09.12.2026.** Проверены [server v2.4.6](https://github.com/anomalyco/opencode/releases/tag/v2.4.6), [Rust terminal client preview.3](https://github.com/anomalyco/opencode/releases/tag/cli-rs-v0.1.0-preview.3) и [API](https://opencode.ai/docs/build/api). Rust client использует тот же OpenCode server; его наличие не заменяет native host и не квалифицирует другой executable. Прежняя Windows qualification выше остаётся v2.4.4.
+
+Context hook в v2.4.6 существует; текущий Eliot shim передаёт нужные объекты `{type: "text", text}`, поэтому ошибка формы здесь не установлена. Отказ от него в P6 — выбранное уменьшение first-party bridge и возможностей. Native prompt с delivery=steer остаётся user/inbox-вводом. Экспериментальные записи инструкций сохраняют состояние сессии; HTTP 204 и чтение записи не доказывают transient применение в конкретном ходе. Подменять ими удалённый TurnSafePoint нельзя. Отдельный Rust callback для этой точки в просмотренном публичном контракте не найден.
+
 - describe объявляет start, send, interrupt, status и resume только если закреплённая версия server API их поддерживает.
 - start создаёт/подбирает session и сохраняет native session id в Runtime.
 - send переводит Envelope в prompt payload. Если установленная версия явно поддерживает steer для активного хода и queue для следующего, адаптер выбирает это по состоянию сессии. Неизвестное значение или неоднозначное подтверждение не считается applied.

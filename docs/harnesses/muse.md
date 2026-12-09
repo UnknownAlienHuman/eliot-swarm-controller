@@ -1,12 +1,16 @@
 # Muse Code
 
 Implemented and selected L6 adapter (selected by the owner 2026-11-03, roadmap L6.4).
-Use the official MSP SDK/transport in one per-Agent plugin and Muse host;
-do not make Muse a dependency of the first Codex path.
+The adapter uses handwritten MSP DTOs over the shared Rust stdio transport.
+The official Rust SDK is a source for the native contract; it is not currently
+the transport dependency or an additional owner of the Muse host.
 
 Source: [meta-models/muse-code-sdk](https://github.com/meta-models/muse-code-sdk).
-Inherited 2026-10-25 notes refer to MSP v1 / Muse 1.4. Verify installed host/SDK pairing,
-methods, license and toolchain at integration; these are not current runtime findings.
+Source review on 2026-12-09 found SDK 1.4.28 at
+`98e9647d51652e3cc0a8cffc28b360617f14fe2c`. The target contract and the distinction
+between wire envelope version 1 and pre-1.0 stability are in
+[Muse implementation](../swarm/implementation/plugins/muse-code.md).
+The dated installed-host evidence below is not a qualification of that newer release.
 
 ## Native identity and transport
 

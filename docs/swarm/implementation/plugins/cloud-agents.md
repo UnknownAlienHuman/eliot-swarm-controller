@@ -8,7 +8,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 
 **Вход/выход.** Общие команды плагина — [README.md](README.md). start/send создают или обновляют удалённую сессию; status/poll читают её; cancel просит остановить её, но отмена не считается подтверждённой до терминального состояния. Результат — замороженный OID Candidate, а не заявление провайдера о готовности.
 
-**Статус проверки.** Для первого среза этапа 11 выбран GitHub Copilot coding agent. Документация REST Agent Tasks `2026-03-10` повторно сверена 2026-12-04. Приёмка ожидает запуска владельцем на production daemon и зарегистрированном production-репозитории `UnknownAlienHuman/eliot-swarm-controller` с существующей GitHub CLI login из `git.publication.github_cli`, используемой только отдельным forge process. Новая provider SecretRef или токен не создаются.
+**Статус проверки.** Для первого среза этапа 11 выбран GitHub Copilot coding agent. [REST Agent Tasks](https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10) повторно сверён 2026-12-09: API version `2026-03-10`, public preview, документированы create/list/get; отдельный cancel endpoint по-прежнему не опубликован. Это внешний cloud API, не контракт локального Copilot CLI. Приёмка ожидает запуска владельцем на production daemon и зарегистрированном production-репозитории `UnknownAlienHuman/eliot-swarm-controller` с существующей GitHub CLI login из `git.publication.github_cli`, используемой только отдельным forge process. Новая provider SecretRef или токен не создаются.
 
 ## Сущности и схема
 

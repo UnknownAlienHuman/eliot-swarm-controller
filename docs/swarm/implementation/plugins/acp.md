@@ -8,17 +8,18 @@
 
 **Выход.** ACP session id, turn events, delivery result, stopped confirmation, общий error.
 
-**Статус проверки.** Документы ACP сверены 2026-12-01; ACP/Gemini CLI запуском в этой проверке не подтверждены.
+**Статус проверки.** Документация и source ACP сверены 2026-12-09: schema v1 `1.36.1`, v2 `2.0.0-beta.5` от 07.12.2026; v2 остаётся Preview. Это версии schema packages, не значение wire protocolVersion и не версия Rust SDK. Действующий Antigravity использует ACP v1; его отдельные запускные результаты — в [Antigravity](antigravity.md). Новый v2 этим чтением не квалифицирован.
 
 ## Контракт API
 
 - describe сообщает фактическую версию ACP и только объявленные сервером возможности: resume, loadSession, hooks/steer, если они реально доступны.
 - start создаёт ACP session и возвращает session_id. Первый durable Envelope становится session/prompt.
-- send в ACP v1 добавляет сообщение следующим prompt. ACP v1 не имеет подтверждённого пути для ввода в уже работающий ход.
+- Базовый ACP v1 не задаёт универсального steer для работающего хода. Vendor может поддерживать такой ввод отдельным соглашением: Antigravity документирует повторный prompt во время работы. Это возможность его адаптера, которую нельзя автоматически объявлять для любого ACP peer.
 - cancel отправляет session/cancel. В ACP v1 это уведомление; отмена хода подтверждена только результатом исходного prompt с stopReason = cancelled. Это turn_end(interrupted), а не смерть Runtime. При mode=stop дополнительно нужны завершение принадлежащего Swarm процесса/custody и дочитанный stream; только тогда выдаётся stopped и можно освобождать Workspace.
 - resume разрешён лишь при sessionCapabilities.resume. session/load разрешён лишь при loadSession. Отсутствие capability — явный unsupported и повод для doctor, если route требует продолжение.
 - ACP initialization and model discovery are capability/selector reads, not sign-in prechecks. A local adapter must not reject start or resume based on a separate login-status probe; native authentication errors remain native operation outcomes.
-- ACP v2 может дать текущий ход, но его статус Preview, дата/метка Preview и поведение resume с replayFrom не подтверждены по доступной проверке 2026-12-01. До повторной сверки адаптер не объявляет эти возможности.
+- ACP v2 меняет смысл операций: ответ session/prompt подтверждает приём; завершение foreground work приходит как state_update с idle. session/cancel становится запросом; session/load заменяется session/resume с replayFrom. Окончание replay обозначается replay_complete. Initialize использует два общих поля: capabilities и обязательное info. Простая замена номера на 2 несовместима с обработкой v1.
+- Для текущего v1 сохраняются его формы initialize, load/resume и terminal response. Поддержку v2 добавлять только для реального потребителя отдельным переводом согласованного протокола; не создавать второй Runtime, журнал или очередь. При v2 idle завершает foreground work даже с неизвестной причиной, но не доказывает success, отмену или выход процесса. Native cursor хранится отдельно от Store cursor.
 
 ## Инварианты
 
@@ -36,7 +37,8 @@
 
 ## Внешние факты и проверка
 
-- В документации ACP session setup указано, что session/load зависит от loadSession, а session/resume — от sessionCapabilities.resume; RFD о resume помечен Completed 2026-04-22. Источники: https://agentclientprotocol.com/protocol/session-setup и https://agentclientprotocol.com/rfds/session-resume, сверка 2026-12-01; запуском не проверено.
+- [Миграция v1 → v2](https://agentclientprotocol.com/protocol/v2/migration), [v2 prompt lifecycle](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle) и [v1 schema changelog](https://github.com/agentclientprotocol/agent-client-protocol/blob/5f746c9c4f0dc048b05682a73cafd5083da5ef18/schema/v1/CHANGELOG.md), сверка 09.12.2026. В v1 session/load требует loadSession, session/resume — sessionCapabilities.resume. Несуществующий общий marker sessionCapabilities.load не подменяет loadSession.
+- [Официальный Rust SDK](https://agentclientprotocol.com/libraries/rust) позволяет использовать поддерживаемые wire types/transport. Подключение оправдано удалением своей эквивалентной реализации; его process/session driver не добавляется поверх уже существующего владельца. Общий ACP transport уже существует, повторное извлечение того же механизма не нужно.
 - Для подписок Google AI Pro и Ultra Google объявил замену Gemini CLI на Antigravity CLI с 2026-06-18; Enterprise Code Assist сохраняет Gemini CLI. Источник: https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/, проверено 2026-12-01. Это не меняет общий ACP контракт.
 
 ## Приёмка

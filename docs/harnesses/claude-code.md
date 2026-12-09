@@ -552,7 +552,11 @@ directory (`.claude-plugin/plugin.json` beside `skills/eliot-swarm/`).
 The flag loads the plugin for that session only (`claude --help`:
 "Load a plugin from a directory or .zip ... (repeatable)"); no checkout
 or global skill location changes, and resume spawns reuse the same argv.
-A missing or unloadable directory fails the spawn with its cause.
+A missing directory is rejected by Eliot before spawn. A directory that exists
+can still fail native plugin loading: current Eliot does not inspect
+`system/init.plugins` or `plugin_errors`, so existence is not proof that the
+skill was loaded. The target adapter must surface that native diagnostic
+without making an optional plugin error block ordinary chat.
 Implementation: [`plugins/claude/src/host.rs`](../../plugins/claude/src/host.rs)
 (`launch_session`).
 
