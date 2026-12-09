@@ -1266,8 +1266,8 @@ a native recipient and a retained native source.
 - **Begin** retains an intent, keeps the assignment occupied and fences new A
   controls, queued launches and automated work addressed to A. Owner readback, replies,
   interrupt and stop remain available. Other workers can finish work in their
-  existing native sessions. Unsettled commands, approvals, unresolved Goal
-  rounds and a blocked source Goal are reported. Source custody must close when
+  existing native sessions. Unsettled commands and approvals are reported.
+  Source custody must close when
   A has a workspace. Idle alone supplies no writer-exit evidence.
 - **Launch**, if needed, prefers a compatible idle root in A's actual workspace
   on the requested approved profile. A new root uses ordinary launch admission
@@ -1283,7 +1283,8 @@ a native recipient and a retained native source.
   for readback and holds unknown custody.
 - **Commit** requires the exact idle compatible B. Store advances assignment
   revision and epoch, moves the current workspace binding and worker topology,
-  and transfers advisory claims and the paused Eliot Goal in one transaction.
+  and transfers advisory claims in one transaction. The retired Eliot Goal is
+  not transferred; new results leave the compatibility field `goal_revision` empty.
   Only controlled workers move. Native observations keep their recorded
   parentage and roots. The managed workspace and its Git artifacts follow the
   successor's retained start so cleanup can find them after the old manager is
@@ -1299,7 +1300,6 @@ a native recipient and a retained native source.
   rejects the receipt as `stale_assignment`. A legacy intent without an epoch
   can dispatch only while the project still has epoch zero. Project-owned rules
   stay project-owned.
-  In the epoch transaction, the paused Goal and its check binding go to B.
   Pending direct `child.run` digests move with the exact child and keep the
   original registration. Pending child cleanup keeps its original Stop
   provenance and follows that child. An admitted cleanup apply blocks transfer
@@ -1330,8 +1330,8 @@ retained state and generation.
 
 ## Handoff
 
-Handoff uses durable commands, generation fences, parent links, advisory claims,
-Goals and ordinary input/mail. It adds no task engine, queue, lease or ownership
+Handoff uses durable commands, generation fences, parent links, advisory claims
+and ordinary input/mail. Historical Goal facts remain readback context. It adds no task engine, queue, lease or ownership
 database. The native harness keeps its loop, context and process custody. The
 [L7 lifecycle donor](../reference/donors.md) informs commit-before-ack and exact
 current-state checks: uncertainty preserves the existing binding, never authorizes
@@ -1394,11 +1394,10 @@ is an unknown observation until that readback; there is no native effect to repl
 original-task SEND command ID and an ordered set of at most 64 distinct undispatched
 SEND IDs, also bounded by the configured selector-target limit. The sole DTOs live in
 [`api/handoff.rs`](../../crates/eliot-core/src/api/handoff.rs). Empty selection transfers
-context (Owner: plus claims, Goal and children) without successor task inputs; an
+context (Owner: plus claims and children) without successor task inputs; an
 Agent empty selection transfers context only.
 Refuse rather than implicitly wait while A has an active/unknown turn, pending
-request, dispatched/unknown command, generation transition or running/unknown Goal
-round reservation. B must be controlled, nonterminal, same-scope (the
+request, dispatched/unknown command or generation transition. B must be controlled, nonterminal, same-scope (the
 authorization scope, `COALESCE(project_scope, project)`) and cleanly idle
 under the existing input/unknown gates. Explicitly retry after quiescence with a new
 operation ID only if the previous operation was definitely rejected before admission.
@@ -1476,7 +1475,10 @@ frozen in the parent result before commit, and shares its parent/ordinal represe
 
 Local admission is atomic; native application is not. The Store-only parent is `applied`
 when the transfer transaction commits, meaning admission rather than task completion.
-The retained parent result names each cancellation, claim/Goal/child transfer and admitted successor ID. Ordinary child
+The retained parent result names each cancellation, claim/child transfer and admitted successor ID.
+New handoffs leave the compatibility `goal_revision` empty; retained old outcomes
+and historical Goal facts remain readable. This transfers ordinary Agent input
+bindings, not autonomous Task or Attempt ownership. Ordinary child
 command/turn readback distinguishes pending/applied/failed/unknown delivery. Only the
 brief SEND becoming `applied` releases successor dispatch; B's ordinary
 turn/FIFO gates still apply. Failed, rejected, cancelled or unknown brief commands
