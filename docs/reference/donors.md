@@ -11,6 +11,63 @@ helper into Eliot and remove donor coupling. **Pattern:** implement the narrow c
 with Eliot types; do not import the donor application. Pattern-only is not a claim that
 copy-ready code exists for Eliot's wire protocol.
 
+## Source-size comparison and reuse boundaries
+
+Measured from fresh pinned checkouts for the size review on 2026-12-08 (America/New_York).
+Counts are tracked physical LF lines, including comments and blanks, in the source
+languages listed below. The filtered column excludes identified tests/support,
+Rust test-only AST spans, examples/benchmarks, generated and vendored files.
+Build/product tools remain included. These are not SLOC or equivalent product scopes.
+
+| Checkout | All selected source lines | After exclusions |
+| --- | ---: | ---: |
+| [Eliot Swarm](https://github.com/UnknownAlienHuman/eliot-swarm-controller/tree/f0814bc883a187571dbe0b8be3f8c030710f7134) (`f0814bc8`) | 522 418 | 521 919 |
+| [OpenAI Symphony](https://github.com/openai/symphony/tree/be10a1b79df723d6d7612b5651c8522704dafb2e) (`be10a1b7`) | 29 142 | 13 854 |
+| [ACPX](https://github.com/openclaw/acpx/tree/86988986991c5af56948ee9dee54fae66cfd7bad) (`86988986`) | 168 386 | 47 974 |
+| [Delta Claude plugin](https://github.com/zed-industries/delta-claude/tree/f08f8eb5ef8f55e26f0dc36bd3bb7be6f8eb9059) (`f08f8eb5`) | 36 657 | 20 125 |
+| [Waku](https://github.com/egoist/waku/tree/10bcd728c9b2f07d664cfece3c8c870d3418ddd2) (`10bcd728`) | 196 072 | 159 760 |
+| [CCCC](https://github.com/ChesterRa/cccc/tree/5390d6c2b9833c62bc6fc837f1d2da764a0d5fb1) (`5390d6c2`) | 866 469 | 439 504 |
+| [Paseo](https://github.com/getpaseo/paseo/tree/61361219d1953c6df1b58a32886eac76f6bec888) (`61361219`) | 1 868 469 | 912 861 |
+| [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator/tree/59139c054b74c836ac3465abe7784299361a52dc) (`59139c05`) | 2 184 963 | 1 033 675 |
+| [Basalt upstream](https://github.com/jesdga95/basalt/tree/a48a775545bdcb2772f866669ea5b3cc3f93a512) (`a48a7755`) | 530 235 | 370 165 |
+| [OpenCodex](https://github.com/lidge-jun/opencodex/tree/75e972b33affe4b9c85c91a3fa77fdafc057565a) (`75e972b3`) | 2 354 506 | 970 853 |
+| [OpenAI Codex](https://github.com/openai/codex/tree/9eeec3ba020abf53d4b0192ad689ed9c917eb6f8) (`9eeec3ba`) | 2 680 686 | 1 122 914 |
+
+Languages/extensions: `.astro, .bash, .bat, .c, .cc, .cjs, .cmd, .cpp, .cs, .cts, .cu, .cuh, .cxx, .ex, .exs, .go, .h, .hpp, .inc, .java, .js, .jsx, .kt, .kts, .lua, .m, .mjs, .mm, .mts, .php, .proto, .ps1, .py, .pyi, .rb, .rs, .sh, .sql, .svelte, .swift, .ts, .tsx, .vue, .zsh`.
+Markdown, JSON/lockfiles, CSS/HTML, declarative build files, build output and installed
+dependencies are outside this comparison. Test directories include `testing`,
+`test-fixtures` and `test-support`; conventional test/spec filenames and Rust
+`*_tests.rs` are excluded. AST extraction uses tree-sitter 0.27.0 and Rust grammar
+0.24.2. Eliot has no parse errors; Codex has two expression-attribute grammar errors,
+manually checked outside test spans. Non-test does not mean runtime-only or that
+all generated code can be detected from names/headers.
+
+Use the relevant small mechanism, not the donor's whole source tree:
+
+- Symphony `elixir/lib`: 13 070 lines; AgentRunner 216 and Codex AppServer 1 071.
+  The worker starts a fresh native thread; it does not implement adoption of the old process.
+- ACPX `src`: 44 029 lines, with session/runtime/ACP totaling 27 666. Its session
+  owner and journal are not a second Store/queue to place beside Eliot's Runtime.
+- Waku OpenCode service plus driver: 954 + 2 389 non-test lines. Service sharing
+  applies only to compatible native home/config/credential/MCP identities.
+- Delta Claude recording: 2 352 non-test lines. This public plugin is not the
+  source of the Delta application or Claude Managed Agents' hosted model loop.
+
+The Basalt extension is 613 Python lines in Eliot. Its own commit adds 698 lines
+across six files and no Rust. Together with local-provider efforts, the two latest
+PRs add a net 117 Rust lines, not 100k. Basalt upstream C++/CUDA is not vendored in
+Eliot. The main snapshot has only 197 Rust test-only rows and 302 example rows;
+its 517 785 Rust physical lines cannot be explained by a large test corpus.
+
+Eliot already has one public METHODS registry. The actionable consolidation is
+below it: scope-aware durable Runtime operations for Agent and Task, and one
+Workspace record/lifecycle. Supervisor, plugin journal and WorkspaceManager are
+already shared; repeated operation/state paths are the consolidation target. Task
+admission/revision facts and Task-specific WIP/quarantine remain distinct from
+native-effect receipts. A current `keep` label is not a source-size budget: current keep files
+alone contain 346 557 physical Rust lines. A 50k goal requires replacing and removing
+large current mechanisms, not merely finishing the remaining rewrite labels.
+
 ## Eliot Runtime source anchors
 
 Rechecked at `5697d1e2` on 2026-12-08: capability declarations in
