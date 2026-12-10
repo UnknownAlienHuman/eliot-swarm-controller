@@ -4,12 +4,17 @@ OpenCodex is an inference service, not an Agent harness. This increment adopts a
 already-running owner service as an optional Codex route; it does not manage service
 installation or lifecycle. Source: [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex).
 
-Inspection dated 2026-10-29 of installed OpenCodex 2.92.0 source
-`src/server/index/serve-options.ts` shows an anonymous literal `GET /readyz`: readiness
-returns HTTP 200 with `{"status":"ready"}`; pending or failed states return HTTP 503.
-`/healthz` reports liveness only. Configure the readiness path explicitly. There is no
-default path or OpenCodex version gate. This source contract does not establish provider
-authentication or inference success.
+Source rechecked on 2026-12-10 at released OpenCodex
+[2.100.18, `95c1fd4b`](https://github.com/lidge-jun/opencodex/blob/95c1fd4b92930f85b7160437a861b2306dd50261/src/server/index/serve-options.ts#L640-L674)
+and development revision `202d93b9`. Anonymous literal `GET /readyz` returns HTTP 200
+when the JSON object's `status` is `ready`; additional identity/protocol fields are
+present. Pending, failed and draining states return HTTP 503; `/readyz/` and other
+methods return 404. `/healthz` reports liveness only. The existing Eliot reader accepts
+the additional fields. Configure the readiness path explicitly; there is no default
+path or OpenCodex version gate. These source checks update the earlier 2.92.0
+inspection, not the installed-service qualification, provider authentication or
+inference evidence. A source `package.json` value of `2.100.0` is not the published
+npm version: the release records `@bitkyc08/opencodex@2.100.18`.
 
 ## Ownership and configuration
 
