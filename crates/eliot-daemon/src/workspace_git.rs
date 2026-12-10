@@ -36,7 +36,9 @@ pub(crate) use readback::{
     ProjectReadCache, ProjectReadbackEvent, ProjectReadbackReporter, watch_checkout,
 };
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) use readback::{checkout_git_dirs, linked_watch_admin};
+pub(crate) use readback::checkout_git_dirs;
+#[cfg(windows)]
+pub(crate) use readback::linked_watch_admin;
 
 const READ_TIME: Duration = Duration::from_secs(15);
 const UNTRACKED_ARGS: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
