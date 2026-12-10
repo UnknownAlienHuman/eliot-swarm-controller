@@ -3,7 +3,7 @@ use crate::data_dir::{DaemonInfo, DataDir};
 use crate::diagnostics::{decode_reply_diagnostics, with_connect_hint};
 use crate::identity::{ClientIdentity, caller_identity_for_target};
 use eliot_core::ErrorCode;
-use eliot_core::api::discovery::{is_mutation_id_method, method as method_metadata};
+use eliot_core::api::discovery::{Checked, is_mutation_id_method, method as method_metadata};
 use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
@@ -807,7 +807,18 @@ pub async fn edit_triggers(
         expected_rev,
         definition,
     };
-    checked_typed_call(data_dir, &request).await
+    client_call_checked(data_dir, &request, CheckedReplyShape::ObjectOrNull)
+        .await
+        .map_err(|error| match error {
+            CheckedCallError::Call(error)
+                if !matches!(error.code, ErrorCode::Internal | ErrorCode::InvalidResponse) =>
+            {
+                error
+            }
+            CheckedCallError::Encode => request_encoding_error(),
+            // An internal/untyped error or a malformed receipt can follow commit.
+            _ => unreadable_daemon_result(TriggersEditRequest::METHOD),
+        })
 }
 
 /// Admit one folder brief through the accepted trigger and return its Task receipt.
