@@ -28,7 +28,19 @@ back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family
 
 ## Контракт API
 
-**Upstream 09.12.2026.** Проверены [server v2.4.6](https://github.com/anomalyco/opencode/releases/tag/v2.4.6), [Rust terminal client preview.3](https://github.com/anomalyco/opencode/releases/tag/cli-rs-v0.1.0-preview.3) и [API](https://opencode.ai/docs/build/api). Rust client использует тот же OpenCode server; его наличие не заменяет native host и не квалифицирует другой executable. Прежняя Windows qualification выше остаётся v2.4.4.
+**Upstream 10.12.2026.** Прочитан [server v2.5.1, d98c6c18](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2), опубликованный 09.12.2026; ранее сверены [Rust terminal client preview.3](https://github.com/anomalyco/opencode/releases/tag/cli-rs-v0.1.0-preview.3) и [API](https://opencode.ai/docs/build/api). Rust client использует тот же server. Прежняя Windows qualification выше остаётся v2.4.4; просмотр нового исходника её не обновляет.
+
+### MCP без обязательного ожидания подключения
+
+Начиная с v2.4.5 native server ведёт подключение/переподключение MCP и может сохранять каталог инструментов при временном разрыве. Настроенные servers запускаются заранее; ожидание первого подключения при подготовке tools ограничено самим OpenCode. Создание session не требует полного MCP inventory. В v2.5.0 добавлен pool совместимых remote connections между directories одного server; identity-based connections исключены, local pooling требует явного выбора и фиксированного cwd. Это не общий pool между процессами Swarm. Источники: [changelog](https://opencode.ai/changelog?area=core), [MCP lifecycle](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/index.ts), [session handler](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/server/src/handlers/session.ts), [pool](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/pool.ts).
+
+Цель [P8b1](../../backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация): ordinary Agent с `mcp=inherit` запускается и возобновляется без polling до `connected` и без отказа из-за недоступного MCP inventory. Состояние подключения — необязательная диагностика: unavailable/pending не выдаются за verified. Используются существующие status/events и явный read; отдельного фонового poller нет. Подключение, OAuth, повторы tool call и cached catalog остаются у OpenCode.
+
+Проверка effective configuration решает другой вопрос: с какими полномочиями работает добавленный Swarm bridge. Если он присутствует, его Agent transport должен совпадать с запуском; Owner transport исключается независимо от состояния подключения. Отсутствие или отключение необязательного bridge не блокирует ordinary chat и не получает отметку verified. Явный `minimal`, требуемый MCP-контракт и текущий Task transport сохраняют свои проверки. Нынешний код ещё блокирует ordinary inherit по inventory: удаление записано в backlog, запуск нового поведения не проверялся.
+
+### Нативные ошибки и повторы
+
+v2.5.1 переводит исчерпанный Claude Agent plan в `provider.quota` с `retryAfterMs`, а structured OpenAI refusal — в `provider.content-filter`. Существующий переводчик Swarm уже принимает quota/reset и сохраняет provider failure отдельно от Hold. Native retry notice не создаёт вторую отправку Swarm; Hold возникает по terminal restriction. Content-filter остаётся ошибкой конкретного запроса и не закрывает весь account. Отдельное чтение квот, парсер текста и повторный retry loop не нужны. Источники: [release](https://github.com/anomalyco/opencode/releases/tag/v2.5.1), [structured error mapping](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session/to-session-error.ts).
 
 Context hook в v2.4.6 существует; текущий Eliot shim передаёт нужные объекты `{type: "text", text}`, поэтому ошибка формы здесь не установлена. Отказ от него в P6 — выбранное уменьшение first-party bridge и возможностей. Native prompt с delivery=steer остаётся user/inbox-вводом. Экспериментальные записи инструкций сохраняют состояние сессии; HTTP 204 и чтение записи не доказывают transient применение в конкретном ходе. Подменять ими удалённый TurnSafePoint нельзя. Отдельный Rust callback для этой точки в просмотренном публичном контракте не найден.
 
@@ -42,8 +54,10 @@ Context hook в v2.4.6 существует; текущий Eliot shim пере�
 The detached Runtime keeps the original start binding for `AgentGeneration`
 and `TaskAttempt`. Its owned OpenCode server uses the existing bounded HTTP,
 SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
-MCP transport and a retained native scope. Task readiness proves the session identity,
-Workspace, frozen model and native subagent denial before business input.
+MCP transport and a retained native scope. Task readiness binds the session identity,
+Workspace and frozen model before business input. The target uses the frozen profile's
+native-subagent policy; only explicit deny needs denial readback. The current hardcoded
+Task denial is removed by [P8g](../../backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация).
 
 OpenCode resolves authentication through its CLI and desktop native login and
 reports provider failures through its native interfaces. Profiles can omit

@@ -8,7 +8,11 @@
 
 **Verification.** The installed Claude Code reports 2.1.335, released 2026-12-03. Context7 served rolling documentation. The prior 2.1.332 run observed Stop response and PostToolUse additionalContext. Stage 8 has no execution evidence for callbacks on 2.1.335. [Release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335)
 
-**Сверка upstream 09.12.2026.** [Claude Code 2.1.340](https://github.com/anthropics/claude-code/releases/tag/v2.1.340) опубликован 08.12.2026. Это обновление документации, не перенос квалификации 2.1.335 на новый бинарник. Native stream-json/control остаётся прямым протоколом Rust-адаптера; установка TypeScript/Python Agent SDK для его сопровождения не требуется.
+**Сверка upstream 10.12.2026.** [Claude Code 2.1.341](https://github.com/anthropics/claude-code/blob/4278391cc7541415b7cb30a2789a93fdc133aa5d/CHANGELOG.md#21341), changelog от 09.12.2026. Это обновление документации, не перенос квалификации 2.1.335 на новый бинарник. Native stream-json/control остаётся прямым протоколом Rust-адаптера; установка TypeScript/Python Agent SDK для его сопровождения не требуется.
+
+В 2.1.341 исправлены потерянная история resumed `claude -p`, повтор первого ввода/background tools после restart, одновременный MCP login и выход дочерних Windows commands. Эти исправления принадлежат native harness. Swarm сохраняет существующие session/operation binding и custody, не добавляя свой auth refresh, повтор prompt, transcript repair или отдельный Windows scanner. Заявление vendor о cleanup не заменяет наблюдение выхода нашего процесса.
+
+В 2.1.341 sandbox по умолчанию скрывает сохранённые SSH/cloud credentials. В 2.1.339 отдельно добавлен native вопрос при продолжении session с другим account/organization. Это поведение native профиля: Swarm сохраняет его результат через существующий adapter, без своего login-preflight и правки глобального login-файла. [Changelog 2.1.339](https://github.com/anthropics/claude-code/blob/4278391cc7541415b7cb30a2789a93fdc133aa5d/CHANGELOG.md#21339), [headless lifecycle](https://code.claude.com/docs/en/headless).
 
 ## Контракт API
 

@@ -1103,6 +1103,7 @@ edits = [
   { stage = 2, what = "Carry the adapter's declared Task minimum and required runtime capabilities.", symbols = ["HarnessCapabilities"] },
   { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" },
   { stage = 12, what = "Preserve configuration map traversal for the harness projection during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-core/src/api/harness.rs:250"], symbols = ["serde_json::Map::entry"] },
+  { stage = 12, what = "P8g: remove denial-based manager_preference metadata with its bootstrap caller; keep capability declaration and explicit native-subagent policy.", refs = ["crates/eliot-core/src/api/harness.rs:643-645"], symbols = ["manager_preference"] },
 ]
 
 [[entry]]
@@ -1598,6 +1599,7 @@ edits = [
   { stage = 6, what = "Build the accepted ProcessProfile revision from existing profile resolution and the frozen launch snapshot. Validate explicit environment and SecretRef locators before the process port.", refs = ["crates/eliot-daemon/src/config.rs:1846", "crates/eliot-daemon/src/config.rs:1915", "crates/eliot-daemon/src/config.rs:2801", "crates/eliot-daemon/src/config.rs:2832"] },
   { stage = 12, what = "Retire the quiet-Agent retirement policy. Apply retention to durable records and preserve active custody.", refs = ["crates/eliot-daemon/src/config.rs:1335", "crates/eliot-daemon/src/config.rs:1417"], symbols = ["eliot_store::AgentRetirementPolicy", "eliot_store::AgentRetirementPolicy::default"] },
   { stage = 7, what = "Retire growth settings and threshold validation while keeping saved configuration readable.", refs = ["crates/eliot-daemon/src/config.rs:1249", "crates/eliot-daemon/src/config.rs:1293", "crates/eliot-daemon/src/config.rs:1374", "crates/eliot-daemon/src/config.rs:1540", "crates/eliot-daemon/src/config.rs:1629"] },
+  { stage = 12, what = "P8g: omitted native_subagents preserves native behavior for new profile resolution; retain explicit deny and already frozen snapshots.", refs = ["crates/eliot-daemon/src/config.rs:2237-2282"], symbols = ["freeze_native_subagents"] },
 ]
 
 [[entry]]
@@ -1653,7 +1655,10 @@ target = "config.md"
 take = "Seed installed native profiles and initial routes through the unified settings writer."
 why = "First-use seeding preserves existing settings and delegates discovery to the harness inventory."
 src = "checked"
-edits = [{ stage = 9, what = "Read committed settings before seeding profiles and routes through the settings writer.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:16"], symbols = ["ensure_hot_start"] }]
+edits = [
+  { stage = 9, what = "Read committed settings before seeding profiles and routes through the settings writer.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:16"], symbols = ["ensure_hot_start"] },
+  { stage = 12, what = "P8g: remove injected manager deny and the separate denial-based manager ranking; seed using the ordinary available-profile order without replacing existing settings.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:84-103", "crates/eliot-daemon/src/config/settings/first_run.rs:154-169"], symbols = ["ensure_hot_start", "bootstrap_managers"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/crash.rs"
@@ -4615,12 +4620,13 @@ take = "Preserve provider deadline and ignored-signal evidence. Retire the atten
 why = "Hold и SEND-пробы остаются; правка ошибок повторной попытки"
 src = "checked"
 edits = [
-  { stage = 8, what = "Keep authenticated terminal restrictions and their recovery probes under the existing Hold owner.", refs = ["crates/eliot-store/src/provider_holds.rs:199","crates/eliot-store/src/provider_holds.rs:481"], symbols = ["task_probe_policy","apply_task_turn_outcome_tx"] },
+  { stage = 8, what = "Keep authenticated terminal restrictions and their recovery probes under the existing Hold owner.", refs = ["crates/eliot-store/src/provider_holds.rs:199", "crates/eliot-store/src/provider_holds.rs:481"], symbols = ["task_probe_policy", "apply_task_turn_outcome_tx"] },
   { stage = 6, what = "Retain provider wait diagnostics, exact deadlines, probes and ignored-signal evidence independently of Runtime restart.", refs = ["crates/eliot-store/src/provider_holds.rs:2221"] },
   { stage = 0, what = "общим Store API по переданному harness атомарно очистить только доказанные quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] },
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 2, what = "Use one Hold owner for claim and retained Agent admission. Check the selected route and qualified Account together, preserve attribution and retry/probe ownership, and keep unqualified 429 or text from becoming Account-wide restrictions.", refs = ["crates/eliot-store/src/provider_holds.rs:89", "crates/eliot-store/src/provider_holds.rs:213", "crates/eliot-store/src/provider_holds.rs:1018", "crates/eliot-store/src/provider_holds.rs:1271", "crates/eliot-store/src/provider_holds.rs:1628"], symbols = ["attribute_legacy_provider_holds", "provider_holds_for_scopes", "require_unheld_tx", "require_dispatch_tx", "record_restriction_tx"] },
   { stage = 3, what = "Read authenticated terminal Attempt facts, count route failures, and reserve or settle the exact Task probe. Commit one owner Envelope per Hold episode.", refs = ["crates/eliot-store/src/provider_holds.rs:228", "crates/eliot-store/src/provider_holds.rs:463", "crates/eliot-store/src/provider_holds.rs:111", "crates/eliot-store/src/provider_holds.rs:336"], symbols = ["read_task_turn_outcomes", "apply_task_turn_outcome_tx", "reserve_task_probe_tx", "settle_task_provider_probe_tx"] },
+  { stage = 12, what = "P8a: retain provider origin but exclude only the normalized Codex generic-429 ambiguity code from inferred Task Outage. Consume the existing native_error.code; preserve explicit quota codes and other outage behavior, without a new schema field or retry owner.", refs = ["crates/eliot-store/src/provider_holds.rs:326-331", "crates/eliot-store/src/provider_holds.rs:907"], symbols = ["apply_task_turn_outcome_tx", "TaskNativeError"] },
 ]
 
 [[entry]]
@@ -5493,7 +5499,11 @@ target = "plugins/claude-code.md"
 take = "quota_readback становится None; перенести external-route markers и uses_external_route из удаляемого quota.rs в capability внешнего маршрута; quota.read отвечает unsupported, ModelLoginSource::Files metadata сохраняется"
 why = "capabilities.rs:109-115 подключает quota.rs, который удаляется на этапе 0; backlog этап 0 (квота Claude до этапа 8 неизвестна)"
 src = "checked"
-edits = [{ stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [
+  { stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] },
+  { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/claude/src/capabilities.rs:101", "plugins/claude/src/capabilities.rs:140"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+]
 
 [[entry]]
 path = "plugins/claude/src/events.rs"
@@ -5600,7 +5610,13 @@ target = "plugins/codex.md"
 take = "сохранить quota_readback; route_binding classifier вынести в HarnessCapabilities.external_route, независимую от quota"
 why = "adopted proxy route не должен использовать прямой Codex account quota; тот же classifier нужен auth/launch preflight независимо от quota_readback"
 src = "checked"
-edits = [{ stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }, { stage = 2, what = "Use the registered Codex declaration and nonsecret route identity for selected-route preflight at minimum 0.172.0. Qualify the resolved executable and required capabilities without invoking credential extraction.", refs = ["plugins/codex/src/capabilities.rs:89", "plugins/codex/src/capabilities.rs:50", "plugins/codex/src/capabilities.rs:232"], symbols = ["declaration", "response_route_identity", "auth_command"] }, { stage = 2, what = "Declare Codex 0.172.0 and the four capabilities required by the stage 2 Task launch path.", symbols = ["declaration"] }]
+edits = [
+  { stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] },
+  { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
+  { stage = 2, what = "Use the registered Codex declaration and nonsecret route identity for selected-route preflight at minimum 0.172.0. Qualify the resolved executable and required capabilities without invoking credential extraction.", refs = ["plugins/codex/src/capabilities.rs:89", "plugins/codex/src/capabilities.rs:50", "plugins/codex/src/capabilities.rs:232"], symbols = ["declaration", "response_route_identity", "auth_command"] },
+  { stage = 2, what = "Declare Codex 0.172.0 and the four capabilities required by the stage 2 Task launch path.", symbols = ["declaration"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/codex/src/capabilities.rs:145", "plugins/codex/src/capabilities.rs:173"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+]
 
 [[entry]]
 path = "plugins/codex/src/discovery.rs"
@@ -5641,6 +5657,7 @@ edits = [
   { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
   { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", refs = ["plugins/codex/src/events/mod.rs:626", "plugins/codex/src/events/mod.rs:1848", "plugins/codex/src/events/mod.rs:2182", "plugins/codex/src/events/mod.rs:2199"] },
   { stage = 12, what = "Move the shared Agent and Task child model reader with its bounded exact-turn rollout verification.", symbols = ["crate::observe::read_turn_model"] },
+  { stage = 12, what = "P8a: feed corrected generic-429 classification into live terminal and Task fact paths; carry a shared normalized ambiguity code through existing attach_native_error, retain uncertain effects and suppress false provider_request_refused_before_work evidence, without another retry owner.", refs = ["plugins/codex/src/events/mod.rs:2034-2036"], symbols = ["note_native_error", "turn_has_work_or_uncertain_effects"] },
 ]
 
 [[entry]]
@@ -5850,9 +5867,13 @@ target = "plugins/opencode.md"
 take = "Preserve prompt and interrupt behavior and the exact retained-session proofs required before safe resume."
 why = "Replace legacy host orchestration once detached Runtime carries its session and operation fences. Retire steer_input_removed only after equivalent uncertainty handling is wired."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }, { stage = 10, what = "Move the isolated model reader and ordinary Agent start/resume onto the same qualified credential selection. Preserve selector validation and the separate local-provider path before deleting native/auth.rs.", refs = ["plugins/opencode/src/host.rs:5-14", "plugins/opencode/src/host.rs:1027-1068", "plugins/opencode/src/host.rs:1284", "plugins/opencode/src/host.rs:1434-1447", "plugins/opencode/src/host.rs:4148-4174"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] },
+edits = [
+  { stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] },
+  { stage = 10, what = "Move the isolated model reader and ordinary Agent start/resume onto the same qualified credential selection. Preserve selector validation and the separate local-provider path before deleting native/auth.rs.", refs = ["plugins/opencode/src/host.rs:5-14", "plugins/opencode/src/host.rs:1027-1068", "plugins/opencode/src/host.rs:1284", "plugins/opencode/src/host.rs:1434-1447", "plugins/opencode/src/host.rs:4148-4174"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] },
   { stage = 12, what = "P1b: Agent daemon-loss expiry currently marks native_endpoint_retired and skips shutdown_paths even though an owned serve may still live. Tie actual retirement to the existing server cleanup path and preserve unknown/source-drain evidence. Do not kill a live Runtime merely because daemon attachment is temporarily lost.", refs = ["plugins/opencode/src/host.rs:443-451", "plugins/opencode/src/host.rs:536-625", "plugins/opencode/src/host.rs:4329", "plugins/opencode/src/host.rs:5111"] },
   { stage = 12, what = "P8b: remove AgentSession copies of OwnedServer's immutable native_scope and OpenCodeHttp; use the existing server accessors in readback/control/snapshot callers. Keep the independent event-task client handle and retained operation/session identities.", refs = ["plugins/opencode/src/host.rs:312-321", "plugins/opencode/src/host.rs:1688-1727", "plugins/opencode/src/host.rs:1799", "plugins/opencode/src/host.rs:2193-2194", "plugins/opencode/src/host.rs:3159-3217", "plugins/opencode/src/native/server.rs:951-956"], symbols = ["AgentSession", "OwnedServer::http", "OwnedServer::native_scope"] },
+  { stage = 12, what = "P8b1: remove blocking MCP connectivity polling and unreadable-inventory rejection from ordinary inherit start/resume. Keep effective-config Swarm Agent/Owner transport checks independent of inventory presence, and preserve explicit minimal/required-MCP and Task paths. Reuse status/events for optional diagnostics; no new polling owner.", refs = ["plugins/opencode/src/host.rs:1992-2005", "plugins/opencode/src/host.rs:2587-2626", "plugins/opencode/src/host.rs:4463-4493", "plugins/opencode/src/host.rs:4607-4646"], symbols = ["observe_mcp_servers", "gate_mcp_inventory", "resume_prove_mcp", "verify_managed_mcp_transport"] },
+  { stage = 12, what = "P8g: propagate the frozen native-subagent policy on ordinary start/resume; retain deny readback/repair only for explicit deny, without a new child registry.", refs = ["plugins/opencode/src/host.rs:2104", "plugins/opencode/src/host.rs:2676"], symbols = ["session_subagent_deny_verified"] },
 ]
 
 [[entry]]
@@ -5863,7 +5884,10 @@ target = "plugins/opencode.md"
 take = "Use the Task Attempt binding and retain exact native source and control receipts."
 why = "Binds the bounded OpenCode native transport and journal to one Task Attempt."
 src = "checked"
-edits = [{ stage = 10, what = "Move Task start and retained-session recovery to the selected credential replacement before removing the transfer. Keep the exact Attempt, native session and server custody binding.", refs = ["plugins/opencode/src/host/task.rs:781-786", "plugins/opencode/src/host/task.rs:838-864"], symbols = ["task_start", "AuthSetup", "start_auth_selector"] }]
+edits = [
+  { stage = 10, what = "Move Task start and retained-session recovery to the selected credential replacement before removing the transfer. Keep the exact Attempt, native session and server custody binding.", refs = ["plugins/opencode/src/host/task.rs:781-786", "plugins/opencode/src/host/task.rs:838-864"], symbols = ["task_start", "AuthSetup", "start_auth_selector"] },
+  { stage = 12, what = "P8g: remove the Task-only allow refusal and hardcoded deny; use the frozen native-subagent policy and run denial readback only for explicit deny. Preserve native session, Attempt transport and existing park/check boundary.", refs = ["plugins/opencode/src/host/task.rs:615-623", "plugins/opencode/src/host/task.rs:710", "plugins/opencode/src/host/task.rs:767-808"], symbols = ["task_start", "subagent_deny_permissions"] },
+]
 
 [[entry]]
 path = "plugins/opencode/src/native/auth.rs"
@@ -6217,7 +6241,12 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the transfer module. Preserve the Console login and nonsecret auth-list metadata.", refs = ["plugins/opencode/src/capabilities.rs:31-53", "plugins/opencode/src/capabilities.rs:148-181", "plugins/opencode/src/native/auth.rs:152-155"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [
+  { stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the transfer module. Preserve the Console login and nonsecret auth-list metadata.", refs = ["plugins/opencode/src/capabilities.rs:31-53", "plugins/opencode/src/capabilities.rs:148-181", "plugins/opencode/src/native/auth.rs:152-155"], symbols = ["LIST_ARGUMENTS", "list_argv"] },
+  { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] },
+  { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/opencode/src/capabilities.rs:84", "plugins/opencode/src/capabilities.rs:113"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -6540,6 +6569,9 @@ target = "plugins/codex.md"
 take = "generated native DTOs; unknown statuses remain Other; structured provider/harness classification; responseStreamDisconnected excluded from upstream refusal"
 why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
 src = "checked"
+edits = [
+  { stage = 12, what = "P8a: generic responseTooManyFailedAttempts with HTTP 429 does not prove RateLimit or upstream refusal before work; Codex 0.175.0 discards the OpenCodex custom refusal code/header. Preserve explicit native limit variants and uncertain effect.", refs = ["plugins/codex/src/native/types.rs:611-674"], symbols = ["provider_restriction", "upstream_request_refused"] },
+]
 
 [[entry]]
 path = "plugins/codex/src/native_child.rs"

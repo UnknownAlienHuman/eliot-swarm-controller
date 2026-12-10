@@ -3,7 +3,10 @@
 The original HTTP/SSE shape review below used OpenCode v2.2.7 on 2026-11-23.
 Later private Windows Agent/Task, adoption and native-login evidence on v2.4.3–v2.4.4
 is recorded in the [current adapter contract](../swarm/implementation/plugins/opencode.md).
-The 2026-12-09 v2.4.6 source/doc review is not a new live qualification.
+The 2026-12-10 source review covers v2.5.1 (`d98c6c18`), not a new live qualification.
+Native MCP startup/reconnect/pooling and the planned removal of ordinary inherit's
+inventory launch gate are described in the adapter contract. The polling below
+still describes the current Eliot executable until P8b1 is implemented.
 The manifest reports the adapter package version. Select one installed
 HTTP/SSE API generation from its
 OpenAPI document (`GET /openapi.json`); do not mix generations after a 404. Source:
@@ -501,6 +504,11 @@ called `api.identity` through the `swarm` tool and reported principal
 tool-deferral surface, so deferred loading is unsupported.
 
 ## Native subagents (`native_subagents` deny)
+
+The denial defaults below describe the current executable. [P8g](../swarm/backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация)
+removes injected defaults and the Task-only forced denial, preserving native behavior
+when omitted and honoring an explicitly selected deny. It does not rewrite retained
+frozen profiles.
 
 Per-session mapping, verified on the installed OpenCode v2.2.7 server
 (`opencode --version` reports v2.2.7): the agent docs allow per-agent

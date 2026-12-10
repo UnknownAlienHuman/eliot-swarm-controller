@@ -8,7 +8,7 @@
 
 **Выход.** ACP session id, turn events, delivery result, stopped confirmation, общий error.
 
-**Статус проверки.** Документация и source ACP сверены 2026-12-09: schema v1 `1.36.1`, v2 `2.0.0-beta.5` от 07.12.2026; v2 остаётся Preview. Это версии schema packages, не значение wire protocolVersion и не версия Rust SDK. Действующий Antigravity использует ACP v1; его отдельные запускные результаты — в [Antigravity](antigravity.md). Новый v2 этим чтением не квалифицирован.
+**Статус проверки.** Сверка 10.12.2026: [schema v1 1.37.0](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v1.37.0) и [v2 2.0.0-beta.6](https://github.com/agentclientprotocol/agent-client-protocol/releases/tag/schema-v2.0.0-beta.6), опубликованные 09.12.2026; v2 остаётся Preview. Это версии schema packages, не значение wire protocolVersion и не версия Rust SDK. Действующий Antigravity использует ACP v1; его запускные результаты — в [Antigravity](antigravity.md). Новый v2 этим чтением не квалифицирован.
 
 ## Контракт API
 
@@ -20,6 +20,7 @@
 - ACP initialization and model discovery are capability/selector reads, not sign-in prechecks. A local adapter must not reject start or resume based on a separate login-status probe; native authentication errors remain native operation outcomes.
 - ACP v2 меняет смысл операций: ответ session/prompt подтверждает приём; завершение foreground work приходит как state_update с idle. session/cancel становится запросом; session/load заменяется session/resume с replayFrom. Окончание replay обозначается replay_complete. Initialize использует два общих поля: capabilities и обязательное info. Простая замена номера на 2 несовместима с обработкой v1.
 - Для текущего v1 сохраняются его формы initialize, load/resume и terminal response. Поддержку v2 добавлять только для реального потребителя отдельным переводом согласованного протокола; не создавать второй Runtime, журнал или очередь. При v2 idle завершает foreground work даже с неизвестной причиной, но не доказывает success, отмену или выход процесса. Native cursor хранится отдельно от Store cursor.
+- В свежих schemas стабилизирован optional session title. Он остаётся клиентской metadata и не влияет на запуск Task. Для будущего v2 decoder поля `usage_update.used` и `size` в beta.6 имеют patch-семантику: отсутствие сохраняет значение, null очищает, значение заменяет. В v1 поведение не меняется. Источники: [title](https://github.com/agentclientprotocol/agent-client-protocol/pull/3090), [usage patch](https://github.com/agentclientprotocol/agent-client-protocol/pull/3091).
 
 ## Инварианты
 

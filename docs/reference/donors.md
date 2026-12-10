@@ -23,7 +23,7 @@ Build/product tools remain included. These are not SLOC or equivalent product sc
 | Checkout | All selected source lines | After exclusions |
 | --- | ---: | ---: |
 | [Eliot Swarm](https://github.com/UnknownAlienHuman/eliot-swarm-controller/tree/f0814bc883a187571dbe0b8be3f8c030710f7134) (`f0814bc8`) | 522 418 | 521 919 |
-| [Helicon](https://github.com/HarjjotSinghh/helicon/tree/2bb8267945b5b557e178c12fe1219dd34dac0ec5) (`prod`, `2bb82679`) | 102 433 | 83 817 |
+| [Helicon](https://github.com/HarjjotSinghh/helicon/tree/2bb8267945b5b557e178c12fe1219dd34dac0ec5) (`prod`, manifest 0.23.7, `2bb82679`) | 102 433 | 83 817 |
 | [OpenAI Symphony](https://github.com/openai/symphony/tree/be10a1b79df723d6d7612b5651c8522704dafb2e) (`be10a1b7`) | 29 142 | 13 854 |
 | [ACPX](https://github.com/openclaw/acpx/tree/86988986991c5af56948ee9dee54fae66cfd7bad) (`86988986`) | 168 386 | 47 974 |
 | [Delta Claude plugin](https://github.com/zed-industries/delta-claude/tree/f08f8eb5ef8f55e26f0dc36bd3bb7be6f8eb9059) (`f08f8eb5`) | 36 657 | 20 125 |
@@ -33,7 +33,7 @@ Build/product tools remain included. These are not SLOC or equivalent product sc
 | [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator/tree/59139c054b74c836ac3465abe7784299361a52dc) (`59139c05`) | 2 184 963 | 1 033 675 |
 | [Basalt upstream](https://github.com/jesdga95/basalt/tree/a48a775545bdcb2772f866669ea5b3cc3f93a512) (`a48a7755`) | 530 235 | 370 165 |
 | [OpenCodex 2.100.18](https://github.com/lidge-jun/opencodex/tree/95c1fd4b92930f85b7160437a861b2306dd50261) (`95c1fd4b`) | 2 361 880 | 974 105 |
-| [OpenCodex development](https://github.com/lidge-jun/opencodex/tree/202d93b9593928ba81e0323fbde30926f1449e4f) (`dev`, `202d93b9`) | 2 377 809 | 979 800 |
+| [OpenCodex 2.100.19](https://github.com/lidge-jun/opencodex/tree/202d93b9593928ba81e0323fbde30926f1449e4f) (`202d93b9`, measured before its release) | 2 377 809 | 979 800 |
 | [OpenAI Codex](https://github.com/openai/codex/tree/9eeec3ba020abf53d4b0192ad689ed9c917eb6f8) (`9eeec3ba`) | 2 680 686 | 1 122 914 |
 
 Languages/extensions: `.astro, .bash, .bat, .c, .cc, .cjs, .cmd, .cpp, .cs, .cts, .cu, .cuh, .cxx, .ex, .exs, .go, .h, .hpp, .inc, .java, .js, .jsx, .kt, .kts, .lua, .m, .mjs, .mm, .mts, .php, .proto, .ps1, .py, .pyi, .rb, .rs, .sh, .sql, .svelte, .swift, .ts, .tsx, .vue, .zsh`.
@@ -52,7 +52,7 @@ count includes 46 120 lines under `landing/`; excluding that site gives 37 697,
 a different product boundary, not the number to substitute in the table. Eliot's
 Muse plugin totals 16 470 Rust lines, including its 157-line binding to shared
 native stdio. Replacing that small binding with the complete SDK is not a proven
-reduction. The OpenCodex release and development revisions are separate snapshots;
+reduction. The two OpenCodex release revisions are separate snapshots;
 neither is an installed harness qualification.
 
 Use the relevant small mechanism, not the donor's whole source tree:
@@ -190,12 +190,16 @@ runtime-verified. This comparison neither imports code nor adds dependencies.
 
 ## Helicon and updated OpenCodex, 2026-12-10
 
-Helicon's inspected `prod` is [`2bb82679`](https://github.com/HarjjotSinghh/helicon/tree/2bb8267945b5b557e178c12fe1219dd34dac0ec5),
-manifest 0.23.7, locked Muse SDK 1.4.25. Its advertised `main` and tags are older
-than this source revision; the current official Muse SDK source remains
+Helicon's current inspected release is [0.23.8, `84646d22`](https://github.com/HarjjotSinghh/helicon/tree/84646d227bdd5aa4e80728675c673e1ea2a8bf83),
+published 2026-12-10, with Muse SDK 1.4.28. The source-size table retains its earlier
+`2bb82679` snapshot. The transport/session/view-tail files below are unchanged between
+these two revisions; the server delta reports a failed port bind cleanly. SDK upgrade,
+UI/accessibility fixes and packaging do not introduce a new session-recovery mechanism.
+The official Muse SDK source remains
 [`1.4.28/98e9647d`](https://github.com/meta-models/muse-code-sdk/tree/98e9647d51652e3cc0a8cffc28b360617f14fe2c).
-OpenCodex's latest inspected release is [2.100.18](https://github.com/lidge-jun/opencodex/releases/tag/v2.100.18),
-`95c1fd4b`; development commit `202d93b9` is dated 2026-12-10 05:53 UTC.
+OpenCodex's current release is [2.100.19, `202d93b9`](https://github.com/lidge-jun/opencodex/releases/tag/v2.100.19),
+published 2026-12-10 07:30 UTC; this is the same revision previously inspected as `dev`.
+The prior 2.100.18/`95c1fd4b` anchors below retain the provenance of their findings.
 The inspected changes below are source evidence, not a live qualification of either donor.
 
 | Mechanism / source | Existing Eliot owner and decision |
@@ -211,6 +215,22 @@ OpenCodex #9410's ten-line bracket-suffix helper is also not a universal model
 normalizer: Eliot already carries exact provider/model identity and a separate native
 variant. Trimming an opaque selector would change its meaning. The readiness contract
 was rechecked separately in [the existing proxy document](../harnesses/opencodex.md).
+
+OpenCodex 2.100.19's [replay-refusal projection](https://github.com/lidge-jun/opencodex/blob/202d93b9593928ba81e0323fbde30926f1449e4f/structure/data-planes/replay-refusals.md#client-projection)
+exposes a real boundary bug: Codex 0.175.0 drops the custom reason from a generic
+HTTP 429, while Eliot interprets that remaining status as rate-limit and pre-work
+evidence. P8a corrects the existing classifier, preserving uncertain effects and
+explicit native limit codes. The [Codex contract](../swarm/implementation/plugins/codex.md#инварианты-и-отказы)
+records the complete source chain and the unavoidable loss of plain-429 specificity.
+No additional replay service or proxy-specific header parser is introduced.
+
+OpenCode [2.5.1/`d98c6c18`](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2)
+adds no reason for another Swarm service: native [MCP connection selection](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/index.ts#L900-L912)
+already owns compatible remote pooling, startup and reconnect. P8b1 removes
+ordinary inherit's blocking MCP inventory polling at Eliot's existing adapter boundary.
+Effective Swarm transport identity remains distinct from connectivity. Native
+[`provider.quota` / `retryAfterMs`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session/to-session-error.ts)
+already fit Eliot's terminal restriction path; no copied quota parser or retry loop.
 
 ## Reuse procedure
 
