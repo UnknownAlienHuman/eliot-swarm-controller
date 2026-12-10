@@ -637,8 +637,14 @@ impl DesktopApp {
                                 .spacing(tokens::spacing::ROW_GAP)
                                 .children((
                                     text_action("Repair settings", ShellMsg::RepairSettings),
-                                    text_action("Open config.toml", ShellMsg::OpenStartupConfig),
-                                    text_action("Open log", ShellMsg::OpenStartupLog),
+                                    text_action(
+                                        "Open config.toml in default app",
+                                        ShellMsg::OpenStartupConfig,
+                                    ),
+                                    text_action(
+                                        "Open log in default app",
+                                        ShellMsg::OpenStartupLog,
+                                    ),
                                     controls::text_button()
                                         .automation_name(format!("Open data folder: {data_dir}"))
                                         .on_click(shell(ShellMsg::OpenDataFolder))

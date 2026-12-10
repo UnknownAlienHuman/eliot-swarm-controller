@@ -7170,5 +7170,5 @@ why = "The audit traced this existing shared boundary; no new owner is needed."
 src = "checked"
 edits = [
   { stage = 12, what = "P10h I/O: resolve and open paths through the existing background worker; keep Explorer and default-app behavior distinct." },
-  { stage = 12, what = "P10h remaining: open a true text editor, name default-app open separately, and remove only the replaced interpreter blacklist.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:165-213"] },
+  { stage = 12, what = "P10h editor: launch system Notepad on the contained file without extension associations; label existing default-app actions explicitly.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:162-209"] },
 ]

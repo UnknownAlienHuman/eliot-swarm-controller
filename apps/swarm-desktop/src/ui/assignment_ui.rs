@@ -1787,10 +1787,10 @@ pub(super) fn summary_panel(
                 format!("{at_once} · {}", capacity.live)
             };
             let edit: View = controls::text_button()
-                .automation_name("Edit capacity in config.toml")
+                .automation_name("Open config.toml in default app")
                 .on_click(context.message(Message::Settings(SettingsMsg::OpenConfig)))
-                .content(controls::link_content("Edit"))
-                .tooltip("Capacity is set in config.toml ([capacity])");
+                .content(controls::link_content("Open config"))
+                .tooltip("Open config.toml in the default app to view [capacity]");
             rows.push(KeyedView::new(
                 "capacity",
                 Grid::new()

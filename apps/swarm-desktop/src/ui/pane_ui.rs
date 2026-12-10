@@ -1616,7 +1616,7 @@ impl DesktopApp {
     }
 
     /// The selected file (§11.1): its path, state, counts and rename or
-    /// mode; Open in editor, Open folder, Copy path and Copy diff; then its
+    /// mode; Open in Notepad, Open folder, Copy path and Copy diff; then its
     /// patch, or the short state that stands for it (binary, larger than
     /// one read, rename or mode only, empty, being read, gone, failed).
     fn selected_file(
@@ -1676,18 +1676,18 @@ impl DesktopApp {
                     "open",
                     controls::outlined()
                         .is_enabled(state != "Deleted")
-                        .automation_name(format!("Open {path} in its editor"))
+                        .automation_name(format!("Open {path} in Notepad"))
                         .on_click(
                             context.message(Message::Pane(PaneMsg::OpenFile(path.to_owned()))),
                         )
                         .content(controls::icon_label(
                             controls::glyph::EXTERNAL,
-                            "Open in editor",
+                            "Open in Notepad",
                         ))
                         .tooltip(if state == "Deleted" {
                             "The file is deleted"
                         } else {
-                            "Open with its default app"
+                            "Open as text in Windows Notepad"
                         }),
                 ),
                 KeyedView::new(
@@ -1754,7 +1754,7 @@ impl DesktopApp {
                 "Binary file: Swarm names it here and does not show its content.",
             ),
             Ok(_) if file.truncated => super::page_ui::quiet(format!(
-                "This file's patch is larger than one read ({} KiB, {} files, {} hunks), so Swarm shows none of it here. Open in editor shows the whole file.",
+                "This file's patch is larger than one read ({} KiB, {} files, {} hunks), so Swarm shows none of it here. Open in Notepad to view the whole file.",
                 MAX_DIFF_TEXT_BYTES / 1024,
                 MAX_DIFF_TEXT_FILES,
                 MAX_DIFF_TEXT_HUNKS
