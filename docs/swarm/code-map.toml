@@ -6423,7 +6423,7 @@ target = "plugins/muse-code.md"
 take = "journal retention, source publication and active runtime evidence"
 why = "Scope MSP facts to the existing Task journal and publish them through the authenticated shared Runtime attachment."
 src = "checked"
-edits = [{ stage = 12, what = "P8c2: use the existing SDK Task publisher and settlement wait; remove the local 57-LF publication loop, not the 312-LF native Task source. Port watch notification and closed-attachment outcomes explicitly; preserve clocks, redaction, batch identity and pending receipts.", refs = ["plugins/muse/src/events/task.rs:239-311", "crates/eliot-plugin/src/peer/task_source.rs:15-91", "plugins/opencode/src/host/task.rs:841", "plugins/antigravity/src/task.rs:66"], symbols = ["events::task::publish", "TaskSource::require_settled"] }]
+edits = [{ stage = 12, what = "P8c2: reuse the SDK Task publisher and settlement wait. Keep native clock, redaction, exact batch identity and retained frames.", refs = ["plugins/muse/src/events/task.rs:90-103", "plugins/muse/src/events/task.rs:244-252", "crates/eliot-plugin/src/peer/task_source.rs:15-94"], symbols = ["TaskSource::new", "TaskSource::require_settled"] }]
 
 [[entry]]
 path = "plugins/muse/src/host/start.rs"
@@ -6799,9 +6799,9 @@ fate = "keep"
 stage = 12
 target = "runtime.md"
 take = "Reuse ordered Task source publication and receipt settlement across daemon attachments."
-why = "Antigravity and OpenCode publish retained Task source frames through one ordered acknowledgement loop."
+why = "Antigravity, OpenCode and Muse publish retained Task source frames through one ordered acknowledgement loop."
 src = "checked"
-edits = [{ stage = 12, what = "P8c2: reuse this existing publisher for Muse. Preserve reconnect/ordered ACK/readback and make the caller's expected channel-close outcome explicit; do not add a second generic publisher or journal.", refs = ["crates/eliot-plugin/src/peer/task_source.rs:15-91", "plugins/muse/src/events/task.rs:255-311"], symbols = ["peer::task_source::publish", "peer::task_source::require_settled", "PublicationErrors"] }]
+edits = [{ stage = 12, what = "P8c2: after publisher closure, prove settlement from journal exhaustion, never from channel closure alone.", refs = ["crates/eliot-plugin/src/peer/task_source.rs:15-94", "plugins/muse/src/events/task.rs:244-252"], symbols = ["peer::task_source::publish", "peer::task_source::require_settled", "PublicationErrors"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/peer/journal.rs"

@@ -24,9 +24,12 @@ pub async fn require_settled(
         if journal.pending().await?.is_empty() {
             return Ok(());
         }
-        if timeout_at(until, published.changed()).await.is_err() || published.has_changed().is_err()
-        {
-            return Err(Error::new(ErrorCode::Unknown, unacknowledged));
+        match timeout_at(until, published.changed()).await {
+            Ok(Ok(())) => continue,
+            // The final durable ACK can race the notification channel closing.
+            // Only an empty journal proves settlement, not sender closure.
+            Ok(Err(_)) if journal.pending().await?.is_empty() => return Ok(()),
+            _ => return Err(Error::new(ErrorCode::Unknown, unacknowledged)),
         }
     }
 }
