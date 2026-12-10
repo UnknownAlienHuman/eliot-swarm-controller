@@ -5,6 +5,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::path::Path;
 
+#[cfg(windows)]
 use crate::common::OrJsonError;
 
 #[cfg(windows)]

@@ -83,7 +83,6 @@ mod profiles;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows UI"))]
 mod quota;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows UI"))]
-#[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows UI"))]
 mod settings;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows UI"))]
 mod settings_model;
