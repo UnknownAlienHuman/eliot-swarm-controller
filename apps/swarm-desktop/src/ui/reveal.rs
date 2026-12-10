@@ -499,10 +499,75 @@ pub(super) fn path_button(name: &str, open: Callback<()>) -> View {
 }
 
 impl DesktopApp {
-    /// Open `path` in Explorer; a failure stays under the path's row until
-    /// the next open.
-    pub(super) fn reveal_path(&mut self, item: String, path: String) {
-        self.revealed = reveal(&path).err().map(|note| (item, note));
+    /// Resolve and open the path off the UI thread. Keep completion tied
+    /// to the clicked row, or to the menu notice if there was no row link.
+    pub(super) fn reveal_path(
+        &mut self,
+        item: Option<String>,
+        path: String,
+        context: &ComponentContext<Self>,
+    ) {
+        let menu = item.is_none();
+        self.open_path_background(
+            item,
+            move || {
+                reveal(&path).map_err(|error| {
+                    if menu {
+                        format!("Open in Explorer ({}): {error}", nav::display_path(&path))
+                    } else {
+                        error
+                    }
+                })
+            },
+            context,
+        );
+    }
+
+    pub(super) fn open_default_path(&mut self, path: PathBuf, context: &ComponentContext<Self>) {
+        self.open_path_background(
+            None,
+            move || {
+                open_with_default_app(&path).map_err(|error| {
+                    format!(
+                        "Open with default app ({}): {error}",
+                        nav::display_path(&path.to_string_lossy())
+                    )
+                })
+            },
+            context,
+        );
+    }
+
+    fn open_path_background(
+        &mut self,
+        item: Option<String>,
+        open: impl FnOnce() -> Fallible<()> + Send + 'static,
+        context: &ComponentContext<Self>,
+    ) {
+        self.reveal_epoch += 1;
+        let epoch = self.reveal_epoch;
+        if item.is_some() {
+            self.revealed = None;
+        }
+        let _task = context.spawn_background(move |_| Message::RevealFinished(epoch, item, open()));
+    }
+
+    pub(super) fn reveal_finished(
+        &mut self,
+        epoch: u64,
+        item: Option<String>,
+        result: Fallible<()>,
+    ) {
+        if epoch != self.reveal_epoch {
+            return;
+        }
+        if let Err(note) = result {
+            if let Some(item) = item {
+                self.revealed = Some((item, note));
+            } else {
+                self.alert(note);
+            }
+        }
     }
 
     /// The message a path click sends.

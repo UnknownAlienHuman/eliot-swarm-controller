@@ -928,12 +928,11 @@ impl DesktopApp {
                 self.shell_update(ShellMsg::ProjectPicked(checkout.clone()), context);
             }
             (Action::OpenFolder, Target::Project { checkout, .. }) => {
-                let checkout = checkout.clone();
-                self.open_folder(&checkout);
+                self.reveal_path(None, checkout.clone(), context);
             }
             (Action::OpenFolder, Target::Agent(agent)) => {
                 if let Some(folder) = agent_folder(agent) {
-                    self.open_folder(folder);
+                    self.reveal_path(None, folder.to_owned(), context);
                 }
             }
             (Action::Expand | Action::Collapse, Target::Project { key, .. }) => {
@@ -1628,16 +1627,6 @@ impl Component for AttachRows {
                     .content(StackPanel::new().keyed_children(rows)),
             ))
             .into()
-    }
-}
-
-impl DesktopApp {
-    /// The menu's Open folder: a folder that is gone says so above the
-    /// composer (the menu has closed).
-    fn open_folder(&mut self, path: &str) {
-        if let Err(note) = super::reveal::reveal(path) {
-            self.alert(note);
-        }
     }
 }
 

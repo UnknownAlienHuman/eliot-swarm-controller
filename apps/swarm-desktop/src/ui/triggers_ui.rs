@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub(super) enum TriggersMsg {
-    Loaded(u64, Fallible<TriggersGetResponse>),
+    Loaded(u64, PathBuf, Fallible<TriggersGetResponse>),
     DraftChanged(String),
     Save,
     Saved(String, eliot_core::Result<TriggersEditResponse>),
     ReloadAccepted,
-    RunFolder(String),
-    FolderRunFinished(String, String, Fallible<String>),
+    RunFolder(PathBuf, String, i64),
+    FolderRunFinished(PathBuf, String, i64, String),
     Refresh,
 }
 
@@ -33,7 +33,9 @@ pub(super) struct TriggersState {
     /// Revision the unsaved draft edits, independent of later reads.
     draft_revision: Option<i64>,
     read_error: Option<String>,
-    folder_run_busy: Option<String>,
+    folder_run_busy: Option<(PathBuf, String, i64)>,
+    /// Root and revision of the accepted definition read for Run now.
+    folder_read: Option<(PathBuf, i64)>,
     sequence: u64,
 }
 
@@ -112,7 +114,7 @@ impl DesktopApp {
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(eliot_client::get_triggers(&data_dir))
                 .map_err(|error| error.user_message());
-            Message::Triggers(TriggersMsg::Loaded(sequence, result))
+            Message::Triggers(TriggersMsg::Loaded(sequence, data_dir, result))
         });
     }
 
@@ -122,13 +124,19 @@ impl DesktopApp {
         context: &ComponentContext<Self>,
     ) {
         match message {
-            TriggersMsg::Loaded(sequence, result) if sequence == self.triggers.sequence => {
+            TriggersMsg::Loaded(sequence, data_dir, result)
+                if sequence == self.triggers.sequence
+                    && self.data_dir.as_ref().ok() == Some(&data_dir) =>
+            {
                 match result {
-                    Ok(read) => self.triggers.apply_read(read),
+                    Ok(read) => {
+                        self.triggers.folder_read = Some((data_dir, read.triggers_rev));
+                        self.triggers.apply_read(read);
+                    }
                     Err(error) => self.triggers.read_error = Some(error),
                 }
             }
-            TriggersMsg::Loaded(_, _) => {}
+            TriggersMsg::Loaded(..) => {}
             TriggersMsg::DraftChanged(text) => {
                 if !self.triggers.busy() && self.triggers.draft != text {
                     self.triggers.draft_revision = self.triggers.edit_revision();
@@ -145,6 +153,7 @@ impl DesktopApp {
                 self.ledger.settle(&key, &result);
                 match result {
                     Ok(receipt) => {
+                        self.triggers.folder_read = None;
                         self.triggers.apply_receipt(receipt);
                         self.triggers.status =
                             Some("Accepted trigger definition saved.".to_owned());
@@ -168,36 +177,53 @@ impl DesktopApp {
                     self.triggers.status = None;
                 }
             }
-            TriggersMsg::RunFolder(trigger_id) => self.run_folder_trigger(trigger_id, context),
-            TriggersMsg::FolderRunFinished(trigger_id, mutation_id, result) => {
-                if self.triggers.folder_run_busy.as_deref() == Some(trigger_id.as_str()) {
-                    self.triggers.folder_run_busy = None;
+            TriggersMsg::RunFolder(data_dir, trigger_id, revision) => {
+                self.run_folder_trigger(data_dir, trigger_id, revision, context);
+            }
+            TriggersMsg::FolderRunFinished(data_dir, trigger_id, revision, status) => {
+                if !matches!(&self.triggers.folder_run_busy,
+                    Some((root, busy, rev)) if root == &data_dir && busy == &trigger_id && *rev == revision)
+                {
+                    return;
                 }
-                self.triggers.folder_run_status.insert(
-                    trigger_id,
-                    match result {
-                        Ok(task_id) => format!("Admitted Task {task_id} with receipt {mutation_id}."),
-                        Err(error) => format!(
-                            "Folder intake did not settle: {error}. Retry keeps receipt {mutation_id}."
-                        ),
-                    },
-                );
+                self.triggers.folder_run_busy = None;
+                if self.data_dir.as_ref().ok() != Some(&data_dir) {
+                    self.alert(format!(
+                        "Folder intake for {trigger_id} in {}: {status}",
+                        data_dir.display()
+                    ));
+                    return;
+                }
+                let status = if self.triggers.revision == Some(revision) {
+                    status
+                } else {
+                    format!("{status} (trigger revision {revision})")
+                };
+                self.triggers.folder_run_status.insert(trigger_id, status);
             }
             TriggersMsg::Refresh => self.load_triggers(context),
         }
     }
 
-    fn run_folder_trigger(&mut self, trigger_id: String, context: &ComponentContext<Self>) {
-        if self.triggers.folder_run_busy.is_some() {
+    fn folder_run_basis(&self) -> Option<(&PathBuf, i64)> {
+        let (root, revision) = self.triggers.folder_read.as_ref()?;
+        (self.data_dir.as_ref().ok() == Some(root) && self.triggers.revision == Some(*revision))
+            .then_some((root, *revision))
+    }
+
+    fn run_folder_trigger(
+        &mut self,
+        data_dir: PathBuf,
+        trigger_id: String,
+        revision: i64,
+        context: &ComponentContext<Self>,
+    ) {
+        if self.triggers.busy()
+            || self.triggers.folder_run_busy.is_some()
+            || self.folder_run_basis() != Some((&data_dir, revision))
+        {
             return;
         }
-        let Some(revision) = self.triggers.revision else {
-            self.triggers.folder_run_status.insert(
-                trigger_id,
-                "Read the accepted definition before running intake.".to_owned(),
-            );
-            return;
-        };
         let Some(trigger) = self.triggers.definition.as_ref().and_then(|definition| {
             definition
                 .triggers
@@ -209,33 +235,38 @@ impl DesktopApp {
         if !trigger.enabled || trigger.folder.is_none() {
             return;
         }
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
-        };
-        let pending = match PendingFolderIntake::open(&data_dir, &trigger_id, revision) {
-            Ok(pending) => pending,
-            Err(error) => {
-                self.triggers.folder_run_status.insert(trigger_id, error);
-                return;
-            }
-        };
-        self.triggers.folder_run_busy = Some(trigger_id.clone());
-        let mutation_id = pending.id.clone();
+        self.triggers.folder_run_busy = Some((data_dir.clone(), trigger_id.clone(), revision));
         let _task = context.spawn_background(move |_| {
-            let mut pending = pending;
-            let result = client::block_on(eliot_client::folder_intake(
-                &data_dir,
-                mutation_id.clone(),
-                trigger_id.clone(),
-                revision,
-                None,
-            ))
-            .map_err(|error| error.user_message())
-            .and_then(|receipt| pending.clear().map(|()| receipt.task_id));
+            let status = match PendingFolderIntake::open(&data_dir, &trigger_id, revision) {
+                Ok(mut pending) => {
+                    let id = pending.id.clone();
+                    match client::block_on(eliot_client::folder_intake(
+                        &data_dir,
+                        id.clone(),
+                        trigger_id.clone(),
+                        revision,
+                        None,
+                    )) {
+                        Ok(receipt) => {
+                            let admitted =
+                                format!("Admitted Task {} with receipt {id}.", receipt.task_id);
+                            match pending.clear() {
+                                Ok(()) => admitted,
+                                Err(warning) => {
+                                    format!("{admitted} Local cleanup warning: {warning}.")
+                                }
+                            }
+                        }
+                        Err(error) => format!(
+                            "Folder intake did not settle: {}. Retry keeps receipt {id}.",
+                            error.user_message(),
+                        ),
+                    }
+                }
+                Err(error) => error,
+            };
             Message::Triggers(TriggersMsg::FolderRunFinished(
-                trigger_id,
-                mutation_id,
-                result,
+                data_dir, trigger_id, revision, status,
             ))
         });
     }
@@ -472,16 +503,23 @@ impl DesktopApp {
             details.push("Disabled by owner".to_owned());
         }
         let run = trigger.folder.as_ref().map(|_| {
+            let basis = self.folder_run_basis();
+            let clicked = basis.map_or(Message::Menu(MenuMsg::Ignored), |(root, revision)| {
+                Message::Triggers(TriggersMsg::RunFolder(
+                    root.clone(),
+                    trigger.id.clone(),
+                    revision,
+                ))
+            });
             let button = controls::outlined()
                 .automation_name(format!("Run folder intake for {}", trigger.id))
                 .is_enabled(
                     trigger.enabled
+                        && basis.is_some()
                         && !self.triggers.busy()
                         && self.triggers.folder_run_busy.is_none(),
                 )
-                .on_click(context.message(Message::Triggers(TriggersMsg::RunFolder(
-                    trigger.id.clone(),
-                ))))
+                .on_click(context.message(clicked))
                 .content(controls::label("Run now"));
             button.into()
         });
@@ -547,12 +585,15 @@ impl PendingFolderIntake {
         if id.is_empty() {
             id = client::new_mutation_id();
             file.write_all(id.as_bytes())
-                .and_then(|()| file.sync_all())
                 .map_err(|error| format!("Could not save the folder intake receipt: {error}"))?;
         } else {
             id.parse::<ulid::Ulid>()
                 .map_err(|_| "The saved folder intake receipt is invalid.".to_owned())?;
         }
+        // Reopening bytes after a prior failed sync is not proof they were
+        // durable. Recheck before this receipt can authorize dispatch.
+        file.sync_all()
+            .map_err(|error| format!("Could not sync the folder intake receipt: {error}"))?;
         Ok(Self { file, id })
     }
 

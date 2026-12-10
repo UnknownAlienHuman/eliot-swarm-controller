@@ -287,6 +287,7 @@ enum Message {
     Pane(pane_ui::PaneMsg),
     /// Open a path in File Explorer (any path row's click).
     Reveal(String, String),
+    RevealFinished(u64, Option<String>, Fallible<()>),
 }
 
 /// The input to the single desktop window: the workspace, the saved window
@@ -433,6 +434,7 @@ struct DesktopApp {
     /// The path whose last open in Explorer failed, and why (shown under
     /// that path's row).
     revealed: Option<(String, String)>,
+    reveal_epoch: u64,
 }
 
 impl DesktopApp {
@@ -1066,6 +1068,7 @@ impl Component for DesktopApp {
             bulk_seq: 0,
             missing_cleanup: HashMap::new(),
             revealed: None,
+            reveal_epoch: 0,
         };
         if let Err(error) = crate::elements::install() {
             app.status = error;
@@ -1113,7 +1116,10 @@ impl Component for DesktopApp {
             Message::Bulk(msg) => self.bulk_update(msg, context),
             Message::Goal(msg) => self.goal_update(msg, context),
             Message::Pane(msg) => self.pane_update(msg, context),
-            Message::Reveal(item, path) => self.reveal_path(item, path),
+            Message::Reveal(item, path) => self.reveal_path(Some(item), path, context),
+            Message::RevealFinished(epoch, item, result) => {
+                self.reveal_finished(epoch, item, result)
+            }
         }
         // A place opened from the compact window's navigation pane closes it.
         if self.nav.overlay_open && self.location() != here {

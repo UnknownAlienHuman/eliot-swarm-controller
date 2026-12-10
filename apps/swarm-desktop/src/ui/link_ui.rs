@@ -456,18 +456,15 @@ impl DesktopApp {
 
     /// Open a file of the data directory (its path parts), or show the
     /// folder itself (no parts); say why not when that fails.
-    pub(super) fn open_in_data_dir(&mut self, parts: &[&str]) {
+    pub(super) fn open_in_data_dir(&mut self, parts: &[&str], context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        let opened = if parts.is_empty() {
-            super::reveal::reveal(&data_dir.to_string_lossy())
+        if parts.is_empty() {
+            self.reveal_path(None, data_dir.to_string_lossy().into_owned(), context);
         } else {
             let path = parts.iter().fold(data_dir, |path, part| path.join(part));
-            super::reveal::open_with_default_app(&path)
-        };
-        if let Err(error) = opened {
-            self.alert(error);
+            self.open_default_path(path, context);
         }
     }
 

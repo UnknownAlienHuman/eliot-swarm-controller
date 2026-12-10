@@ -2257,7 +2257,7 @@ fn path_actions(part: &str, paths: &[String], callbacks: &RowCallbacks) -> Optio
                     open.call((item.clone(), target.clone()));
                 })
                 .content(crate::controls::file_chip_content(
-                    file_glyph(resolved),
+                    crate::controls::glyph::FILE,
                     &name,
                 ))
                 .tooltip(resolved.clone()),
@@ -2285,15 +2285,6 @@ fn path_actions(part: &str, paths: &[String], callbacks: &RowCallbacks) -> Optio
             ]))
             .into(),
     )
-}
-
-/// A folder's glyph for a folder, else a file's.
-fn file_glyph(path: &str) -> &'static str {
-    if std::path::Path::new(path).is_dir() {
-        crate::controls::glyph::FOLDER
-    } else {
-        crate::controls::glyph::FILE
-    }
 }
 
 /// The files the owner attached to a message: chips under the bubble, at
