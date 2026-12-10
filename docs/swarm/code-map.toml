@@ -493,6 +493,7 @@ why = "Backlog stage 7 preserves project assignment/transfer with the manager le
 src = "checked"
 edits = [
   { stage = 7, what = "Keep the Project note and per-recipient result for ordinary Agents.", refs = ["apps/swarm-desktop/src/ui/assignment_ui.rs:27", "apps/swarm-desktop/src/ui/assignment_ui.rs:455"] },
+  { stage = 12, what = "P10b: an old Loaded read cannot overwrite a newer mutation snapshot; preserve a required refresh after the in-flight read. Reuse existing identity/revision binding.", refs = ["apps/swarm-desktop/src/ui/assignment_ui.rs:266-269", "apps/swarm-desktop/src/ui/assignment_ui.rs:342-362", "apps/swarm-desktop/src/ui/assignment_ui.rs:470-485"] },
 ]
 
 [[entry]]
@@ -525,6 +526,9 @@ target = "migration.md"
 take = "preserve move/reparent dialog for ordinary chat Agent trees; never reinterpret it as reparenting a Task child after split"
 why = "migration.md:49 keeps ordinary chat without Git Task; move_ui submits the Agent-bound reparent contract through a client worker"
 src = "checked"
+edits = [
+  { stage = 12, what = "P10b: bind search and mutation replies to the original dialog/request instance. An answer for closed dialog A must not close or relabel reopened B, including reopen for the same Agent.", refs = ["apps/swarm-desktop/src/ui/move_ui.rs:76-85", "apps/swarm-desktop/src/ui/move_ui.rs:123-162"] },
+]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui/worktrees.rs"
@@ -2300,6 +2304,7 @@ take = "матч диспетчера генерируется из METHODS (rou
 why = "реестр METHODS уже покрывает матч диспетчера; сам файл остаётся"
 src = "checked"
 edits = [
+  { stage = 12, what = "P1/P2: give each migrated operation immutable input and only its existing Store, Runtime and Workspace dependencies. Stop passing the whole RouterInner into that operation; retain the same compound Store transaction and post-COMMIT dispatch, without a new service container.", refs = ["crates/eliot-daemon/src/router.rs:250-341", "crates/eliot-daemon/src/rpc_latency.rs:135-295"], symbols = ["RouterInner", "StoreGuard"] },
   { stage = 12, what = "Move folder timer arbitration to the trigger checkpoint and ordinary admission. Preserve the admitted folder brief and frozen check requirements.", refs = ["crates/eliot-daemon/src/router.rs:5253", "crates/eliot-daemon/src/router.rs:5263", "crates/eliot-daemon/src/router.rs:5666"] },
   { stage = 9, what = "Measure command admission from daemon ingress through the Store commit. Preserve exact command readback, writer health and post-COMMIT publication if admission moves.", refs = ["crates/eliot-daemon/src/router.rs:2247", "crates/eliot-daemon/src/router.rs:2250", "crates/eliot-daemon/src/router.rs:2254", "crates/eliot-daemon/src/router.rs:2265", "crates/eliot-daemon/src/router.rs:2315", "crates/eliot-daemon/src/router.rs:2375"], symbols = ["RouterInner", "Router::new", "rpc_agent_archive", "task_fact", "handle_authorized", "request_force", "force_owned_processes", "recover_workspaces", "recover_accepted_commands", "recover_restart_agents", "wait_restart_resume_workers", "prepare_restart_resume", "report_restart_resume_blocked", "mark_admission_preflight", "submit_decoded", "replay_command_submission", "submit_git_integrate", "retained_git_integrate_submit", "prepare_git_integrate_submission", "submit_git_fetch", "submit_attention_event", "retained_git_fetch_submit", "issue_run_credential", "prepare_git_fetch_submission", "load_git_publish_facts", "project_rule_target_snapshot", "verify_project_rule_submission_target_generation", "authorize_submission_scope", "prepare_submission_with_routing", "verify_native_control_target", "check_safe_point_steer_target", "hydrate_retained_launch", "hydrate_retained_attach", "hydrate_detach_generation", "freeze_launch_admission", "freeze_project_command_guards", "freeze_launch_profile", "provider_holds", "provider_clear_hold", "project_get", "project_list", "workspace_list", "rule_get", "timer_get", "initialize_rules", "reconcile_configured_projects", "rule_processing", "settle_rule_backlog", "get_rule_timer", "list_due_rule_timers", "replay_rule_timer_slot", "commit_rule_timer_slot", "rule_high_water", "read_rule_events", "replay_rule_event_action", "advance_rule_cursor", "recover_rule_children", "command_get", "observe_heavy", "harness_doctor", "agent_history", "retained_observe_subject_page", "agent_get", "session_usage", "advisory_agent_readbacks", "agent_processes", "agent_git", "agent_edits", "agent_stats", "usage_summary", "agent_list", "agent_result", "turn_get", "readable_var_scopes", "events_bounds", "wait_snapshot", "read_filtered", "shutdown", "restart_status", "restart_shutdown", "expire_restart_lease", "admit_script_output", "prepare_script_output", "Router::settle", "settle_stop_with_proof", "forget_token_if_revoked", "note_unknown_if_uncertain", "clear_terminal_unknown_cache", "mask_unknown_turns"] },
   { stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_rpc"] },
@@ -2554,6 +2559,7 @@ edits = [
   { stage = 7, what = "Project Task cleanup from Workspace and IntegrationStep, with a current cleanup Gate and exact ownership readback. Preserve independent ordinary Agent cleanup.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:1736", "crates/eliot-daemon/src/router/cleanup.rs:20", "crates/eliot-daemon/src/router/cleanup.rs:21", "crates/eliot-daemon/src/router/cleanup.rs:3024"], symbols = ["crate::router::cleanup::projects", "crate::router::cleanup::projects::apply_project_registrations", "crate::router::cleanup::projects::plan_project_registrations", "crate::router::cleanup::reconciliation"] },
   { stage = 7, what = "Keep project and Agent cleanup plans and durable apply readback.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:1736", "crates/eliot-daemon/src/router/cleanup.rs:2994", "crates/eliot-daemon/src/router/cleanup.rs:3024"] },
   { stage = 5, what = "Reuse owned path and ref custody in the journaled Task Workspace cleanup. Keep legacy Agent cleanup on its current custody until migration.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:3482", "crates/eliot-daemon/src/router/cleanup.rs:3692", "crates/eliot-daemon/src/router/cleanup.rs:3727", "crates/eliot-daemon/src/router/cleanup.rs:3928", "crates/eliot-daemon/src/router/cleanup.rs:4002", "crates/eliot-daemon/src/router/cleanup.rs:4049"], symbols = ["cleanup_remove_worktree", "pin_local_branch_tip", "delete_local_branch", "delete_remote_branch", "remote_branch_present"] },
+  { stage = 12, what = "P9e early native subtree slice: prepare descendants via existing read-only native reader, commit subject before DELETE, then reconcile all affected IDs through original apply owner. Preserve terminal Swarm-created Agent quiescence and other active/attached bindings. Do not add Task native archive lifecycle.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:3921-3955", "crates/eliot-daemon/src/router/cleanup.rs:3973-4105"] },
 ]
 
 [[entry]]
@@ -2603,6 +2609,7 @@ src = "checked"
 edits = [
   { stage = 9, what = "Use the writer for cleanup job admission and progress, with committed status reads.", refs = ["crates/eliot-daemon/src/router/cleanup/jobs.rs:39", "crates/eliot-daemon/src/router/cleanup/jobs.rs:69", "crates/eliot-daemon/src/router/cleanup/jobs.rs:96", "crates/eliot-daemon/src/router/cleanup/jobs.rs:158", "crates/eliot-daemon/src/router/cleanup/jobs.rs:241", "crates/eliot-daemon/src/router/cleanup/jobs.rs:360", "crates/eliot-daemon/src/router/cleanup/jobs.rs:386", "crates/eliot-daemon/src/router/cleanup/jobs.rs:412"], symbols = ["cleanup_apply", "cleanup_apply_all", "cleanup_status", "run_cleanup_page", "apply_bulk_page", "persist_bulk_status"] },
   { stage = 7, what = "Project Task cleanup from Workspace and IntegrationStep, with a current cleanup Gate and exact ownership readback. Preserve independent ordinary Agent cleanup.", refs = ["crates/eliot-daemon/src/router/cleanup/jobs.rs:243", "crates/eliot-daemon/src/router/cleanup/jobs.rs:301", "crates/eliot-daemon/src/router/cleanup/jobs.rs:307"], symbols = ["crate::router::cleanup::projects::apply_project_registrations", "crate::router::cleanup::projects::plan_project_registrations"] },
+  { stage = 12, what = "P9e early native subtree slice: exact cleanup.apply retry resumes original native effect readback when no worker is live, instead of returning the old unknown response. Continue only confirmed remaining owned IDs using the same native API under the original apply ID.", refs = ["crates/eliot-daemon/src/router/cleanup/jobs.rs:25-55"] },
 ]
 
 [[entry]]
@@ -3290,6 +3297,7 @@ edits = [
   { stage = 5, what = "Move Task verification to the shared check runner, retaining exact subject and Workspace lock evidence.", refs = ["crates/eliot-daemon/src/router/task_records.rs:394", "crates/eliot-daemon/src/router/task_records.rs:440", "crates/eliot-daemon/src/router/task_records.rs:487", "crates/eliot-daemon/src/router/task_records.rs:535", "crates/eliot-daemon/src/router/task_records.rs:542", "crates/eliot-daemon/src/router/task_records.rs:607", "crates/eliot-daemon/src/router/task_records.rs:611", "crates/eliot-daemon/src/router/task_records.rs:616"], symbols = ["run_task_check", "workspace_check_lock", "CheckEnvironment", "CheckOutcome", "run_argv_with_index_evidence"] },
   { stage = 7, what = "Use existing Task edit, cancel, verdict, list and detail paths from the typed owner surfaces.", refs = ["crates/eliot-daemon/src/router/task_records.rs:32", "crates/eliot-daemon/src/router/task_records.rs:74", "crates/eliot-daemon/src/router/task_records.rs:144", "crates/eliot-daemon/src/router/task_records.rs:180", "crates/eliot-daemon/src/router/task_records.rs:217", "crates/eliot-daemon/src/router/task_records.rs:239"] },
   { stage = 7, what = "Flush the Task control journal around the Gate decision and publish the committed Event.", refs = ["crates/eliot-daemon/src/router/task_records.rs:49", "crates/eliot-daemon/src/router/task_records.rs:58"] },
+  { stage = 12, what = "P9g: preserve a stable prepare_secret_scan error code and short redacted cause in existing CheckRun/OwnerWait diagnostics instead of unexplained Unavailable.", refs = ["crates/eliot-daemon/src/router/task_records.rs:1693-1710"] },
 ]
 
 [[entry]]
@@ -3792,7 +3800,9 @@ target = "plugins/README.md"
 take = "Reuse the NDJSON framing, manifest and event ACKs. Narrow startup to the explicit scoped Runtime contract."
 why = "reuse-map: сузить текущий протокол, новый не писать; урезание идёт вместе с рантаймом агента (этап 6)"
 src = "checked"
-edits = [{ stage = 1, what = "перенести общие RpcRequest/RpcResponse/RpcError в eliot-core; оставить совместимый реэкспорт и кадры приватного протокола" }, { stage = 6, what = "Evolve the existing NDJSON protocol and manifest to explicit Runtime launch, attach, scoped command results and durable event ACKs. Keep frame and queue bounds.", refs = ["crates/eliot-plugin/src/protocol.rs:10", "crates/eliot-plugin/src/protocol.rs:51-174"] }]
+edits = [{ stage = 1, what = "перенести общие RpcRequest/RpcResponse/RpcError в eliot-core; оставить совместимый реэкспорт и кадры приватного протокола" }, { stage = 6, what = "Evolve the existing NDJSON protocol and manifest to explicit Runtime launch, attach, scoped command results and durable event ACKs. Keep frame and queue bounds.", refs = ["crates/eliot-plugin/src/protocol.rs:10", "crates/eliot-plugin/src/protocol.rs:51-174"] },
+  { stage = 12, what = "P9e: carry prepared subtree and exact affected outcomes through existing native archive/delete protocol. Preserve root Agent/store binding. Old readers cannot silently accept broader effects; old unknown receipts cannot invent descendants. No child registry or managed child Task.", refs = ["crates/eliot-plugin/src/protocol.rs:277-342"] },
+]
 
 [[entry]]
 path = "crates/eliot-plugin/src/resume.rs"
@@ -4052,6 +4062,9 @@ stage = 7
 target = "integrator.md"
 why = "чистка с планом и предпросмотром (Gate, план до apply)"
 src = "checked"
+edits = [
+  { stage = 12, what = "P9e early native subtree slice: commit affected IDs and existing artifact bindings in original cleanup.apply receipt before DELETE. Same-ID recovery reads this set and settles all affected artifacts together. Current replay only repairs worktree removal and unknown NativeSession is kept; extend this owner. Old receipts without the set retain uncertainty.", refs = ["crates/eliot-store/src/cleanup.rs:2555-2620", "crates/eliot-store/src/cleanup.rs:2830"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/command_children.rs"
@@ -5272,7 +5285,7 @@ take = "Expose swarm_search and swarm_run over the authorized api.methods and ap
 why = "Replace the old swarm tool and its method and params envelope with searchable method schemas and a typed command and args envelope."
 src = "checked"
 edits = [
-  { stage = 12, what = "P10c: the local Owner field-edit tool already holds TaskEditRequest. Replace its Value/RunArgs bridge with the existing Checked call and reuse MCP output/error/frame handling. Keep generic run/read dynamic; P9a2 separately fixes original field-patch intent comparison.", refs = ["crates/eliot/src/mcp.rs:298-342", "crates/eliot/src/mcp.rs:372-419", "crates/eliot/src/cli/task.rs:529-537", "crates/eliot-core/src/api/discovery.rs:656-658"], symbols = ["prepare_task_field_edit", "TaskEditRequest", "RunArgs", "success_output"] },
+  { stage = 12, what = "P10c: the local Owner field-edit tool already holds TaskEditRequest. Replace its Value/RunArgs bridge with the existing Checked call and reuse MCP output/error/frame handling. Move neutral field-edit preparation/types out of cli into one leaf module consumed by both frontends, removing the mcp-to-cli edge; keep Clap/output mapping in cli. Keep generic run/read dynamic; P9a2 separately fixes original field-patch intent comparison.", refs = ["crates/eliot/src/mcp.rs:47", "crates/eliot/src/mcp.rs:298-342", "crates/eliot/src/mcp.rs:372-419", "crates/eliot/src/cli/task.rs:276", "crates/eliot/src/cli/task.rs:529-537", "crates/eliot-core/src/api/discovery.rs:656-658"], symbols = ["prepare_task_field_edit", "TaskEditRequest", "RunArgs", "success_output"] },
   { stage = 11, what = "Carry verified HTTP provenance through discovery and invocation and preserve the caller's original mutation ID. Keep the existing local frontends on the common dispatcher.", refs = ["crates/eliot/src/mcp.rs:251-339", "crates/eliot/src/mcp.rs:487-566"], symbols = ["list_tools", "call_tool", "search_methods", "verified_remote"] },
   { stage = 1, what = "Use the Core mutation-ID query and retain and echo the caller ID across timeout and readback. Update the bundled Swarm skill for the two tools.", symbols = ["is_mutation_id_method", "search_methods"] },
   { stage = 2, what = "Discover Task and binding methods through api.methods and invoke through common authorized RPC dispatch.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
@@ -5709,6 +5722,7 @@ edits = [
   { stage = 7, what = "Retain the exact native.turn_evidence source for original-turn readback.", refs = ["plugins/codex/src/host.rs:1407"], symbols = ["crate::history::read"] },
   { stage = 12, what = "Keep Codex notifications on the Codex native client. The scanner matches notify by name against the Antigravity client.", refs = ["plugins/codex/src/host.rs:4599"], symbols = ["NativeClient::notify"] },
   { stage = 12, what = "Replace the in-host Codex session watcher with bounded read-only session inventory and observation. Keep managed runtime source receipts on the shared path.", refs = ["plugins/codex/src/host.rs:2", "plugins/codex/src/host.rs:1711", "plugins/codex/src/host.rs:1725", "plugins/codex/src/host.rs:2346", "plugins/codex/src/host.rs:2347"], symbols = ["crate::observe", "crate::observe::ObserverSession", "crate::observe::ObserverSession::live_poll_enabled", "ObserverSession::poll_live", "crate::observe::failed_attach_result", "crate::observe::ObserverSession::attach"] },
+  { stage = 12, what = "P1b: retain the exact Task native subject immediately after thread/start, through later hook/MCP readiness failures. task_start_readback must expose it or confirmed cleanup. The daemon already holds process identity; this is not a proved process leak. Reuse the existing start owner.", refs = ["plugins/codex/src/host.rs:2849-2864", "plugins/codex/src/host.rs:3223-3320", "plugins/codex/src/host.rs:3396-3412"] },
 ]
 
 [[entry]]
@@ -5874,6 +5888,7 @@ edits = [
   { stage = 12, what = "P8b: remove AgentSession copies of OwnedServer's immutable native_scope and OpenCodeHttp; use the existing server accessors in readback/control/snapshot callers. Keep the independent event-task client handle and retained operation/session identities.", refs = ["plugins/opencode/src/host.rs:312-321", "plugins/opencode/src/host.rs:1688-1727", "plugins/opencode/src/host.rs:1799", "plugins/opencode/src/host.rs:2193-2194", "plugins/opencode/src/host.rs:3159-3217", "plugins/opencode/src/native/server.rs:951-956"], symbols = ["AgentSession", "OwnedServer::http", "OwnedServer::native_scope"] },
   { stage = 12, what = "P8b1: remove blocking MCP connectivity polling and unreadable-inventory rejection from ordinary inherit start/resume. Keep effective-config Swarm Agent/Owner transport checks independent of inventory presence, and preserve explicit minimal/required-MCP and Task paths. Reuse status/events for optional diagnostics; no new polling owner.", refs = ["plugins/opencode/src/host.rs:1992-2005", "plugins/opencode/src/host.rs:2587-2626", "plugins/opencode/src/host.rs:4463-4493", "plugins/opencode/src/host.rs:4607-4646"], symbols = ["observe_mcp_servers", "gate_mcp_inventory", "resume_prove_mcp", "verify_managed_mcp_transport"] },
   { stage = 12, what = "P8g: propagate the frozen native-subagent policy on ordinary start/resume; retain deny readback/repair only for explicit deny, without a new child registry.", refs = ["plugins/opencode/src/host.rs:2104", "plugins/opencode/src/host.rs:2676"], symbols = ["session_subagent_deny_verified"] },
+  { stage = 12, what = "P9e early Agent subtree cleanup: replace the childless refusal with the original persisted effect subject, exact same-store readback and affected outcomes. Preserve Agent quiescence and existing foreign bindings. P8g can enable delegation first; Task retained sessions do not call this Agent archive.", refs = ["plugins/opencode/src/host.rs:791-890", "plugins/opencode/src/host.rs:926-996", "plugins/opencode/src/host.rs:1033-1125"] },
 ]
 
 [[entry]]
@@ -5914,7 +5929,9 @@ target = "plugins/opencode.md"
 take = "HttpOutcome, prompt_with_delivery, interrupt"
 why = "reuse-map: оставить клиент OpenCode"
 src = "checked"
-edits = [{ stage = 6, what = "Keep bounded HTTP prompt-with-delivery and interrupt outcomes under the shared Runtime effect contract.", refs = ["plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647", "plugins/opencode/src/host.rs:3439"] }]
+edits = [{ stage = 6, what = "Keep bounded HTTP prompt-with-delivery and interrupt outcomes under the shared Runtime effect contract.", refs = ["plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647", "plugins/opencode/src/host.rs:3439"] },
+  { stage = 12, what = "P9e early Agent subtree cleanup: expose exact descendants/relations from current complete retained-store inventory, not only has_children. Reconcile every frozen affected ID after the non-atomic root DELETE. Same API may act only on confirmed remaining owned subtree roots.", refs = ["plugins/opencode/src/native/client.rs:92-96", "plugins/opencode/src/native/client.rs:462-560"] },
+]
 
 [[entry]]
 path = "plugins/opencode/src/native/sse.rs"
@@ -7093,6 +7110,9 @@ target = "operations.md"
 take = "Existing PluginHost inventory, adoption and retained native evidence queries."
 why = "Used by the shared discovery, adoption and native metadata paths."
 src = "checked"
+edits = [
+  { stage = 12, what = "P9e: expose read-only native inventory before mutation so cleanup owner can commit the effect subject, then pass it to archive/delete and retain affected outcomes. Preserve frozen Agent/store and existing reader ownership.", refs = ["crates/eliot-daemon/src/plugin_host/host/native_queries.rs:415", "crates/eliot-daemon/src/plugin_host/host/native_queries.rs:498", "crates/eliot-daemon/src/plugin_host/host/native_queries.rs:1064", "crates/eliot-daemon/src/plugin_host/host/native_queries.rs:1197"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/native_reader.rs"
@@ -7111,3 +7131,27 @@ target = "operations.md"
 take = "Exact retained Codex turn-model evidence with checked path and bounded reads."
 why = "Native child attribution uses the exact retained turn's model evidence."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-core/src/background_wake.rs"
+fate = "keep"
+stage = 0
+target = "core.md"
+take = "Keep the existing helper and its callers; apply the named local correction."
+why = "The audit traced this existing shared boundary; no new owner is needed."
+src = "checked"
+edits = [
+  { stage = 12, what = "P9h: mask the whole quoted multiword secret value in the existing formatter, retaining registered-secret literal redaction and callers. No new admission filter.", refs = ["crates/eliot-core/src/background_wake.rs:291-367"] },
+]
+
+[[entry]]
+path = "apps/swarm-desktop/src/ui/reveal.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Keep the existing helper and its callers; apply the named local correction."
+why = "The audit traced this existing shared boundary; no new owner is needed."
+src = "checked"
+edits = [
+  { stage = 12, what = "P10h: editing uses a text editor; default-app open is named separately. Delete the replaced extension/interpreter blacklist and keep IO on the existing background path.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:165-213"] },
+]

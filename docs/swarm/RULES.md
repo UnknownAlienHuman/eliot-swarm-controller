@@ -1,6 +1,6 @@
 # Правила agent-development-automation в Swarm
 
-> Трассировка правил репозитория [agent-development-automation](https://github.com/UnknownAlienHuman/agent-development-automation) (ревизия 525ed57, 21.11.2026) на архитектуру. Каждое правило покрыто (где), принято (куда записано), стоит в бэклоге или отклонено (почему). Суть — [ARCHITECTURE.md](ARCHITECTURE.md), навигация — [INDEX.md](INDEX.md).
+> Историческая трассировка правил [agent-development-automation на 525ed57, 21.11.2026](https://github.com/UnknownAlienHuman/agent-development-automation/tree/525ed57) на документы Swarm. Она не является сверкой текущей ADA или доказательством реализации. Действующие решения — [PLAN.md](PLAN.md) и [ARCHITECTURE.md](ARCHITECTURE.md), очередь — [backlog.md](backlog.md), навигация — [INDEX.md](INDEX.md).
 
 Вердикты: **покрыто** — уже было в документах; **принято** — дописано 01.12.2026; **в бэклоге** — пункт этапа; **отложено** — не пункт этапа, решение отложено (STATUS.md); **частично** — принята часть, остальное отклонено с причиной; **отклонено** — с причиной. Источник текста правила — `registry/` и `cards/` ADA. В таблицу включены CHK-171..176 (AutoCraft, PRJ-121); остальные CHK-001..170 — механизмы на SHA, не правила (`registry/README.md` ADA).
 

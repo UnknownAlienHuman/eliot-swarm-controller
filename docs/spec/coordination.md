@@ -263,9 +263,15 @@ frozen binding remains ineligible for Swarm archive, and only a new launch can
 capture a verified binding for its own session. The OpenCode reader proves its
 served store derives the exact retained native scope before the delete. The
 reader records a proven-absent target as removed even if its former children
-remain. A present target with native children stays in place because the
-vendor delete would also remove the children. Each child needs its own
-Swarm-created retained session artifact to qualify for cleanup. A delete
+remain. The current implementation keeps a present target with native children because
+the vendor delete also removes them and the current reader cannot settle
+that recursive effect. It does not inspect per-child artifact ownership. This
+is the existing Agent archive restriction; it does not prevent P8g native delegation. The
+independent early P9e cleanup change extends the same
+cleanup.apply operation to retain the exact subtree before dispatch, reconcile
+partial deletion and settle all already registered affected artifacts without
+creating a registry for native children; see the [target OpenCode contract](../swarm/implementation/plugins/opencode.md#native-delegation-и-очистка).
+Task retained sessions currently have no caller of this Agent archive path. A delete
 acknowledgement or 404 counts as removed only if the same server, store and
 directory give a complete session list with the exact target absent. An authoritative
 refusal settles as skipped and keeps the session. A timeout or malformed or
