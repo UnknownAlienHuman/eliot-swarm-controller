@@ -38,13 +38,14 @@ mod bounded_io;
 mod http;
 mod origin_auth;
 
+use eliot_client::{CheckedCallError, CheckedReplyShape, client_call_checked};
 use eliot_core::ErrorCode;
 pub use http::AgentMcpBridge;
 pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use crate::cli::{TaskFieldEditPreparation, args::TaskFieldEdits, prepare_task_field_edit};
+use crate::task_edit::{TaskFieldEditPreparation, TaskFieldEdits, prepare_task_field_edit};
 use eliot_core::api::{
     TaskEditRequest,
     discovery::{Checked, is_mutation_id_method},
@@ -247,6 +248,7 @@ impl ServerHandler for EliotMcpHandler {
             } else {
                 ToolCaller::Local
             };
+            let field_edit = field_edit && matches!(caller, ToolCaller::Local);
             if !field_edit && !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL | READ_TOOL) {
                 return Err(McpError::invalid_params("tool not found", None));
             }
@@ -289,13 +291,13 @@ impl ServerHandler for EliotMcpHandler {
                     .into()),
                 };
             }
-            let parsed: RunArgs = if field_edit {
+            if field_edit {
                 let edit: TaskFieldEditArgs = serde_json::from_value(args)
                     .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
                 let id = edit
                     .id
                     .unwrap_or_else(|| ulid::Ulid::generate().to_string());
-                let edit = match prepare_task_field_edit(
+                let response = match prepare_task_field_edit(
                     &data_dir,
                     id.clone(),
                     edit.task_id,
@@ -304,46 +306,37 @@ impl ServerHandler for EliotMcpHandler {
                 )
                 .await
                 {
-                    Ok(TaskFieldEditPreparation::Submit(edit)) => edit,
-                    Ok(TaskFieldEditPreparation::Replayed(response)) => {
-                        let value = serde_json::to_value(&response).map_err(|_| {
-                            McpError::internal_error("Task edit receipt could not be encoded", None)
-                        })?;
-                        let output = success_output(
-                            TaskEditRequest::METHOD,
-                            &value,
-                            Some(&Value::String(id)),
-                            http,
-                        );
-                        return Ok(CallToolResult::structured(output).into());
+                    Ok(TaskFieldEditPreparation::Submit(edit)) => {
+                        client_call_checked(&data_dir, &edit, CheckedReplyShape::ObjectOrNull)
+                            .await
+                            .map_err(task_edit_call_error)
                     }
+                    Ok(TaskFieldEditPreparation::Replayed(response)) => Ok(response),
                     Err(error) => {
-                        return Ok(CallToolResult::structured_error(mcp_error_value(
-                            &error,
+                        return Ok(render_tool_outcome(
+                            TaskEditRequest::METHOD,
+                            Err(error),
                             &request_id,
                             None,
-                            bound_stdio_response,
-                        ))
-                        .into());
+                            caller,
+                        ));
                     }
                 };
-                let params = serde_json::to_value(edit).map_err(|_| {
-                    McpError::internal_error("Task edit could not be encoded", None)
-                })?;
-                let Value::Object(args) = params else {
-                    return Err(McpError::internal_error(
-                        "Task edit parameters must be an object",
-                        None,
-                    ));
-                };
-                RunArgs {
-                    command: TaskEditRequest::METHOD.to_owned(),
-                    args,
-                }
-            } else {
-                serde_json::from_value(args)
-                    .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?
-            };
+                let result = response.and_then(|reply| {
+                    serde_json::to_value(reply).map_err(|_| {
+                        eliot_client::unreadable_daemon_result(TaskEditRequest::METHOD)
+                    })
+                });
+                return Ok(render_tool_outcome(
+                    TaskEditRequest::METHOD,
+                    result,
+                    &request_id,
+                    Some(&Value::String(id)),
+                    caller,
+                ));
+            }
+            let parsed: RunArgs = serde_json::from_value(args)
+                .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
             if parsed.command.trim().is_empty() {
                 return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
             }
@@ -379,58 +372,86 @@ impl ServerHandler for EliotMcpHandler {
             let result =
                 authenticated_tool_call(&data_dir, &parsed.command, params, caller, read_only)
                     .await;
-            match result {
-                Ok(value) => {
-                    let output = success_output(&parsed.command, &value, output_id.as_ref(), http);
-                    let response = CallToolResult::structured(output);
-                    if bound_stdio_response && !mcp_response_fits(&response, &request_id) {
-                        let mutation_outcome = output_id.is_some();
-                        let error = eliot_core::Error::new(
-                            if mutation_outcome {
-                                ErrorCode::Unknown
-                            } else {
-                                ErrorCode::FrameTooLarge
-                            },
-                            if mutation_outcome {
-                                "MCP response exceeded the frame limit after dispatch; read back using the same id"
-                            } else {
-                                "MCP response exceeded the frame limit"
-                            },
-                        );
-                        let mut error_value =
-                            mcp_error_value(&error, &request_id, output_id.as_ref(), true);
-                        if mutation_outcome
-                            && let Some(receipt) = response
-                                .structured_content
-                                .as_ref()
-                                .and_then(|output| bounded_receipt_state(&output["result"]))
-                        {
-                            error_value["receipt"] = receipt;
-                            if !mcp_error_response_fits(&error_value, &request_id) {
-                                error_value.as_object_mut().map(|map| map.remove("receipt"));
-                            }
-                        }
-                        Ok(CallToolResult::structured_error(error_value).into())
+            Ok(render_tool_outcome(
+                &parsed.command,
+                result,
+                &request_id,
+                output_id.as_ref(),
+                caller,
+            ))
+        }
+    }
+}
+
+fn task_edit_call_error(error: CheckedCallError) -> eliot_core::Error {
+    match error {
+        CheckedCallError::Call(error) => error,
+        CheckedCallError::Encode => {
+            eliot_core::Error::new(ErrorCode::Internal, "Task edit could not be encoded")
+        }
+        CheckedCallError::Decode(_) | CheckedCallError::Reply(_) => {
+            eliot_client::unreadable_daemon_result(TaskEditRequest::METHOD)
+        }
+    }
+}
+
+fn render_tool_outcome(
+    method: &str,
+    result: eliot_core::Result<Value>,
+    request_id: &Value,
+    output_id: Option<&Value>,
+    caller: ToolCaller<'_>,
+) -> CallToolResponse {
+    let http = matches!(caller, ToolCaller::Remote { .. });
+    let bound_stdio_response = matches!(caller, ToolCaller::Local | ToolCaller::InheritedAgent);
+    match result {
+        Ok(value) => {
+            let output = success_output(method, &value, output_id, http);
+            let response = CallToolResult::structured(output);
+            if bound_stdio_response && !mcp_response_fits(&response, request_id) {
+                let mutation_outcome = output_id.is_some();
+                let error = eliot_core::Error::new(
+                    if mutation_outcome {
+                        ErrorCode::Unknown
                     } else {
-                        Ok(response.into())
+                        ErrorCode::FrameTooLarge
+                    },
+                    if mutation_outcome {
+                        "MCP response exceeded the frame limit after dispatch; read back using the same id"
+                    } else {
+                        "MCP response exceeded the frame limit"
+                    },
+                );
+                let mut error_value = mcp_error_value(&error, request_id, output_id, true);
+                if mutation_outcome
+                    && let Some(receipt) = response
+                        .structured_content
+                        .as_ref()
+                        .and_then(|output| bounded_receipt_state(&output["result"]))
+                {
+                    error_value["receipt"] = receipt;
+                    if !mcp_error_response_fits(&error_value, request_id) {
+                        error_value.as_object_mut().map(|map| map.remove("receipt"));
                     }
                 }
-                Err(error) => {
-                    // A denied remote method and an unknown one must have the
-                    // same shape, even if only one declares a mutation ID.
-                    let caller_id = output_id.as_ref().filter(|_| {
-                        !matches!(caller, ToolCaller::Remote { .. })
-                            || error.code != ErrorCode::NotAllowed
-                    });
-                    Ok(CallToolResult::structured_error(mcp_error_value(
-                        &error,
-                        &request_id,
-                        caller_id,
-                        bound_stdio_response,
-                    ))
-                    .into())
-                }
+                CallToolResult::structured_error(error_value).into()
+            } else {
+                response.into()
             }
+        }
+        Err(error) => {
+            // A denied remote method and an unknown one must have the
+            // same shape, even if only one declares a mutation ID.
+            let caller_id = output_id.filter(|_| {
+                !matches!(caller, ToolCaller::Remote { .. }) || error.code != ErrorCode::NotAllowed
+            });
+            CallToolResult::structured_error(mcp_error_value(
+                &error,
+                request_id,
+                caller_id,
+                bound_stdio_response,
+            ))
+            .into()
         }
     }
 }

@@ -1224,9 +1224,8 @@ pub(crate) enum TaskCommand {
     },
 }
 
-#[derive(clap::Args, Debug, Default, serde::Deserialize)]
+#[derive(clap::Args, Debug)]
 #[group(id = "task_edit_fields", multiple = true)]
-#[serde(default, deny_unknown_fields)]
 pub(crate) struct TaskFieldEdits {
     /// Replace the Goal.
     #[arg(long)]
@@ -1240,6 +1239,17 @@ pub(crate) struct TaskFieldEdits {
     /// Replace the constraints with these values. Repeat for multiple constraints.
     #[arg(long, value_name = "TEXT")]
     pub(crate) constraint: Option<Vec<String>>,
+}
+
+impl From<TaskFieldEdits> for crate::task_edit::TaskFieldEdits {
+    fn from(fields: TaskFieldEdits) -> Self {
+        Self {
+            goal: fields.goal,
+            add_criterion: fields.add_criterion,
+            scope: fields.scope,
+            constraint: fields.constraint,
+        }
+    }
 }
 
 #[derive(Subcommand)]

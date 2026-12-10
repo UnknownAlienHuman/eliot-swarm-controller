@@ -5212,7 +5212,7 @@ take = "Construct checked Task definitions and reads through eliot-client."
 why = "The standalone Task command uses the same admission and reads as MCP."
 src = "checked"
 edits = [
-  { stage = 12, what = "P9a2: keep original field-patch intent across retry and distinguish an absent receipt from AdmissionUnknown. The latter must not fall through to rebuilding a patch from the edited definition or produce Replayed success. Preserve the separate Agent NotAllowed fallback and both CLI/MCP callers; do not add a second local mutation ledger.", refs = ["crates/eliot/src/cli/task.rs:296-300", "crates/eliot/src/cli/task.rs:378-407", "crates/eliot/src/cli/task.rs:529-540", "crates/eliot/src/mcp.rs:298-318"], symbols = ["prepare_task_field_edit", "probe_task_edit_receipt", "TaskFieldEditPreparation"] },
+  { stage = 12, what = "P9a2: keep original field-patch intent across retry and distinguish an absent receipt from AdmissionUnknown. The latter must not fall through to rebuilding a patch from the edited definition or produce Replayed success. Preserve the separate Agent NotAllowed fallback and both CLI/MCP callers; do not add a second local mutation ledger.", refs = ["crates/eliot/src/task_edit.rs:48", "crates/eliot/src/task_edit.rs:127-154", "crates/eliot/src/cli/task.rs:391-402", "crates/eliot/src/mcp.rs:300-315"], symbols = ["prepare_task_field_edit", "probe_task_edit_receipt", "TaskFieldEditPreparation"] },
   { stage = 7, what = "Expose Task manager admission through the typed task.manager.start request." },
   { stage = 7, what = "Use the typed Task Gate commands and retain the original mutation id.", refs = ["crates/eliot/src/cli/task.rs:295", "crates/eliot/src/cli/task.rs:305"] },
 ]
@@ -5277,6 +5277,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot/src/task_edit.rs"
+fate = "keep"
+stage = 12
+target = "cli-mcp.md"
+take = "Share neutral Task field edit preparation and paged exact-receipt readback across CLI and local Owner MCP."
+why = "One preparation owner without an MCP-to-CLI dependency; mutation authorization and admission remain with the daemon."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot/src/mcp.rs"
 fate = "rewrite"
 stage = 1
@@ -5285,7 +5294,7 @@ take = "Expose swarm_search and swarm_run over the authorized api.methods and ap
 why = "Replace the old swarm tool and its method and params envelope with searchable method schemas and a typed command and args envelope."
 src = "checked"
 edits = [
-  { stage = 12, what = "P10c: the local Owner field-edit tool already holds TaskEditRequest. Replace its Value/RunArgs bridge with the existing Checked call and reuse MCP output/error/frame handling. Move neutral field-edit preparation/types out of cli into one leaf module consumed by both frontends, removing the mcp-to-cli edge; keep Clap/output mapping in cli. Keep generic run/read dynamic; P9a2 separately fixes original field-patch intent comparison.", refs = ["crates/eliot/src/mcp.rs:47", "crates/eliot/src/mcp.rs:298-342", "crates/eliot/src/mcp.rs:372-419", "crates/eliot/src/cli/task.rs:276", "crates/eliot/src/cli/task.rs:529-537", "crates/eliot-core/src/api/discovery.rs:656-658"], symbols = ["prepare_task_field_edit", "TaskEditRequest", "RunArgs", "success_output"] },
+  { stage = 12, what = "P10c: dispatch the known local Owner Task edit via the shared Checked call and existing MCP output/error/frame handling. Generic run/read remains dynamic.", refs = ["crates/eliot/src/mcp.rs:298-332", "crates/eliot/src/task_edit.rs:28"], symbols = ["prepare_task_field_edit", "TaskEditRequest"] },
   { stage = 11, what = "Carry verified HTTP provenance through discovery and invocation and preserve the caller's original mutation ID. Keep the existing local frontends on the common dispatcher.", refs = ["crates/eliot/src/mcp.rs:251-339", "crates/eliot/src/mcp.rs:487-566"], symbols = ["list_tools", "call_tool", "search_methods", "verified_remote"] },
   { stage = 1, what = "Use the Core mutation-ID query and retain and echo the caller ID across timeout and readback. Update the bundled Swarm skill for the two tools.", symbols = ["is_mutation_id_method", "search_methods"] },
   { stage = 2, what = "Discover Task and binding methods through api.methods and invoke through common authorized RPC dispatch.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },

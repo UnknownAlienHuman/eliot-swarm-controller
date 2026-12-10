@@ -101,7 +101,7 @@ P7 не нуждается в новом Runtime API из P2: `reserve_task_work
 | P7b: ordinary ACL guard | `worktree_guard.rs` — 850 LF, но `stand_cleanup.rs:2854,2908` также использует prepare/recover. Эти 850 строк нельзя записать как удаление P7b. Сначала убрать ordinary callers и разрешить прежние journals; stand caller остаётся до собственного переноса |
 | P8c2: Muse publisher | Muse использует `peer/task_source`, как OpenCode и Antigravity. Локальный цикл удалён. Закрытие канала не подтверждает доставку: нужен пустой durable journal. |
 | P8d3: Claude helpers | `history::{delete_transcript,interrupted}` делят один exact path resolver; `native/client.rs` — одно encoding control success. Transcript recovery и decoder старых Store events не удаляются по возрасту native CLI |
-| P10c: конкретный typed caller | CLI Task edit уже checked. В `mcp.rs:330–342` тот же известный DTO превращается в `Value`/`RunArgs` — 13 LF bridge. Перенести на checked client с нынешним output/error boundary; generic MCP остаётся динамическим. Это не исправляет отдельный field-patch intent из P9a2 |
+| P10c: конкретный typed caller | Локальный Owner MCP вызывает тот же checked Task edit напрямую; общая подготовка больше не зависит от CLI. Generic MCP остаётся динамическим; P9a2 отдельно исправляет сравнение намерения при повторе |
 
 LF в таблице — размеры текущих участков, не обещанная чистая экономия. Замена и адаптация callers входят в тот же diff. Ни 850 строк shared guard, ни большие файлы Task/Runtime нельзя списать целиком по имени.
 
