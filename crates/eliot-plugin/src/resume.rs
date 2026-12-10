@@ -20,8 +20,8 @@ use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 
 /// Native evidence one plugin reads back before adopting a retained subject.
-/// Each plugin reports the native fact — the newest native turn id and its
-/// native state string — and the shared verifier below decides.
+/// Each plugin reports the exact newest native turn id and whether its own
+/// native protocol proves that turn ended.
 pub struct ResumePreflight<'a> {
     /// Vendor display name used in diagnostics (`"Codex"`, `"Muse"`).
     pub vendor: &'static str,
@@ -37,22 +37,12 @@ pub struct ResumePreflight<'a> {
     /// for new input only; the retained turn stays unknown and is never
     /// replayed.
     pub retained_unknown: bool,
-    /// Newest native turn as `(turn id, native state)`, when one is readable.
-    pub newest_turn: Option<(&'a str, &'a str)>,
+    /// Newest native turn as `(turn id, proven terminal)`, when readable.
+    pub newest_turn: Option<(&'a str, bool)>,
     /// The vendor reported an active turn.
     pub active_turn: bool,
     /// The native readback proves the retained subject ran no native turns.
     pub proves_no_turn: bool,
-}
-
-/// Native terminal states per vendor. Anything else (for example an
-/// in-progress turn) is not terminal.
-fn is_terminal(vendor: &str, state: &str) -> bool {
-    match vendor {
-        "Muse" => matches!(state, "completed" | "failed" | "cancelled"),
-        "Codex" => matches!(state, "completed" | "interrupted" | "failed"),
-        _ => matches!(state, "completed" | "failed" | "cancelled" | "interrupted"),
-    }
 }
 
 impl ResumePreflight<'_> {
@@ -83,8 +73,8 @@ impl ResumePreflight<'_> {
             ));
         }
         match (retained_turn, newest_turn) {
-            (Some(expected), Some((actual, state)))
-                if actual == expected && (is_terminal(vendor, state) || retained_unknown) =>
+            (Some(expected), Some((actual, terminal)))
+                if actual == expected && (terminal || retained_unknown) =>
             {
                 Ok(())
             }

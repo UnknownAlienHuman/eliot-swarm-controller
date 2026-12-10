@@ -7438,9 +7438,12 @@ async fn verify_resume_preflight(
         ),
         retained_turn,
         retained_unknown,
-        newest_turn: newest_turn
-            .as_ref()
-            .map(|(id, status)| (id.as_str(), status.as_str())),
+        newest_turn: newest_turn.as_ref().map(|(id, status)| {
+            (
+                id.as_str(),
+                matches!(status.as_str(), "completed" | "interrupted" | "failed"),
+            )
+        }),
         active_turn: false,
         proves_no_turn: newest_turn.is_none(),
     }
