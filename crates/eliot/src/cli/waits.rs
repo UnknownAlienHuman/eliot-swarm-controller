@@ -1,14 +1,17 @@
 use super::operator::stand_owner_call_typed;
-use super::support::{Failure, WAIT_POLL_INTERVAL};
-use eliot_core::api::{
-    CommandGetRequest, MAX_SWARM_WAIT_MS, SwarmWaitRequest, SwarmWaitResponse, WaitEntryResult,
-    WaitTurnRef,
+use super::support::Failure;
+use eliot_client::{
+    CommandWait, CommandWaitObservation, check_wait_command_binding, wait_slices, wait_turn_binding,
 };
+pub(super) use eliot_client::{
+    retryable_wait_read, wait_pause as pause, wait_retry_jitter as retry_jitter,
+};
+use eliot_core::api::{CommandGetRequest, SwarmWaitRequest, SwarmWaitResponse};
 use eliot_core::{Command, CommandState, ContextWaitRequest, ErrorCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use std::{path::Path, time::Duration};
-use tokio::time::{Instant, sleep_until, timeout_at};
+use std::path::Path;
+use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(super) enum WaitClient<'a> {
@@ -37,15 +40,6 @@ impl WaitClient<'_> {
         deadline: Instant,
     ) -> Result<Option<SwarmWaitResponse>, Failure> {
         let mut bindings = vec![None; request.commands.len()];
-        self.wait_set_bound(request, &mut bindings, deadline).await
-    }
-
-    async fn wait_set_bound(
-        self,
-        request: SwarmWaitRequest,
-        bindings: &mut [Option<WaitTurnRef>],
-        deadline: Instant,
-    ) -> Result<Option<SwarmWaitResponse>, Failure> {
         request.validate().map_err(Failure::for_read)?;
         wait_slices(
             deadline,
@@ -59,21 +53,10 @@ impl WaitClient<'_> {
                     .validate_response(reply)
                     .map_err(Failure::readback)?;
                 for (binding, entry) in bindings.iter_mut().zip(&reply.results) {
-                    if let Some(observed) = turn_binding(entry) {
-                        if binding.get_or_insert_with(|| observed.clone()) != &observed {
-                            return Err(binding_mismatch());
-                        }
-                    } else if binding.is_some()
-                        && !matches!(
-                            entry.status.as_str(),
-                            "unknown" | "not_found" | "not_visible"
-                        )
-                    {
-                        return Err(binding_mismatch());
-                    }
+                    check_wait_command_binding(binding, entry).map_err(wait_failure)?;
                 }
                 for (turn, entry) in request.turns.iter().zip(&reply.results[bindings.len()..]) {
-                    if turn_binding(entry).is_some_and(|observed| observed != *turn) {
+                    if wait_turn_binding(entry).is_some_and(|observed| observed != *turn) {
                         return Err(binding_mismatch());
                     }
                 }
@@ -84,48 +67,45 @@ impl WaitClient<'_> {
                 }
                 Ok(reply.completed || reply.mail_wake || request.mailbox)
             },
+            Failure::readback,
         )
         .await
     }
 
     pub(super) async fn command(self, id: &str, deadline: Instant) -> Result<Command, Failure> {
-        let query = CommandGetRequest::new(id);
-        query.validate().map_err(Failure::readback)?;
-        let subject = format!("command {id}");
-        let request = SwarmWaitRequest::new(vec![id.to_owned()], Vec::new(), "all", 0);
-        let mut bindings = [None];
-        let reply = self
-            .wait_set_bound(request, &mut bindings, deadline)
-            .await?
-            .ok_or_else(|| unsettled(&subject, "no validated snapshot"))?;
-        let entry = &reply.results[0];
-        if !reply.completed {
-            return Err(unsettled(&subject, &entry.status));
-        }
-        let [mut binding] = bindings;
-        // The turn already woke swarm.wait. Only the exact command row can
-        // now show whether settlement caught up.
-        self.command_readback(&query, deadline, |command| {
-            if let Some(bound) = &binding
-                && (command.target.as_deref() != Some(bound.agent.as_str())
-                    || command.generation != Some(bound.generation)
-                    || (command.state != CommandState::Unknown
-                        && command.turn_id.as_deref() != Some(bound.turn_id.as_str())))
-            {
-                return Err(binding_mismatch());
-            }
-            if command.state.is_terminal() || command.state == CommandState::Unknown {
-                return Ok(Some(command));
-            }
-            if binding.is_none()
-                && let (Some(agent), Some(generation), Some(turn)) =
-                    (&command.target, command.generation, &command.turn_id)
-            {
-                binding = Some(WaitTurnRef::new(agent, generation, turn));
-            }
-            Ok(None)
+        let mut wait = CommandWait::new(id).map_err(Failure::readback)?;
+        let command = wait
+            .read(
+                deadline,
+                |request| async move { self.call("swarm.wait", &request).await },
+                |request| async move { self.call("command.get", &request).await },
+                |observation| match observation {
+                    CommandWaitObservation::Snapshot(state) => {
+                        super::render::observe(&json!({"state": state}));
+                    }
+                    CommandWaitObservation::Exact(state) => {
+                        super::render::observe(&json!({"state": state}));
+                    }
+                },
+            )
+            .await
+            .map_err(wait_failure)?;
+        command.ok_or_else(|| {
+            let observation = match wait.last() {
+                Some(CommandWaitObservation::Exact(state)) => {
+                    format!(
+                        "exact command row: {}; settlement still open",
+                        state.as_str()
+                    )
+                }
+                Some(CommandWaitObservation::Snapshot(status)) => {
+                    format!("wait snapshot: {status}; exact command settlement unconfirmed")
+                }
+                None if wait.awaiting_exact() => "no exact command read".to_owned(),
+                None => "no validated snapshot".to_owned(),
+            };
+            unsettled(&format!("command {id}"), &observation)
         })
-        .await
     }
 
     pub(super) async fn command_readback<T>(
@@ -188,6 +168,7 @@ impl WaitClient<'_> {
                 }
                 Ok(injection_reportable(command))
             },
+            Failure::readback,
         )
         .await?;
         reply.ok_or_else(|| unsettled(&format!("command {}", query.id), "no validated snapshot"))
@@ -217,65 +198,16 @@ fn injection_reportable(command: &Command) -> bool {
             .is_some_and(|outcome| outcome["delivery"] == "moved" || outcome["moved"] == true)
 }
 
-async fn wait_slices<T, F: Future<Output = eliot_core::Result<T>>>(
-    deadline: Instant,
-    mut poll: impl FnMut(u64) -> F,
-    mut settled: impl FnMut(&T) -> Result<bool, Failure>,
-) -> Result<Option<T>, Failure> {
-    let mut last = None;
-    loop {
-        let started = Instant::now();
-        let remaining = deadline.saturating_duration_since(started);
-        if remaining.is_zero() {
-            break;
-        }
-        let wait_ms = slice_ms(remaining);
-        let Ok(reply) = timeout_at(deadline, poll(wait_ms)).await else {
-            break;
-        };
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) if retryable_wait_read(&error) => {
-                pause(deadline).await;
-                continue;
-            }
-            Err(error) => return Err(Failure::readback(error)),
-        };
-        if settled(&reply)? {
-            return Ok(Some(reply));
-        }
-        last = Some(reply);
-        if wait_ms == 0 || started.elapsed() < Duration::from_millis(wait_ms) {
-            // Pace snapshots that came back before the requested wait elapsed.
-            sleep_until((Instant::now() + Duration::from_millis(25)).min(deadline)).await;
-        }
-    }
-    Ok(last)
-}
-
-pub(super) fn retryable_wait_read(error: &eliot_core::Error) -> bool {
-    matches!(error.code.as_str(), "unavailable" | "busy")
-        || error.failure_where.as_deref() == Some("client.rpc.read_deadline")
-}
-
-fn slice_ms(remaining: Duration) -> u64 {
-    // Leave time for the response and exact readback in the final slice.
-    remaining
-        .saturating_sub(WAIT_POLL_INTERVAL)
-        .as_millis()
-        .min(u128::from(MAX_SWARM_WAIT_MS)) as u64
-}
-
 pub(super) async fn wait_read<T>(
     call: impl Future<Output = eliot_core::Result<T>>,
     deadline: Instant,
     subject: &str,
     observation: &str,
 ) -> Result<T, Failure> {
-    timeout_at(deadline, call)
+    eliot_client::wait_read(deadline, call)
         .await
-        .map_err(|_| unsettled(subject, observation))?
-        .map_err(Failure::readback)
+        .map_err(Failure::readback)?
+        .ok_or_else(|| unsettled(subject, observation))
 }
 
 pub(super) fn unsettled(subject: &str, observation: &str) -> Failure {
@@ -287,12 +219,12 @@ pub(super) fn unsettled(subject: &str, observation: &str) -> Failure {
     )
 }
 
-fn turn_binding(entry: &WaitEntryResult) -> Option<WaitTurnRef> {
-    Some(WaitTurnRef::new(
-        entry.agent.as_ref()?,
-        entry.generation?,
-        entry.turn_id.as_ref()?,
-    ))
+fn wait_failure(error: eliot_core::Error) -> Failure {
+    if error.failure_where.as_deref() == Some("client.wait.binding") {
+        binding_mismatch()
+    } else {
+        Failure::readback(error)
+    }
 }
 
 fn binding_mismatch() -> Failure {
@@ -300,12 +232,4 @@ fn binding_mismatch() -> Failure {
         4,
         "unknown: read response does not match the requested binding",
     )
-}
-
-pub(super) async fn pause(deadline: Instant) {
-    sleep_until((Instant::now() + WAIT_POLL_INTERVAL + retry_jitter()).min(deadline)).await;
-}
-
-pub(super) fn retry_jitter() -> Duration {
-    Duration::from_millis(ulid::Ulid::generate().random() as u64 % 50)
 }

@@ -9,7 +9,7 @@ use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
     SwarmWaitRequest, SwarmWaitResponse, TaskMutationResponse, TriggerFolderIntakeRequest,
     TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetRequest,
-    TriggersGetResponse, WaitTurnRef,
+    TriggersGetResponse, WaitEntryResult, WaitTurnRef,
 };
 use eliot_core::rpc::{DAEMON_RPC_INTENT_FIELD, RpcError, RpcIntent, RpcRequest, RpcResponse};
 use eliot_core::{
@@ -20,12 +20,13 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::Mutex;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::codec::{Framed, LinesCodec};
 use ulid::Ulid;
 
@@ -838,63 +839,237 @@ pub async fn folder_intake(
     checked_typed_call(data_dir, &request).await
 }
 
-/// Wait server-side (`swarm.wait`, mode `all`) until every listed command and
-/// turn is terminal, in slices of at most the server limit. Returns false when
-/// `deadline` passes first. A command bound to a turn waits for that turn, as
-/// `swarm.wait` defines. Callers read the record back themselves.
-pub async fn wait_terminal(
-    data_dir: &Path,
-    commands: Vec<String>,
-    turns: Vec<WaitTurnRef>,
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// A read-only RPC may use only the remainder of the observation deadline.
+pub async fn wait_read<T>(
     deadline: Instant,
-) -> Result<bool> {
+    call: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    match timeout_at(deadline, call).await {
+        Ok(reply) if Instant::now() < deadline => reply.map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// A whole snapshot loop uses the same absolute deadline as its caller.
+pub async fn wait_slices<T, F: Future<Output = Result<T>>, E>(
+    deadline: Instant,
+    mut poll: impl FnMut(u64) -> F,
+    mut settled: impl FnMut(&T) -> std::result::Result<bool, E>,
+    mut read_error: impl FnMut(Error) -> E,
+) -> std::result::Result<Option<T>, E> {
+    let mut last = None;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let started = Instant::now();
+        let remaining = deadline.saturating_duration_since(started);
         if remaining.is_zero() {
-            return Ok(false);
+            return Ok(last);
         }
-        let wait_ms = u64::try_from(remaining.as_millis())
-            .unwrap_or(u64::MAX)
-            .min(MAX_SWARM_WAIT_MS);
-        let request = SwarmWaitRequest::new(commands.clone(), turns.clone(), "all", wait_ms);
-        request.validate()?;
-        let reply: SwarmWaitResponse = client_call_typed(data_dir, "swarm.wait", &request).await?;
-        request.validate_response(&reply)?;
-        if reply.completed {
-            return Ok(true);
+        // Reserve some of the final slice for the response and exact readback.
+        let wait_ms = remaining
+            .saturating_sub(WAIT_POLL_INTERVAL)
+            .as_millis()
+            .min(u128::from(MAX_SWARM_WAIT_MS)) as u64;
+        let reply = match wait_read(deadline, poll(wait_ms)).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return Ok(last),
+            Err(error) if retryable_wait_read(&error) => {
+                wait_pause(deadline).await;
+                continue;
+            }
+            Err(error) => return Err(read_error(error)),
+        };
+        if settled(&reply)? {
+            return Ok(Some(reply));
+        }
+        last = Some(reply);
+        if wait_ms == 0 {
+            // One final snapshot in the reserve is enough. A completed one
+            // already returned above and can spend the reserve on exact readback.
+            sleep_until(deadline).await;
+            return Ok(last);
+        }
+        if started.elapsed() < Duration::from_millis(wait_ms) {
+            sleep_until((Instant::now() + Duration::from_millis(25)).min(deadline)).await;
         }
     }
 }
 
-/// Pause before re-waiting when `swarm.wait` reported a turn-bound command
-/// complete by its turn while the command row itself still reads open.
-const SETTLE_LAG: Duration = Duration::from_millis(200);
+pub fn retryable_wait_read(error: &Error) -> bool {
+    matches!(error.code.as_str(), "unavailable" | "busy")
+        || error.failure_where.as_deref() == Some("client.rpc.read_deadline")
+}
 
-/// Wait server-side until one command is terminal (unknown included), then
-/// return its record; `None` when `deadline` passes first.
+pub async fn wait_pause(deadline: Instant) {
+    sleep_until((Instant::now() + WAIT_POLL_INTERVAL + wait_retry_jitter()).min(deadline)).await;
+}
+
+pub fn wait_retry_jitter() -> Duration {
+    Duration::from_millis(Ulid::generate().random() as u64 % 50)
+}
+
+pub fn wait_turn_binding(entry: &WaitEntryResult) -> Option<WaitTurnRef> {
+    Some(WaitTurnRef::new(
+        entry.agent.as_ref()?,
+        entry.generation?,
+        entry.turn_id.as_ref()?,
+    ))
+}
+
+fn wait_binding_mismatch() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "read response does not match the requested binding",
+    )
+    .with_where("client.wait.binding")
+}
+
+pub fn check_wait_command_binding(
+    binding: &mut Option<WaitTurnRef>,
+    entry: &WaitEntryResult,
+) -> Result<()> {
+    if let Some(observed) = wait_turn_binding(entry) {
+        if binding.get_or_insert_with(|| observed.clone()) != &observed {
+            return Err(wait_binding_mismatch());
+        }
+    } else if binding.is_some()
+        && !matches!(
+            entry.status.as_str(),
+            "unknown" | "not_found" | "not_visible"
+        )
+    {
+        return Err(wait_binding_mismatch());
+    }
+    Ok(())
+}
+
+/// Latest verified evidence, not an inferred outcome.
+pub enum CommandWaitObservation {
+    Snapshot(String),
+    Exact(CommandState),
+}
+
+/// Read-only observation of one original admitted command across local slices.
+pub struct CommandWait {
+    query: CommandGetRequest,
+    binding: Option<WaitTurnRef>,
+    readback: bool,
+    last: Option<CommandWaitObservation>,
+}
+
+impl CommandWait {
+    pub fn new(id: &str) -> Result<Self> {
+        let query = CommandGetRequest::new(id);
+        query.validate()?;
+        Ok(Self {
+            query,
+            binding: None,
+            readback: false,
+            last: None,
+        })
+    }
+
+    pub fn last(&self) -> Option<&CommandWaitObservation> {
+        self.last.as_ref()
+    }
+
+    pub fn awaiting_exact(&self) -> bool {
+        self.readback
+    }
+
+    /// The exact command row decides settlement, not the bound turn waking
+    /// swarm.wait. A later slice retains its binding and verified evidence.
+    pub async fn read<S, SF, C, CF>(
+        &mut self,
+        deadline: Instant,
+        mut snapshot: S,
+        mut readback: C,
+        mut observe: impl FnMut(&CommandWaitObservation),
+    ) -> Result<Option<Command>>
+    where
+        S: FnMut(SwarmWaitRequest) -> SF,
+        SF: Future<Output = Result<SwarmWaitResponse>>,
+        C: FnMut(CommandGetRequest) -> CF,
+        CF: Future<Output = Result<Command>>,
+    {
+        if !self.readback {
+            let request = SwarmWaitRequest::new(vec![self.query.id.clone()], Vec::new(), "all", 0);
+            let reply = wait_slices(
+                deadline,
+                |wait_ms| {
+                    let mut request = request.clone();
+                    request.wait_ms = wait_ms;
+                    snapshot(request)
+                },
+                |reply| {
+                    request.validate_response(reply)?;
+                    let entry = &reply.results[0];
+                    check_wait_command_binding(&mut self.binding, entry)?;
+                    if !matches!(entry.status.as_str(), "not_found" | "not_visible") {
+                        let observed = CommandWaitObservation::Snapshot(entry.status.clone());
+                        observe(&observed);
+                        self.last = Some(observed);
+                    }
+                    Ok(reply.completed)
+                },
+                |error| error,
+            )
+            .await?;
+            self.readback = reply.is_some_and(|reply| reply.completed);
+        }
+        while self.readback && Instant::now() < deadline {
+            let command = match wait_read(deadline, readback(self.query.clone())).await {
+                Ok(Some(command)) => command,
+                Ok(None) => break,
+                Err(error) if retryable_wait_read(&error) => {
+                    wait_pause(deadline).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            self.query.validate_response(&command)?;
+            if let Some(bound) = &self.binding
+                && (command.target.as_deref() != Some(bound.agent.as_str())
+                    || command.generation != Some(bound.generation)
+                    || (command.state != CommandState::Unknown
+                        && command.turn_id.as_deref() != Some(bound.turn_id.as_str())))
+            {
+                return Err(wait_binding_mismatch());
+            }
+            if self.binding.is_none()
+                && let (Some(agent), Some(generation), Some(turn)) =
+                    (&command.target, command.generation, &command.turn_id)
+            {
+                self.binding = Some(WaitTurnRef::new(agent, generation, turn));
+            }
+            let observed = CommandWaitObservation::Exact(command.state);
+            observe(&observed);
+            self.last = Some(observed);
+            if command.state.is_terminal() || command.state == CommandState::Unknown {
+                return Ok(Some(command));
+            }
+            wait_pause(deadline).await;
+        }
+        Ok(None)
+    }
+}
+
 pub async fn wait_command(
     data_dir: &Path,
-    request: &CommandGetRequest,
+    wait: &mut CommandWait,
     deadline: Instant,
 ) -> Result<Option<Command>> {
-    request.validate()?;
-    while wait_terminal(data_dir, vec![request.id.clone()], Vec::new(), deadline).await? {
-        let command: Command = client_call_typed(data_dir, "command.get", request).await?;
-        request.validate_response(&command)?;
-        if !matches!(
-            command.state,
-            CommandState::Accepted | CommandState::Queued | CommandState::Dispatched
-        ) {
-            return Ok(Some(command));
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "This bounded wait is owned by the surrounding operation."
-        )]
-        tokio::time::sleep(SETTLE_LAG.min(deadline.saturating_duration_since(Instant::now())))
-            .await;
-    }
-    Ok(None)
+    wait.read(
+        deadline,
+        |request| async move { client_call_typed(data_dir, "swarm.wait", &request).await },
+        |request| async move { client_call_typed(data_dir, "command.get", &request).await },
+        |_| {},
+    )
+    .await
 }
 
 fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
