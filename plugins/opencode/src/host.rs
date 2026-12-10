@@ -4511,16 +4511,18 @@ fn refuse_effective_owner_mcp(
 /// of waiting for them to become serving. Native config folds later
 /// documents over earlier definitions with the same name.
 fn gate_inherited_mcp_config(documents: &[ConfigEntry]) -> Result<()> {
-    let aliases: std::collections::BTreeMap<_, _> = documents
+    let mut aliases = std::collections::BTreeMap::new();
+    for (name, server) in documents
         .iter()
         .filter(|entry| entry.entry_type == "document")
         .filter_map(|entry| entry.info.as_ref()?.mcp.as_ref())
         .flat_map(|mcp| &mcp.servers)
-        .filter(|(name, _)| {
-            name.as_str() != SWARM_MCP_SERVER_NAME
-                && eliot_core::is_swarm_reserved_server_name(name)
-        })
-        .collect();
+    {
+        if name.as_str() != SWARM_MCP_SERVER_NAME && eliot_core::is_swarm_reserved_server_name(name)
+        {
+            aliases.insert(name, server);
+        }
+    }
     if let Some((name, _)) = aliases.into_iter().find(|(_, server)| !server.disabled) {
         return Err(Error::new(
             ErrorCode::ProfileError,
