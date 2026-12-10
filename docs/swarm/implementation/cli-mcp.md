@@ -126,6 +126,8 @@ Human renderer экранирует управляющие символы из �
 
 Повторяются только разрешённые transient read-запросы с ограниченной паузой, jitter и общим deadline; постоянный отказ, ошибка схемы или прав не повторяются. Connect/read/readback используют оставшийся бюджет, не начинают его заново после каждого сбоя. Срок ожидания результата отделён от срока выполнения принятой работы. После истечения бюджета клиент возвращает id и последний подтверждённый статус; непроверенное завершение остаётся unknown.
 
+Общий client ограничивает этим deadline весь read-only вызов, включая подключение и получение ответа, а не только серверный wait_ms. Точный command/turn readback и retry pause используют оставшийся срок. Desktop может выбрать более короткий срез для проверки отмены; после общего срока дополнительное чтение с новым RPC-бюджетом не начинается. CLI и Desktop используют одну ограниченную механику ожидания, сохраняя свои способы отображения результата. Закрытие окна останавливает наблюдение, исходный id и работа daemon сохраняются.
+
 Ctrl-C у `watch` прекращает подписку с прежним кодом 0; у другого локального read-only ожидания возвращает 7 с указанием, что прервано ожидание. У ожидания мутации возвращаются прежний id и последний подтверждённый статус: 4 при неустановленном исходе, 6 при подтверждённом admission и ещё pending работе, обычный код результата при уже установленном конечном исходе. Ни один из этих путей не отменяет Task. Явные `interrupt`, `stop`, `cancel` идут через свои методы и fencing context. Завершение CLI не убивает отсоединённый runtime; остановка foreground daemon и владение его процессами описаны в [runtime.md](runtime.md). Shell/OS может отдельно сообщить смерть клиента по сигналу; такой статус не является квитанцией Task.
 
 ### Быстрый запуск и переносимость
@@ -181,6 +183,8 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 - `swarm_search(query)` — разрешённые методы, краткое описание и схема аргументов за один вызов `api.methods` с `include_schemas: true`;
 - `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
 - `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
+
+Локальный Agent HTTP bridge передаёт обязательные Agent identity headers в контекст запроса после проверки их формы. Initialize и tools/list возвращают только статические protocol metadata и определения этих трёх инструментов; успешный handshake не подтверждает credentials. Отдельного api.identity перед каждым POST нет. Каждый предметный tool call, включая api.methods при поиске, передаёт exact Agent/generation/token в обычный Router, который решает доступ на момент вызова; Owner fallback и локальный credential cache отсутствуют. Ошибка доступности daemon остаётся ошибкой доступности вызова, а не отказом credentials. Это контракт private loopback входа; публичный remote MCP по-прежнему использует свою проверенную provenance и Grant.
 
 Страница `api.methods` с `include_schemas: true` включает JSON Schema запроса и ответа каждого метода. При достижении лимита в 256 КиБ возвращается курсор `next`, как при достижении лимита числа методов. `swarm_search` отмечает такую страницу как `truncated`.
 
@@ -257,6 +261,8 @@ Review допускает accept/reject; требование доработки
 Отложенные edit и plan хранят полное тело в admission-записях; Task ссылается на них через pending_edit_id/plan_pending_id. Read result по исходному id различает accepted_pending, applied_revision, rejected, superseded, follow_up_task_id и suppressed_by_cancel. Конфликт второго edit/plan не увеличивает rev и не теряет принятую запись. План применяется только после drain manager Attempt; создание детей атомарно с edit. Правила выбора исхода, follow-up и приоритета cancel — [automata.md](automata.md#отложенная-правка-определения).
 
 Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
+
+Task field-edit readback соблюдает ту же границу control journal, что исходная мутация: существующий, но ещё не подтверждённый журналом receipt возвращает AdmissionUnknown. CLI и Owner MCP сохраняют исходный id/patch и показывают это ожидание; оно не становится отсутствующим receipt, новым редактированием или success. Историческая квитанция stop/resume и текущая проекция Task остаются разными чтениями по правилу выше.
 
 Fluent opens individual Task decisions in the same Task detail from the Project list and the Owner Inbox. Edit goal keeps the rest of the exact Task definition and uses the existing edit admission, including its pending Integration disposition. Cancel and pause use their existing scoped controls. Gate buttons come from committed Inbox choices, whose revision and frozen arguments are rechecked at admission.
 

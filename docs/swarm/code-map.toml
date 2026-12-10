@@ -563,6 +563,7 @@ take = "retain WinUI/Reactor shell and typed client/config_client/feed workers; 
 why = "RPC stays off UI thread and epoch fences stale responses; ordinary noTask chat remains Agent-scoped while Task screens use Task identity"
 src = "checked"
 edits = [
+  { stage = 12, what = "P10i: use the shared client's absolute bounded wait for each Desktop settle slice; check cancellation without a new full-budget read after the overall deadline. Return only the last confirmed observation and original command ID. Chat/configure/pane already run these waits in background workers, so preserve that execution and response binding rather than treating this as UI-thread IO.", refs = ["apps/swarm-desktop/src/ui.rs:830-878", "apps/swarm-desktop/src/client.rs:1136-1142", "apps/swarm-desktop/src/ui/chat_ui.rs:1319-1327", "apps/swarm-desktop/src/ui/configure_ui.rs:173-189", "apps/swarm-desktop/src/ui/pane_ui.rs:1124-1137"], symbols = ["settle_command", "wait_slice", "SETTLE_SLICE", "wait_command"] },
   { stage = 1, what = "Validate desktop placement on close with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] },
   { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" },
   { stage = 4, what = "Use the folder Task wait projection at the desktop queue-load boundary while keeping load_queue_blocking for interactive Agent intents and existing refresh/replay.", refs = ["apps/swarm-desktop/src/ui.rs:585"], symbols = ["load_queue_blocking"] },
@@ -725,6 +726,8 @@ take = "Local RPC, private data directory reads, caller identity, daemon startup
 why = "Shared client for the CLI, MCP, desktop and daemon callers"
 src = "checked"
 edits = [
+  { stage = 12, what = "P10i: make the caller's absolute deadline bound the complete read RPC and exact command readback, not merely server wait_ms. Reuse the already bounded CLI wait mechanics in this shared client, preserving validated replies, frozen command/turn binding and transient-only read retries. Keep renderer/exit-code policy in CLI and remove the replaced wait loop.", refs = ["crates/eliot-client/src/rpc.rs:834-885", "crates/eliot-client/src/rpc.rs:957-982", "crates/eliot/src/cli/waits.rs:220-285"], symbols = ["wait_terminal", "wait_command", "call_timeout", "wait_slices", "wait_read"] },
+  { stage = 12, what = "P10j: remove the api.identity verifier once Agent HTTP uses the existing authenticated tool call as its sole business authority. Keep exact Agent credentials and refuse Owner fallback; no credential cache or replacement registry.", refs = ["crates/eliot-client/src/rpc.rs:148-188", "crates/eliot-client/src/lib.rs:30-37"], symbols = ["verify_explicit_agent_identity", "client_call_with_explicit_agent_mcp_tool"] },
   { stage = 1, what = "Cache harness UI capabilities by canonical data directory, daemon boot ID, PID, process birth and UI protocol version. Read existing availability without a daemon round trip for native auth. Share bounded local child stdin, output capture and deadline handling.", symbols = ["harness_ui", "cached_harness_ui", "bounded_output"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot-client/src/rpc.rs:314", "crates/eliot-client/src/rpc.rs:319", "crates/eliot-client/src/rpc.rs:7-9", "crates/eliot-client/src/rpc.rs:716", "crates/eliot-client/src/rpc.rs:726-728", "crates/eliot-client/src/rpc.rs:730", "crates/eliot-client/src/rpc.rs:748", "crates/eliot-client/src/rpc.rs:751"], symbols = ["SwarmWaitRequest::validate", "SwarmWaitRequest::validate_response", "eliot_core::api::MAX_SWARM_WAIT_MS", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitRequest::new", "eliot_core::api::SwarmWaitResponse", "eliot_core::api::WaitTurnRef"] },
 ]
@@ -3269,6 +3272,7 @@ take = "Separate durable task.list/task.get from legacy binding.list/binding.get
 why = "Binding handlers authorize retained Agent work and read the Store work-record index or pinned Git sections."
 src = "checked"
 edits = [
+  { stage = 12, what = "P9a2: after task.edit.get verifies the original method and Task binding, require the existing exact-ID control journal receipt boundary before returning success. Reuse ensure_task_control_receipt_durable, as launch and turn-control readers already do; pending admission must remain AdmissionUnknown, with no new journal or write-on-read.", refs = ["crates/eliot-daemon/src/router/task_records.rs:65-102", "crates/eliot-daemon/src/router/task_records.rs:266-294", "crates/eliot-daemon/src/router/task_records.rs:941", "crates/eliot-store/src/tasks.rs:2319-2329", "crates/eliot-store/src/tasks.rs:4095-4125"], symbols = ["task_edit_get", "task_edit_receipt", "ensure_task_control_receipt_durable"] },
   { stage = 7, what = "Classify explicit and inherited launch Goals before Agent admission. Bind the compatible registered checkout and approved check to the Task receipt, or return an explicit refusal.", symbols = ["admit_managed_goal_launch"] },
   { stage = 12, what = "Extend committed Task detail with retained Attempt history and exact Stop WIP receipts." },
   { stage = 11, what = "Feed the verified provider OID and original import outcome into the same Candidate and secret scan path as local work. Keep the existing checking and review gates.", refs = ["crates/eliot-daemon/src/router/task_records.rs:728", "crates/eliot-daemon/src/router/task_records.rs:942"], symbols = ["drive_task_result", "ensure_task_secret_scan"] },
@@ -5188,6 +5192,7 @@ take = "Construct checked Task definitions and reads through eliot-client."
 why = "The standalone Task command uses the same admission and reads as MCP."
 src = "checked"
 edits = [
+  { stage = 12, what = "P9a2: keep original field-patch intent across retry and distinguish an absent receipt from AdmissionUnknown. The latter must not fall through to rebuilding a patch from the edited definition or produce Replayed success. Preserve the separate Agent NotAllowed fallback and both CLI/MCP callers; do not add a second local mutation ledger.", refs = ["crates/eliot/src/cli/task.rs:296-300", "crates/eliot/src/cli/task.rs:378-407", "crates/eliot/src/cli/task.rs:529-540", "crates/eliot/src/mcp.rs:298-318"], symbols = ["prepare_task_field_edit", "probe_task_edit_receipt", "TaskFieldEditPreparation"] },
   { stage = 7, what = "Expose Task manager admission through the typed task.manager.start request." },
   { stage = 7, what = "Use the typed Task Gate commands and retain the original mutation id.", refs = ["crates/eliot/src/cli/task.rs:295", "crates/eliot/src/cli/task.rs:305"] },
 ]
@@ -5231,6 +5236,9 @@ why = "Ordinary Agent launches, command readback and exact turn waits still use 
 src = "checked"
 take = "Keep the bounded request, exact generation and turn identity, and retained command id."
 target = "cli-mcp.md"
+edits = [
+  { stage = 12, what = "P10i: donate the existing timeout_at deadline and bounded read retry to eliot-client; move callers and delete only the replaced transport wait mechanics. Retain frozen command-to-turn binding, caller-specific failure rendering and exit codes. Current CLI already bounds these read futures and must not inherit the shared client's weaker loop.", refs = ["crates/eliot/src/cli/waits.rs:43-128", "crates/eliot/src/cli/waits.rs:220-285", "crates/eliot/src/cli/support.rs:762-795"], symbols = ["wait_slices", "wait_read", "retryable_wait_read", "WaitClient"] },
+]
 
 [[entry]]
 path = "crates/eliot/src/main.rs"
@@ -5272,6 +5280,9 @@ target = "remote-mcp.md"
 take = "Keep the bounded HTTP bridge and existing session handling. Qualify the public /mcp route with origin authentication and the common daemon Grant decision."
 why = "mcp/http.rs owns the loopback listener, request limits and HTTP provenance. The local Agent bridge keeps its existing authority."
 src = "checked"
+edits = [
+  { stage = 12, what = "P10j: remove the per-POST api.identity preflight and unused Agent bridge data_dir state after retaining exact parsed credentials in request extensions. Static initialize/tools/list metadata need no daemon read; every business tool including api.methods still uses authenticated_tool_call and Router authentication. Keep body/host limits and public remote MCP provenance unchanged. Backend unavailability must not become 401; do not add a body parser, auth cache or second registry.", refs = ["crates/eliot/src/mcp/http.rs:183-275", "crates/eliot/src/mcp.rs:167-211", "crates/eliot/src/mcp.rs:675-705", "crates/eliot/src/cli/daemon.rs:153-179", "crates/eliot-daemon/src/router.rs:833", "crates/eliot-daemon/src/router/auth.rs:191-235", "crates/eliot-core/src/api/discovery.rs:818-820"], symbols = ["AgentHttpState", "serve_agent_mcp", "agent_http_identity", "authenticated_tool_call"] },
+]
 
 [[entry]]
 path = "crates/eliot/src/mcp/origin_auth.rs"
@@ -5524,6 +5535,7 @@ take = "Preserve the callback initialization, native resume and compaction. Reco
 why = "read_effective_profile installs three ordinary tool callbacks at host.rs:931-950. Native compaction is dispatched at :1406."
 src = "checked"
 edits = [
+  { stage = 12, what = "P8d4: return acknowledged with exact command/turn IDs after native interrupt ACK and for the already-interrupted live-turn branch. Remove premature applied settlement; keep local duplicate-control suppression and idle no-op. Non-Owner commands already reach Store acknowledge_interrupt; the separate Owner interrupt path already waits for terminal and must retain its escalation. No adapter waiter or new table.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events.rs:924-936", "plugins/claude/src/events.rs:3677-3700", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host.rs:6492-6500"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
   { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
   { stage = 10, what = "Qualify the effective, explicitly selected native sandbox settings through the existing launch and readback. Check the shell protection separately from file tools, hooks and MCP.", refs = ["plugins/claude/src/host.rs:2105", "plugins/claude/src/host.rs:2197-2217"], symbols = ["launch_session"] },
 ]
