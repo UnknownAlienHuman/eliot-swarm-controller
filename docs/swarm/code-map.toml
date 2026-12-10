@@ -7041,7 +7041,10 @@ target = "config.md"
 take = "Display scheduler checkpoints and edit the accepted trigger definition through eliot-client."
 why = "The Fluent settings route is the owner-facing trigger authoring and readback surface."
 src = "checked"
-edits = [{ stage = 12, what = "P10f: reuse the exact revision-bound save ID on an uncertain result; keep refresh and edit completion independent." }]
+edits = [
+  { stage = 12, what = "P10f: reuse the exact revision-bound save ID on an uncertain result; keep refresh and edit completion independent." },
+  { stage = 12, what = "P10h I/O: bind Run now to its displayed configuration, persist or reuse a locked receipt off-thread before dispatch, and keep admitted Task evidence on cleanup failure." },
+]
 
 [[entry]]
 path = "crates/eliot-plugin/src/acp.rs"
@@ -7166,5 +7169,6 @@ take = "Keep the existing helper and its callers; apply the named local correcti
 why = "The audit traced this existing shared boundary; no new owner is needed."
 src = "checked"
 edits = [
-  { stage = 12, what = "P10h: editing uses a text editor; default-app open is named separately. Delete the replaced extension/interpreter blacklist and keep IO on the existing background path.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:165-213"] },
+  { stage = 12, what = "P10h I/O: resolve and open paths through the existing background worker; keep Explorer and default-app behavior distinct." },
+  { stage = 12, what = "P10h remaining: open a true text editor, name default-app open separately, and remove only the replaced interpreter blacklist.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:165-213"] },
 ]

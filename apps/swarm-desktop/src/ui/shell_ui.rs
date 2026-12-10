@@ -484,22 +484,15 @@ impl DesktopApp {
             }
             ShellMsg::RetryStartup => self.retry_startup(context),
             ShellMsg::RecheckLink => self.link_watch(context),
-            ShellMsg::OpenStartupLog => self.open_in_data_dir(&["logs", "daemon.log"]),
-            ShellMsg::OpenDataFolder => self.open_in_data_dir(&[]),
+            ShellMsg::OpenStartupLog => self.open_in_data_dir(&["logs", "daemon.log"], context),
+            ShellMsg::OpenDataFolder => self.open_in_data_dir(&[], context),
             ShellMsg::LinkProbed(probed) => self.link_probed(probed, context),
             ShellMsg::ChooseDataDirectory => self.choose_data_dir(context),
             ShellMsg::UseFreshDirectory => self.link.confirm_fresh = true,
             ShellMsg::FreshConfirmed(confirmed) => self.fresh_confirmed(confirmed, context),
             ShellMsg::CandidateChecked(checked) => self.candidate_checked(checked, context),
             ShellMsg::RootRemembered(root, remembered) => self.root_remembered(root, remembered),
-            ShellMsg::OpenStartupConfig => {
-                if let Ok(data_dir) = &self.data_dir
-                    && let Err(error) =
-                        super::reveal::open_with_default_app(&data_dir.join("config.toml"))
-                {
-                    self.alert(error);
-                }
-            }
+            ShellMsg::OpenStartupConfig => self.open_in_data_dir(&["config.toml"], context),
             ShellMsg::DaemonReady(result) => match result {
                 Ok((discovered, read, acl_repaired)) => {
                     self.startup_error = None;

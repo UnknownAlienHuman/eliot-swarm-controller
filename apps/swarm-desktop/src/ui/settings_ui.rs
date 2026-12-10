@@ -1486,12 +1486,7 @@ impl DesktopApp {
                     self.save_preferences(context);
                 }
             }
-            SettingsMsg::OpenConfig => {
-                if let Ok(data_dir) = self.data_dir.clone() {
-                    let config = data_dir.join("config.toml");
-                    let _ = super::reveal::open_with_default_app(&config);
-                }
-            }
+            SettingsMsg::OpenConfig => self.open_in_data_dir(&["config.toml"], context),
             SettingsMsg::UsageRefresh => {
                 self.read_usage(context);
                 self.load_fleet(context);
