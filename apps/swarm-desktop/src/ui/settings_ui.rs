@@ -2148,14 +2148,16 @@ impl DesktopApp {
                                                 KeyedView::new(
                                                     "config",
                                                     controls::text_button()
-                                                        .automation_name("Open config.toml")
+                                                        .automation_name(
+                                                            "Open config.toml in default app",
+                                                        )
                                                         .on_click(context.message(
                                                             Message::Settings(
                                                                 SettingsMsg::OpenConfig,
                                                             ),
                                                         ))
                                                         .content(controls::link_content(
-                                                            "Open config.toml",
+                                                            "Open config.toml in default app",
                                                         )),
                                                 )
                                             })

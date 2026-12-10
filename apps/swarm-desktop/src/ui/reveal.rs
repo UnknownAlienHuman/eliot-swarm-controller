@@ -122,7 +122,7 @@ pub(super) fn reveal(path: &str) -> Result<(), String> {
 
 /// Open a file with its default app, as a double click in Explorer does
 /// (Open config.toml). Nothing is waited for.
-pub(super) fn open_with_default_app(path: &Path) -> Result<(), String> {
+fn open_with_default_app(path: &Path) -> Result<(), String> {
     let path = match target(&path.to_string_lossy())? {
         Target::File(path) | Target::Folder(path) => path,
     };
@@ -159,173 +159,53 @@ pub(super) fn inside_worktree(worktree: &Path, relative: &Path) -> Result<PathBu
     }
 }
 
-/// Open a changed file to read or edit it, never to run it: a program, a
-/// script, a link or an installer is refused, since its default action
-/// would execute it. That is an extension in `PATHEXT` or in [`RUNS`], or
-/// one whose shell "open" verb starts a script host or interpreter
-/// ([`INTERPRETERS`], read from the machine's own association). Any other
-/// file opens with its default app. It reads the shell association: call
-/// it off the UI thread. Nothing is waited for.
+/// Edit the already-contained canonical file in Windows Notepad, never
+/// in the file's associated app. Run off the UI thread.
 pub(super) fn open_for_editing(path: &Path) -> Result<(), String> {
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let path_ext = std::env::var("PATHEXT")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let runs = !extension.is_empty()
-        && (RUNS.contains(&extension.as_str())
-            || path_ext
-                .split(';')
-                .any(|listed| listed.trim_start_matches('.') == extension)
-            || open_program(&extension).is_some_and(|program| {
-                // `%1`: the file itself is what runs (a batch file's own verb).
-                program == "%1" || INTERPRETERS.contains(&program.as_str())
-            }));
-    if runs {
-        return Err(format!(
-            "{} would run if opened, so it is not opened. Use Open folder to see it.",
-            path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned()
-            )
-        ));
-    }
-    open_with_default_app(path)
+    let system = windows_system_directory().ok_or_else(|| {
+        "Windows Notepad is unavailable: the system directory could not be read.".to_owned()
+    })?;
+    notepad_command(&system, path)?
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Windows Notepad could not open {}: {error}", path.display()))
 }
 
-/// Extensions whose default action runs code, beyond `PATHEXT`.
-const RUNS: &[&str] = &[
-    "exe",
-    "com",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "psd1",
-    "ps1xml",
-    "psc1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "ws",
-    "wsc",
-    "msc",
-    "msi",
-    "msp",
-    "mst",
-    "scr",
-    "pif",
-    "lnk",
-    "url",
-    "hta",
-    "cpl",
-    "reg",
-    "jar",
-    "appref-ms",
-    "application",
-    "gadget",
-    "inf",
-    "scf",
-    "chm",
-    "dll",
-    "sys",
-    "appx",
-    "appxbundle",
-    "msix",
-    "msixbundle",
-    "library-ms",
-    "search-ms",
-    "settingcontent-ms",
-    "website",
-    "py",
-    "pyw",
-    "pyz",
-    "rb",
-    "pl",
-    "sh",
-    "bash",
-    "zsh",
-    "ksh",
-    "csh",
-    "tcsh",
-    "fish",
-    "command",
-];
-
-/// Programs that run the file they open: a shell association whose
-/// default "open" starts one of these makes the extension a script.
-const INTERPRETERS: &[&str] = &[
-    "bash.exe",
-    "sh.exe",
-    "zsh.exe",
-    "git-bash.exe",
-    "mintty.exe",
-    "wsl.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "powershell.exe",
-    "powershell_ise.exe",
-    "pwsh.exe",
-    "cmd.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "msiexec.exe",
-    "regedit.exe",
-    "python.exe",
-    "pythonw.exe",
-    "py.exe",
-    "pyw.exe",
-    "node.exe",
-    "java.exe",
-    "javaw.exe",
-    "perl.exe",
-    "ruby.exe",
-    "php.exe",
-];
-
-/// The program file name (lowercase) that the shell's default "open"
-/// verb starts for `.extension` on this machine, when an association names
-/// one.
 #[allow(
     unsafe_code,
-    reason = "The shell association is read through shlwapi's AssocQueryStringW."
+    reason = "Read the OS system directory for the Notepad executable."
 )]
-fn open_program(extension: &str) -> Option<String> {
-    use windows_sys::Win32::UI::Shell::{
-        ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
-    };
-    let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (assoc, verb) = (wide(&format!(".{extension}")), wide("open"));
-    let mut buffer = vec![0u16; 1024];
-    let mut length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-    // SAFETY: both inputs are NUL-terminated; the buffer and its length
-    // in characters match, and the call writes at most that many.
-    let result = unsafe {
-        AssocQueryStringW(
-            ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE,
-            ASSOCSTR_EXECUTABLE,
-            assoc.as_ptr(),
-            verb.as_ptr(),
-            buffer.as_mut_ptr(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return None;
+fn windows_system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = [0u16; 260];
+    // SAFETY: the writable UTF-16 buffer has the length supplied to Windows.
+    let size = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (size > 0 && size < buffer.len())
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size])))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "This process owner constructs the absolute Windows Notepad command."
+)]
+fn notepad_command(system: &Path, file: &Path) -> Result<std::process::Command, String> {
+    if !system.is_absolute() {
+        return Err(
+            "Windows Notepad is unavailable: the system directory was not absolute.".to_owned(),
+        );
     }
-    let end = buffer
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(buffer.len());
-    let program = String::from_utf16_lossy(&buffer[..end]);
-    Path::new(&program)
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    if !file.is_absolute() || !file.is_file() {
+        return Err(format!(
+            "{} is not an existing file to edit.",
+            file.display()
+        ));
+    }
+    let mut command = std::process::Command::new(system.join("notepad.exe"));
+    command.current_dir(system).arg(file);
+    Ok(command)
 }
 
 /// `folder` as recorded, existing and itself: a folder whose canonical
