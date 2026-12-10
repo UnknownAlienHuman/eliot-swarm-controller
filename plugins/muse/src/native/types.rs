@@ -19,8 +19,8 @@
 //! No SDK code is copied here; these structs are written from the schema.
 
 use eliot_core::{
-    ProviderRestriction, ProviderRestrictionKind, SessionCost, SessionTokenTotals, SessionUsage,
-    TurnUsage,
+    Error, ErrorCode, ProviderRestriction, ProviderRestrictionKind, Result, SessionCost,
+    SessionTokenTotals, SessionUsage, TurnUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -632,7 +632,7 @@ pub struct NativeTurnModelRetryScheduledNotification {
 }
 
 /// Turn terminal vocabulary (SS4.5.1): completed | failed | cancelled.
-/// Wire-open: unknown values must not settle a turn.
+/// Wire-open: an exact terminal frame can end the turn without proving its outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NativeTurnTerminal {
@@ -641,6 +641,19 @@ pub enum NativeTurnTerminal {
     Cancelled,
     #[serde(other)]
     Other,
+}
+
+impl NativeTurnTerminal {
+    /// Swarm status, outcome and safe native tag. Unknown vendor tags are
+    /// diagnostic only and never map to success or confirmed cancellation.
+    pub fn projection(&self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Completed => ("completed", "success", "completed"),
+            Self::Failed => ("failed", "failure", "failed"),
+            Self::Cancelled => ("interrupted", "interrupted", "cancelled"),
+            Self::Other => ("other", "unknown", "other"),
+        }
+    }
 }
 
 /// The settled turn-failure object, with optional typed quota detail in MSP 1.4.25.
@@ -762,6 +775,32 @@ pub struct NativeTurnCompletedNotification {
 }
 
 impl NativeTurnCompletedNotification {
+    pub fn decode(params: &Value, code: ErrorCode) -> Result<Self> {
+        let malformed = || {
+            Error::new(
+                code.clone(),
+                "Muse turn/completed did not match the 1.4 schema",
+            )
+        };
+        let completed = Self::deserialize(params).map_err(|_| malformed())?;
+        if completed.session_id.trim().is_empty()
+            || completed.turn_id.trim().is_empty()
+            || completed.view_cursor.trim().is_empty()
+            || params["terminal"]
+                .as_str()
+                .is_none_or(|tag| tag.trim().is_empty())
+        {
+            return Err(malformed());
+        }
+        Ok(completed)
+    }
+
+    /// A failure without its structured error can be a synthesized view
+    /// gap, not an exact terminal receipt.
+    pub fn has_terminal_proof(&self) -> bool {
+        self.terminal != NativeTurnTerminal::Failed || self.error.is_some()
+    }
+
     /// Project only a failed terminal's structured runtime error. The
     /// free-text reason may echo model output and is display-only.
     pub fn provider_restriction(&self) -> Option<ProviderRestriction> {

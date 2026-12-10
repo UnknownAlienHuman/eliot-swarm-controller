@@ -3709,10 +3709,8 @@ impl MusePlugin {
                 }
                 if read.session.turn_count != Some(0) {
                     let page = read_backward_page(&client, &probe.native.native_ref, None).await?;
-                    if !latest_native_turn_status_in_events(&page.events, &probe.native.native_ref)?
-                        .is_some_and(|(_, status)| {
-                            matches!(status.as_str(), "completed" | "failed" | "cancelled")
-                        })
+                    if !latest_native_turn_in_events(&page.events, &probe.native.native_ref)?
+                        .is_some_and(|(_, terminal)| terminal)
                     {
                         return Err(Error::new(
                             ErrorCode::NativeReadback,
@@ -4267,7 +4265,7 @@ async fn verify_resume_preflight(
         retained_unknown,
         newest_turn: newest_turn
             .as_ref()
-            .map(|(id, status)| (id.as_str(), status.as_str())),
+            .map(|(id, terminal)| (id.as_str(), *terminal)),
         active_turn: session
             .active_turn_id
             .is_some_and(|turn| !turn.trim().is_empty()),
@@ -4285,19 +4283,19 @@ async fn read_resume_turn_status(
     client: &NativeClient,
     session_id: &str,
     retained_turn: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, bool)>> {
     let response = read_backward_page(client, session_id, None).await?;
-    let newest = latest_native_turn_status_in_events(&response.events, session_id)?;
-    if let Some((newest_id, _)) = newest.as_ref()
+    let newest = latest_native_turn_in_events(&response.events, session_id)?;
+    if let Some((newest_id, true)) = newest.as_ref()
         && newest_id != retained_turn
-        && let Some(retained_status) = prove_cancelled_background_wake_tail(
+        && prove_cancelled_background_wake_tail(
             &response.events,
             session_id,
             retained_turn,
             newest_id,
         )
     {
-        return Ok(Some((retained_turn.to_owned(), retained_status.to_owned())));
+        return Ok(Some((retained_turn.to_owned(), true)));
     }
     Ok(newest)
 }
@@ -4316,16 +4314,14 @@ async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -
     }
     if session.turn_count != Some(0) {
         let page = read_backward_page(client, session_id, None).await?;
-        let latest = latest_native_turn_status_in_events(&page.events, session_id)?;
-        let terminal = latest.is_some_and(|(turn_id, status)| {
-            matches!(status.as_str(), "completed" | "failed" | "cancelled")
-                    // Muse 1.4.25 can omit a cancelled completion from the
-                    // backward page while retaining it in session/read.
-                    || (status == "inProgress"
-                        && !turn_id.trim().is_empty()
-                        && retained.last_turn.as_ref().is_some_and(|last| {
-                            last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
-                        }))
+        let latest = latest_native_turn_in_events(&page.events, session_id)?;
+        let terminal = latest.is_some_and(|(turn_id, terminal)| {
+            terminal
+                // Preserve the exact known summary fallback, also used
+                // when 1.4.25 omits a cancelled completion from the page.
+                || retained.last_turn.as_ref().is_some_and(|last| {
+                    last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
+                })
         });
         if !terminal {
             return Err(Error::new(
@@ -4337,38 +4333,18 @@ async fn verify_task_resume_preflight(client: &NativeClient, session_id: &str) -
     Ok(())
 }
 
-/// Newest native turn as `(turn_id, terminal status)` from one backward
-/// view page, newest record first. A turn whose newest record is its start
-/// reports `inProgress`, which never satisfies the terminal match.
-fn latest_native_turn_status_in_events(
+/// Newest scoped turn, with terminal proof only from an exact, complete
+/// `turn/completed` event. A start without its terminal is not proof.
+fn latest_native_turn_in_events(
     events: &[NativeUnframedViewEvent],
     session_id: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, bool)>> {
     for event in events.iter().rev() {
         match event.method.as_str() {
             "turn/completed" => {
-                let completed: NativeTurnCompletedNotification =
-                    serde_json::from_value(event.params.clone()).map_err(|_| {
-                        Error::new(
-                            ErrorCode::NativeReadback,
-                            "Muse view turn/completed did not match the 1.4 schema",
-                        )
-                    })?;
-                if completed.session_id != session_id {
-                    continue;
+                if let Some(completed) = view_terminal(event, session_id, None)? {
+                    return Ok(Some((completed.turn_id, true)));
                 }
-                let terminal = match completed.terminal {
-                    NativeTurnTerminal::Completed => "completed",
-                    NativeTurnTerminal::Failed => "failed",
-                    NativeTurnTerminal::Cancelled => "cancelled",
-                    NativeTurnTerminal::Other => {
-                        return Err(Error::new(
-                            ErrorCode::NativeReadback,
-                            "Muse view turn/completed carried an unknown terminal",
-                        ));
-                    }
-                };
-                return Ok(Some((completed.turn_id, terminal.to_owned())));
             }
             "turn/started" => {
                 let started: NativeTurnStartedNotification =
@@ -4381,7 +4357,13 @@ fn latest_native_turn_status_in_events(
                 if started.session_id != session_id {
                     continue;
                 }
-                return Ok(Some((started.turn_id, "inProgress".to_owned())));
+                if started.turn_id.trim().is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::NativeReadback,
+                        "Muse view turn/started omitted its exact turn",
+                    ));
+                }
+                return Ok(Some((started.turn_id, false)));
             }
             _ => {}
         }
@@ -4389,17 +4371,45 @@ fn latest_native_turn_status_in_events(
     Ok(None)
 }
 
+/// View callers share the live DTO checks plus exact correlation. A newer
+/// open enum member can prove terminality without becoming a known result.
+fn view_terminal(
+    event: &NativeUnframedViewEvent,
+    session_id: &str,
+    turn_id: Option<&str>,
+) -> Result<Option<NativeTurnCompletedNotification>> {
+    let observed_id = |field: &str| {
+        event.params[field]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    };
+    if observed_id("sessionId").is_some_and(|observed| observed != session_id)
+        || turn_id.is_some_and(|turn| observed_id("turnId").is_some_and(|id| id != turn))
+    {
+        return Ok(None);
+    }
+    let completed =
+        NativeTurnCompletedNotification::decode(&event.params, ErrorCode::NativeReadback)?;
+    if !completed.has_terminal_proof() {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Muse failed view terminal omitted its structured error",
+        ));
+    }
+    Ok(Some(completed))
+}
+
 /// A native wake during shutdown can append a cancelled turn after the
 /// Store's last work turn. Recognize only a complete background-terminal
 /// wake in the same page, with no intervening input or tool work.
-fn prove_cancelled_background_wake_tail<'a>(
-    events: &'a [NativeUnframedViewEvent],
+fn prove_cancelled_background_wake_tail(
+    events: &[NativeUnframedViewEvent],
     session_id: &str,
     retained_turn: &str,
     newest_turn: &str,
-) -> Option<&'a str> {
+) -> bool {
     let [prefix @ .., started, drained, attempt, completed] = events else {
-        return None;
+        return false;
     };
     let owned_session =
         |event: &NativeUnframedViewEvent| event.params["sessionId"].as_str() == Some(session_id);
@@ -4430,27 +4440,25 @@ fn prove_cancelled_background_wake_tail<'a>(
             != Some(newest_turn)
         || !wake_event(attempt, "turn/modelAttemptStarted")
         || !wake_event(completed, "turn/completed")
-        || completed.params["terminal"].as_str() != Some("cancelled")
+        || !view_terminal(completed, session_id, Some(newest_turn)).is_ok_and(|terminal| {
+            terminal.is_some_and(|terminal| terminal.terminal == NativeTurnTerminal::Cancelled)
+        })
     {
-        return None;
+        return false;
     }
 
     // The final revisions of items from the retained turn can arrive after
     // its terminal. Require that anchor directly before the wake and revisions.
-    let anchor = prefix.iter().rev().find(|event| {
+    let Some(anchor) = prefix.iter().rev().find(|event| {
         !(matches!(event.method.as_str(), "item/updated" | "item/completed")
             && owned_session(event)
             && event.params.pointer("/item/turnId").and_then(Value::as_str) == Some(retained_turn))
-    })?;
-    if anchor.method != "turn/completed"
-        || !owned_session(anchor)
-        || anchor.params["turnId"].as_str() != Some(retained_turn)
-    {
-        return None;
-    }
-    anchor.params["terminal"]
-        .as_str()
-        .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
+    }) else {
+        return false;
+    };
+    anchor.method == "turn/completed"
+        && view_terminal(anchor, session_id, Some(retained_turn))
+            .is_ok_and(|terminal| terminal.is_some())
 }
 
 async fn read_owned_turn(
@@ -4506,11 +4514,7 @@ async fn read_owned_turn_history(
     'pages: for _ in 0..MAX_VIEW_PAGES {
         let response = read_backward_page(client, session_id, cursor.clone()).await?;
         for event in response.events.iter().rev() {
-            if !needs_final_text
-                && (event.method != "turn/completed"
-                    || event.params["sessionId"].as_str() != Some(session_id)
-                    || event.params["turnId"].as_str() != Some(turn_id))
-            {
+            if !needs_final_text && event.method != "turn/completed" {
                 continue;
             }
             observe_view_event(
@@ -4566,33 +4570,13 @@ fn observe_view_event(
 ) -> Result<()> {
     match event.method.as_str() {
         "turn/completed" => {
-            let completed: NativeTurnCompletedNotification =
-                serde_json::from_value(event.params.clone()).map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse view turn/completed did not match the 1.4 schema",
-                    )
-                })?;
-            if completed.session_id != session_id || completed.turn_id != turn_id {
-                return Ok(());
-            }
-            if terminal.is_none() {
-                *terminal = Some(match completed.terminal {
-                    NativeTurnTerminal::Completed => "completed".to_owned(),
-                    NativeTurnTerminal::Failed => "failed".to_owned(),
-                    NativeTurnTerminal::Cancelled => "interrupted".to_owned(),
-                    NativeTurnTerminal::Other => {
-                        return Err(Error::new(
-                            ErrorCode::NativeReadback,
-                            "Muse view turn/completed carried an unknown terminal",
-                        ));
-                    }
-                });
-                // The durable view record carries the same failure text the
-                // live terminal commits: keep the first record's text so the
-                // readback surfaces the native reason an empty turn hides.
+            if let Some(completed) = view_terminal(event, session_id, Some(turn_id))?
+                && terminal.is_none()
+            {
+                *terminal = Some(completed.terminal.projection().0.to_owned());
+                // Keep the same bounded and redacted native error as live.
                 if native_error.is_none() {
-                    *native_error = turn_native_error(&completed, &completed.terminal, policy);
+                    *native_error = turn_native_error(&completed, policy);
                 }
             }
         }

@@ -3809,7 +3809,7 @@ path = "crates/eliot-plugin/src/resume.rs"
 fate = "keep"
 stage = 6
 target = "runtime.md"
-take = "Reuse ResumePreflight verification of exact session identity and idle/readback evidence. Keep unresolved native input fenced."
+take = "Verify exact session and idle state with adapter-proven terminal evidence; unresolved native input stays fenced."
 why = "Codex and Muse use the existing helper during native session recovery."
 src = "checked"
 edits = [{ stage = 6, what = "Reuse ResumePreflight verification after proven family exit. Preserve exact native session compatibility and avoid automatic reuse of unresolved native input.", refs = ["crates/eliot-plugin/src/resume.rs:25", "crates/eliot-plugin/src/resume.rs:62", "plugins/codex/src/host.rs:4801", "plugins/muse/src/host.rs:2885"] }]
@@ -6511,7 +6511,7 @@ path = "plugins/muse/src/native/types.rs"
 fate = "rewrite"
 stage = 12
 target = "plugins/muse-code.md"
-take = "MSP DTO/schema and IDs; strict pre-admission vs unknown classification; structured provider/quota error mapping; separate turn/cumulative/context usage; bounded readback/path hints only; workflow/child facts under parent Attempt/custody owner-native policy"
+take = "MSP DTO/schema and IDs; shared terminal projection for exact live and replay facts; strict pre-admission vs unknown classification; structured provider/quota error mapping; separate turn/cumulative/context usage; bounded readback/path hints only; workflow/child facts under parent Attempt/custody owner-native policy"
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
 src = "checked"
 

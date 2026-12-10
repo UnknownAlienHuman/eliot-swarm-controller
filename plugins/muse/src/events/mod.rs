@@ -3586,14 +3586,12 @@ impl EventProcessor {
     }
 
     async fn proves_terminal_item_turn(&mut self, session_id: &str, turn_id: &str) -> bool {
-        if self.status.last_turn.as_ref().is_some_and(|last| {
-            last.turn_id == turn_id
-                && last.terminal
-                && matches!(
-                    last.status.as_deref(),
-                    Some("completed" | "interrupted" | "failed")
-                )
-        }) {
+        if self
+            .status
+            .last_turn
+            .as_ref()
+            .is_some_and(|last| last.turn_id == turn_id && last.terminal)
+        {
             return true;
         }
         if self.status.view_unavailable {
@@ -4259,17 +4257,8 @@ impl EventProcessor {
 
     /// Commit one natively observed turn terminal.
     async fn complete_turn(&mut self, params: Value) -> Result<()> {
-        let terminal_tag = params
-            .get("terminal")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeProtocol,
-                    "Muse turn/completed did not match the 1.4 schema",
-                )
-            })?;
+        let notification =
+            NativeTurnCompletedNotification::decode(&params, ErrorCode::NativeProtocol)?;
         validate_session_and_turn(
             &self.status,
             &notification.session_id,
@@ -4281,14 +4270,12 @@ impl EventProcessor {
                 .await;
         }
         if notification.terminal == NativeTurnTerminal::Other
-            && let Some(native_tag) = terminal_tag.as_deref()
+            && let Some(native_tag) = params["terminal"].as_str()
         {
             self.record_unclassified_native("muse.turn.completed.terminal", native_tag)
                 .await?;
         }
-        if self.status.view_unavailable
-            || (notification.terminal == NativeTurnTerminal::Failed && notification.error.is_none())
-        {
+        if self.status.view_unavailable || !notification.has_terminal_proof() {
             self.status.needs_idle_proof = true;
             if !self.status.view_unavailable {
                 self.view_unavailable(&notification.session_id, NativeHistoryNoneReason::Other)
@@ -4309,14 +4296,12 @@ impl EventProcessor {
             .as_ref()
             .map(|(_, reason)| reason.clone());
         let contained = mismatch.is_some();
+        let (status, result, native_status) = notification.terminal.projection();
         let (status_text, outcome) = if contained {
             ("failed", "failure")
         } else {
             self.flush_observed_messages(&notification.turn_id).await?;
-            (
-                turn_status(&notification.terminal).unwrap_or("other"),
-                turn_outcome(&notification.terminal).unwrap_or("unknown"),
-            )
+            (status, result)
         };
         let command_id = self.status.active_command_id.clone();
         let provider_restriction = terminal_provider_restriction(&self.status, &notification);
@@ -4325,7 +4310,7 @@ impl EventProcessor {
             "turn_id": notification.turn_id,
             "status": status_text,
             "outcome": outcome,
-            "native_status": native_terminal(&notification.terminal).unwrap_or("other"),
+            "native_status": native_status,
         });
         if !contained && !model_verified && notification.terminal == NativeTurnTerminal::Completed {
             data["model_unverified_reason"] = json!(eliot_core::PROVIDER_MODEL_UNNAMED);
@@ -4374,8 +4359,7 @@ impl EventProcessor {
         }
         // The durable terminal record keeps the structured error message,
         // falling back to the terminal reason the readback used to drop.
-        let native_error =
-            mismatch.or_else(|| turn_native_error(&notification, &notification.terminal, &secrets));
+        let native_error = mismatch.or_else(|| turn_native_error(&notification, &secrets));
         attach_native_error(&mut data, native_error.as_deref(), &secrets);
         if contained {
             data["native_error"]["code"] = json!("model_mismatch");
@@ -5570,42 +5554,6 @@ fn is_terminal_item_status(status: &str) -> bool {
     status != "inProgress"
 }
 
-/// Map the MSP terminal to the stored turn status. `cancelled` folds to
-/// `interrupted`, matching the Codex path; an unknown wire terminal settles
-/// nothing and the caller records a gap instead. Shared with the
-/// workflow-child observer: child terminals use this same mapping.
-pub(crate) fn turn_status(terminal: &NativeTurnTerminal) -> Option<&'static str> {
-    match terminal {
-        NativeTurnTerminal::Completed => Some("completed"),
-        NativeTurnTerminal::Failed => Some("failed"),
-        NativeTurnTerminal::Cancelled => Some("interrupted"),
-        NativeTurnTerminal::Other => None,
-    }
-}
-
-/// Canonical outcome for the MSP terminal vocabulary (`completed` | `failed`
-/// | `cancelled`): decided here at the plugin boundary, with the raw wire
-/// terminal preserved as `native_status`. `cancelled` is an interrupt.
-pub(crate) fn turn_outcome(terminal: &NativeTurnTerminal) -> Option<&'static str> {
-    match terminal {
-        NativeTurnTerminal::Completed => Some("success"),
-        NativeTurnTerminal::Failed => Some("failure"),
-        NativeTurnTerminal::Cancelled => Some("interrupted"),
-        NativeTurnTerminal::Other => None,
-    }
-}
-
-/// Raw wire terminal verbatim, preserved as `native_status` next to the
-/// canonical outcome.
-pub(crate) fn native_terminal(terminal: &NativeTurnTerminal) -> Option<&'static str> {
-    match terminal {
-        NativeTurnTerminal::Completed => Some("completed"),
-        NativeTurnTerminal::Failed => Some("failed"),
-        NativeTurnTerminal::Cancelled => Some("cancelled"),
-        NativeTurnTerminal::Other => None,
-    }
-}
-
 /// Native failure text for one terminal `turn/completed`: the structured
 /// error message first, the terminal reason when a failed turn carried no
 /// error. A vendor reason on a completed or cancelled turn never surfaces
@@ -5614,12 +5562,13 @@ pub(crate) fn native_terminal(terminal: &NativeTurnTerminal) -> Option<&'static 
 /// readback keeps proving nothing it was not told.
 pub(crate) fn turn_native_error(
     notification: &NativeTurnCompletedNotification,
-    terminal: &NativeTurnTerminal,
     policy: &SecretPolicy,
 ) -> Option<String> {
     let message = match notification.error.as_ref() {
         Some(error) => Some(error.message.as_str()),
-        None if matches!(terminal, NativeTurnTerminal::Failed) => notification.reason.as_deref(),
+        None if notification.terminal == NativeTurnTerminal::Failed => {
+            notification.reason.as_deref()
+        }
         None => None,
     }?;
     if message.trim().is_empty() {
