@@ -28,13 +28,15 @@ pub use process::daemon_alive;
 #[cfg(not(windows))]
 pub use process::start_detached_daemon;
 pub use rpc::{
-    AgentMcpToolCall, CallTimings, CheckedCallError, CheckedReplyShape, MAX_RPC_FRAME_BYTES,
-    cached_harness_ui, client_call, client_call_checked, client_call_measured,
-    client_call_read_only, client_call_typed, client_call_with_agent_mcp_tool,
-    client_call_with_explicit_agent_mcp_tool, client_call_with_owner_credential,
-    client_call_with_remote_context, edit_triggers, extension_launch_profile, folder_intake,
-    get_triggers, harness_ui, is_read_only, require_agent_identity, unreadable_daemon_result,
-    verify_explicit_agent_identity, wait_command, wait_terminal,
+    AgentMcpToolCall, CallTimings, CheckedCallError, CheckedReplyShape, CommandWait,
+    CommandWaitObservation, MAX_RPC_FRAME_BYTES, cached_harness_ui, check_wait_command_binding,
+    client_call, client_call_checked, client_call_measured, client_call_read_only,
+    client_call_typed, client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
+    client_call_with_owner_credential, client_call_with_remote_context, edit_triggers,
+    extension_launch_profile, folder_intake, get_triggers, harness_ui, is_read_only,
+    require_agent_identity, retryable_wait_read, unreadable_daemon_result,
+    verify_explicit_agent_identity, wait_command, wait_pause, wait_read, wait_retry_jitter,
+    wait_slices, wait_turn_binding,
 };
 
 fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {

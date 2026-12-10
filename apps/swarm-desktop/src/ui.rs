@@ -830,49 +830,54 @@ fn request_summary(details: &serde_json::Value) -> String {
         .to_owned()
 }
 
-/// Wait (bounded, cancellable) until one retained command is terminal. The
-/// wait is server-side `swarm.wait` in short slices, so a closed window stops
-/// it within about a second. The outcome stays the daemon's; this only reads it.
+/// Observe the original daemon command without changing its execution.
 fn settle_command(
     data_dir: &Path,
     id: &str,
     max_seconds: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Fallible<Command> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(max_seconds);
-    loop {
-        if let Some(command) = wait_slice(data_dir, id, deadline)? {
-            return Ok(command);
+    use eliot_client::CommandWaitObservation;
+    use tokio::time::Instant;
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(max_seconds);
+    let mut wait = eliot_client::CommandWait::new(id).map_err(|error| error.to_string())?;
+    let observation = |wait: &eliot_client::CommandWait| match wait.last() {
+        Some(CommandWaitObservation::Exact(state)) => state.as_str().to_owned(),
+        Some(CommandWaitObservation::Snapshot(state)) => {
+            format!("wait snapshot: {state}; exact settlement unconfirmed")
         }
+        None => "no confirmed observation".to_owned(),
+    };
+    loop {
         if cancelled() {
             return Err(format!(
-                "stopped waiting; command {id} continues in the daemon"
+                "stopped waiting; command {id} continues in the daemon (last observation: {})",
+                observation(&wait),
             ));
         }
-        if tokio::time::Instant::now() >= deadline {
-            let command = client::block_on(client::read_command(data_dir, id))
-                .map_err(|error| error.to_string())?;
+        let now = Instant::now();
+        if now >= deadline {
             return Err(format!(
-                "command {id} still {} after {max_seconds}s; its outcome stays with the daemon",
-                format!("{:?}", command.state).to_lowercase()
+                "command {id} unsettled after {max_seconds}s (last observation: {}); its outcome stays with the daemon",
+                observation(&wait),
             ));
+        }
+        let slice = (now + SETTLE_SLICE).min(deadline);
+        match client::block_on(eliot_client::wait_command(data_dir, &mut wait, slice)) {
+            Ok(Some(command)) => return Ok(command),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!(
+                    "command {id} readback unavailable: {error} (last observation: {})",
+                    observation(&wait),
+                ));
+            }
         }
     }
 }
 
-/// One server-side wait of at most [`SETTLE_SLICE`] for one command: its
-/// terminal record, or `None` when the slice ends first.
-fn wait_slice(
-    data_dir: &Path,
-    id: &str,
-    deadline: tokio::time::Instant,
-) -> Fallible<Option<Command>> {
-    let slice = (tokio::time::Instant::now() + SETTLE_SLICE).min(deadline);
-    client::block_on(client::wait_command(data_dir, id, slice)).map_err(|error| error.to_string())
-}
-
-/// Longest server-side wait per slice while a settle loop watches commands.
-/// Bounds how long a closed window waits before the loop sees cancellation.
+/// Bound the yielding IPC read as well as the server's requested wait.
 const SETTLE_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl DesktopApp {
