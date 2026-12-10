@@ -8,6 +8,7 @@ use std::{
 
 mod cli;
 mod mcp;
+mod task_edit;
 
 use cli::args::{
     Cli, CliCommand, ColorChoice, MaintenanceArgs, MaintenanceCommand, McpArgs, PluginArgs,
