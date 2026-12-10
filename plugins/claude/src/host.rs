@@ -1709,12 +1709,16 @@ impl ClaudePlugin {
         // PR1 has no live native session poll: the snapshot is the committed
         // stream position (session/turn bindings plus the latest terminal
         // facts), never a fresh native query.
-        if let Some(stopped) = stopped_stop_snapshot(session, &params) {
-            return Ok(stopped);
-        }
         let event_status = session.events.status();
-        session.pending_turn.reconcile();
-        live_session_snapshot(session, &params, &event_status)
+        let mut snapshot =
+            if let Some(stopped) = stopped_stop_snapshot(session, &params, &event_status) {
+                stopped
+            } else {
+                session.pending_turn.reconcile();
+                live_session_snapshot(session, &params, &event_status)?
+            };
+        snapshot["eliot_skill_plugin_load"] = json!(event_status.eliot_skill_plugin_load);
+        Ok(snapshot)
     }
 
     async fn stop(&mut self, raw: &Value) -> Result<Value> {
@@ -1771,14 +1775,17 @@ impl ClaudePlugin {
 
 /// The stopped view for the exact stop command: the terminal bindings
 /// plus the latest committed facts, with no active turn.
-fn stopped_stop_snapshot(session: &AgentSession, params: &AgentSnapshotParams) -> Option<Value> {
+fn stopped_stop_snapshot(
+    session: &AgentSession,
+    params: &AgentSnapshotParams,
+    event_status: &EventStatus,
+) -> Option<Value> {
     if session.stop_command_id.as_deref() != Some(params.command_id.as_str())
         || session.phase != SessionPhase::Stopped
         || params.turn_id.is_some()
     {
         return None;
     }
-    let event_status = session.events.status();
     let native_ref = session
         .session_id
         .clone()
@@ -2264,8 +2271,8 @@ async fn launch_session(
     // Expose the daemon-materialized coordination skill through the CLI's
     // own plugin mechanism: the materialized skill root doubles as the
     // plugin directory, so no checkout or global skill location changes.
-    // A missing root refuses the start pre-spawn with its typed reason
-    // instead of failing the spawn unknown.
+    // A missing root refuses pre-spawn. Directory existence is only an
+    // input check, not evidence that Claude loaded the plugin.
     let skill_root = skill::skill_root(&plan.data_root);
     if !skill_root.is_dir() {
         return Err(PhaseFailure {
@@ -2276,8 +2283,11 @@ async fn launch_session(
             )),
         });
     }
+    let resolved_skill_root = skill_root
+        .canonicalize()
+        .unwrap_or_else(|_| skill_root.clone());
     argv.push(OsString::from("--plugin-dir"));
-    argv.push(OsString::from(skill_root));
+    argv.push(skill_root.clone().into_os_string());
     let mut environment = plan.environment.clone();
     environment.push((crate::native::MCP_TOKEN_ENV.into(), token.to_owned()));
     let launch = NativeLaunch {
@@ -2315,6 +2325,8 @@ async fn launch_session(
             secrets: plan.secrets.clone(),
             native: native_client.clone(),
             workspace: plan.workspace.clone(),
+            expected_session_id: plan.resume_ref.as_ref().unwrap_or(&plan.session_id).clone(),
+            skill_plugin_dirs: [skill_root, resolved_skill_root],
         },
     );
     Ok(AgentSession {
