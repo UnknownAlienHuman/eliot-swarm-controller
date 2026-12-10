@@ -1509,7 +1509,18 @@ impl GitProbe {
         let overrides = self.safe_overrides(root, deadline).await?;
         let command = self.build_command(
             root,
-            &["gc", "--quiet", "--no-detach", "--prune=now"],
+            &[
+                // The common builder disables opportunistic GC. Only this
+                // explicit maintenance call re-enables Git's usual threshold.
+                "-c",
+                "gc.auto=6700",
+                "-c",
+                "gc.pruneExpire=2.weeks.ago",
+                "gc",
+                "--auto",
+                "--quiet",
+                "--no-detach",
+            ],
             &overrides,
             None,
         )?;
