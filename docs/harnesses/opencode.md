@@ -1,8 +1,13 @@
 # OpenCode
 
-The HTTP/SSE shapes below were verified against OpenCode v2.2.7 on 2026-11-23.
-The manifest reports the adapter package version. A newer CLI is attempted
-with compatibility unverified until live qualification. Select one installed
+The original HTTP/SSE shape review below used OpenCode v2.2.7 on 2026-11-23.
+Later private Windows Agent/Task, adoption and native-login evidence on v2.4.3–v2.4.4
+is recorded in the [current adapter contract](../swarm/implementation/plugins/opencode.md).
+The 2026-12-10 source review covers v2.5.1 (`d98c6c18`), not a new live qualification.
+Native MCP startup/reconnect/pooling and the planned removal of ordinary inherit's
+inventory launch gate are described in the adapter contract. The polling below
+still describes the current Eliot executable until P8b1 is implemented.
+The manifest reports the adapter package version. Select one installed
 HTTP/SSE API generation from its
 OpenAPI document (`GET /openapi.json`); do not mix generations after a 404. Source:
 [anomalyco/opencode](https://github.com/anomalyco/opencode).
@@ -304,6 +309,16 @@ capability for save and launch admission. Retained startup uses the same decoder
 and validation, including npm package grammar and JavaScript integer limits.
 The adapter validates again before each isolated-config write.
 
+Current Task-route limitation: route selection can replace the profile's model while
+retaining its `effort`. Profile save checks the original model; Task startup checks
+model membership but does not apply the Agent path's declared-effort check. A route
+that selects another declared model can therefore carry an effort that model does
+not offer. Until the effective model/effort validation is shared, keep the route model
+aligned with the profile's selected model or omit the profile effort for such routes.
+Source-reviewed on `f0814bc8`: [effective Task profile](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/crates/eliot-daemon/src/router/command/task_execution.rs#L1845-L1884),
+[Task launch](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/plugins/opencode/src/host/task.rs#L645-L652),
+and [Agent admission](https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/f0814bc883a187571dbe0b8be3f8c030710f7134/plugins/opencode/src/host.rs#L1484-L1503).
+
 Swarm generates the OpenCode `providers.<id>` entry with `settings.baseURL`,
 the configured model limits, and `settings.apiKey = "{env:NAME}"` when a key
 is configured. The variable must be explicitly listed in frozen `pass_env`
@@ -489,6 +504,11 @@ called `api.identity` through the `swarm` tool and reported principal
 tool-deferral surface, so deferred loading is unsupported.
 
 ## Native subagents (`native_subagents` deny)
+
+The denial defaults below describe the current executable. [P8g](../swarm/backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация)
+removes injected defaults and the Task-only forced denial, preserving native behavior
+when omitted and honoring an explicitly selected deny. It does not rewrite retained
+frozen profiles.
 
 Per-session mapping, verified on the installed OpenCode v2.2.7 server
 (`opencode --version` reports v2.2.7): the agent docs allow per-agent

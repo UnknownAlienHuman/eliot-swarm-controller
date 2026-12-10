@@ -16,9 +16,15 @@
 
 ## Контракт API
 
+**Upstream 10.12.2026.** Последний официальный [release 1.5.28](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28) добавляет native `agy login/logout`, `agy login --status` и per-turn fork в ACP; также исправляет возобновление посторонних interrupted conversations при ACP startup, конкурировавшее с явным resume. Это не новая квалификация Swarm: выше подтверждён 1.5.24. Ранее [1.5.26](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.26) добавил HTTP MCP в single-process ACP и ленивую загрузку client MCP tools. Пустой/ленивый список tools не доказывает подключение или его отсутствие. Native исправления не требуют своего resume или login loop. Текущий адаптер сохраняет ACP v1, без неявного перехода на [v2](acp.md).
+
+Общие ACP формы уже обслуживаются общей библиотекой. Antigravity system-prompt append и autoReview — vendor metadata и принадлежат адаптеру. Стандартный systemPrompt допускается только при объявленной capability; похожее имя поля не разрешает заменить vendor extension. Optional media/fork/metadata из новых выпусков не требуют новой сущности Swarm или немедленного расширения продукта. Старый workaround удаляется после сопоставления конкретного исправления vendor с поддерживаемыми и ещё живыми версиями, без постоянного второго пути.
+
+Стандартный `session/fork` требует объявленной `sessionCapabilities.fork`; расширение 1.5.28 выбирает конкретный turn через `messageId` и `_meta.jetbrains.air.fork`. Эти пути пока не выставлены и не квалифицированы Swarm. При появлении реального caller используются native IDs и существующая session binding; отдельное состояние ветвления не добавляется.
+
 - Linux x64: Owner запускает `swarm routes qualify <route>`. Doctor следует по `agy` до канонического файла и сверяет SHA-256 с содержимым актуального официального CLI-архива Google после проверки SHA-512 архива. Store сохраняет digest, inode и время изменения метаданных в квалификации маршрута. Запуск сверяет этот файл с сохранённой квалификацией. После замены бинарника Owner повторяет квалификацию.
 - describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
-- Antigravity exposes no Swarm login action or native signed-in check. Route qualification sends a bounded ACP `initialize` only. Launch and resume use the native `agy` CLI identity and surface its typed result.
+- The Swarm adapter exposes no login/logout/auth-status action. Native CLI 1.5.28 supplies those commands; `agy login --status` is native status UX, not an ACP capability or a start/resume gate. Route qualification sends a bounded ACP `initialize` only. Launch and resume use the native `agy` identity and surface its typed result.
 - `swarm doctor` shows the Task route qualification and any admission refusal. Antigravity Task steering and native readback of a lost ACP prompt reply are unavailable. A missing native reply leaves native completion unproven.
 - Before an update is accepted, Antigravity validates the frozen launch or resume plan, the selected executable, and the scoped MCP entry. The check leaves native sessions and hook configuration untouched.
 - start создаёт локальную ACP session; send передаёт Envelope; cancel прерывает prompt через ACP cancel. Итог cancelled подтверждает прерывание хода; mode=stop дополнительно завершает принадлежащие runtime процессы и дочитывает stream по общему контракту. ACP transport находится в eliot-plugin, зависимости на соседний vendor plugin нет.
@@ -62,6 +68,6 @@
 
 **Зависит от.** [README.md](README.md), [acp.md](acp.md), [runtime.md](../runtime.md), [hooks.md](../hooks.md), [routing.md](../routing.md), [security.md](../security.md).
 
-**Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
+**Этап.** [Этап 12: вторая волна, эксплуатация и сокращение](../../backlog.md#этап-12-вторая-волна-эксплуатация-и-сокращение).
 
 **Донор:** профиль запуска и границы timeout в `plugins/antigravity/src/{profile.rs,host.rs}`.

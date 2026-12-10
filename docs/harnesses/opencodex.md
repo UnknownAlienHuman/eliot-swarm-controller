@@ -4,12 +4,38 @@ OpenCodex is an inference service, not an Agent harness. This increment adopts a
 already-running owner service as an optional Codex route; it does not manage service
 installation or lifecycle. Source: [lidge-jun/opencodex](https://github.com/lidge-jun/opencodex).
 
-Inspection dated 2026-10-29 of installed OpenCodex 2.92.0 source
-`src/server/index/serve-options.ts` shows an anonymous literal `GET /readyz`: readiness
-returns HTTP 200 with `{"status":"ready"}`; pending or failed states return HTTP 503.
-`/healthz` reports liveness only. Configure the readiness path explicitly. There is no
-default path or OpenCodex version gate. This source contract does not establish provider
-authentication or inference success.
+Source rechecked on 2026-12-10 at released OpenCodex
+[2.100.19, `202d93b9`](https://github.com/lidge-jun/opencodex/blob/202d93b9593928ba81e0323fbde30926f1449e4f/src/server/index/serve-options.ts)
+and prior 2.100.18/`95c1fd4b`. The 2.100.19 release publishes the revision previously
+inspected as development. Anonymous literal `GET /readyz` returns HTTP 200
+when the JSON object's `status` is `ready`; additional identity/protocol fields are
+present. Pending, failed and draining states return HTTP 503; `/readyz/` and other
+methods return 404. `/healthz` reports liveness only. The existing Eliot reader accepts
+the additional fields. Configure the readiness path explicitly; there is no default
+path or OpenCodex version gate. These source checks update the earlier 2.92.0
+inspection, not the installed-service qualification, provider authentication or
+inference evidence. A source `package.json` value of `2.100.0` is not the published
+npm version: the current release records `@bitkyc08/opencodex@2.100.19`.
+
+## Replay refusal is not quota evidence
+
+In 2.100.19, `upstream_reset_replay_refused` and `upstream_response_refused`
+default to HTTP 429 with `x-should-retry: false`; the upstream may already have
+processed the request. These responses omit `Retry-After`. The optional retryable
+setting changes only a reset refusal without an explicit veto to 502/true; it does
+not prove that the earlier request had no effect.
+[Projection contract](https://github.com/lidge-jun/opencodex/blob/202d93b9593928ba81e0323fbde30926f1449e4f/structure/data-planes/replay-refusals.md#client-projection)
+
+Codex 0.175.0 drops that custom code/header in the generic HTTP 429 path and emits
+`responseTooManyFailedAttempts { httpStatusCode: 429 }`. Eliot cannot recover the
+missing meaning by parsing app-server JSON. P8a removes the existing inference
+that this variant confirms rate limiting and refusal before work. Keep explicit
+native restriction codes and the existing uncertain-effect/readback path; do not
+introduce another proxy retry loop. Task handling carries this exact native shape's
+normalized ambiguity code in the existing `native_error.code`, excluding only that
+code from the generic provider-Outage inference. Provider origin remains unchanged.
+Genuine untyped 429 responses share this limitation.
+[Codex adapter contract](../swarm/implementation/plugins/codex.md#инварианты-и-отказы)
 
 ## Ownership and configuration
 

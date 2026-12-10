@@ -1,6 +1,6 @@
 ---
 name: swarm-operate
-description: Run Eliot Swarm day to day - pick the identity and data directory, launch models on any harness, talk to and steer Agents, read results, watch the fleet, keep disk and quotas healthy. Use when you start, drive or supervise Agents through the swarm CLI.
+description: Run Eliot Swarm day to day - identify the caller and data directory, launch models, talk to and steer Agents, read results and supervise the fleet. Use when you operate Agents through the swarm CLI.
 ---
 
 # Operate Eliot Swarm
@@ -9,7 +9,7 @@ description: Run Eliot Swarm day to day - pick the identity and data directory, 
 
 ## Identity and data directory
 
-- `swarm identity` tells you who you are. Inside a Swarm session you are an Agent: `ELIOT_AGENT_ID` and the token are inherited, and owner-only commands are refused. Ask the owner, through mail or the inbox, with the resource and the reason. Never read or copy `owner.token` or any harness credential file.
+- `swarm identity` tells you the inherited principal and scope: an ordinary Agent, a Task Attempt, or the Owner. Use methods visible to that identity. An Owner-only refusal needs an Owner action with the resource and reason; switching transports does not change the caller.
 - The data directory is `--data-dir`, else `ELIOT_HOME`, else the platform default (`%LOCALAPPDATA%\Eliot` on Windows, `$XDG_DATA_HOME/eliot` or `~/.local/share/eliot` elsewhere). A production install may use another directory. Read it from your environment (`ELIOT_HOME`) instead of guessing.
 - Exit codes:
 
@@ -24,7 +24,7 @@ description: Run Eliot Swarm day to day - pick the identity and data directory, 
   | 6 | Pending |
   | 7 | Interrupted |
 
-  After exit 4, read back the same `--id`. Never repeat the mutation.
+  Retain the mutation ID and exact arguments before sending. After exit 4, read the original receipt or native outcome. If the method supports exact replay, use the same ID and payload to recover its receipt. A new ID creates a new operation; a lost reply does not justify repeating the effect.
 - Add `--json` to every command whose output you parse.
 
 ## Launch models
@@ -36,14 +36,14 @@ swarm quota --harness <h>                        # provider allowance, when the 
 swarm launch --profile <name> --worktree -- "task text"               # named profile, managed worktree
 swarm launch --harness codex --model <id> --effort high --access full \
   --workspace <dir> --no-policy "<reason>" --text-file prompt.md     # owner ad-hoc launch
-swarm launch --parent <agent> --text-file prompt.md                  # child of an Agent
+swarm launch --parent <agent> --worktree --text-file prompt.md       # writing child, separate managed worktree
 ```
 
 - **Access.** `--access ask` routes every approval to the owner. Use `full` for unattended work in a worktree you own.
-- **Project policy.** Launches inside a registered project become Tasks under its policy. `--no-policy "<reason>"` makes a plain Agent and records the reason.
+- **Project policy.** Owner CLI launches inside a registered project enter its Task policy unless an explicit plain-Agent mode applies. `--no-policy "<reason>"` makes a plain Agent and records the reason. Ordinary Agent children inherit the parent's workspace unless a worktree is requested; use `--worktree` for parallel writers.
 - **Inputs.** `--source <path>` delivers a file with its digest. `--wait` blocks until the outcome.
-- **Credentials.** Harnesses use their own native login. Swarm never asks for keys. A missing login surfaces as the harness's own error; the owner signs in.
-- **Local models.** A local model runs through a harness's local provider (an OpenCode `local_provider` profile). The owner extension `swarm extension run local -- status|up|down|doctor|check|harness opencode` manages a Basalt server ([extensions/local-model](../../../extensions/local-model/README.md)). On a refused connection, 503 or cut stream from a local route, run `doctor` and report its verdict instead of retrying blindly; do not restart a shared server unless your task says so.
+- **Credentials.** Harnesses use their native login or an explicitly configured API key. A missing login is resolved through that harness's normal sign-in flow.
+- **Local models.** OpenCode uses a `local_provider` profile. The Owner can run `swarm extension run local -- doctor` for Basalt diagnostics ([setup and commands](../../../extensions/local-model/README.md)); `extension run` rejects Agent and Task contexts. Agents report the route and native failure through their normal work channel. The extension's `check` probes the model API directly; it does not qualify a harness route. Server lifecycle belongs to the Owner's service, separately from Agent lifecycle.
 
 ## Drive Agents
 
@@ -55,15 +55,16 @@ swarm interrupt <agent>                          # stop the current turn
 swarm resume <agent> --text-file msg.md          # wake a retained native session
 swarm configure <agent> --model <id> --effort <e>  # takes effect from the next turn
 swarm stop <agent>                               # end the session; the worktree stays
-swarm answer|approve|deny <agent> --request <id> ...   # unblock a native prompt (see swarm-repair)
 ```
 
-Write prompts and messages to Agents in English. Each prompt says:
+For native prompts, use the matching `answer`, `approve` or `deny` command described in `swarm-repair`.
+
+A work prompt states:
 
 - the goal and why it is needed;
-- the files to read first;
+- the relevant starting files, when known;
 - what done looks like;
-- that the Agent commits on its own branch.
+- the branch and commit expectation when code changes are requested.
 
 ## Read state
 
@@ -79,12 +80,12 @@ swarm usage <agent>; swarm heavy
 
 ## Supervise a fleet
 
-- **Watch, don't poll.** Keep one watcher on `swarm watch` or on a periodic `swarm ls --json`. Act on Agents that become `idle`, `waiting`, `failed` or `lost`, and on queued input that never starts. After any gap, list `--state idle` and read each Agent's last turn. Idle Agents waste capacity.
-- **Check reports.** Verify an Agent's report against Git (`git-status`, `diff`, commits) and against a run before you tell anyone it is done.
-- **Quota.** When a provider's quota runs out, move the work to another route or harness. Do not throttle it with counters or timers.
-- **Finished trees.** Stop or archive them (`swarm archive <agent>`).
+- **Observe once.** Use `swarm watch` for ongoing work and a state read after reconnect. Read the exact turn before acting on `idle`, `waiting`, `failed` or `lost`; idle can mean completed work or a deliberate wait. Completion wakes already report child results.
+- **Check reports.** Verify code claims against Git (`git-status`, `diff`, commits). Run a focused check when needed to support a runtime claim, within the current validation policy. A report-only task does not require an unrelated product run.
+- **Quota.** Read the current hold and route state. Swarm owns automatic fallback and provider probes; let that path settle. Change policy or use an explicit handoff only when the existing route cannot continue. Preserve unresolved native effects for readback.
+- **Finished trees.** Stop completed sessions; the Owner may archive them with `swarm archive <agent>`.
 - **Disk.**
-  - Free it with `swarm cleanup plan --scope all` and then `swarm cleanup apply`.
+  - As Owner, read `swarm cleanup plan --scope all`, then apply the returned plan with `swarm cleanup apply <plan-id>`.
   - Remove a terminal Agent's clean worktree with `swarm worktree remove <agent>`. Its branch is kept.
 
 ## Housekeeping rules

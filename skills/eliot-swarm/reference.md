@@ -9,7 +9,8 @@ readback. Add `--metadata` to result when you need the current Agent metadata.
 
 Pass only documented fields. Supply `id` to `agent.get`, `to` (canonical
 `a<number>` ids) and `text` to `mail.send`, and `text` to launch with `child.run`.
-New mutations may omit `id` on MCP and reuse the returned value for readback.
+Local MCP can mint an omitted mutation `id`, but retain your own ID before sending
+when you need recovery after a wholly lost reply. Remote mutations require it.
 A `child.run` continuation passes that `id` with `wait_ms`. Use `swarm_search` to
 inspect the full argument schema before guessing a field. A caller-supplied
 mutation id is forwarded unchanged and echoed in success or structured error
@@ -18,8 +19,12 @@ deciding whether another action is necessary.
 
 ## Delegation
 
-`child.run` inherits the caller's workspace and profile. The initial request is
-`{text, sources?, profile?, wait_ms?}`. It returns immediately by default and
+`child.run` is available to ordinary Agents. It inherits the caller's profile and,
+unless requested otherwise, its workspace. The initial request is
+`{id, text, sources?, profile?, worktree?, base?, wait_ms?}`. Set `worktree: ""`
+for a separate managed branch/worktree for a writing child. A named `worktree`
+requests that managed branch; `base` must be reachable from the parent's current
+branch tip. It returns immediately by default and
 wakes the parent with the pending result. Supply a positive `wait_ms` to wait now.
 A returned id reads the same child's result with `{id, wait_ms?}`.
 
@@ -29,6 +34,10 @@ Use `agent.result` with the exact Agent, generation and turn if the text is trun
 
 Use `swarm.wait` for a bounded wait on exact, already known child commands or turns. Use `agent.patch_digest` to review an Agent's changes and `usage.summary` for bounded usage totals.
 
+Task Attempts use their Task methods. An aggregate manager submits `task.plan`
+and the controller creates child Tasks. `child.run` is not available to that
+principal; a second Agent launch loop is not needed.
+
 ## Mail
 
 `mail.send` queues by default; `to` accepts one Agent id or a list. Set `wake:false` to defer delivery to the recipient's next natural turn. To wait for an answer, send with `mail.send`, then call `mail.inbox` with `reply_to` set to the exact question delivery id. A reply sets `reply_to_delivery` to that id, which wakes the asker.
@@ -37,11 +46,11 @@ Inline `Mail from` entries include sender, topic, delivery id and body. `Mail fr
 
 ## Insertions
 
-`[Swarm note from {sender}] This adds to your task and does not replace it.` is the first line. The next block quotes the note. Swarm picks an available native delivery point for `soonest`, such as a supported hook or Codex `turn/steer`. If an unclaimed note misses its turn, Swarm moves it to your next input when possible. The sender can use `inject.wait` or read the command by its returned id. A Goal check continuation reports `Goal check {command} finished with exit {code}.` or `no exit code` and includes the available diagnostics.
+`[Swarm note from {sender}] This adds to your task and does not replace it.` is the first line. The next block quotes the note. Swarm picks an available native delivery point for `soonest`, such as a supported hook or Codex `turn/steer`. If an unclaimed note misses its turn, Swarm moves it to your next input when possible. The sender can use `inject.wait` or read the command by its returned id. Retained Goal-check facts describe legacy work; new checks belong to the Task workflow.
 
 ## Shared state and work areas
 
-`who` reports Git-backed attribution and advisory claims. Use `claim.set` with a project-relative glob when coordinating shared files, and release the claim when finished. Claims do not grant write access.
+`who` reports Git-backed attribution and advisory coordination claims. Use `claim.set` with a project-relative glob for intentional shared-file work, and release the claim when finished. Claims do not grant write access or replace the enforced Task `scope`. Use managed worktrees for independent parallel writers.
 
 Read a variable and its version before computing a write. Use `var.set` with `expect_version`; after a version conflict, reread and recompute. For an uncertain write, read back the exact retained outcome with the same id, caller and method.
 

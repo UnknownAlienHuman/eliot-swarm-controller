@@ -11,6 +11,76 @@ helper into Eliot and remove donor coupling. **Pattern:** implement the narrow c
 with Eliot types; do not import the donor application. Pattern-only is not a claim that
 copy-ready code exists for Eliot's wire protocol.
 
+## Source-size comparison and reuse boundaries
+
+Measured from pinned checkouts on 2026-12-08 (America/New_York), with Helicon and
+OpenCodex remeasured on 2026-12-10. Counts are tracked physical LF-delimited lines,
+including a nonempty final line without LF, comments and blanks, in the source
+languages listed below. The filtered column excludes identified tests/support,
+Rust test-only AST spans, examples/benchmarks, generated and vendored files.
+Build/product tools remain included. These are not SLOC or equivalent product scopes.
+
+| Checkout | All selected source lines | After exclusions |
+| --- | ---: | ---: |
+| [Eliot Swarm](https://github.com/UnknownAlienHuman/eliot-swarm-controller/tree/f0814bc883a187571dbe0b8be3f8c030710f7134) (`f0814bc8`) | 522 418 | 521 919 |
+| [Helicon](https://github.com/HarjjotSinghh/helicon/tree/2bb8267945b5b557e178c12fe1219dd34dac0ec5) (`prod`, manifest 0.23.7, `2bb82679`) | 102 433 | 83 817 |
+| [OpenAI Symphony](https://github.com/openai/symphony/tree/be10a1b79df723d6d7612b5651c8522704dafb2e) (`be10a1b7`) | 29 142 | 13 854 |
+| [ACPX](https://github.com/openclaw/acpx/tree/86988986991c5af56948ee9dee54fae66cfd7bad) (`86988986`) | 168 386 | 47 974 |
+| [Delta Claude plugin](https://github.com/zed-industries/delta-claude/tree/f08f8eb5ef8f55e26f0dc36bd3bb7be6f8eb9059) (`f08f8eb5`) | 36 657 | 20 125 |
+| [Waku](https://github.com/egoist/waku/tree/10bcd728c9b2f07d664cfece3c8c870d3418ddd2) (`10bcd728`) | 196 072 | 159 760 |
+| [CCCC](https://github.com/ChesterRa/cccc/tree/5390d6c2b9833c62bc6fc837f1d2da764a0d5fb1) (`5390d6c2`) | 866 469 | 439 504 |
+| [Paseo](https://github.com/getpaseo/paseo/tree/61361219d1953c6df1b58a32886eac76f6bec888) (`61361219`) | 1 868 469 | 912 861 |
+| [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator/tree/59139c054b74c836ac3465abe7784299361a52dc) (`59139c05`) | 2 184 963 | 1 033 675 |
+| [Basalt upstream](https://github.com/jesdga95/basalt/tree/a48a775545bdcb2772f866669ea5b3cc3f93a512) (`a48a7755`) | 530 235 | 370 165 |
+| [OpenCodex 2.100.18](https://github.com/lidge-jun/opencodex/tree/95c1fd4b92930f85b7160437a861b2306dd50261) (`95c1fd4b`) | 2 361 880 | 974 105 |
+| [OpenCodex 2.100.19](https://github.com/lidge-jun/opencodex/tree/202d93b9593928ba81e0323fbde30926f1449e4f) (`202d93b9`, measured before its release) | 2 377 809 | 979 800 |
+| [OpenAI Codex](https://github.com/openai/codex/tree/9eeec3ba020abf53d4b0192ad689ed9c917eb6f8) (`9eeec3ba`) | 2 680 686 | 1 122 914 |
+
+Languages/extensions: `.astro, .bash, .bat, .c, .cc, .cjs, .cmd, .cpp, .cs, .cts, .cu, .cuh, .cxx, .ex, .exs, .go, .h, .hpp, .inc, .java, .js, .jsx, .kt, .kts, .lua, .m, .mjs, .mm, .mts, .php, .proto, .ps1, .py, .pyi, .rb, .rs, .sh, .sql, .svelte, .swift, .ts, .tsx, .vue, .zsh`.
+Markdown, JSON/lockfiles, CSS/HTML, declarative build files, build output and installed
+dependencies are outside this comparison. Test directories include `testing`,
+`test-fixtures` and `test-support`; conventional test/spec filenames and Rust
+`*_tests.rs` are excluded. AST extraction uses tree-sitter 0.27.0 and Rust grammar
+0.24.2. Eliot has no parse errors; Codex has two expression-attribute grammar errors,
+manually checked outside test spans. Non-test does not mean runtime-only or that
+all generated code can be detected from names/headers.
+
+Helicon's 146-line MSP host and 669-line session facade total 815, but delegate
+transport to the locked Muse SDK 1.4.25 and call a separate server, Store and UI.
+Its daemon source totals 2 164 lines; server source 6 280. The filtered whole-tree
+count includes 46 120 lines under `landing/`; excluding that site gives 37 697,
+a different product boundary, not the number to substitute in the table. Eliot's
+Muse plugin totals 16 470 Rust lines, including its 157-line binding to shared
+native stdio. Replacing that small binding with the complete SDK is not a proven
+reduction. The two OpenCodex release revisions are separate snapshots;
+neither is an installed harness qualification.
+
+Use the relevant small mechanism, not the donor's whole source tree:
+
+- Symphony `elixir/lib`: 13 070 lines; AgentRunner 216 and Codex AppServer 1 071.
+  The worker starts a fresh native thread; it does not implement adoption of the old process.
+- ACPX `src`: 44 029 lines, with session/runtime/ACP totaling 27 666. Its session
+  owner and journal are not a second Store/queue to place beside Eliot's Runtime.
+- Waku OpenCode service plus driver: 954 + 2 389 non-test lines. Service sharing
+  applies only to compatible native home/config/credential/MCP identities.
+- Delta Claude recording: 2 352 non-test lines. This public plugin is not the
+  source of the Delta application or Claude Managed Agents' hosted model loop.
+
+The Basalt extension is 613 Python lines in Eliot. Its own commit adds 698 lines
+across six files and no Rust. Together with local-provider efforts, the two latest
+PRs add a net 117 Rust lines, not 100k. Basalt upstream C++/CUDA is not vendored in
+Eliot. The main snapshot has only 197 Rust test-only rows and 302 example rows;
+its 517 785 Rust physical lines cannot be explained by a large test corpus.
+
+Eliot already has one public METHODS registry. The actionable consolidation is
+below it: scope-aware durable Runtime operations for Agent and Task, and one
+Workspace record/lifecycle. Supervisor, plugin journal and WorkspaceManager are
+already shared; repeated operation/state paths are the consolidation target. Task
+admission/revision facts and Task-specific WIP/quarantine remain distinct from
+native-effect receipts. A current `keep` label is not a source-size budget: current keep files
+alone contain 346 557 physical Rust lines. A 50k goal requires replacing and removing
+large current mechanisms, not merely finishing the remaining rewrite labels.
+
 ## Eliot Runtime source anchors
 
 Rechecked at `5697d1e2` on 2026-12-08: capability declarations in
@@ -99,13 +169,14 @@ and stream observations. The Muse adapter invokes the vendor CLI.
 ## Mechanism comparisons
 
 Each row gives its inspection date and source. The 2026-11-25/26 comparisons used
-Eliot `8b90472d`; updates dated 2026-12-08 use `5697d1e2`. Older observations are
+Eliot `8b90472d`; updates dated 2026-12-08 use `5697d1e2`; the 2026-12-10 review
+uses `f0814bc8`. Older observations are
 historical until rechecked. These are **pattern** boundaries, not runtime qualification
 or measured savings; implementation status belongs in the existing backlog.
 
 | Mechanism / inspected source | Existing Eliot owner | Decision |
 | --- | --- | --- |
-| Same-key quota read sharing: OpenCodex [`readEntry` / `readProviderApiKeyQuotas`](https://github.com/lidge-jun/opencodex/blob/8ef15263e6a4318adc15db83dd054adde07d0ee0/src/providers/quota-key-accounts.ts) at `8ef15263` (`dev`, 2026-11-25). A bounded `flights` map joins readers; current identity/epoch fences cache publication. | [`router/catalog.rs`](../../crates/eliot-daemon/src/router/catalog.rs), `quota_for_snapshot`, `CatalogCache`; [`router/quota.rs`](../../crates/eliot-daemon/src/router/quota.rs), `AllowanceReads`. | **Useful gap:** ordinary quota cache misses independently call `plugin_host.quota`; the four-reader semaphore limits concurrency but does not merge requests. Share one read per verified `ModelSourceIdentity`, retaining caller deadlines, native cleanup, bounded capacity and current-login checks. Model reads and retained-native allowance reads already share work. Keep their distinct freshness/error policies; do not introduce a generic cache framework, account pool or proxy. Duplicate work is source-derived; latency savings are unmeasured. |
+| Same-key quota read sharing: OpenCodex [`readEntry` / `readProviderApiKeyQuotas`](https://github.com/lidge-jun/opencodex/blob/95c1fd4b92930f85b7160437a861b2306dd50261/src/providers/quota-key-accounts.ts#L117-L178), rechecked at `2.100.18/95c1fd4b` and `dev 202d93b9` on 2026-12-10. A bounded `flights` map joins readers; current identity/epoch fences cache publication. | [`router/catalog.rs`](../../crates/eliot-daemon/src/router/catalog.rs), `quota_for_snapshot`, `CatalogCache`; [`router/quota.rs`](../../crates/eliot-daemon/src/router/quota.rs), `AllowanceReads`. | **P8a1:** ordinary quota cache misses still independently call `plugin_host.quota`; the four interactive reader slots do not merge requests. Add bounded quota in-flight state inside the existing catalog, keyed by verified `ModelSourceIdentity`, using the model-read mechanism without its result type or freshness policy. Preserve caller deadlines, owned native cleanup, current-login/executable checks and uncached Busy. Retained Muse allowance already shares reads and stays with its account owner. Do not copy the donor's API-key identity, HTTP probe, account pool or last-good policy. Duplicate work is source-derived; latency savings are unmeasured. |
 | Changed CI feedback: OrchestratorInc [`ciFailureSignature` / `reviewCommentsSignature`](https://github.com/OrchestratorInc/agent-orchestrator/blob/819f5324bbd9ca51f894761a0160a3509923ce08/backend/internal/lifecycle/reactions.go) at `819f5324` (`main`, 2026-11-26). | The retired `pr-checks.py`, `pr-checks.toml` and `red-main.py` used per-head notification dedupe. [Pre-cutover source](https://github.com/UnknownAlienHuman/eliot-swarm-controller/tree/aba7e6dd81e7341ddfee9a07b7179834e399ce50/config/recipes) | A future explicit watch that reports changed checks on the same head needs the canonical result/check identity alongside PR/head. It must preserve ordering and the normal mail receipt boundary for unknown outcomes. |
 | Review navigation: Delta [review and sync](https://delta.dev/docs/agents/review-and-sync), documentation checked 2026-12-08. Eliot implementation rechecked at `5697d1e2`. | [`Router::agent_diff`](../../crates/eliot-daemon/src/router/patch_digest/diff_text.rs), [`AgentDiffRequest`](../../crates/eliot-core/src/api/git.rs), desktop [`pane_ui.rs`](../../apps/swarm-desktop/src/ui/pane_ui.rs) and [`diff_ui.rs`](../../apps/swarm-desktop/src/ui/diff_ui.rs); [Fluent Changes contract](../design/fluent-design-system.md#111-changes). | **Already wired:** Changes reads bounded `agent.diff` text, rereads a selected truncated file by path/generation and renders unified/split patches. Eliot's `Last turn` means current changes in files reported by the last completed turn; Delta also documents a historical comparison from a transcript point. Preserve that distinction. No second diff service, snapshot store or donor UI is needed to finish the existing view. |
 | External agent integration: Delta [Claude Agent](https://delta.dev/docs/agents/claude-agent) and [Cloud Runners](https://delta.dev/docs/agents/cloud-runners), documentation checked 2026-12-08. | Native harness plugins and their transport/session owners. | Delta connects Anthropic's Claude Agent through ACP; that agent owns its loop and login. This integration runs on desktop; web and Cloud Runners can display its turns but cannot run them. It is distinct from Delta's own agent and from Claude Managed Agents. Use native harness APIs at Eliot's existing adapter boundary; the product docs do not establish Delta's internal process lifetime across crashes. |
@@ -116,6 +187,50 @@ or measured savings; implementation status belongs in the existing backlog.
 The OpenCodex source pin is distinct from an installed/npm release version. Delta's
 plugin source is open; its application behavior above is documented, not source- or
 runtime-verified. This comparison neither imports code nor adds dependencies.
+
+## Helicon and updated OpenCodex, 2026-12-10
+
+Helicon's current inspected release is [0.23.8, `84646d22`](https://github.com/HarjjotSinghh/helicon/tree/84646d227bdd5aa4e80728675c673e1ea2a8bf83),
+published 2026-12-10, with Muse SDK 1.4.28. The source-size table retains its earlier
+`2bb82679` snapshot. The transport/session/view-tail files below are unchanged between
+these two revisions; the server delta reports a failed port bind cleanly. SDK upgrade,
+UI/accessibility fixes and packaging do not introduce a new session-recovery mechanism.
+The official Muse SDK source remains
+[`1.4.28/98e9647d`](https://github.com/meta-models/muse-code-sdk/tree/98e9647d51652e3cc0a8cffc28b360617f14fe2c).
+OpenCodex's current release is [2.100.19, `202d93b9`](https://github.com/lidge-jun/opencodex/releases/tag/v2.100.19),
+published 2026-12-10 07:30 UTC; this is the same revision previously inspected as `dev`.
+The prior 2.100.18/`95c1fd4b` anchors below retain the provenance of their findings.
+The inspected changes below are source evidence, not a live qualification of either donor.
+
+| Mechanism / source | Existing Eliot owner and decision |
+| --- | --- |
+| Helicon [`mspHost.ts`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/daemon/src/mspHost.ts#L53-L137) and [`sessions.ts`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/daemon/src/sessions.ts#L208-L343): a small SDK transport binding and native method facade. | Muse's native client already aliases shared Rust stdio; P8c removes repeated Agent/Task operation lifecycle, with P8c2 reusing the existing publisher. A Node sidecar or full SDK session loop would add another owner. Native command ACK, terminal outcome and process exit remain separate. |
+| Helicon [`hostKey`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/server/src/server.ts#L2195-L2203) / [`hostFor`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/server/src/server.ts#L3185-L3257): one in-memory local host per account/workspace, with shared startup; SSH uses the remote location and its login. Its [`close`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/server/src/server.ts#L899-L929) closes owned hosts. | Keep Eliot's existing Runtime/process owner. Muse Task identity is installed in the native process environment before spawn; account/workspace alone cannot key a shared process across Attempts. Reuse implementation before considering process pooling. Helicon's normal close and persisted sessions do not prove survival of its controller crash or adoption of the old live process. |
+| Helicon [`viewTail.ts`](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/server/src/viewTail.ts#L119-L126): bounded page catch-up, overlap tracking and adaptive rest; the [UI broadcast](https://github.com/HarjjotSinghh/helicon/blob/2bb8267945b5b557e178c12fe1219dd34dac0ec5/packages/server/src/server.ts#L1963-L1993) has no durable downstream ACK. | Native repair belongs in the existing source intake. Preserve explicit gaps and exact event identity; a UI replay window cannot replace the Runtime journal or Store COMMIT ACK. Do not add Helicon's SQLite/UI projection beside the existing Store. |
+| OpenCodex #9411 [`acpResumeOwner`](https://github.com/lidge-jun/opencodex/blob/95c1fd4b92930f85b7160437a861b2306dd50261/src/server/responses/replay-owner.ts#L7-L27) and `agy-acp/adapter.ts`: retained native continuation is tied to a live WebSocket connection/conversation and compatible runtime. | P2 already retains exact operation/scope/session; plugin adapters retain native identity. The donor is a provider gateway with temporary connection-owned reuse, not a replacement daemon-independent Runtime. No second replay owner or generic session registry. |
+| OpenCodex #9413 [`frame-work.ts`](https://github.com/lidge-jun/opencodex/blob/95c1fd4b92930f85b7160437a861b2306dd50261/src/adapters/cursor/frame-work.ts) with `connect-decompress.ts`: ordered asynchronous compressed Cursor frame handling. | Eliot's stdio and OpenCode SSE readers already parse in order with frame bounds. P1a separates retained intake from Store availability while preserving that order. A Cursor protobuf/decompression queue does not simplify the native protocols Eliot currently consumes. |
+| OpenCodex #9442 [`opencode-service.ts`](https://github.com/lidge-jun/opencodex/blob/95c1fd4b92930f85b7160437a861b2306dd50261/src/cli/opencode-service.ts): an attached background service does not inherit a newly launched client's injected config; eligible clients use `--standalone`. | Eliot already uses owned `serve` and standalone metadata CLI reads. P8b must preserve effective home/config/credential/MCP identity before any sharing. Do not add that client flag to `serve` or import another service probe/manager. |
+
+OpenCodex #9410's ten-line bracket-suffix helper is also not a universal model
+normalizer: Eliot already carries exact provider/model identity and a separate native
+variant. Trimming an opaque selector would change its meaning. The readiness contract
+was rechecked separately in [the existing proxy document](../harnesses/opencodex.md).
+
+OpenCodex 2.100.19's [replay-refusal projection](https://github.com/lidge-jun/opencodex/blob/202d93b9593928ba81e0323fbde30926f1449e4f/structure/data-planes/replay-refusals.md#client-projection)
+exposes a real boundary bug: Codex 0.175.0 drops the custom reason from a generic
+HTTP 429, while Eliot interprets that remaining status as rate-limit and pre-work
+evidence. P8a corrects the existing classifier, preserving uncertain effects and
+explicit native limit codes. The [Codex contract](../swarm/implementation/plugins/codex.md#инварианты-и-отказы)
+records the complete source chain and the unavoidable loss of plain-429 specificity.
+No additional replay service or proxy-specific header parser is introduced.
+
+OpenCode [2.5.1/`d98c6c18`](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2)
+adds no reason for another Swarm service: native [MCP connection selection](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/index.ts#L900-L912)
+already owns compatible remote pooling, startup and reconnect. P8b1 removes
+ordinary inherit's blocking MCP inventory polling at Eliot's existing adapter boundary.
+Effective Swarm transport identity remains distinct from connectivity. Native
+[`provider.quota` / `retryAfterMs`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session/to-session-error.ts)
+already fit Eliot's terminal restriction path; no copied quota parser or retry loop.
 
 ## Reuse procedure
 

@@ -4,7 +4,7 @@
 
 ## Кто что пишет
 
-Один поток Store физически выполняет SQL. Один модуль Store логически владеет каждой таблицей; его вызывает соответствующий контроллер. Составная транзакция использует операции владельцев, а не прямой SQL чужого модуля. Контроллеры не вызывают друг друга напрямую.
+Store сериализует запись; один модуль Store логически владеет каждой таблицей. Составная транзакция использует операции владельцев, а не прямой SQL чужого модуля. Единственный writer не означает отдельный поток SQL: нынешний writer handle открывает синхронные операции вызывающему async коду. P1/P2 сужают затронутые операции и зависимости, этап 9 выносит read-only расчёты в существующие snapshot readers. Перенос исполнения SQL на отдельный поток определяется измеренной причиной задержки; actor на таблицу и второй Store не требуются.
 
 | Данные/эффект | Владелец | Контракт |
 | --- | --- | --- |
@@ -23,11 +23,26 @@
 | Занятость Account / очередь Project | проекции TaskAttempt/Runtime и Task/IntegrationStep; обычный чат учитывается по Agent key; отдельного изменяемого счётчика нет | [core](implementation/core.md), [routing](implementation/routing.md) |
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
-| Команда runtime | controller записывает намерение в Store, runtime подтверждает по op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
+| Команда runtime | Один Store-владелец durable операции для обоих ExecutionScope; controller допускает действие, Runtime подтверждает native-эффект по исходному op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
 | Remote ref/main | отдельный forge-процесс по допущенному IntegrationStep; local — текущий владелец, hardened — изолированная identity | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
 | Remote Runtime binding | Store Task Attempt owner; provider ref, marker and terminal evidence are fenced by the original Runtime start intent | [cloud agents](implementation/plugins/cloud-agents.md) |
 
 Outbox и export_pending — служебные записи атомарного перехода, не новые независимые сущности с собственной политикой. Store не вызывает Git или харнесс в транзакции. Grant и Route не требуют отдельного второго записываемого источника рядом с конфигурацией.
+
+Обобщение Runtime operation сохраняет атомарность: переход Task, соответствующий command intent и admission receipt фиксируются в одной Store-транзакции. Разделение владельцев по смыслу не разрешает COMMIT Task без её операции или операцию без допущенного перехода. Native dispatch происходит после COMMIT; native receipt уточняет исход этой же операции.
+
+### Границы объединения
+
+Это целевой граф. Наличие общего supervisor и WorkspaceManager не доказывает, что все их callers уже используют одно durable состояние. Срезы сокращения в [backlog](backlog.md) переносят оставшиеся параллельные пути и удаляют их после settlement старых операций.
+
+| Объединяется | Сохраняется отдельно по смыслу |
+| --- | --- |
+| Admission/dispatch/readback/settlement native-операций Agent и Task, общий intake и publisher | Task reducer, rev/gen/attempt fences, результат работы и native turn outcome |
+| Одна Workspace-запись и create/recover/archive/cleanup по ExecutionScope | Task handoff, WIP, quarantine и чужой либо ещё живой writer |
+| Общие transport, journal, retry и progress в SDK | Native session identity, wire protocol и реально различные capabilities адаптера |
+| Одна принятая конфигурация и проекции для CLI/MCP/desktop | Сохранённый запрос, запрошенная настройка и подтверждённое effective значение |
+
+Проверка Git относится к границе операции: создать worktree от локального OID, зафиксировать результат, объединить и опубликовать. Пересечение имён файлов в разных worktree не создаёт общего писателя. Process custody отвечает на другой вопрос — закончил ли прежний процесс писать в тот же Workspace; его Git не заменяет.
 
 ## Связи и инварианты
 
@@ -74,7 +89,7 @@ graph TD
   Controllers --> Store["Типизированный Store API"]
 ```
 
-Зависимости только вниз. Controller читает контракт соседнего блока и обменивается Event, но не импортирует его внутреннюю реализацию. Блокирующее IO не занимает поток выполнения асинхронного обработчика.
+Целевые зависимости направлены вниз. Controller читает контракт соседнего блока и обменивается Event, а операция получает только нужные существующие зависимости. Нынешний маршрутизатор остаётся широким контейнером зависимостей; перенос метода в другой файл сам по себе этого не исправляет. Блокирующее IO переносится в имеющийся blocking path без удержания writer на время внешнего ожидания. Это направление P1/P2 и этапа 9, не утверждение, что все callers уже перенесены.
 
 Акторы владеют ограниченными ящиками, ожидающими IO и таймерами; потеря этой памяти восстанавливается из Store. Task controller принимает предметные решения, supervisor наблюдает и восстанавливает процесс, reconcile собирает пропущенные факты и передаёт их владельцу. Reconcile не запускает второй scheduler и не переписывает статусы в обход reducer. Store сериализует решения, но не выбирает модель и не управляет процессом. Это одна цепочка ответственности, а не конкурирующие оркестраторы.
 
@@ -83,7 +98,7 @@ graph TD
 | Правило | Механизм | Предел утверждения |
 | --- | --- | --- |
 | Разрешённые зависимости крейтов | [deps.py](tools/deps.py), пороги [ratchet.toml](tools/ratchet.toml) | Статический разбор manifest; текущие ограничения разбора описаны в tools/README |
-| Циклы модулей не растут | [scc.py](tools/scc.py), храповик размера и состава SCC | Статические ссылки не заменяют семантическую архитектуру |
+| Циклы модулей не растут в выбранных roots | [scc.py](tools/scc.py), храповик размера и состава SCC | Сейчас шесть roots из 13 workspace packages; ноль в них не означает отсутствие циклов в CLI, остальных adapters и Desktop. P3 расширяет охват общего анализа; статические ссылки не заменяют семантическую архитектуру |
 | Порог нельзя ослабить в PR | [ratchet.py](tools/ratchet.py) сравнивает с базовой веткой | Не делает произвольную правку самого скрипта безопасной: нужен review |
 | Старый код имеет судьбу и вызывающих | [codemap.py](tools/codemap.py); открытый/закрытые этапы строги | Это статический план; динамические вызовы проверяются при открытии этапа |
 | Целевой контракт не зависит от старых строк | [target_docs.py](tools/target_docs.py) | Контролирует явные ссылки/известные старые символы, смысл проверяет reviewer |

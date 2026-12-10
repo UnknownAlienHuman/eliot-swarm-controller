@@ -314,18 +314,36 @@ never reset versions. The advertised capability is `0.19-M1.2`.
 `swarm mcp` is one local stdio server and never starts the daemon. Each stdio
 bridge uses two async runtime workers, independent of the host's core count;
 the on-demand blocking pool remains available for stdio and IPC. Daemon and
-StreamableHTTP runtime sizing is unchanged. It exposes exactly one
-tool, `swarm`, with required `method` (non-empty string) and `params` (object), and
-forwards calls through the existing authenticated local client. Ordinary mode uses
-[`eliot_daemon::client_call`](../../crates/eliot-daemon/src/daemon.rs); `--require-agent`
-uses [`eliot_daemon::client_call_with_agent_mcp_tool`](../../crates/eliot-daemon/src/daemon.rs).
+StreamableHTTP runtime sizing is unchanged. The shared handler exposes:
+
+| Tool | Arguments | Purpose |
+| --- | --- | --- |
+| `swarm_search` | `query` | Find up to ten registered methods visible to the caller, including argument schemas. |
+| `swarm_run` | `command`, `args` | Call a registered method with inherited identity. |
+| `swarm_read` | `command`, `args` | Call a registered read method through the same identity and scope checks. Mutations are refused. |
+
+`command` is a nonempty canonical method name; `args` is its argument object.
+All calls use the authenticated [`eliot-client`](../../crates/eliot-client/src/rpc.rs)
+path. Ordinary mode uses `client_call`; `--require-agent` uses
+`client_call_with_agent_mcp_tool`. `swarm_search` is a bounded search, not a full
+catalog: use `api.methods` and its `next`/`after` pagination for a complete listing.
 Ordinary stdio authenticates with `api.identity` before MCP initialization so the
 daemon's local Owner refusal is reported when the bridge connects.
 Both reuse the daemon methods and shared Core DTOs. Call known methods directly.
 For discovery, `api.identity` gives the caller's identity and scope, `api.methods`
 finds callable names, and `api.help` describes a canonical method. Only
 `--require-agent` stdio includes standard `initialize.instructions` pointing to
-the `swarm` tool and the bundled `eliot-swarm` skill.
+`swarm_search`/`swarm_run`, inherited identity and same-ID readback.
+
+Local stdio authenticated as Owner additionally exposes `swarm_task_edit` with
+`task_id`, optional `id`/`expected_rev`, and `fields` (`goal`, `add_criterion`,
+`scope`, `constraint`). This convenience adapter reads the definition and builds
+the existing complete `task.edit` request. It is absent from Agent, Task Attempt and remote HTTP
+tool lists. Its Owner receipt lookup uses `task.edit.get` before rebuilding a
+request. Keep the original ID and field arguments together: this lookup currently
+checks the bound method and Task, but does not compare changed field arguments
+against the original edit. For automation that needs payload-conflict validation,
+retain a complete `task.edit` request and call it through `swarm_run`.
 
 Clients configure the stdio server using their native project-scoped configuration, such as
 an Antigravity workspace plugin (`.agents/plugins/eliot-swarm/plugin.json` + `mcp_config.json`).
@@ -342,16 +360,16 @@ fail with `not_allowed`. Each tool call still uses the existing local client and
 which validates the Agent credential and current generation. `--require-agent --http` is a
 usage error. StreamableHTTP uses its separate remote identity checks.
 
-A mutation call may omit `params.id`: the MCP server mints one fresh ULID for that
+A local mutation call may omit `args.id`: the MCP server mints one fresh ULID for that
 call and forwards it to the daemon. Both success and structured daemon errors return
 the minted id as top-level `id` in the tool result. To recover if the entire MCP response
-is lost, supply a stable `params.id` before the first attempt. An explicit id is forwarded
+is lost, supply a stable `args.id` before the first attempt. An explicit id is forwarded
 untouched and still validated by the daemon. A retry must carry the same id, principal,
 method and semantic payload;
 a different binding is `id_conflict`, and an expired id is `id_expired`. Unknown outcomes
 keep the existing exact readback/resolution contract. The server never automatically
 retries uncertain calls and never treats cancellation as rollback. Id admission errors
-(`invalid` shape, `id_expired`, future-skew `invalid`) name `params.id` with the ULID
+(`invalid` shape, `id_expired`, future-skew `invalid`) name the daemon DTO field `params.id` with the ULID
 format and the retry window, matching the DTO field errors.
 
 The stdio transport MUST bound each frame to [`MAX_RPC_FRAME_BYTES`](../../crates/eliot-daemon/src/daemon.rs)
@@ -361,13 +379,14 @@ is invalid with this command: stdout is MCP protocol only; diagnostics go to std
 
 ### MCP StreamableHTTP server
 
-`swarm mcp --http --port 0 [--public-url URL]` serves the same single `swarm` tool
-and the same `method`/`params` argument contract over StreamableHTTP on loopback
+`swarm mcp --http --port 0 [--public-url URL]` serves the shared `swarm_search`,
+`swarm_run` and `swarm_read` tools over StreamableHTTP on loopback
 `127.0.0.1` at `/mcp` ([http.rs](../../crates/eliot/src/mcp/http.rs)). It reuses the
-shared handler, `eliot_daemon::client_call` path and existing methods and DTOs, and adds
-the same bounded daemon discovery methods without another authentication framework.
-POST carries JSON-RPC, GET is the
-SSE stream and DELETE closes a session; request bodies are capped at
+shared handler, `eliot-client` remote-context path and existing methods and DTOs.
+Remote mutations require a caller-supplied, retained `args.id`; the bridge does not
+mint one. Discovery and calls use the current Grant. POST carries JSON-RPC; for
+stateful clients GET is the SSE stream and DELETE closes a session. Stateless
+clients have no SSE/DELETE session, as described below. Request bodies are capped at
 `MAX_RPC_FRAME_BYTES`. `--json` remains invalid; stdout carries exactly one
 `McpHttpReady` frame after the local bind and nothing else. The frame is not MCP
 JSON-RPC: it signals managed-child readiness (local listener bound), never public

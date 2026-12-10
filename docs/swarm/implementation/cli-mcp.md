@@ -126,6 +126,8 @@ Human renderer экранирует управляющие символы из �
 
 Повторяются только разрешённые transient read-запросы с ограниченной паузой, jitter и общим deadline; постоянный отказ, ошибка схемы или прав не повторяются. Connect/read/readback используют оставшийся бюджет, не начинают его заново после каждого сбоя. Срок ожидания результата отделён от срока выполнения принятой работы. После истечения бюджета клиент возвращает id и последний подтверждённый статус; непроверенное завершение остаётся unknown.
 
+Общий client ограничивает этим deadline весь read-only вызов, включая подключение и получение ответа, а не только серверный wait_ms. Точный command/turn readback и retry pause используют оставшийся срок. Desktop может выбрать более короткий срез для проверки отмены; после общего срока дополнительное чтение с новым RPC-бюджетом не начинается. CLI и Desktop используют одну ограниченную механику ожидания, сохраняя свои способы отображения результата. Закрытие окна останавливает наблюдение, исходный id и работа daemon сохраняются.
+
 Ctrl-C у `watch` прекращает подписку с прежним кодом 0; у другого локального read-only ожидания возвращает 7 с указанием, что прервано ожидание. У ожидания мутации возвращаются прежний id и последний подтверждённый статус: 4 при неустановленном исходе, 6 при подтверждённом admission и ещё pending работе, обычный код результата при уже установленном конечном исходе. Ни один из этих путей не отменяет Task. Явные `interrupt`, `stop`, `cancel` идут через свои методы и fencing context. Завершение CLI не убивает отсоединённый runtime; остановка foreground daemon и владение его процессами описаны в [runtime.md](runtime.md). Shell/OS может отдельно сообщить смерть клиента по сигналу; такой статус не является квитанцией Task.
 
 ### Быстрый запуск и переносимость
@@ -181,6 +183,8 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 - `swarm_search(query)` — разрешённые методы, краткое описание и схема аргументов за один вызов `api.methods` с `include_schemas: true`;
 - `swarm_run(command, args)` — проверка схемы/полномочий и вызов того же диспетчера;
 - `swarm_read(command, args)` — только чтение через тот же диспетчер; мутация или неизвестный метод отклоняется структурированным `not_allowed` до вызова.
+
+Локальный Agent HTTP bridge передаёт обязательные Agent identity headers в контекст запроса после проверки их формы. Initialize и tools/list возвращают только статические protocol metadata и определения этих трёх инструментов; успешный handshake не подтверждает credentials. Отдельного api.identity перед каждым POST нет. Каждый предметный tool call, включая api.methods при поиске, передаёт exact Agent/generation/token в обычный Router, который решает доступ на момент вызова; Owner fallback и локальный credential cache отсутствуют. Ошибка доступности daemon остаётся ошибкой доступности вызова, а не отказом credentials. Это контракт private loopback входа; публичный remote MCP по-прежнему использует свою проверенную provenance и Grant.
 
 Страница `api.methods` с `include_schemas: true` включает JSON Schema запроса и ответа каждого метода. При достижении лимита в 256 КиБ возвращается курсор `next`, как при достижении лимита числа методов. `swarm_search` отмечает такую страницу как `truncated`.
 
@@ -258,13 +262,15 @@ Review допускает accept/reject; требование доработки
 
 Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
 
+Task field-edit readback соблюдает ту же границу control journal, что исходная мутация: существующий, но ещё не подтверждённый журналом receipt возвращает AdmissionUnknown. CLI и Owner MCP сохраняют исходный id/patch и показывают это ожидание; оно не становится отсутствующим receipt, новым редактированием или success. Историческая квитанция stop/resume и текущая проекция Task остаются разными чтениями по правилу выше.
+
 Fluent opens individual Task decisions in the same Task detail from the Project list and the Owner Inbox. Edit goal keeps the rest of the exact Task definition and uses the existing edit admission, including its pending Integration disposition. Cancel and pause use their existing scoped controls. Gate buttons come from committed Inbox choices, whose revision and frozen arguments are rechecked at admission.
 
 `owner.decide.bulk` accepts an ordered batch of up to 100 explicit `decisions` with a distinct retained ID for each exact item reference, choice and input. The encoded decisions share the 16 KiB bound used by recommended item refs. Fluent reports each acceptance, refusal or missing proof, then refreshes the committed views. Reconnect readback uses the original batch and decision IDs with `readback: true` and only reads retained receipts. An absent receipt leaves the outcome unknown.
 
 For an interrupted ordinary Agent Project check, `owner.decide` with `mark_reviewed` dismisses the exact reviewed Inbox revision using the existing snooze receipt. The recorded check stays unknown. The decision authorizes neither a replay of the original check nor a later check of the same fingerprint in that Agent generation.
 
-Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Owner cancel/stop/resume используют резерв admission из [store.md](store.md). While the control journal is pending, a committed Owner cancel or pause can dispatch the scoped Stop of its exact known local Runtime. The RPC reports an unknown admission outcome until the journal records it, and resume and new work wait for durability. Универсального wire-метода task.unblock сейчас нет; восстановление конкретных причин описано в [task-controller.md](task-controller.md). Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Subcommand index
 

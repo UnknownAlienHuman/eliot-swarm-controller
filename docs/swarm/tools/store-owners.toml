@@ -968,4 +968,4 @@ callers = [
 name = "check_runs"
 owner = "src/check_runs.rs"
 legacy_writers = []
-callers = ["src/router/task_records.rs", "src/router/command/task_execution.rs"]
+callers = ["src/router/task_records.rs", "src/router/task_checks.rs", "src/router/command/task_execution.rs"]

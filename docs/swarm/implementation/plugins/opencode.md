@@ -16,7 +16,41 @@ owned Runtime PID 88648 ran `serve` as child PID 53076. The Attempt recorded
 session `ses_dbdd06879ffeZOfGlfEy97hsQc` in the native default store and read
 back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family.
 
+## Целевой срез Pure Rust
+
+[P6 в backlog](../../backlog.md#p6-opencode-без-ts-контекстного-плагина) удаляет собственный OpenCode context plugin и связанный с ним RPC/polling bridge. Это запланированный переход, не свойство квалифицированных выше бинарников. Остаются Rust HTTP/SSE, native session/readback, prompt и поддержанные native steer/interrupt. Новый MCP tool не подменяет callback перед model call.
+
+После перехода OpenCode объявляет NextInput без TurnSafePoint. NextInput добавляет контекст только к следующему реальному SEND; завершение хода не создаёт новый prompt. Без SEND запрос остаётся queued либо истекает по своему сроку; ограниченное ожидание ответа не считается доставкой. Явный новый запрос turn_safe_point получает unsupported, soonest выбирает NextInput. Mail и background wakes сохраняют существующий durable SEND. Если attention question требует active point, адаптер не обещает её доставку внутрь живого хода; manager notice сохраняется. Возможности других адаптеров не меняются.
+
+Старые принятые requests сохраняют digest и точную turn-привязку. После terminal settlement только сохранённый fallback позволяет перейти к NextInput; explicit point получает предусмотренный исход. Dispatched claim без receipt остаётся unknown до обычной сверки. Удаление shim не даёт права объявить его прежний эффект отсутствующим или повторить ввод.
+
+Старый shim уже находится в per-Agent config root и может быть загружен живым server. Завершение миграции требует управляемого cutover только Eliot-owned экземпляра после settlement его работы, с существующей custody и exact-session resume. Удаляется только подтверждённый собственный artifact; пользовательские plugins и чужие server остаются на месте. Неопределённый исход откладывает cutover этого экземпляра. Обычный рестарт daemon продолжает сохранять native server. После P6 собственный TS/JS не остаётся ни исходником, ни генерируемой строкой, ни загружаемым старым artifact.
+
 ## Контракт API
+
+**Upstream 10.12.2026.** Прочитан [server v2.5.1, d98c6c18](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2), опубликованный 09.12.2026; ранее сверены [Rust terminal client preview.3](https://github.com/anomalyco/opencode/releases/tag/cli-rs-v0.1.0-preview.3) и [API](https://opencode.ai/docs/build/api). Rust client использует тот же server. Прежняя Windows qualification выше остаётся v2.4.4; просмотр нового исходника её не обновляет.
+
+### MCP без обязательного ожидания подключения
+
+Начиная с v2.4.5 native server ведёт подключение/переподключение MCP и может сохранять каталог инструментов при временном разрыве. Настроенные servers запускаются заранее; ожидание первого подключения при подготовке tools ограничено самим OpenCode. Создание session не требует полного MCP inventory. В v2.5.0 добавлен pool совместимых remote connections между directories одного server; identity-based connections исключены, local pooling требует явного выбора и фиксированного cwd. Это не общий pool между процессами Swarm. Источники: [changelog](https://opencode.ai/changelog?area=core), [MCP lifecycle](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/index.ts), [session handler](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/server/src/handlers/session.ts), [pool](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/mcp/pool.ts).
+
+Цель [P8b1](../../backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация): ordinary Agent с `mcp=inherit` запускается и возобновляется без polling до `connected` и без отказа из-за недоступного MCP inventory. Состояние подключения — необязательная диагностика: unavailable/pending не выдаются за verified. Используются существующие status/events и явный read; отдельного фонового poller нет. Подключение, OAuth, повторы tool call и cached catalog остаются у OpenCode.
+
+Проверка effective configuration решает другой вопрос: с какими полномочиями работает добавленный Swarm bridge. Если он присутствует, его Agent transport должен совпадать с запуском; Owner transport исключается независимо от состояния подключения. Отсутствие или отключение необязательного bridge не блокирует ordinary chat и не получает отметку verified. Явный `minimal`, требуемый MCP-контракт и текущий Task transport сохраняют свои проверки. Нынешний код ещё блокирует ordinary inherit по inventory: удаление записано в backlog, запуск нового поведения не проверялся.
+
+### Native delegation и очистка
+
+P8g сохраняет native delegation для новых unfrozen запусков и исполняет поддержанный explicit deny. Внутренние дети принадлежат parent ExecutionScope; управляемые Swarm slots и Task для них не создаются. Родитель Task собирает результат до task.done, после чего действуют прежние frozen OID, park и checks.
+
+У ordinary Agent нынешний archive отказывает parent с детьми. Это текущая реализация, а не запрет native delegation: P8g не ждёт её замены. Независимый ранний срез P9e расширяет существующую cleanup.apply операцию: после quiescent readback она сохраняет точные descendant IDs и уже имеющиеся artifact bindings до native DELETE. План показывает полный каскад: уже зарегистрированные descendant artifacts входят в разрешённый выбор; если partial apply исключил такой artifact, root DELETE не выполняется. Незарегистрированные native дети остаются частью root effect. Полный список из того же retained store подтверждает отсутствие каждого затронутого ID. Если каскад оборвался, эта же операция сверяет сохранённый набор и завершает удаление оставшихся подтверждённых owned IDs через тот же native API; чужая live/attached binding не включается. Unknown не становится общим success; root missing не закрывает оставшихся descendants. Все затронутые зарегистрированные artifacts завершает существующий Store owner, без нового child registry. Нынешний replay cleanup.apply лишь возвращает receipt, а artifact.reconcile не читает NativeSession; поэтому original apply recovery входит в этот срез P9e. Старые unknown без frozen subtree не получают ложного общего success. До P9e parent с детьми остаётся сохранённым, и полная очистка subtree не заявляется.
+
+[Удаление сессий в v2.5.1](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session.ts#L425-L438) удаляет parent до children, поэтому каскад не считается атомарным. TaskNativeSession сейчас хранится для Task resume/readback и не вызывает этот Agent archive; P8g не добавляет ей отдельный cleanup lifecycle. Точные callers и единица эффекта — PLAN/P9e.
+
+### Нативные ошибки и повторы
+
+v2.5.1 переводит исчерпанный Claude Agent plan в `provider.quota` с `retryAfterMs`, а structured OpenAI refusal — в `provider.content-filter`. Существующий переводчик Swarm уже принимает quota/reset и сохраняет provider failure отдельно от Hold. Native retry notice не создаёт вторую отправку Swarm; Hold возникает по terminal restriction. Content-filter остаётся ошибкой конкретного запроса и не закрывает весь account. Отдельное чтение квот, парсер текста и повторный retry loop не нужны. Источники: [release](https://github.com/anomalyco/opencode/releases/tag/v2.5.1), [structured error mapping](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/session/to-session-error.ts).
+
+Context hook в v2.4.6 существует; текущий Eliot shim передаёт нужные объекты `{type: "text", text}`, поэтому ошибка формы здесь не установлена. Отказ от него в P6 — выбранное уменьшение first-party bridge и возможностей. Native prompt с delivery=steer остаётся user/inbox-вводом. Экспериментальные записи инструкций сохраняют состояние сессии; HTTP 204 и чтение записи не доказывают transient применение в конкретном ходе. Подменять ими удалённый TurnSafePoint нельзя. Отдельный Rust callback для этой точки в просмотренном публичном контракте не найден.
 
 - describe объявляет start, send, interrupt, status и resume только если закреплённая версия server API их поддерживает.
 - start создаёт/подбирает session и сохраняет native session id в Runtime.
@@ -28,8 +62,10 @@ back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family
 The detached Runtime keeps the original start binding for `AgentGeneration`
 and `TaskAttempt`. Its owned OpenCode server uses the existing bounded HTTP,
 SSE and message history readers. A Task Attempt uses Attempt-scoped Swarm
-MCP transport and a retained native scope. Task readiness proves the session identity,
-Workspace, frozen model and native subagent denial before business input.
+MCP transport and a retained native scope. Task readiness binds the session identity,
+Workspace and frozen model before business input. The target uses the frozen profile's
+native-subagent policy; only explicit deny needs denial readback. The current hardcoded
+Task denial is removed by [P8g](../../backlog.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация).
 
 OpenCode resolves authentication through its CLI and desktop native login and
 reports provider failures through its native interfaces. Profiles can omit

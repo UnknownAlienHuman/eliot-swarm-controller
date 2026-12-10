@@ -67,6 +67,7 @@ For an explicit Claude shell environment requirement, set `require_shell_credent
 
 **Донор:** Stage 6 qualification and launch sources are `crates/eliot-daemon/src/router/catalog.rs:143`, `crates/eliot-daemon/src/config.rs:1833` and `crates/eliot-daemon/src/plugin_host/host.rs:3932`.
 Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
+Trigger feedback limitation on main `f0814bc8`: `crates/eliot-daemon/src/router/triggers.rs:331`, `crates/eliot-store/src/trigger_checkpoints.rs:251`, `crates/eliot-store/src/tasks.rs:796` and `crates/eliot-store/src/coordination.rs:2362`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
@@ -249,6 +250,17 @@ available until the new configuration is accepted.
 Use cron to schedule Task creation or delivery to a fixed Agent. Use `on_event`
 to admit either action on committed matching Events, with supported equality
 filters. Both use ordinary Task or mail admission.
+
+Current limitation on main `f0814bc8`: event subscriptions also match events
+created by their own actions. An unfiltered `task.created` subscription that
+creates a Task, or `mail.delivered` subscription that sends a message, feeds
+itself while admission remains available. Each new Event.seq gives a new firing
+ID; one pending firing and exact-ID replay do not bound the total chain. Trigger
+actions currently omit causal trigger identity from those output events. Use a
+filter that excludes the action's output, or a different source event; disable
+an affected trigger through `triggers.edit`. Source anchors are in the donor
+paragraph above.
+
 Move required check and review behavior to the accepted workflow and Project
 policy. Enter a folder's new cron schedule explicitly and keep its assignment
 key and required checks. Interval or one-shot timers, dynamic Rule actions
