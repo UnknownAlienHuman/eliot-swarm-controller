@@ -1716,7 +1716,7 @@ take = "Keep periodic maintenance scheduling, config reload and shutdown-aware w
 why = "Daemon supervision schedules worker operations; the shared retention entry points own the bounded Store passes."
 src = "checked"
 edits = [
-  { stage = 12, what = "P7b3: a retention wake, including a zero-work pass, must not force work-truth GC. Retain bounded Store epochs and shutdown handling; call the existing Git owner by its own maintenance eligibility.", refs = ["crates/eliot-daemon/src/daemon/maintenance_worker.rs:420-475"] },
+  { stage = 12, what = "P7b3: the existing worker runs a separate five-minute Git threshold probe without a startup GC or catch-up burst; Store wakes never invoke GC.", refs = ["crates/eliot-daemon/src/daemon/maintenance_worker.rs:420-475"] },
 ]
 
 [[entry]]
@@ -1819,7 +1819,7 @@ edits = [
   { stage = 4, what = "Reuse the GitProbe runner for integration reads with explicit repository and deadlines. Existing worktree reads also serve monitor and patch digest. Keep checkpoint_restore_write on its existing callers until the Stage 12 checkpoint migration.", refs = ["crates/eliot-daemon/src/git_monitor.rs:123", "crates/eliot-daemon/src/git_monitor.rs:173", "crates/eliot-daemon/src/git_monitor.rs:1437", "crates/eliot-daemon/src/workspace_git.rs:71", "crates/eliot-daemon/src/git_integration.rs:108"], symbols = ["GitProbe", "checkpoint_restore_write"] },
   { stage = 12, what = "Remove the per-turn reset writer and its custody helpers. Keep stop-time WIP and the existing serialized, authorized Git effect path.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1521", "crates/eliot-daemon/src/git_monitor.rs:1527", "crates/eliot-daemon/src/git_monitor.rs:1537"], symbols = ["crate::work_truth::CheckpointRestoreWriter", "CheckpointRestoreWriter::spawn", "CheckpointRestoreWriter::close"] },
   { stage = 12, what = "Preserve Git index grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/git_monitor.rs:2377"], symbols = ["BTreeMap::entry"] },
-  { stage = 12, what = "P7b3: replace unconditional private gc --prune=now with explicit threshold-based bounded maintenance. The common builder currently sets gc.auto=0, so merely adding --auto would disable collection. Restore the threshold only for the maintenance invocation and keep no-detach and the common process/error path; ordinary Git commands retain auto-maintenance suppression.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1507-1521", "crates/eliot-daemon/src/git_monitor.rs:1997-2025"] },
+  { stage = 12, what = "P7b3: only explicit private maintenance enables the Git threshold, with two-week object expiry and no detach. Ordinary Git commands retain auto-maintenance suppression.", refs = ["crates/eliot-daemon/src/git_monitor.rs:1507-1521", "crates/eliot-daemon/src/git_monitor.rs:1997-2025"] },
 ]
 
 [[entry]]
@@ -1893,7 +1893,7 @@ edits = [
   { stage = 3, what = "Remove maintenance and shutdown repeat-failure flushes when the Task detector owns committed observations and restart readback.", refs = ["crates/eliot-daemon/src/maintenance.rs:258", "crates/eliot-daemon/src/maintenance.rs:322"], symbols = ["flush_repeat_failures"] },
   { stage = 12, what = "Replace paged Agent retirement sweeps with the operations retention and disk policy. Keep active custody out of cleanup.", refs = ["crates/eliot-daemon/src/maintenance.rs:387"], symbols = ["Router::retire_agent_page"] },
   { stage = 12, what = "Replace checkpoint sweeping with operations retention and private work-truth GC in the existing serialized writer lane.", refs = ["crates/eliot-daemon/src/maintenance.rs:416", "crates/eliot-daemon/src/maintenance.rs:495"], symbols = ["crate::work_truth_repo::maintain"] },
-  { stage = 12, what = "P7b3: explicit maintenance and periodic retention share the same Git maintenance rule. A valid one-second Store interval is not a Git GC interval; keep Store retention controls unchanged.", refs = ["crates/eliot-daemon/src/maintenance.rs:12", "crates/eliot-daemon/src/maintenance.rs:47-84", "crates/eliot-daemon/src/maintenance.rs:131-145"] },
+  { stage = 12, what = "P7b3: explicit maintenance and the separate worker probe share the same Git maintenance rule. Store retention controls remain unchanged.", refs = ["crates/eliot-daemon/src/maintenance.rs:12", "crates/eliot-daemon/src/maintenance.rs:47-84", "crates/eliot-daemon/src/maintenance.rs:131-145"] },
 ]
 
 [[entry]]
