@@ -5548,7 +5548,7 @@ target = "plugins/claude-code.md"
 take = "точная история прерывания для сверки неизвестного исхода (native.turn_evidence)"
 why = "правило 7: неизвестный исход выясняется чтением источника (перепроверено 01.12.2026 слепой проверкой)"
 src = "checked"
-edits = [{ stage = 12, what = "P8d3: share exact native config-root/session path resolution across delete and interrupted readback, keeping their distinct outcomes, path checks and transcript recovery. This local helper reduction does not wait for P2.", refs = ["plugins/claude/src/history.rs:76-134", "plugins/claude/src/history.rs:193-237"], symbols = ["history::delete_transcript", "history::interrupted", "find_exact_history"] }]
+edits = [{ stage = 12, what = "P8d3: share exact native config-root/session path resolution across delete and interrupted readback, keeping their distinct outcomes, path checks and transcript recovery. This local helper reduction does not wait for P2.", refs = ["plugins/claude/src/history.rs:134-172", "plugins/claude/src/history.rs:207-233"], symbols = ["history::delete_transcript", "history::interrupted", "find_exact_history"] }]
 
 [[entry]]
 path = "plugins/claude/src/host.rs"
@@ -6725,7 +6725,7 @@ target = "plugins/claude-code.md"
 take = "lossless stream-json transport; request-ID control correlation; unknown timeout/lost response; drain/close lifecycle"
 why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
 src = "checked"
-edits = [{ stage = 12, what = "P8d3: share success control-envelope encoding for permission and hook replies. Preserve payload-specific validation, request identity, frame limits and the absence of a native delivery ACK.", refs = ["plugins/claude/src/native/client.rs:145-167", "plugins/claude/src/native/client.rs:230-253"], symbols = ["encode_control_response", "respond_hook_callback", "preflight_control_response"] }]
+edits = [{ stage = 12, what = "P8d3: share success control-envelope encoding for permission and hook replies. Preserve payload-specific validation, request identity, frame limits and the absence of a native delivery ACK.", refs = ["plugins/claude/src/native/client.rs:151-172", "plugins/claude/src/native/client.rs:234-250", "plugins/claude/src/events/hooks.rs:361-366"], symbols = ["encode_control_response", "respond_hook_callback", "preflight_control_response"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/mcp_config.rs"

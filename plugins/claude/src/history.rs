@@ -92,38 +92,14 @@ fn delete_transcript(params: &NativeDeleteParams) -> Result<()> {
             "Claude delete needs the retained native scope",
         )
     })?;
-    let get_env = |key: &str| environment[key].as_str().filter(|s| !s.is_empty());
-    let config = get_env("CLAUDE_CONFIG_DIR");
-    if claude_scope(config) != scope {
-        return Err(Error::new(
+    let roots = transcript_roots(environment, scope).ok_or_else(|| {
+        Error::new(
             ErrorCode::NativeScopeUnverified,
             "Claude delete scope differs from the retained native scope",
-        ));
-    }
-    let roots = if let Some(config) = config {
-        vec![PathBuf::from(config)]
-    } else {
-        ["HOME", "USERPROFILE"]
-            .into_iter()
-            .filter_map(get_env)
-            .map(|home| PathBuf::from(home).join(".claude"))
-            .collect()
-    };
-    let roots: Vec<_> = roots
-        .into_iter()
-        .filter(|root| root.is_absolute())
-        .filter_map(|root| root.canonicalize().ok())
-        .collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let filename = format!("{}.jsonl", params.native_ref);
-    let resolve = || {
-        find_exact_history(
-            roots.iter().map(|root| root.join("projects")),
-            1,
-            |name| name == filename,
-            deadline,
         )
-    };
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let resolve = || resolve_transcript(&roots, &params.native_ref, deadline);
     let Some(path) = resolve()? else {
         return Ok(());
     };
@@ -153,6 +129,44 @@ fn delete_transcript(params: &NativeDeleteParams) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn transcript_roots(environment: &Value, scope: &str) -> Option<Vec<PathBuf>> {
+    let get_env = |key: &str| environment[key].as_str().filter(|s| !s.is_empty());
+    let config = get_env("CLAUDE_CONFIG_DIR");
+    if claude_scope(config) != scope {
+        return None;
+    }
+    let roots = if let Some(config) = config {
+        vec![PathBuf::from(config)]
+    } else {
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(get_env)
+            .map(|home| PathBuf::from(home).join(".claude"))
+            .collect()
+    };
+    Some(
+        roots
+            .into_iter()
+            .filter(|root| root.is_absolute())
+            .filter_map(|root| root.canonicalize().ok())
+            .collect(),
+    )
+}
+
+fn resolve_transcript(
+    roots: &[PathBuf],
+    native_ref: &str,
+    deadline: Instant,
+) -> Result<Option<PathBuf>> {
+    let filename = format!("{native_ref}.jsonl");
+    find_exact_history(
+        roots.iter().map(|root| root.join("projects")),
+        1,
+        |name| name == filename,
+        deadline,
+    )
 }
 
 /// Compact message link: the interrupt walk follows parent links and matches
@@ -197,36 +211,14 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
     {
         return Ok(false);
     }
-    let get_env = |key: &str| r.target_environment[key].as_str().filter(|s| !s.is_empty());
-    let config = get_env("CLAUDE_CONFIG_DIR");
-    if claude_scope(config) != r.native_scope {
+    let Some(mut roots) = transcript_roots(&r.target_environment, &r.native_scope) else {
         return Ok(false);
-    }
-    let roots = if let Some(config) = config {
-        vec![PathBuf::from(config)]
-    } else {
-        ["HOME", "USERPROFILE"]
-            .into_iter()
-            .filter_map(get_env)
-            .map(|home| PathBuf::from(home).join(".claude"))
-            .collect()
     };
-    let mut roots: Vec<_> = roots
-        .into_iter()
-        .filter(|r| r.is_absolute())
-        .filter_map(|r| r.canonicalize().ok())
-        .collect();
+    // Deduplicate readback roots only; delete still refuses ambiguous inventory.
     roots.sort();
     roots.dedup();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let filename = format!("{}.jsonl", r.native_ref);
-    let Some(path) = find_exact_history(
-        roots.iter().map(|r| r.join("projects")),
-        1,
-        |name| name == filename,
-        deadline,
-    )?
-    else {
+    let Some(path) = resolve_transcript(&roots, &r.native_ref, deadline)? else {
         return Ok(false);
     };
     let Some(root) = roots

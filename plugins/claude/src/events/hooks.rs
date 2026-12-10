@@ -1,14 +1,11 @@
 //! Synchronous hook translation, redaction and response framing.
 
 use eliot_core::{ContextEditPath, SecretPolicy};
-use eliot_plugin::native_transport::encode_frame;
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
-use crate::native::types::{
-    HookCallbackResponse, OutboundControlResponse, OutboundControlResponseBody,
-};
+use crate::native::{ClaudeClient, types::HookCallbackResponse};
 
 pub(crate) const TOOL_HOOK_TIMEOUT_SECONDS: u64 = 3;
 /// Char bounds for the optional tool-hook progress diagnostics. The
@@ -365,16 +362,5 @@ pub(super) fn hook_callback_response_fits(
     request_id: &str,
     response: &HookCallbackResponse,
 ) -> bool {
-    encode_frame(
-        "Claude",
-        &OutboundControlResponse {
-            kind: "control_response",
-            response: OutboundControlResponseBody {
-                subtype: "success",
-                request_id: request_id.to_owned(),
-                response: response.clone(),
-            },
-        },
-    )
-    .is_ok()
+    ClaudeClient::encode_control_response(request_id, response).is_ok()
 }
