@@ -99,6 +99,7 @@ impl Router {
             )
         })?;
         request.validate_response(&response)?;
+        store.ensure_task_control_receipt_durable(&request.id)?;
         task_reply(response)
     }
 

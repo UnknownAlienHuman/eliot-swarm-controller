@@ -122,8 +122,8 @@ pub(crate) async fn prepare_task_field_edit(
 
 /// Read back the retained receipt for a Task edit mutation id, if the
 /// daemon admitted it for this task. A missing receipt means a fresh id.
-/// A denied or ambiguous probe leaves the submit as the arbiter, as before:
-/// the owner-only read is not authorized for agent callers.
+/// A pending journal acknowledgement is not absence. The owner-only
+/// read is not authorized for agent callers; that denial still falls through.
 async fn probe_task_edit_receipt(
     data_dir: &Path,
     id: &str,
@@ -141,10 +141,7 @@ async fn probe_task_edit_receipt(
             Ok(None)
         }
         Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error))
-            if matches!(
-                error.code,
-                ErrorCode::Unknown | ErrorCode::AdmissionUnknown | ErrorCode::NotAllowed
-            ) =>
+            if matches!(error.code, ErrorCode::Unknown | ErrorCode::NotAllowed) =>
         {
             Ok(None)
         }
