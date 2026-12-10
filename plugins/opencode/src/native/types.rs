@@ -528,6 +528,8 @@ pub struct ConfigMcpServer {
     #[serde(default, rename = "type")]
     pub server_type: Option<String>,
     #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
     pub command: Option<Vec<String>>,
     #[serde(default)]
     pub environment: Option<std::collections::HashMap<String, String>>,

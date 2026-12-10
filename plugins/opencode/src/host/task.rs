@@ -721,7 +721,7 @@ impl OpenCodePlugin {
         let (frames, stream) = http.subscribe(phase_deadline(until, RPC_TIMEOUT)).await?;
         let (_, connected, inventory) =
             observe_mcp_servers(&http, phase_deadline(until, RPC_TIMEOUT)).await;
-        gate_mcp_inventory(inventory.as_deref(), McpPolicy::Minimal)?;
+        gate_mcp_inventory(inventory.as_deref())?;
         let documents = http.get_config(phase_deadline(until, RPC_TIMEOUT)).await?;
         let mut argv = vec![executable.to_string_lossy().into_owned()];
         argv.extend(crate::native::server::managed_mcp_args(

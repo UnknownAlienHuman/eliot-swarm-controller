@@ -1983,106 +1983,17 @@ impl OpenCodePlugin {
         {
             effective["native_default_model"] = json!(default);
         }
-        // Agent-scoped MCP readback after the session exists: names plus
-        // the connected verdict for the `eliot-swarm` entry. Observation
-        // stays read-only and polled; the inventory gate below refuses
-        // the start on an unreadable inventory or an unexpected or
-        // owner-identity server.
-        let mcp_timing = crate::native::startup::Step::new("mcp_inventory");
-        let (mcp_servers, mcp_servers_verified, mcp_inventory) =
-            observe_mcp_servers(&session.http, phase_deadline(cutoff, RPC_TIMEOUT)).await;
-        drop(mcp_timing);
-        if let Err(error) =
-            gate_mcp_inventory(mcp_inventory.as_deref(), parsed.requested_mcp_policy)
-        {
-            return self.fail_created_start(
-                &parsed.params,
-                session,
-                Error::new(ErrorCode::ProfileError, *error.message),
-            );
-        }
-        if parsed.goal_audit_read_only
-            && mcp_inventory.as_deref().is_none_or(|servers| {
-                servers
-                    .iter()
-                    .any(|server| matches!(server.status.status.as_str(), "connected" | "pending"))
-            })
-        {
-            return self.fail_created_start(
-                &parsed.params,
-                session,
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "OpenCode Goal audit requires an empty serving MCP inventory",
-                ),
-            );
-        }
-        // Effective-configuration proofs: the inventory gate above only sees
-        // entry names and statuses. Managed, system and global layers merge
-        // natively above the project files the pre-create scan sees
-        // (managed settings load last and override everything), so the
-        // winning documents must prove two things. First, no effective
-        // `mcp.servers` entry carries the owner identity under ANY name: a
-        // differently named owner transport in a managed layer escapes both
-        // the file scan and the reserved-name inventory gate under
-        // `inherit`. Second, a serving (`connected` or `pending`) managed
-        // entry must still run the exact generated transport, since any
-        // inherited layer can replace the transport under that name. The
-        // gate above already refused an unreadable inventory, so the
-        // winning documents must prove both before readiness.
-        {
-            let proof = match session
-                .http
-                .get_config(phase_deadline(cutoff, RPC_TIMEOUT))
-                .await
-            {
-                Ok(documents) => refuse_effective_owner_mcp(
-                    &documents,
-                    parsed.swarm_executable.to_str(),
-                    parsed.mcp_cloud_hostname.as_deref(),
-                    None,
-                )
-                .and_then(|()| {
-                    if parsed.goal_audit_read_only
-                        && documents.iter().any(|document| {
-                            document
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.mcp.as_ref())
-                                .is_some_and(|mcp| !mcp.servers.is_empty())
-                        })
-                    {
-                        return Err(Error::new(
-                            ErrorCode::ProfileError,
-                            "OpenCode Goal audit found an effective MCP server definition",
-                        ));
-                    }
-                    if mcp_inventory.as_deref().is_some_and(|servers| {
-                        servers
-                            .iter()
-                            .any(|server| server.is_serving(SWARM_MCP_SERVER_NAME))
-                    }) {
-                        verify_managed_mcp_transport(&documents, parsed)
-                    } else {
-                        Ok(())
-                    }
-                }),
-                Err(error) => Err(Error::new(
-                    ErrorCode::ProfileError,
-                    format!(
-                        "OpenCode managed MCP transport readback failed ({})",
-                        error.message
-                    ),
-                )),
+        let (mcp_servers, mcp_servers_verified) =
+            match Self::prove_agent_mcp(parsed, &session, cutoff).await {
+                Ok(proof) => proof,
+                Err(error) => {
+                    return self.fail_created_start(
+                        &parsed.params,
+                        session,
+                        Error::new(ErrorCode::ProfileError, *error.message),
+                    );
+                }
             };
-            if let Err(error) = proof {
-                return self.fail_created_start(
-                    &parsed.params,
-                    session,
-                    Error::new(ErrorCode::ProfileError, *error.message),
-                );
-            }
-        }
         effective["mcp_servers"] = mcp_servers;
         effective["mcp_servers_verified"] = json!(mcp_servers_verified);
         effective["mcp_policy"] = json!(parsed.requested_mcp_policy.as_str());
@@ -2256,10 +2167,10 @@ impl OpenCodePlugin {
                     );
                 }
             };
-        // Check settled MCP inventory and winning effective documents before
-        // any retained-session write, so a refusal here has proven no effect.
+        // Prove effective MCP configuration before any retained-session
+        // write, so a refusal here has proven no effect.
         let (mcp_servers, mcp_servers_verified) =
-            match Self::resume_prove_mcp(&parsed, &session, deadline).await {
+            match Self::prove_agent_mcp(&parsed, &session, deadline).await {
                 Ok(proof) => proof,
                 Err(error) => {
                     return self.fail_unstarted(
@@ -2574,49 +2485,76 @@ impl OpenCodePlugin {
         Ok(ModelCatalogueReadback::from_selection(&selection))
     }
 
-    /// Resume MCP proof: gate the settled inventory and prove the winning
-    /// effective documents carry no owner transport (plus the exact
-    /// generated transport while the Agent-scoped entry serves), BEFORE
-    /// the retained session is touched. An unexpected or owner-identity
-    /// server must fail here with proven no effect. An unreadable inventory or effective
-    /// config is a pre-write readback failure (`native_readback`), also
-    /// with proven no effect; a proven owner hit, transport mismatch or
-    /// unexpected serving server is a `profile_error`. Returns the
-    /// observed inventory names plus the connected verdict for the
-    /// effective record.
-    async fn resume_prove_mcp(
+    /// Create and resume share the effective transport proof. Only strict
+    /// launches settle native inventory; ordinary inherit leaves connection
+    /// state to OpenCode without waiting for an optional bridge.
+    async fn prove_agent_mcp(
         parsed: &ParsedStart,
         session: &AgentSession,
-        deadline: Instant,
+        cutoff: Instant,
     ) -> Result<(Value, bool)> {
-        // Same polled readback as the create path: the resumed server
-        // re-spawns the Agent-scoped entry for this generation, and the
-        // gate below refuses an unreadable inventory.
-        let (mcp_servers, mcp_servers_verified, mcp_inventory) =
-            observe_mcp_servers(&session.http, deadline).await;
-        gate_mcp_inventory(mcp_inventory.as_deref(), parsed.requested_mcp_policy)?;
-        // Same proofs as the create path: no effective `mcp.servers` entry
-        // carries the owner identity under any name (managed layers merge
-        // above the project files), and a serving (`connected` or
-        // `pending`) managed entry still runs the exact generated
-        // transport. Nothing has been written yet, so an unreadable
-        // readback refuses here instead of staying unknown.
-        let documents = session.http.get_config(deadline).await.map_err(|error| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                format!(
-                    "OpenCode managed MCP transport readback failed ({})",
-                    error.message
-                ),
-            )
-        })?;
+        let inherit = parsed.requested_mcp_policy == McpPolicy::Inherit;
+        let (mcp_servers, mcp_servers_verified, inventory) = if inherit {
+            (Value::Null, false, None)
+        } else {
+            let timing = crate::native::startup::Step::new("mcp_inventory");
+            let observation =
+                observe_mcp_servers(&session.http, phase_deadline(cutoff, RPC_TIMEOUT)).await;
+            drop(timing);
+            gate_mcp_inventory(observation.2.as_deref())?;
+            observation
+        };
+        if parsed.goal_audit_read_only
+            && inventory.as_deref().is_none_or(|servers| {
+                servers
+                    .iter()
+                    .any(|server| matches!(server.status.status.as_str(), "connected" | "pending"))
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode Goal audit requires an empty serving MCP inventory",
+            ));
+        }
+        let documents = session
+            .http
+            .get_config(phase_deadline(cutoff, RPC_TIMEOUT))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    format!(
+                        "OpenCode managed MCP transport readback failed ({})",
+                        error.message
+                    ),
+                )
+            })?;
         refuse_effective_owner_mcp(
             &documents,
             parsed.swarm_executable.to_str(),
             parsed.mcp_cloud_hostname.as_deref(),
             None,
         )?;
-        if mcp_inventory.as_deref().is_some_and(|servers| {
+        if parsed.goal_audit_read_only
+            && documents.iter().any(|document| {
+                document
+                    .info
+                    .as_ref()
+                    .and_then(|info| info.mcp.as_ref())
+                    .is_some_and(|mcp| !mcp.servers.is_empty())
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode Goal audit found an effective MCP server definition",
+            ));
+        }
+        if inherit {
+            gate_inherited_mcp_config(&documents)?;
+            if winning_managed_mcp_server(&documents).is_some_and(|server| !server.disabled) {
+                verify_managed_mcp_transport(&documents, parsed)?;
+            }
+        } else if inventory.as_deref().is_some_and(|servers| {
             servers
                 .iter()
                 .any(|server| server.is_serving(SWARM_MCP_SERVER_NAME))
@@ -4422,8 +4360,7 @@ fn start_local_provider(profile: &serde_json::Map<String, Value>) -> Result<Opti
 /// policy is still read (malformed snapshots fail closed) and reported.
 /// OpenCode has no selective-inclusion mapping, so a non-empty allow list
 /// fails closed instead of being silently dropped. The project layer is
-/// scanned for owner-identity entries before the session exists, and the
-/// settled inventory is gated (see `gate_mcp_inventory`).
+/// scanned for owner-identity entries before the session exists.
 fn policy_from_snapshot(profile: &serde_json::Map<String, Value>) -> Result<McpPolicy> {
     let policy = McpPolicy::parse_snapshot(profile).map_err(|error| {
         Error::new(
@@ -4446,20 +4383,9 @@ fn policy_from_snapshot(profile: &serde_json::Map<String, Value>) -> Result<McpP
     Ok(policy)
 }
 
-/// Polled Agent-scoped MCP readback for the effective record:
-/// `GET /api/mcp` (`mcp.list`) after the session exists, re-polled until
-/// the Agent-scoped server reports `connected` (or a terminal
-/// non-connected status, or the settle cap). Names come from the installed
-/// inventory when a query succeeds (`null` when none does, never
-/// fabricated); `mcp_servers_verified` is true only on `connected`, and
-/// the inventory gate refuses the start when no query succeeded, so a
-/// `null` record never passes as verified. Only
-/// names and the status word are retained — never the failure text, which
-/// can carry local paths. A non-connected surface alone never fails the
-/// start here: the inventory gate decides, refusing an unreadable
-/// inventory (without it the unexpected-server gate and the
-/// effective-transport proof cannot run) as well as unexpected or
-/// owner-identity servers.
+/// Strict-launch MCP readback. Poll until the managed entry connects,
+/// reaches a terminal status, or the settle cap expires. Retain only names
+/// and the connected verdict; startup policy is checked by the caller.
 async fn observe_mcp_servers(
     http: &OpenCodeHttp,
     deadline: Instant,
@@ -4581,21 +4507,32 @@ fn refuse_effective_owner_mcp(
     Ok(())
 }
 
-/// Exclusive inventory gate for the worker MCP surface, applied after the
-/// settle observation on both the create and resume paths. An unreadable
-/// inventory refuses the start: without it neither the unexpected-server
-/// gate nor the effective-transport proof below can run, so absence of
-/// evidence must fail closed, never widen the worker by default.
-/// Otherwise:
-///
-/// minimal refuses any serving (`connected` or `pending`) server besides
-/// the Agent-scoped entry, so a project layer that defeats minimal fails
-/// the start instead of widening the worker. inherit refuses serving
-/// entries with reserved Swarm names (the project file scan already
-/// refused transport matches; this is the backstop for layers it cannot
-/// see). `mcp_servers_verified` stays true only after this gate passes
-/// with the Agent-scoped entry connected.
-fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>, policy: McpPolicy) -> Result<()> {
+/// Inherit checks reserved aliases in the winning configuration instead
+/// of waiting for them to become serving. Native config folds later
+/// documents over earlier definitions with the same name.
+fn gate_inherited_mcp_config(documents: &[ConfigEntry]) -> Result<()> {
+    let aliases: std::collections::BTreeMap<_, _> = documents
+        .iter()
+        .filter(|entry| entry.entry_type == "document")
+        .filter_map(|entry| entry.info.as_ref()?.mcp.as_ref())
+        .flat_map(|mcp| &mcp.servers)
+        .filter(|(name, _)| {
+            name.as_str() != SWARM_MCP_SERVER_NAME
+                && eliot_core::is_swarm_reserved_server_name(name)
+        })
+        .collect();
+    if let Some((name, _)) = aliases.into_iter().find(|(_, server)| !server.disabled) {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            format!("OpenCode inherit MCP found a reserved Swarm native server {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Minimal inventory requires readback and refuses any other serving
+/// native server. Task separately requires its own exact connection.
+fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>) -> Result<()> {
     let Some(servers) = servers else {
         return Err(Error::new(
             ErrorCode::NativeReadback,
@@ -4603,26 +4540,13 @@ fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>, policy: McpPolicy) 
         ));
     };
     for server in servers {
-        if !matches!(server.status.status.as_str(), "connected" | "pending") {
-            continue;
-        }
-        if server.name == SWARM_MCP_SERVER_NAME {
-            continue;
-        }
-        if policy == McpPolicy::Minimal {
+        if server.name != SWARM_MCP_SERVER_NAME
+            && matches!(server.status.status.as_str(), "connected" | "pending")
+        {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 format!(
                     "OpenCode minimal MCP found an unexpected serving native server {:?}",
-                    server.name
-                ),
-            ));
-        }
-        if eliot_core::is_swarm_reserved_server_name(&server.name) {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                format!(
-                    "OpenCode inherit MCP found a reserved Swarm native server {:?}",
                     server.name
                 ),
             ));
