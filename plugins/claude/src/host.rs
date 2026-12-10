@@ -1,5 +1,7 @@
 use crate::{
-    events::{self, EventConfig, EventHandle, EventStatus, TurnOutcome},
+    events::{
+        self, CompactEnd, CompactionOutcome, EventConfig, EventHandle, EventStatus, TurnOutcome,
+    },
     native::{
         ClaudeClient, ClaudeMcpConfigFile, ClaudeProcess,
         types::{InitializeReadback, OutboundUserInput, OutboundUserMessage},
@@ -480,8 +482,7 @@ async fn serve_request_preemptible(
 
 /// Serve one compact verb while host control stays live: stop, shutdown
 /// and interrupt preempt the boundary wait, anything else is answered
-/// busy immediately. A preempted compact releases its single-flight
-/// gate so a retry never wedges behind it.
+/// busy immediately. A preempted compact cannot prove a later compact.
 async fn serve_compact_preemptible(
     plugin: &mut ClaudePlugin,
     client: &PeerClient,
@@ -516,7 +517,7 @@ async fn serve_compact_preemptible(
                         request.id.clone(),
                         Err(Error::new(
                             ErrorCode::Busy,
-                            "compact was preempted by host control; retry the request",
+                            "compact was preempted by host control",
                         )),
                         Instant::now() + RPC_TIMEOUT,
                     )
@@ -1489,11 +1490,7 @@ impl ClaudePlugin {
                 "reason": error.message,
             }));
         }
-        let previous = session
-            .events
-            .status()
-            .last_compaction
-            .map(|evidence| evidence.native_event_id);
+        let previous = session.events.status().last_compaction;
         let input = OutboundUserInput {
             kind: "user",
             uuid: uuid.clone(),
@@ -1514,7 +1511,10 @@ impl ClaudePlugin {
         {
             Ok(()) => {}
             Err(error) if native_no_write(error.code.as_str()) => {
-                session.events.end_compact(uuid, false).await;
+                session
+                    .events
+                    .end_compact(uuid, CompactEnd::NotDispatched)
+                    .await;
                 return Ok(json!({
                     "state": "rejected",
                     "command_id": command_id,
@@ -1527,12 +1527,31 @@ impl ClaudePlugin {
                 write_error = Some(error.message);
             }
         }
-        let outcome = match session.events.wait_compaction(previous).await {
-            Ok(native_event_id) => Ok(json!({
+        let evidence = session
+            .events
+            .wait_compaction(&uuid, previous.as_deref())
+            .await;
+        let end = match &evidence {
+            Ok(CompactionOutcome::Boundary(_)) => CompactEnd::Boundary,
+            _ => CompactEnd::Unconfirmed,
+        };
+        let outcome = match evidence {
+            Ok(CompactionOutcome::Boundary(native_event_id)) => Ok(json!({
                 "state": "applied",
                 "command_id": command_id,
                 "compaction": {"completed": true, "receipt_id": native_event_id},
             })),
+            Ok(CompactionOutcome::TerminalWithoutBoundary) => {
+                if session.native.transport.process_exit_observed() {
+                    session.phase = SessionPhase::Unknown;
+                }
+                Ok(json!({
+                    "state": "unknown",
+                    "command_id": command_id,
+                    "reason": "Claude compact input ended without an observed compaction boundary",
+                    "compaction": {"completed": false},
+                }))
+            }
             Err(error) => {
                 session.phase = SessionPhase::Unknown;
                 Ok(json!({
@@ -1543,7 +1562,7 @@ impl ClaudePlugin {
                 }))
             }
         };
-        session.events.end_compact(uuid, true).await;
+        session.events.end_compact(uuid, end).await;
         outcome
     }
 
