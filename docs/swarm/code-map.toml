@@ -321,6 +321,7 @@ why = "макрос на 55 методов заменяется генераци
 src = "checked"
 edits = [
   { stage = 12, what = "Retire the legacy checkpoint client calls. Project notes and ordinary Agent binding reads retain their original API." },
+  { stage = 12, what = "P10e: remove the unused client path for retired fresh Agent Goal controls; preserve Goal readback and supported Task actions." },
   { stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation and the shared bounded sibling transport for native auth.", symbols = ["harness_ui", "native_auth_helper"] },
   { stage = 2, what = "Keep binding.list and binding.get for retained Agent work over eliot-client. Add separate durable Task reads, admission and wait readback while retaining interactive launch and queue.", refs = ["apps/swarm-desktop/src/client.rs:1831", "apps/swarm-desktop/src/client.rs:1847", "apps/swarm-desktop/src/client.rs:1224", "apps/swarm-desktop/src/client.rs:1115"], symbols = ["binding_list", "binding_get", "launch_queue", "enqueue_launch"] },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["apps/swarm-desktop/src/client.rs:886-887"], symbols = ["eliot_core::api::AutonomyRequest", "eliot_core::api::AutonomyResponse"] },
@@ -610,7 +611,7 @@ target = "task-controller.md"
 why = "Move managed Git Goal admission and audit to Task evidence while preserving ordinary chat diagnostics."
 src = "checked"
 edits = [
-  { stage = 7, what = "Author new Goals in the Task launch draft. Retain Goal status and drain controls in existing Agent conversations.", symbols = ["launch_goal_checked", "goal_dialog", "launch_goal_dialog"] },
+  { stage = 7, what = "Author new Goals in the Task launch draft. Retain read-only Goal status and history in existing Agent conversations.", symbols = ["launch_goal_checked", "goal_dialog", "launch_goal_dialog"] },
 ]
 
 [[entry]]
@@ -6957,7 +6958,7 @@ stage = 7
 target = "cli-mcp.md"
 src = "checked"
 why = "Retain this caller and update its Stage 7 boundary."
-take = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation."
+take = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation. Keep existing dialog focus without a separate retired Agent Goal confirmation phase."
 edits = [
   { stage = 7, what = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation.", refs = ["apps/swarm-desktop/src/ui/dialog_ui.rs:177", "apps/swarm-desktop/src/ui/dialog_ui.rs:181"] },
 ]

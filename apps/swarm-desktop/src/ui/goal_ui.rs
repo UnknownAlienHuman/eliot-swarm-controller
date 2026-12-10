@@ -1,5 +1,5 @@
 //! Edit a managed launch's Task goal before admission. The conversation's
-//! Goal dialog reads retained Agent Goals and offers their drain controls.
+//! Goal dialog reads retained Agent Goals.
 
 use super::launch_ui::NEW_TASK_COMPOSER;
 use super::*;
@@ -21,11 +21,6 @@ pub(super) enum GoalMsg {
     Text(String),
     Check(String),
     Save,
-    Control(client::GoalControl),
-    /// Clear's question answered: true clears the goal.
-    ClearAnswered(bool),
-    /// A call settled: the Agent, what it was, the goal the daemon left.
-    Done(String, client::GoalControl, Box<MutationResult<GoalView>>),
     Closed,
 }
 
@@ -120,19 +115,11 @@ pub(super) struct GoalDialog {
     title: String,
     /// The edits; none shows the current goal's values.
     draft: Option<Draft>,
-    busy: Option<client::GoalControl>,
-    /// The last validation error or refusal.
+    /// Launch draft validation error.
     error: Option<String>,
-    /// Clear was pressed: the footer asks first.
-    confirm_clear: bool,
 }
 
 impl GoalDialog {
-    /// Clear's question is showing.
-    pub(super) fn confirm_clear(&self) -> bool {
-        self.confirm_clear
-    }
-
     /// The dialog sets the new task's goal (no daemon call until Start).
     fn new_task(&self) -> bool {
         self.agent == NEW_TASK_COMPOSER
@@ -142,19 +129,6 @@ impl GoalDialog {
 #[derive(Default)]
 pub(super) struct GoalState {
     pub(super) open: Option<GoalDialog>,
-}
-
-/// The controls the daemon accepts for a goal in `status`
-/// (`eliot-store` goal state changes): Pause an active goal, Resume a
-/// paused one, or clear the retained Goal.
-fn allowed(status: GoalStatus) -> &'static [client::GoalControl] {
-    use client::GoalControl::{Clear, Pause, Resume};
-    match status {
-        GoalStatus::Active => &[Pause, Clear],
-        GoalStatus::Paused => &[Resume, Clear],
-        GoalStatus::Blocked | GoalStatus::Completed => &[Clear],
-        GoalStatus::Cleared => &[],
-    }
 }
 
 /// The check command's help: its tooltip and UI Automation help text.
@@ -334,9 +308,7 @@ impl DesktopApp {
                     agent,
                     title: String::new(),
                     draft: None,
-                    busy: None,
                     error: None,
-                    confirm_clear: false,
                 });
             }
             GoalMsg::Open(agent) => {
@@ -349,15 +321,13 @@ impl DesktopApp {
                     self.shell_update(ShellMsg::AgentOpened(row), context);
                 }
                 let title = self.agent_title(&agent);
-                // The status decides the controls: read it now.
+                // Read the retained Goal for this conversation.
                 self.read_goal(context);
                 self.goal.open = Some(GoalDialog {
                     agent,
                     title,
                     draft: None,
-                    busy: None,
                     error: None,
-                    confirm_clear: false,
                 });
             }
             GoalMsg::Closed => self.goal.open = None,
@@ -383,24 +353,6 @@ impl DesktopApp {
                 open.error = None;
             }
             GoalMsg::Save => self.save_goal(),
-            GoalMsg::Control(client::GoalControl::Clear) => {
-                if let Some(open) = self.goal.open.as_mut() {
-                    open.confirm_clear = true;
-                }
-            }
-            GoalMsg::ClearAnswered(clear) => {
-                let Some(open) = self.goal.open.as_mut() else {
-                    return;
-                };
-                open.confirm_clear = false;
-                if clear {
-                    self.goal_call(client::GoalControl::Clear, context);
-                }
-            }
-            GoalMsg::Control(control) => self.goal_call(control, context),
-            GoalMsg::Done(agent, control, result) => {
-                self.goal_done(agent, control, *result, context)
-            }
         }
     }
 
@@ -424,82 +376,7 @@ impl DesktopApp {
         }
     }
 
-    /// One goal call at a time, bound to the dialog's Agent.
-    fn goal_call(&mut self, control: client::GoalControl, context: &ComponentContext<Self>) {
-        let data_dir = match self.data_dir.clone() {
-            Ok(data_dir) => data_dir,
-            Err(error) => {
-                if let Some(open) = self.goal.open.as_mut() {
-                    open.error = Some(format!("{} was not sent: {error}", control.label()));
-                }
-                return;
-            }
-        };
-        // The controls are disabled while a call is in flight.
-        let Some(open) = self.goal.open.as_mut().filter(|open| open.busy.is_none()) else {
-            return;
-        };
-        open.busy = Some(control);
-        open.error = None;
-        let agent = open.agent.clone();
-        let _task = context.spawn_background(move |_| {
-            let result = client::block_on(client::goal_control(
-                &data_dir,
-                client::new_mutation_id(),
-                &agent,
-                control,
-            ));
-            Message::Goal(GoalMsg::Done(agent, control, Box::new(result)))
-        });
-    }
-
-    /// Refresh the retained view after a Goal control settles.
-    fn goal_done(
-        &mut self,
-        agent: String,
-        control: client::GoalControl,
-        result: MutationResult<GoalView>,
-        context: &ComponentContext<Self>,
-    ) {
-        let open_agent = self.selected_agent_id().as_deref() == Some(agent.as_str());
-        let open = self
-            .goal
-            .open
-            .as_mut()
-            .filter(|open| open.agent == agent && open.busy == Some(control));
-        match result {
-            Ok(goal) => {
-                if let Some(open) = open {
-                    open.busy = None;
-                }
-                if open_agent {
-                    self.chat.goal = Some((agent, Some(goal)));
-                    self.chat.goal_error = None;
-                }
-            }
-            Err(error) => {
-                let uncertain = crate::state::uncertain(&error);
-                if let Some(open) = open {
-                    open.busy = None;
-                    open.error = Some(if uncertain {
-                        format!(
-                            "{} was not confirmed: {}",
-                            control.label(),
-                            error.user_message()
-                        )
-                    } else {
-                        format!("{} was refused: {}", control.label(), error.user_message())
-                    });
-                }
-            }
-        }
-        if open_agent {
-            self.read_goal(context);
-        }
-    }
-
-    /// The Goal dialog: its context line, the fields, the error and the
-    /// footer of the controls the goal's status allows.
+    /// Read-only view of a retained Agent Goal.
     pub(super) fn goal_dialog(&self, context: &mut ViewContext<Self>) -> Option<ContentDialog> {
         let open = self.goal.open.as_ref()?;
         if open.new_task() {
@@ -507,8 +384,7 @@ impl DesktopApp {
         }
         let goal = self.dialog_goal(&open.agent);
         let current = goal.flatten();
-        let draft = open.draft.clone().unwrap_or_else(|| self.goal_base(open));
-        let busy = open.busy.is_some();
+        let draft = self.goal_base(open);
         // While no daemon answers, no read runs: the goal shown is not
         // confirmed, as after a failed read.
         let read_error = self
@@ -530,25 +406,16 @@ impl DesktopApp {
                 Some(format!("{} Not read again: {error}", status_words(goal)))
             }
         };
-        // The goal as the last read confirmed it: after a failed read the
-        // fields show the last known values greyed, and no control acts on
-        // them until a read succeeds.
-        let stale = read_error.is_some();
-        let confirmed = goal.filter(|_| !stale);
-        let body = self.goal_fields(
-            &draft,
-            context_line,
-            open.error.clone(),
-            true,
+        let body = self.goal_fields(&draft, context_line, None, true, None, context);
+        let footer = super::dialog_ui::actions(
+            controls::text_button()
+                .element_ref(&self.dialog.close)
+                .automation_name("Close goal")
+                .on_click(context.message(Message::Goal(GoalMsg::Closed)))
+                .content(controls::label("Close"))
+                .into(),
             None,
-            context,
         );
-        // Keep confirmation buttons distinct from the action that opened them.
-        let footer = Grid::new().keyed_children(vec![if open.confirm_clear {
-            KeyedView::new("ask", self.goal_clear_footer(context))
-        } else {
-            KeyedView::new("controls", self.goal_footer(open, confirmed, busy, context))
-        }]);
         let heading = match current {
             Some(_) => format!("Goal for “{}”", open.title),
             None => "Goal".to_owned(),
@@ -558,7 +425,7 @@ impl DesktopApp {
             self.dialog.epoch,
             heading,
             body,
-            footer.into(),
+            footer,
             tokens::layout::GOAL_DIALOG_WIDTH,
         ))
     }
@@ -682,93 +549,6 @@ impl DesktopApp {
                 ),
                 error,
             ]))
-            .into()
-    }
-
-    /// Clear's question in the footer: Keep goal (the keyboard's) or Clear
-    /// goal.
-    fn goal_clear_footer(&self, context: &mut ViewContext<Self>) -> View {
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(tokens::spacing::SM)
-            .children((
-                controls::body(
-                    "Clear this goal? No more rounds or checks run for it; the task and its work stay.",
-                )
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .text_wrapping(TextWrapping::Wrap),
-                Border::new().grid_column(1).content(super::dialog_ui::actions(
-                    controls::text_button()
-                        .element_ref(&self.dialog.close)
-                        .automation_name("Keep goal")
-                        .on_click(context.message(Message::Goal(GoalMsg::ClearAnswered(false))))
-                        .content(controls::label("Keep goal"))
-                        .into(),
-                    Some(
-                        controls::destructive()
-                            .automation_name("Clear goal")
-                            .on_click(context.message(Message::Goal(GoalMsg::ClearAnswered(true))))
-                            .content(controls::label("Clear goal"))
-                            .into(),
-                    ),
-                )),
-            ))
-            .into()
-    }
-
-    /// Controls for the retained Goal and a close action.
-    fn goal_footer(
-        &self,
-        open: &GoalDialog,
-        goal: Option<Option<&GoalView>>,
-        busy: bool,
-        context: &mut ViewContext<Self>,
-    ) -> View {
-        let controls_now = goal.flatten().map_or(&[][..], |goal| allowed(goal.status));
-        let working = |control: client::GoalControl| -> String {
-            if open.busy == Some(control) {
-                format!("{}…", control.label())
-            } else {
-                control.label().to_owned()
-            }
-        };
-        let left: Vec<KeyedView> = controls_now
-            .iter()
-            .map(|control| {
-                let words = match control {
-                    client::GoalControl::Clear => "Clear…".to_owned(),
-                    other => working(*other),
-                };
-                KeyedView::new(
-                    control.label(),
-                    controls::outlined()
-                        .is_enabled(!busy)
-                        .automation_name(format!("{} goal", control.label()))
-                        .on_click(context.message(Message::Goal(GoalMsg::Control(*control))))
-                        .content(controls::label(&words)),
-                )
-            })
-            .collect();
-        Grid::new()
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(tokens::spacing::SM)
-            .children((
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(tokens::spacing::SM)
-                    .keyed_children(left),
-                Border::new()
-                    .grid_column(2)
-                    .content(super::dialog_ui::actions(
-                        controls::text_button()
-                            .element_ref(&self.dialog.close)
-                            .automation_name("Close goal")
-                            .on_click(context.message(Message::Goal(GoalMsg::Closed)))
-                            .content(controls::label("Close"))
-                            .into(),
-                        None,
-                    )),
-            ))
             .into()
     }
 }
