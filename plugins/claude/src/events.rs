@@ -60,6 +60,58 @@ const DENY_MESSAGE: &str = "Eliot denied this tool call.";
 const APPROVE_CHOICE_ID: &str = "approve";
 const DENY_CHOICE_ID: &str = "deny";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkillPluginLoad {
+    #[default]
+    Unverified,
+    Loaded,
+    Failed,
+}
+
+/// Attribute the built-in wrapper only; no vendor path, message, or type
+/// reaches the snapshot or event data. Only the owned path was resolved on
+/// launch, so unrelated plugin paths never trigger filesystem access.
+fn observe_skill_plugin(record: &Value, owned_dirs: &[PathBuf; 2]) -> SkillPluginLoad {
+    let owns_path = |candidate: Option<&str>| {
+        candidate.is_some_and(|path| {
+            Path::new(path).is_absolute()
+                && !path.chars().any(char::is_control)
+                && owned_dirs.iter().filter_map(|dir| dir.to_str()).any(|dir| {
+                    eliot_core::workspace_path_key(path) == eliot_core::workspace_path_key(dir)
+                })
+        })
+    };
+    let entries = |key: &str| record[key].as_array().into_iter().flatten();
+    let valid_error = |entry: &Value| {
+        entry["plugin"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+            && entry["type"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && entry["message"].is_string()
+    };
+    if entries("plugin_errors").any(|entry| valid_error(entry) && owns_path(entry["path"].as_str()))
+    {
+        return SkillPluginLoad::Failed;
+    }
+    if entries("plugins").any(|entry| {
+        entry["name"].as_str() == Some(eliot_plugin::skill::SKILL_NAME)
+            && owns_path(entry["path"].as_str())
+    }) {
+        return SkillPluginLoad::Loaded;
+    }
+    // Some older reports put an exact directory in plugin rather than path.
+    // A bare name, even the expected one, cannot identify the launch source.
+    if entries("plugin_errors").any(|entry| {
+        valid_error(entry) && entry.get("path").is_none() && owns_path(entry["plugin"].as_str())
+    }) {
+        return SkillPluginLoad::Failed;
+    }
+    SkillPluginLoad::Unverified
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventStatus {
     pub native_drained: bool,
@@ -67,6 +119,7 @@ pub(crate) struct EventStatus {
     pub background_continuation: bool,
     pub ready: bool,
     pub session_id: Option<String>,
+    pub eliot_skill_plugin_load: SkillPluginLoad,
     /// The send bound to the active turn, if any.
     pub active_command_id: Option<String>,
     pub active_turn_id: Option<String>,
@@ -122,6 +175,8 @@ pub(crate) struct EventConfig {
     pub native: ClaudeClient,
     /// Owned session workspace: hook tool paths are normalized against it.
     pub workspace: PathBuf,
+    pub expected_session_id: String,
+    pub skill_plugin_dirs: [PathBuf; 2],
 }
 
 pub(crate) struct EventHandle {
@@ -420,6 +475,8 @@ struct EventProcessor {
     hook_callback_id: String,
     secrets: Vec<String>,
     workspace: PathBuf,
+    expected_session_id: String,
+    skill_plugin_dirs: [PathBuf; 2],
     status: EventStatus,
     buffer: EarlyEventBuffer<Value>,
     gap_number: u64,
@@ -1031,6 +1088,8 @@ impl EventProcessor {
             native: Some(config.native),
             secrets: config.secrets,
             workspace: config.workspace,
+            expected_session_id: config.expected_session_id,
+            skill_plugin_dirs: config.skill_plugin_dirs,
             status: EventStatus::default(),
             buffer: EarlyEventBuffer::new(),
             gap_number: 0,
@@ -1503,7 +1562,7 @@ impl EventProcessor {
             }
             self.commit_background_task_end(record).await?;
             self.observe_task_boundary(record).await?;
-            self.retain_init_mcp_servers(record);
+            self.retain_init_readbacks(record, session_id);
             return self.observe_compaction_boundary(record, session_id).await;
         }
         if self.status.ready {
@@ -1514,7 +1573,7 @@ impl EventProcessor {
             ));
         }
         self.status.session_id = Some(session_id.to_owned());
-        self.retain_init_mcp_servers(record);
+        self.retain_init_readbacks(record, session_id);
         self.observe_compaction_boundary(record, session_id).await
     }
 
@@ -1661,13 +1720,15 @@ impl EventProcessor {
         }
     }
 
-    /// Retain the proven MCP surface from the owned session's
-    /// `system`/`init` record. Only an observed inventory is kept (with
-    /// secrets redacted); anything unprovable leaves the retained set
-    /// untouched so the effective servers stay unknown, never guessed.
-    fn retain_init_mcp_servers(&mut self, record: &Value) {
+    /// Observe the owned native init, not merely the supplied plugin dir.
+    /// The existing MCP projection still requires an actual inventory.
+    fn retain_init_readbacks(&mut self, record: &Value, session_id: &str) {
         if record.get("subtype").and_then(Value::as_str) != Some("init") {
             return;
+        }
+        if session_id == self.expected_session_id && is_main_thread(record) {
+            self.status.eliot_skill_plugin_load =
+                observe_skill_plugin(record, &self.skill_plugin_dirs);
         }
         let Some(servers) = init_mcp_servers(record) else {
             return;
@@ -3800,6 +3861,7 @@ impl EventProcessor {
         // carries the readback into the effective set. Unobserved stays
         // unattached and the effective set stays unknown.
         attach_mcp_readback(&mut data, self.init_mcp_servers.as_deref());
+        data["eliot_skill_plugin_load"] = json!(self.status.eliot_skill_plugin_load);
         // Optional session-scoped fact from the terminal record (latest
         // main-thread single-call context, cumulative `modelUsage` counters,
         // cumulative `total_cost_usd`, and model window where reported), held
