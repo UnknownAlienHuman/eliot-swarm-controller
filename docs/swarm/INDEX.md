@@ -29,6 +29,7 @@
 | Облачный исполнитель | [implementation/plugins/cloud-agents.md](implementation/plugins/cloud-agents.md), [implementation/integrator.md](implementation/integrator.md), [implementation/plugins/github.md](implementation/plugins/github.md) |
 | Удалённый MCP | [implementation/remote-mcp.md](implementation/remote-mcp.md), [implementation/cli-mcp.md](implementation/cli-mcp.md), [implementation/security.md](implementation/security.md) |
 | Always ON менеджер: Muse Agent / ChatGPT Dot | [Вход и восстановление](implementation/remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи), [Home Link](implementation/plugins/muse-gadget.md), [Grant](implementation/config.md) |
+| OpenPhoneUse: работа на Android, управление с телефона, проверка мобильного контента | [Роли и граница интеграции](implementation/remote-mcp.md#openphoneuse-работа-на-телефоне-и-управление-с-телефона), [основания](STATUS.md#openphoneuse-2026-12-10) |
 | Команда CLI или MCP, реестр | [implementation/cli-mcp.md](implementation/cli-mcp.md), [GRAPH.md](GRAPH.md) |
 | Секреты и права агентов | [implementation/security.md](implementation/security.md), [implementation/integrator.md](implementation/integrator.md) |
 | Конфигурация конвейера (workflow, routes, triggers) | [implementation/config.md](implementation/config.md), [implementation/task-controller.md](implementation/task-controller.md) |
