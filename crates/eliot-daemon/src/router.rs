@@ -3744,6 +3744,8 @@ impl Router {
         require_owner(principal)?;
         let request: MaintenanceRunRequest = params.decode()?;
         request.validate()?;
+        #[cfg(windows)]
+        let cargo_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         let policy = self.secret_policy_snapshot();
         if let Err(error) = self.reconcile_retained_command_evidence(None).await {
             crate::logging::record(
@@ -3771,6 +3773,15 @@ impl Router {
             now,
         )
         .await?;
+        #[cfg(windows)]
+        if let Err(error) = self.maintain_check_cargo_targets(cargo_deadline).await {
+            crate::logging::record(
+                &policy,
+                "daemon.check_cargo_maintenance_failed",
+                &[("code", error.code.as_str())],
+                None,
+            );
+        }
         let response = MaintenanceRunResponse {
             events_deleted: report.events_deleted,
             pruned_through: report.pruned_through,
