@@ -626,13 +626,12 @@ impl DesktopApp {
                     *profile = None;
                 }
             }
-            Some(Dialog::Transfer { successor, .. }) => {
+            Some(Dialog::Transfer { successor, .. })
                 if successor
                     .as_ref()
-                    .is_some_and(|picked| !choices.contains(picked))
-                {
-                    *successor = None;
-                }
+                    .is_some_and(|picked| !choices.contains(picked)) =>
+            {
+                *successor = None;
             }
             _ => {}
         }
