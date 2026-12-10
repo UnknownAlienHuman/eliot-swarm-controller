@@ -1122,6 +1122,7 @@ impl Component for DesktopApp {
         crate::vendor_sign_in::set_daemon_down(self.daemon_down());
         self.sync_monitor();
         self.sync_pane(context);
+        self.reconcile_assignment_choices();
         self.sync_dialog(context);
         self.sync_preview(context);
     }

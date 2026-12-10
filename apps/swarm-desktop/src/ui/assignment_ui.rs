@@ -60,6 +60,9 @@ impl Step {
     }
 }
 
+/// Existing dialog epoch plus the version of its visible choices.
+type ChoiceStamp = (u64, u64);
+
 #[derive(Clone, Debug)]
 pub(super) enum AssignMsg {
     /// `project.assignment.get` for a project.
@@ -67,8 +70,8 @@ pub(super) enum AssignMsg {
     /// Name this root (its id and generation shown) the project's manager.
     Claim(String, i64),
     LaunchOpened,
-    ProfilePicked(Option<usize>),
-    LaunchConfirmed,
+    ProfilePicked(ChoiceStamp, String),
+    LaunchConfirmed(ChoiceStamp, String),
     ReleaseOpened,
     ReleaseConfirmed,
     /// An assignment mutation settled: the project, its ledger key, words.
@@ -79,9 +82,9 @@ pub(super) enum AssignMsg {
         Box<MutationResult<ProjectAssignmentResult>>,
     ),
     TransferOpened,
-    SuccessorPicked(Option<usize>),
-    BriefChanged(String),
-    Transfer(Step),
+    SuccessorPicked(ChoiceStamp, Successor),
+    BriefChanged(u64, String),
+    Transfer(ChoiceStamp, Step, Option<Successor>),
     /// A transfer action settled: the project, its ledger key, the step.
     TransferSettled(
         String,
@@ -104,11 +107,13 @@ pub(super) enum AssignMsg {
 /// The open project dialog.
 pub(super) enum Dialog {
     Launch {
-        profile: Option<usize>,
+        project: String,
+        profile: Option<String>,
     },
     Release,
     Transfer {
-        successor: Option<usize>,
+        project: String,
+        successor: Option<Successor>,
         brief: String,
     },
     Note {
@@ -122,6 +127,10 @@ pub(super) struct AssignState {
     read: HashMap<String, Fallible<ProjectAssignment>>,
     reading: HashSet<String>,
     pub(super) dialog: Option<Dialog>,
+    // Even an unselected row can have a callback in the queue. Retire
+    // those callbacks when the visible identities change.
+    choice_epoch: u64,
+    choices: Vec<Successor>,
     ledger: MutationLedger,
     /// Actions running (their ledger keys).
     running: HashSet<String>,
@@ -285,24 +294,38 @@ impl DesktopApp {
                 self.run_assignment(key, words, request, context);
             }
             AssignMsg::LaunchOpened => {
-                self.assignment.dialog = Some(Dialog::Launch { profile: None });
-            }
-            AssignMsg::ProfilePicked(index) => {
-                if let Some(Dialog::Launch { profile }) = &mut self.assignment.dialog {
-                    *profile = index;
+                if self.assignment.dialog.is_none() {
+                    self.assignment.dialog = Some(Dialog::Launch {
+                        project,
+                        profile: None,
+                    });
                 }
             }
-            AssignMsg::LaunchConfirmed => {
-                let profiles = self.project_profiles(&project);
-                let Some(Dialog::Launch {
-                    profile: Some(index),
-                }) = self.assignment.dialog
-                else {
+            AssignMsg::ProfilePicked(stamp, picked) => {
+                if stamp == self.assignment_choice_stamp()
+                    && self
+                        .project_profiles(&project)
+                        .any(|profile| profile == &picked)
+                    && let Some(Dialog::Launch {
+                        project: bound,
+                        profile,
+                    }) = &mut self.assignment.dialog
+                    && *bound == project
+                {
+                    *profile = Some(picked);
+                }
+            }
+            AssignMsg::LaunchConfirmed(stamp, profile) => {
+                if stamp != self.assignment_choice_stamp()
+                    || !matches!(&self.assignment.dialog,
+                        Some(Dialog::Launch { project: bound, profile: Some(current) })
+                            if bound == &project && current == &profile)
+                    || !self
+                        .project_profiles(&project)
+                        .any(|current| current == &profile)
+                {
                     return;
-                };
-                let Some(profile) = profiles.get(index).cloned() else {
-                    return;
-                };
+                }
                 self.assignment.dialog = None;
                 let key = format!("{project}:launch:{profile}");
                 let request = |id: String| {
@@ -362,24 +385,47 @@ impl DesktopApp {
                 self.reread_assignment(context);
             }
             AssignMsg::TransferOpened => {
-                self.assignment.dialog = Some(Dialog::Transfer {
-                    successor: None,
-                    brief: String::new(),
-                });
-            }
-            AssignMsg::SuccessorPicked(index) => {
-                if let Some(Dialog::Transfer { successor, .. }) = &mut self.assignment.dialog {
-                    *successor = index;
+                if self.assignment.dialog.is_none() {
+                    self.assignment.dialog = Some(Dialog::Transfer {
+                        project,
+                        successor: None,
+                        brief: String::new(),
+                    });
                 }
             }
-            AssignMsg::BriefChanged(text) => {
-                if let Some(Dialog::Transfer { brief, .. }) = &mut self.assignment.dialog
+            AssignMsg::SuccessorPicked(stamp, picked) => {
+                if stamp == self.assignment_choice_stamp()
+                    && self.successor_present(&project, &picked)
+                    && let Some(Dialog::Transfer {
+                        project: bound,
+                        successor,
+                        ..
+                    }) = &mut self.assignment.dialog
+                    && *bound == project
+                {
+                    *successor = Some(picked);
+                }
+            }
+            AssignMsg::BriefChanged(epoch, text) => {
+                if epoch == self.dialog.epoch
+                    && let Some(Dialog::Transfer {
+                        project: bound,
+                        brief,
+                        ..
+                    }) = &mut self.assignment.dialog
+                    && *bound == project
                     && *brief != text
                 {
                     *brief = text;
                 }
             }
-            AssignMsg::Transfer(step) => self.run_transfer(step, context),
+            AssignMsg::Transfer(stamp, step, chosen) => {
+                if stamp.0 == self.dialog.epoch
+                    && (step == Step::Cancel || stamp == self.assignment_choice_stamp())
+                {
+                    self.run_transfer(step, chosen, context);
+                }
+            }
             AssignMsg::TransferSettled(id, key, step, result) => {
                 self.assignment.running.remove(&key);
                 self.assignment.ledger.settle(&key, &result);
@@ -524,20 +570,73 @@ impl DesktopApp {
     }
 
     /// The profiles the project approves (its registration's allowlist).
-    fn project_profiles(&self, project: &str) -> Vec<String> {
+    fn project_profiles<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a String> {
         self.nav
             .projects
             .iter()
             .find(|registered| registered.id == project)
-            .map(|registered| {
-                registered
-                    .profiles
-                    .iter()
-                    .filter(|profile| eliot_core::api::cloud_route_selector(profile).is_none())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|registered| &registered.profiles)
+            .filter(|profile| eliot_core::api::cloud_route_selector(profile).is_none())
+    }
+
+    fn assignment_choice_stamp(&self) -> ChoiceStamp {
+        (self.dialog.epoch, self.assignment.choice_epoch)
+    }
+
+    /// Reconcile only the open selector's identities, not its rendered
+    /// labels. A missing row also retires its queued events when no pick
+    /// was stored yet.
+    pub(super) fn reconcile_assignment_choices(&mut self) {
+        let (bound, transfer) = match &self.assignment.dialog {
+            Some(Dialog::Launch { project, .. }) => (project, false),
+            Some(Dialog::Transfer { project, .. }) => (project, true),
+            _ => return,
+        };
+        let project = &self.project.id;
+        if self.main != Main::Project || bound != project {
+            self.assignment.dialog = None;
+            return;
+        }
+        let profiles = self
+            .project_profiles(project)
+            .cloned()
+            .map(Successor::Launch);
+        let choices: Vec<_> = if transfer {
+            self.successor_agents(project)
+                .map(|agent| Successor::Existing {
+                    agent: agent.id.clone(),
+                    generation: agent.generation,
+                })
+                .chain(profiles)
+                .collect()
+        } else {
+            profiles.collect()
+        };
+        if self.assignment.choices == choices {
+            return;
+        }
+        match &mut self.assignment.dialog {
+            Some(Dialog::Launch { profile, .. }) => {
+                if profile.as_ref().is_some_and(|picked| {
+                    !choices
+                        .iter()
+                        .any(|choice| matches!(choice, Successor::Launch(p) if p == picked))
+                }) {
+                    *profile = None;
+                }
+            }
+            Some(Dialog::Transfer { successor, .. })
+                if successor
+                    .as_ref()
+                    .is_some_and(|picked| !choices.contains(picked)) =>
+            {
+                *successor = None;
+            }
+            _ => {}
+        }
+        self.assignment.choices = choices;
+        self.assignment.choice_epoch += 1;
     }
 
     /// The open transfer intent: the header's, else the last result's
@@ -574,17 +673,30 @@ impl DesktopApp {
             .collect()
     }
 
+    fn successor_agents(&self, project: &str) -> impl Iterator<Item = &UiAgent> {
+        let source = match self.assignment_of(project).and_then(|a| a.manager.as_ref()) {
+            Some(ProjectManagerIdentity::Local { agent, .. }) => Some(agent.as_str()),
+            _ => None,
+        };
+        self.manager_candidates(project, &[AgentState::Idle])
+            .into_iter()
+            .filter(move |agent| Some(agent.id.as_str()) != source)
+    }
+
+    fn successor_present(&self, project: &str, chosen: &Successor) -> bool {
+        match chosen {
+            Successor::Existing { agent, generation } => self
+                .successor_agents(project)
+                .any(|candidate| &candidate.id == agent && candidate.generation == *generation),
+            Successor::Launch(profile) => self.project_profiles(project).any(|p| p == profile),
+        }
+    }
+
     /// The successors the transfer dialog offers: idle roots other than
     /// the current manager, then a new manager on each approved profile.
     fn successors(&self, project: &str) -> Vec<(String, Successor)> {
-        let source = match self.assignment_of(project).and_then(|a| a.manager.as_ref()) {
-            Some(ProjectManagerIdentity::Local { agent, .. }) => Some(agent.clone()),
-            _ => None,
-        };
         let mut options: Vec<(String, Successor)> = self
-            .manager_candidates(project, &[AgentState::Idle])
-            .into_iter()
-            .filter(|agent| Some(&agent.id) != source.as_ref())
+            .successor_agents(project)
             .map(|agent| {
                 (
                     format!(
@@ -599,7 +711,7 @@ impl DesktopApp {
                 )
             })
             .collect();
-        options.extend(self.project_profiles(project).into_iter().map(|profile| {
+        options.extend(self.project_profiles(project).cloned().map(|profile| {
             (
                 format!("Launch a new manager on {profile}"),
                 Successor::Launch(profile),
@@ -638,16 +750,33 @@ impl DesktopApp {
     }
 
     /// Run one transfer action from the dialog's choices.
-    fn run_transfer(&mut self, step: Step, context: &ComponentContext<Self>) {
+    fn run_transfer(
+        &mut self,
+        step: Step,
+        chosen: Option<Successor>,
+        context: &ComponentContext<Self>,
+    ) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
         let project = self.project.id.clone();
-        let Some(Dialog::Transfer { successor, brief }) = &self.assignment.dialog else {
+        let Some(Dialog::Transfer {
+            project: bound,
+            successor,
+            brief,
+        }) = &self.assignment.dialog
+        else {
             return;
         };
-        let options = self.successors(&project);
-        let chosen = successor.and_then(|index| options.get(index).map(|(_, s)| s.clone()));
+        if bound != &project
+            || (step != Step::Cancel
+                && (chosen.as_ref() != successor.as_ref()
+                    || !chosen
+                        .as_ref()
+                        .is_some_and(|choice| self.successor_present(&project, choice))))
+        {
+            return;
+        }
         let brief = brief.trim().to_owned();
         let Some(revision) = self.assignment_revision(&project).filter(|r| *r > 0) else {
             return;
@@ -895,7 +1024,7 @@ impl DesktopApp {
             can_launch: !occupied
                 && intent.is_none()
                 && group.conflicting_roots.is_empty()
-                && !self.project_profiles(project).is_empty(),
+                && self.project_profiles(project).next().is_some(),
             can_release: occupied && intent.is_none(),
             can_transfer: occupied && (active || intent.is_some()),
             busy,
@@ -927,8 +1056,13 @@ impl DesktopApp {
                 .into()
         };
         let (title, body, footer, width): (String, View, View, f64) = match dialog {
-            Dialog::Launch { profile } => {
-                let profiles = self.project_profiles(project);
+            Dialog::Launch { profile, .. } => {
+                let stamp = self.assignment_choice_stamp();
+                let profiles: Vec<_> = self.project_profiles(project).cloned().collect();
+                let selected = profile
+                    .as_ref()
+                    .and_then(|picked| profiles.iter().position(|p| p == picked));
+                let launch = profile.clone().filter(|_| selected.is_some());
                 let body = StackPanel::new()
                     .spacing(tokens::spacing::SM)
                     .keyed_children(vec![
@@ -940,17 +1074,18 @@ impl DesktopApp {
                             .text_wrapping(TextWrapping::Wrap),
                         ),
                         KeyedView::new(
-                            format!("profiles:{}", profiles.join("\u{1f}")),
+                            format!("profiles:{stamp:?}"),
                             ComboBox::new()
                                 .items_source(profiles.clone())
-                                .selected_index(*profile)
+                                .selected_index(selected)
                                 .placeholder_text("Profile")
                                 .automation_name("Manager profile")
                                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                                .on_selection_changed(context.callback(|index| {
-                                    Message::Project(ProjectMsg::Assign(AssignMsg::ProfilePicked(
-                                        index,
-                                    )))
+                                .on_selection_changed(context.callback(move |index: Option<usize>| {
+                                    index.and_then(|index| profiles.get(index).cloned()).map_or(
+                                        Message::Menu(MenuMsg::Ignored),
+                                        |picked| Message::Project(ProjectMsg::Assign(AssignMsg::ProfilePicked(stamp, picked))),
+                                    )
                                 })),
                         ),
                         KeyedView::new(
@@ -967,11 +1102,16 @@ impl DesktopApp {
                     View::from(
                         controls::filled()
                             .element_ref(&self.dialog.primary)
-                            .is_enabled(profile.is_some() && !busy)
+                            .is_enabled(launch.is_some() && !busy)
                             .automation_name("Launch plain manager")
-                            .on_click(context.message(Message::Project(ProjectMsg::Assign(
-                                AssignMsg::LaunchConfirmed,
-                            ))))
+                            .on_click(context.message(launch.map_or(
+                                Message::Menu(MenuMsg::Ignored),
+                                |picked| {
+                                    Message::Project(ProjectMsg::Assign(
+                                        AssignMsg::LaunchConfirmed(stamp, picked),
+                                    ))
+                                },
+                            )))
                             .content(controls::label("Launch plain manager")),
                     ),
                 );
@@ -1019,8 +1159,10 @@ impl DesktopApp {
                     tokens::layout::DIALOG_WIDTH,
                 )
             }
-            Dialog::Transfer { successor, brief } => {
-                return Some(self.transfer_dialog(*successor, brief, busy, context));
+            Dialog::Transfer {
+                successor, brief, ..
+            } => {
+                return Some(self.transfer_dialog(successor.as_ref(), brief, busy, context));
             }
             Dialog::Note { text } => {
                 let key = format!("{project}:note:{}", note_digest(text));
@@ -1155,7 +1297,7 @@ impl DesktopApp {
     /// and the next action for the chosen successor.
     fn transfer_dialog(
         &self,
-        successor: Option<usize>,
+        successor: Option<&Successor>,
         brief: &str,
         busy: bool,
         context: &mut ViewContext<Self>,
@@ -1178,8 +1320,10 @@ impl DesktopApp {
             .org_group(project)
             .and_then(|group| group.manager.as_ref())
             .and_then(|manager| manager.branch.clone());
+        let stamp = self.assignment_choice_stamp();
         let options = self.successors(project);
-        let chosen = successor.and_then(|index| options.get(index).map(|(_, s)| s.clone()));
+        let selected = successor.and_then(|picked| options.iter().position(|(_, s)| s == picked));
+        let chosen = successor.filter(|_| selected.is_some()).cloned();
         let intent = self.open_intent(project);
         let last = self.assignment.transfers.get(project).filter(|result| {
             Some(&result.intent) == intent.as_ref()
@@ -1204,20 +1348,29 @@ impl DesktopApp {
         ];
         if !done {
             let labels: Vec<String> = options.iter().map(|(label, _)| label.clone()).collect();
+            let no_options = options.is_empty();
             rows.push(KeyedView::new(
-                format!("successor:{}", labels.join("\u{1f}")),
+                format!("successor:{stamp:?}:{options:?}"),
                 ComboBox::new()
                     .items_source(labels)
-                    .selected_index(successor)
+                    .selected_index(selected)
                     .is_enabled(!busy)
                     .placeholder_text("Successor")
                     .automation_name("Successor")
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .on_selection_changed(context.callback(|index| {
-                        Message::Project(ProjectMsg::Assign(AssignMsg::SuccessorPicked(index)))
+                    .on_selection_changed(context.callback(move |index: Option<usize>| {
+                        index.and_then(|index| options.get(index)).map_or(
+                            Message::Menu(MenuMsg::Ignored),
+                            |(_, picked)| {
+                                Message::Project(ProjectMsg::Assign(AssignMsg::SuccessorPicked(
+                                    stamp,
+                                    picked.clone(),
+                                )))
+                            },
+                        )
                     })),
             ));
-            if options.is_empty() {
+            if no_options {
                 rows.push(KeyedView::new(
                     "no-successor",
                     controls::secondary(
@@ -1238,8 +1391,8 @@ impl DesktopApp {
                     .is_enabled(!busy)
                     .placeholder_text("Brief for the successor")
                     .automation_name("Brief for the successor")
-                    .on_text_changed(crate::views::text_edits(context.callback(|text| {
-                        Message::Project(ProjectMsg::Assign(AssignMsg::BriefChanged(text)))
+                    .on_text_changed(crate::views::text_edits(context.callback(move |text| {
+                        Message::Project(ProjectMsg::Assign(AssignMsg::BriefChanged(stamp.0, text)))
                     }))),
             ));
             rows.push(KeyedView::new(
@@ -1359,7 +1512,7 @@ impl DesktopApp {
                     .is_enabled(!busy)
                     .automation_name("Cancel transfer")
                     .on_click(context.message(Message::Project(ProjectMsg::Assign(
-                        AssignMsg::Transfer(Step::Cancel),
+                        AssignMsg::Transfer(stamp, Step::Cancel, None),
                     ))))
                     .content(controls::label(Step::Cancel.words())),
             ));
@@ -1373,7 +1526,7 @@ impl DesktopApp {
                     .automation_name(primary_label)
                     .on_click(match next {
                         Some(step) => context.message(Message::Project(ProjectMsg::Assign(
-                            AssignMsg::Transfer(step),
+                            AssignMsg::Transfer(stamp, step, chosen),
                         ))),
                         None => context.message(Message::Menu(MenuMsg::Ignored)),
                     })
