@@ -495,6 +495,7 @@ src = "checked"
 edits = [
   { stage = 7, what = "Keep the Project note and per-recipient result for ordinary Agents.", refs = ["apps/swarm-desktop/src/ui/assignment_ui.rs:27", "apps/swarm-desktop/src/ui/assignment_ui.rs:455"] },
   { stage = 12, what = "P10b: an old Loaded read cannot overwrite a newer mutation snapshot; preserve a required refresh after the in-flight read. Reuse existing identity/revision binding.", refs = ["apps/swarm-desktop/src/ui/assignment_ui.rs:266-269", "apps/swarm-desktop/src/ui/assignment_ui.rs:342-362", "apps/swarm-desktop/src/ui/assignment_ui.rs:470-485"] },
+  { stage = 12, what = "P10g: hold the displayed successor Agent and generation or profile by identity across refresh. Clear unavailable choices and reject stale dialog events; preserve assignment revision and epoch checks." },
 ]
 
 [[entry]]
