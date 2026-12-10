@@ -136,6 +136,12 @@ owner; an external application's scheduler or storage model is not a prerequisit
 | L6 MCP stdio | **Dependency:** official [`rmcp` 3.9.0](https://crates.io/crates/rmcp/3.9.0); Apache-2.0; MSRV 1.88; crate download verified with Rust 1.99.1. | Use the SDK directly; no source copied. |
 | L6 HTTP origin authentication | **Dependency:** [`jsonwebtoken` 11.1.0](https://crates.io/crates/jsonwebtoken/11.1.0), MIT, MSRV 1.88, inspected 2026-11-07 with pinned Rust 1.99.1. Reuse the already-locked `aws-lc-rs` backend and `reqwest` 0.13.5; PEM features are disabled. | Verify the signed Cloudflare Access application assertion with fixed configured issuer/JWKS/AUD and bounded refresh. Reuse rmcp request extensions and sessions. No copied crypto, OAuth implementation, new service or identity registry. |
 
+## OpenPhoneUse: mobile client and observation surface
+
+Reviewed 2026-12-10: [v0.0.10 / `550d6d8015b2e3c15abe2e6e6a951a8c21c7057d`](https://github.com/joungminsung/OpenPhoneUse/tree/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d), released 2026-12-02, MIT. **Decision:** reuse the external Android application for on-phone work and mobile-content inspection; assess it as a consumer of Eliot's existing remote MCP. No source import or runtime dependency. The [owning scenario](../swarm/implementation/remote-mcp.md#openphoneuse-работа-на-телефоне-и-управление-с-телефона) separates those uses from an unimplemented phone-worker adapter.
+
+Source anchors: [`AgentLoop`](https://github.com/joungminsung/OpenPhoneUse/blob/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d/app/src/main/java/com/phoneuse/agent/AgentLoop.kt), [`AccessibilityDeviceController`](https://github.com/joungminsung/OpenPhoneUse/blob/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d/app/src/main/java/com/phoneuse/service/AccessibilityDeviceController.kt), and [`McpClient`](https://github.com/joungminsung/OpenPhoneUse/blob/550d6d8015b2e3c15abe2e6e6a951a8c21c7057d/app/src/main/java/com/phoneuse/mcp/McpClient.kt). Local screenshot/tree observation is useful for a mobile acceptance result; the outbound MCP client supports text task control, but flattens remote image/audio results. Compatibility of this client with Eliot's Access/Grant deployment still needs a real call. The source-review date and owner's positive app experience are not a Swarm integration benchmark; evidence stays in [STATUS](../swarm/STATUS.md#openphoneuse-2026-12-10).
+
 ## Desktop UI library (D12 M0, 2026-11-25)
 
 **Dependency:** [windows-rs](https://github.com/microsoft/windows-rs) by git on
