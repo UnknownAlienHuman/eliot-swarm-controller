@@ -290,7 +290,12 @@ const SECRET_NAME_WORDS: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "A
 /// shape-based and best effort; it runs after literal known-secret redaction.
 pub fn redact_secret_shapes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut mask_next = false;
+    enum Next {
+        Plain,
+        Secret,
+        Authorization,
+    }
+    let mut next = Next::Plain;
     let mut rest = text;
     while !rest.is_empty() {
         let space = rest.len() - rest.trim_start().len();
@@ -300,52 +305,64 @@ pub fn redact_secret_shapes(text: &str) -> String {
         if end == 0 {
             break;
         }
-        let token = &rest[..end];
-        rest = &rest[end..];
+        let field = rest;
+        let token = &field[..end];
+        rest = &field[end..];
+        let wrapper = token.chars().next().filter(|ch| SECRET_QUOTES.contains(ch));
         let core = token.trim_matches(SECRET_QUOTES).to_ascii_lowercase();
-        if mask_next {
-            if matches!(core.as_str(), "bearer" | "basic" | "token" | "digest") {
+        if !matches!(next, Next::Plain) {
+            if (wrapper.is_none() || matches!(next, Next::Authorization)) && is_auth_scheme(token) {
                 out.push_str(token);
                 continue;
             }
-            out.push_str(&mask_value(token, 0));
-            mask_next = false;
+            rest = mask_value(&mut out, field, 0);
+            next = Next::Plain;
             continue;
         }
-        if let Some(flag) = core.strip_prefix('-') {
-            let flag = flag.trim_start_matches('-');
-            match flag.split_once('=') {
-                Some((name, value)) if is_secret_flag(name) && !value.is_empty() => {
-                    let at = token.find('=').map_or(token.len(), |index| index + 1);
-                    out.push_str(&mask_value(token, at));
-                }
-                None if is_secret_flag(flag) => {
-                    out.push_str(token);
-                    mask_next = true;
-                }
-                _ => out.push_str(token),
-            }
-            continue;
-        }
-        if let Some(value) = core.strip_prefix("authorization:") {
-            if value.is_empty() || matches!(value, "bearer" | "basic" | "token" | "digest") {
-                out.push_str(token);
-                mask_next = true;
+        let flag = core
+            .strip_prefix('-')
+            .map(|flag| flag.trim_start_matches('-'));
+        if core == "bearer" || flag.is_some_and(is_secret_flag) && !core.contains('=') {
+            if wrapper.is_some() {
+                rest = mask_value(&mut out, field, end);
             } else {
-                let at = token.find(':').map_or(token.len(), |index| index + 1);
-                out.push_str(&mask_value(token, at));
+                out.push_str(token);
+            }
+            if rest.len() == field.len() - end {
+                next = Next::Secret;
             }
             continue;
         }
-        if core == "bearer" {
-            out.push_str(token);
-            mask_next = true;
+        if let Some(flag) = flag {
+            if flag
+                .split_once('=')
+                .is_some_and(|(name, _)| is_secret_flag(name))
+            {
+                let at = token.find('=').map_or(token.len(), |index| index + 1);
+                rest = mask_value(&mut out, field, at);
+            } else {
+                out.push_str(token);
+            }
+            continue;
+        }
+        if core.starts_with("authorization:") {
+            let at = token.find(':').map_or(token.len(), |index| index + 1);
+            let raw = &token[at..];
+            let complete = match wrapper {
+                Some(quote) => raw.strip_suffix(quote),
+                None => Some(raw),
+            };
+            if complete.is_some_and(|value| value.is_empty() || is_auth_scheme(value)) {
+                out.push_str(token);
+                next = Next::Authorization;
+            } else {
+                rest = mask_value(&mut out, field, at);
+            }
             continue;
         }
         let trimmed = token.trim_start_matches(SECRET_QUOTES);
-        if let Some((name, value)) = trimmed.split_once('=')
+        if let Some((name, _)) = trimmed.split_once('=')
             && !name.is_empty()
-            && !value.trim_matches(SECRET_QUOTES).is_empty()
             && name
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
@@ -354,7 +371,7 @@ pub fn redact_secret_shapes(text: &str) -> String {
                 .any(|word| name.to_ascii_uppercase().contains(word))
         {
             let at = token.find('=').map_or(token.len(), |index| index + 1);
-            out.push_str(&mask_value(token, at));
+            rest = mask_value(&mut out, field, at);
             continue;
         }
         out.push_str(token);
@@ -362,23 +379,61 @@ pub fn redact_secret_shapes(text: &str) -> String {
     out
 }
 
+fn is_auth_scheme(token: &str) -> bool {
+    let word = token
+        .chars()
+        .next()
+        .filter(|ch| SECRET_QUOTES.contains(ch))
+        .and_then(|quote| token[quote.len_utf8()..].strip_suffix(quote))
+        .unwrap_or(token);
+    ["bearer", "basic", "token", "digest"]
+        .iter()
+        .any(|scheme| word.eq_ignore_ascii_case(scheme))
+}
+
 fn is_secret_flag(name: &str) -> bool {
     SECRET_FLAG_WORDS.iter().any(|word| name.contains(word))
 }
 
-/// Keep `token[..at]` and surrounding quotes; replace the value with the mask.
-fn mask_value(token: &str, at: usize) -> String {
-    let (prefix, value) = token.split_at(at.min(token.len()));
+/// Mask one recognized value, keeping its separator and surrounding quotes.
+fn mask_value<'a>(out: &mut String, field: &'a str, at: usize) -> &'a str {
+    // Walk only this recognized field. Before `at`, detect a possible wrapper
+    // around the name. After `at`, whitespace only separates outside quotes.
+    let mut quote = None;
+    let mut escaped = false;
+    let mut value_end = field.len();
+    for (index, ch) in field.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+        } else if SECRET_QUOTES.contains(&ch) {
+            quote = Some(ch);
+        } else if index >= at && ch.is_whitespace() {
+            value_end = index;
+            break;
+        }
+    }
+    let (body, tail) = field.split_at(value_end);
+    let (prefix, value) = body.split_at(at);
+    let bare_value = value.trim_start();
+    out.push_str(prefix);
+    out.push_str(&value[..value.len() - bare_value.len()]);
+    let value = bare_value;
     let lead = value.len() - value.trim_start_matches(SECRET_QUOTES).len();
     let trail = value.len() - value.trim_end_matches(SECRET_QUOTES).len();
     if lead + trail >= value.len() {
-        return token.to_owned();
+        out.push_str(value);
+    } else {
+        out.push_str(&value[..lead]);
+        out.push_str(SECRET_MASK);
+        out.push_str(&value[value.len() - trail..]);
     }
-    format!(
-        "{prefix}{}{SECRET_MASK}{}",
-        &value[..lead],
-        &value[value.len() - trail..]
-    )
+    tail
 }
 
 /// Format the body of the `#888` Swarm note delivered for an automatic background wake.

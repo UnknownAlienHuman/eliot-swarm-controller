@@ -7157,7 +7157,7 @@ take = "Keep the existing helper and its callers; apply the named local correcti
 why = "The audit traced this existing shared boundary; no new owner is needed."
 src = "checked"
 edits = [
-  { stage = 12, what = "P9h: mask the whole quoted multiword secret value in the existing formatter, retaining registered-secret literal redaction and callers. No new admission filter.", refs = ["crates/eliot-core/src/background_wake.rs:291-367"] },
+  { stage = 12, what = "P9h redaction: the existing formatter masks the whole recognized quoted value, and masks an unclosed span conservatively. Registered literal masking and callers stay unchanged.", refs = ["crates/eliot-core/src/background_wake.rs:291-367"] },
 ]
 
 [[entry]]
