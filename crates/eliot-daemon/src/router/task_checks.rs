@@ -9,6 +9,8 @@ use crate::scripts::process::{
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
+#[cfg(windows)]
+use eliot_plugin::sync::LockExt;
 use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
@@ -34,18 +36,18 @@ struct CargoCheckTarget {
 }
 
 impl CargoCheckTarget {
-    async fn maintain(&self, create: bool) -> Result<()> {
+    async fn prepare(&self) -> Result<()> {
         let path = self.path.clone();
         let permit = self.permit.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            task_publication::maintain_check_cargo_target(&path, create)
+            task_publication::prepare_check_cargo_target(&path)
         })
         .await
         .map_err(|_| {
             Error::new(
                 ErrorCode::WorkerTaskFailed,
-                "Cargo check target cleanup worker stopped",
+                "Cargo check target preparation worker stopped",
             )
         })?
     }
@@ -150,7 +152,7 @@ impl Router {
                 )));
             }
             if let Some(cargo) = &cargo {
-                cargo.maintain(true).await?;
+                cargo.prepare().await?;
             }
             let checkout = PublicationGit::prepare_check_checkout(
                 root,
@@ -249,14 +251,107 @@ impl Router {
         }
     }
 
-    async fn lock_check_cargo_target(&self, key: String) -> Result<CargoCheckTarget> {
-        let path = task_publication::check_cargo_target(&self.inner.data_root, &key)?;
+    fn cargo_target_path_and_lock(
+        &self,
+        key: &str,
+    ) -> Result<(PathBuf, Arc<tokio::sync::Mutex<()>>)> {
+        let path = task_publication::check_cargo_target(&self.inner.data_root, key)?;
         let target_path = path.to_str().ok_or_else(|| {
             Error::new(ErrorCode::Invalid, "Cargo check target path is not UTF-8")
         })?;
         let lock = self.inner.workspaces.check_lock(target_path);
+        Ok((path, lock))
+    }
+
+    async fn lock_check_cargo_target(&self, key: String) -> Result<CargoCheckTarget> {
+        let (path, lock) = self.cargo_target_path_and_lock(&key)?;
         let permit = Arc::new(lock.lock_owned().await);
         Ok(CargoCheckTarget { key, path, permit })
+    }
+
+    /// Explicit Owner maintenance only. A busy or uncertain writer is not a
+    /// candidate; the normal runner and cleanup share the same target lock.
+    #[cfg(windows)]
+    pub(super) async fn maintain_check_cargo_targets(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        const MAX_ENTRIES_PER_PASS: usize = 64;
+        let cursor = Arc::clone(
+            &self
+                .inner
+                .automatic_cleanup
+                .lock_recover()
+                .check_cargo_targets,
+        );
+        let policy = self.secret_policy_snapshot();
+        let mut remaining = MAX_ENTRIES_PER_PASS;
+        while remaining > 0 && tokio::time::Instant::now() < deadline {
+            let root = self.inner.data_root.clone();
+            let cursor = cursor.clone();
+            let (target, budget) = tokio::task::spawn_blocking(move || {
+                let mut cursor = match cursor.try_lock() {
+                    Ok(cursor) => cursor,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok::<_, Error>((None, remaining));
+                    }
+                    Err(std::sync::TryLockError::Poisoned(cursor)) => cursor.into_inner(),
+                };
+                let target = cursor.next(&root, deadline.into_std(), &mut remaining)?;
+                Ok::<_, Error>((target, remaining))
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::WorkerTaskFailed,
+                    "Cargo cache inventory worker stopped",
+                )
+            })??;
+            remaining = budget;
+            let Some((key, root_identity)) = target else {
+                break;
+            };
+            let (path, lock) = self.cargo_target_path_and_lock(&key)?;
+            let Ok(permit) = lock.try_lock_owned() else {
+                continue;
+            };
+            let Ok(store) = tokio::time::timeout_at(deadline, self.inner.store.lock()).await else {
+                break;
+            };
+            if store.cargo_check_target_has_writer(&key)? {
+                continue;
+            }
+            drop(store);
+            // Keep custody until the blocking operation settles even if the
+            // caller cancels its wait for maintenance.run.
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                task_publication::maintain_check_cargo_target(
+                    &path,
+                    &root_identity,
+                    deadline.into_std(),
+                )
+            })
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::WorkerTaskFailed,
+                    "Cargo cache cleanup worker stopped",
+                )
+            })?;
+            if let Err(error) = result {
+                crate::logging::record(
+                    &policy,
+                    "daemon.check_cargo_maintenance_failed",
+                    &[("code", error.code.as_str())],
+                    None,
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
@@ -383,46 +478,7 @@ impl Router {
         }
         store.finish_local_check_cleanup(run)?;
         store.set_check_custody_wait(run, false, now_ms())?;
-        drop(store);
-        // The CheckRun is settled. Shared Cargo cache maintenance is an
-        // optimization, not check evidence: it runs after settlement and a
-        // failure is recorded without changing or blocking the outcome.
-        if let Some(cargo) = cargo
-            && let Err(error) = cargo.maintain(false).await
-        {
-            self.record_check_cache_maintenance_failure(run, &error)
-                .await;
-        }
         Ok(Some(outcome))
-    }
-
-    async fn record_check_cache_maintenance_failure(&self, run: &TaskCheckRun, error: &Error) {
-        let policy = self.secret_policy_snapshot();
-        crate::logging::record(
-            &policy,
-            "daemon.check_cargo_maintenance_failed",
-            &[
-                ("producer", "task.check.cache"),
-                ("method", "check.cargo_maintenance"),
-            ],
-            Some(error),
-        );
-        let message = format!(
-            "Cargo cache maintenance for CheckRun {} failed ({}). The check result already settled. The cache was not pruned; the next shared-cache check will retry maintenance. See the daemon log for the failure cause.",
-            run.id,
-            error.code.as_str()
-        );
-        if let Err(error) = self.report_daemon_attention(message).await {
-            crate::logging::record(
-                &policy,
-                "daemon.attention_delivery_failed",
-                &[
-                    ("producer", "daemon.attention"),
-                    ("method", "attention.deliver"),
-                ],
-                Some(&error),
-            );
-        }
     }
 }
 

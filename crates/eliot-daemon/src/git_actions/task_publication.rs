@@ -7,13 +7,11 @@ use crate::common::MANAGED_LAUNCH_DEFAULT_GOAL;
 use crate::git_integration::IntegrationLease;
 use crate::git_monitor::endpoint::validate_approved_endpoint;
 #[cfg(windows)]
-use crate::platform::script_file::CleanupTree;
 use crate::platform::script_file::{
-    Directory,
-    cleanup::{CLEANUP_PLAN_MAX_PREFLIGHT, remove_dir_all},
-    directory_identity,
+    CleanupTree, cleanup::CLEANUP_PLAN_MAX_PREFLIGHT, directory_identity,
     measurement::disk_directory_bytes,
 };
+use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,
@@ -34,6 +32,7 @@ const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
 pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
+#[cfg(windows)]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
 
@@ -217,23 +216,112 @@ fn publication_trailers(step: &TaskIntegrationStep) -> String {
     format!("Swarm-Task: {}\nSwarm-Gen: {}", author.task, author.r#gen)
 }
 
-pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
-    if key.len() != 64
-        || !key
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return Err(not_allowed("Cargo check target key is invalid"));
-    }
+fn check_cargo_root(root: &Path) -> Result<PathBuf> {
     let root = canonical_root(
         root.to_str()
             .ok_or_else(|| not_allowed("Check data directory is not UTF-8"))?,
     )?;
-    Ok(root.join("task-check-target").join(key))
+    Ok(root.join("task-check-target"))
+}
+
+pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
+    if !eliot_core::is_lowercase_hex(key, 64) {
+        return Err(not_allowed("Cargo check target key is invalid"));
+    }
+    Ok(check_cargo_root(root)?.join(key))
+}
+
+/// Resume direct-entry discovery for explicit maintenance. This cursor is
+/// advisory only; every mutation reopens and qualifies its root independently.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct CheckCargoTargets {
+    cursor: Option<(String, fs::ReadDir)>,
+}
+
+#[cfg(windows)]
+impl CheckCargoTargets {
+    pub(crate) fn next(
+        &mut self,
+        root: &Path,
+        deadline: std::time::Instant,
+        remaining: &mut usize,
+    ) -> Result<Option<(String, String)>> {
+        let root = check_cargo_root(root)?;
+        match fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.cursor = None;
+                return Ok(None);
+            }
+            Err(_) => return Err(unavailable("Cargo check cache root is unavailable")),
+            Ok(_) => validate_private_root(&root)?,
+        }
+        let root = Directory::open_shared(&root)?;
+        let identity = root.identity()?;
+        if self
+            .cursor
+            .as_ref()
+            .is_none_or(|(prior, _)| *prior != identity)
+        {
+            let entries = root
+                .entries()
+                .map_err(|_| unavailable("Cargo check cache inventory is unavailable"))?;
+            self.cursor = Some((identity.clone(), entries));
+        }
+        let (_, entries) = self.cursor.as_mut().expect("Cargo cache inventory is open");
+        while *remaining > 0 && std::time::Instant::now() < deadline {
+            let Some(entry) = entries.next() else {
+                self.cursor = None;
+                break;
+            };
+            *remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            if let Ok(key) = entry.file_name().into_string()
+                && eliot_core::is_lowercase_hex(&key, 64)
+            {
+                return Ok(Some((key, identity)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn prepare_check_cargo_target(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .expect("the check Cargo target is a child of its cache root");
+    ensure_private_root(parent)?;
+    ensure_private_root(path)
 }
 
 /// Called under exclusive cache custody, with no unsettled CheckRun writer.
-fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<()> {
+#[cfg(windows)]
+pub(crate) fn maintain_check_cargo_target(
+    path: &Path,
+    expected_root: &str,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    if std::time::Instant::now() >= deadline {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .expect("the check Cargo target is a child of its cache root");
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(unavailable("Cargo check target identity is unavailable")),
+        Ok(_) => {
+            validate_private_root(parent)?;
+            validate_private_root(path)?;
+        }
+    }
+    let parent = Directory::open(parent)?;
+    if parent.identity()? != expected_root {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Cargo check cache root changed",
+        ));
+    }
     let path = parent.direct_child_path(path).map_err(|_| {
         Error::new(
             ErrorCode::NotAllowed,
@@ -241,62 +329,24 @@ fn prune_check_cargo_target(parent: Directory, path: &Path, cap: u64) -> Result<
         )
     })?;
     let identity = directory_identity(&path)?;
-    let deadline = std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let deadline = deadline.min(std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT);
     let bytes = disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
         Error::new(
             ErrorCode::Unavailable,
             format!("Cargo check target size is unavailable: {reason}"),
         )
     })?;
-    if bytes <= cap {
+    if bytes <= CHECK_CARGO_TARGET_CAP {
         return Ok(());
     }
-    #[cfg(windows)]
-    {
-        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
-        if tree.identity != identity || tree.contains_daemon_lock {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        tree.remove(|| false)?;
+    let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
+    if tree.identity != identity || tree.contains_daemon_lock {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Cargo check target custody changed before cleanup",
+        ));
     }
-    #[cfg(not(windows))]
-    {
-        if directory_identity(&path)? != identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Cargo check target custody changed before cleanup",
-            ));
-        }
-        remove_dir_all(&parent, &path).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Over-cap Cargo check target could not be removed",
-            )
-        })?;
-    }
-    Ok(())
-}
-
-pub(crate) fn maintain_check_cargo_target(path: &Path, create: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .expect("the check Cargo target is a child of its cache root");
-    match fs::symlink_metadata(path) {
-        Ok(_) => {
-            validate_private_root(parent)?;
-            validate_private_root(path)?;
-            prune_check_cargo_target(Directory::open(parent)?, path, CHECK_CARGO_TARGET_CAP)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(unavailable("Cargo check target identity is unavailable")),
-    }
-    if create {
-        ensure_private_root(parent)?;
-        ensure_private_root(path)?;
-    }
+    tree.remove(|| std::time::Instant::now() >= deadline)?;
     Ok(())
 }
 

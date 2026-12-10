@@ -132,6 +132,9 @@ pub(super) struct AutomaticCleanupState {
     #[cfg(windows)]
     cache_pass: worktree_cache::CachePass,
     #[cfg(windows)]
+    pub(super) check_cargo_targets:
+        Arc<Mutex<crate::git_actions::task_publication::CheckCargoTargets>>,
+    #[cfg(windows)]
     cache_plans: HashMap<String, worktree_cache::ParkedCachePass>,
     #[cfg(windows)]
     cache_pressure: Arc<tokio::sync::Mutex<()>>,
