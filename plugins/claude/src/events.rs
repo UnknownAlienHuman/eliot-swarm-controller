@@ -132,18 +132,148 @@ pub(crate) struct EventStatus {
     pub batch_unknown: bool,
     pub source_unknown: bool,
     pub stopped: bool,
-    /// Latest natively evidenced compaction boundary: the exact committed
-    /// `session.context.compacted` identity. The compact verb waits on
-    /// this instead of inferring compaction.
-    pub last_compaction: Option<CompactionEvidence>,
+    pub last_compaction: Option<String>,
+    compact: CompactGate,
 }
 
-/// Exact native identity of one committed compaction boundary: the native
-/// `compact_boundary` event id that keyed the fact. The committed fact
-/// itself carries the bound turn, if any.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CompactionEvidence {
-    pub native_event_id: String,
+enum CompactGate {
+    #[default]
+    Idle,
+    Active(ActiveCompact),
+    // A late anonymous boundary cannot prove a successor compact.
+    Unverified,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CompactEnd {
+    NotDispatched,
+    Boundary,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCompact {
+    uuid: String,
+    boundary: Option<String>,
+    terminal: bool,
+}
+
+pub(crate) enum CompactionOutcome {
+    Boundary(String),
+    TerminalWithoutBoundary,
+}
+
+impl EventStatus {
+    fn compaction_outcome(
+        &self,
+        uuid: &str,
+        previous_boundary: Option<&str>,
+    ) -> Result<Option<CompactionOutcome>> {
+        let compact = match &self.compact {
+            CompactGate::Active(compact) if compact.uuid == uuid => Some(compact),
+            _ => None,
+        };
+        if let Some(boundary) = compact
+            .and_then(|compact| compact.boundary.as_ref())
+            .filter(|boundary| previous_boundary != Some(boundary.as_str()))
+        {
+            return Ok(Some(CompactionOutcome::Boundary(boundary.clone())));
+        }
+        if self.stopped || self.native_drained || self.failure.is_some() || self.source_unknown {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Claude compaction ended before its boundary was observed",
+            ));
+        }
+        Ok(compact
+            .is_some_and(|compact| compact.terminal)
+            .then_some(CompactionOutcome::TerminalWithoutBoundary))
+    }
+
+    fn accept_compact_result(
+        &mut self,
+        record: &Value,
+        parsed: &ResultRecord,
+        compact_inputs: &HashSet<String>,
+    ) -> bool {
+        let mut named = parsed
+            .user_message_uuid
+            .iter()
+            .chain(&parsed.user_message_uuids)
+            .peekable();
+        if self.active_turn_id.is_some()
+            || record["subtype"] != "success"
+            || record["is_error"] != false
+            || named.peek().is_none()
+            || !named.all(|uuid| compact_inputs.contains(uuid))
+        {
+            return false;
+        }
+        // Old exact inputs and duplicate result frames remain accepted;
+        // only the owner of the current gate can settle its waiter.
+        if is_main_thread(record)
+            && let CompactGate::Active(compact) = &mut self.compact
+            && parsed.names_input(&compact.uuid)
+        {
+            compact.terminal = true;
+        }
+        true
+    }
+
+    fn note_compact_boundary(&mut self, native_event_id: &str) {
+        self.last_compaction = Some(native_event_id.to_owned());
+        if let CompactGate::Active(compact) = &mut self.compact
+            && !compact.terminal
+        {
+            compact.boundary.clone_from(&self.last_compaction);
+        }
+    }
+
+    fn begin_compact(&mut self, uuid: String) -> Result<()> {
+        if uuid.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Claude compact requires an exact native input id",
+            ));
+        }
+        match self.compact {
+            CompactGate::Active(_) => {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Claude compact is already in flight",
+                ));
+            }
+            CompactGate::Unverified => {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Previous Claude compaction is unconfirmed; manual compact requires a fresh native session",
+                ));
+            }
+            CompactGate::Idle => {}
+        }
+        self.compact = CompactGate::Active(ActiveCompact {
+            uuid,
+            boundary: None,
+            terminal: false,
+        });
+        Ok(())
+    }
+
+    fn end_compact(&mut self, uuid: &str, end: CompactEnd) {
+        if matches!(&self.compact, CompactGate::Active(compact) if compact.uuid == uuid) {
+            self.compact = match end {
+                CompactEnd::Unconfirmed => CompactGate::Unverified,
+                _ => CompactGate::Idle,
+            };
+        }
+    }
+
+    fn abort_compact(&mut self) {
+        if matches!(self.compact, CompactGate::Active(_)) {
+            self.compact = CompactGate::Unverified;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -222,11 +352,11 @@ enum Control {
     },
     /// Release the single-flight compact gate. The identity stays tracked
     /// so a late echo or terminal still matches instead of gapping.
-    /// `dispatched` false withdraws a proven never-written input.
-    /// The reply fires after the gate clears, so a retry never races it.
+    /// A proven never-written input is withdrawn; ambiguous compaction
+    /// fences later compact commands for this native session.
     EndCompact {
         uuid: String,
-        dispatched: bool,
+        end: CompactEnd,
         reply: oneshot::Sender<()>,
     },
     /// Release the single-flight compact gate after host control preempted
@@ -513,8 +643,6 @@ struct EventProcessor {
     /// the committed boundary evidences compaction. Entries are never
     /// removed after dispatch, so a late echo still matches.
     compact_inputs: HashSet<String>,
-    /// A compact verb run currently owns the single-flight gate.
-    compact_in_flight: bool,
     /// A native result ended while the bound input was still queued.
     native_prefix_ended: bool,
     /// Main-loop usage of those earlier native results in this turn.
@@ -696,23 +824,15 @@ impl EventHandle {
             .await?
     }
 
-    /// Release the single-flight compact gate after the run settles.
-    /// `dispatched` false withdraws a proven never-written identity;
-    /// a dispatched identity stays tracked for its late echo or terminal.
-    /// Awaited so a retry never races the cleared gate.
-    pub async fn end_compact(&self, uuid: String, dispatched: bool) {
+    /// Settle the gate before accepting another host command.
+    pub async fn end_compact(&self, uuid: String, end: CompactEnd) {
         let _ = self
             .actor
-            .call(|reply| Control::EndCompact {
-                uuid,
-                dispatched,
-                reply,
-            })
+            .call(|reply| Control::EndCompact { uuid, end, reply })
             .await;
     }
 
-    /// Release the single-flight compact gate after host control preempted
-    /// the compact verb. Awaited so a retry never races the cleared gate.
+    /// Host control preemption keeps a potentially written compact unverified.
     pub async fn abort_compact(&self) {
         let _ = self
             .actor
@@ -739,35 +859,20 @@ impl EventHandle {
             .await;
     }
 
-    /// Wait for a fresh native compaction boundary after the compact verb
-    /// sent its input: the exact committed `session.context.compacted`
-    /// evidence newer than the caller's snapshot. The boundary itself is the
-    /// native result; no turn terminal is consulted and nothing is inferred.
-    /// Gaps from the unassociated compact input are expected and never end
-    /// the wait early. The wait ends on the boundary, a terminal event
-    /// state, stream close, or host-control preemption at the dispatch
-    /// layer: never on a wall-clock deadline.
-    pub async fn wait_compaction(&self, previous: Option<String>) -> Result<String> {
+    /// Only a qualifying native boundary proves compaction. An accepted
+    /// terminal for this exact input ends the wait without proving the effect.
+    pub async fn wait_compaction(
+        &self,
+        uuid: &str,
+        previous_boundary: Option<&str>,
+    ) -> Result<CompactionOutcome> {
         let mut status = self.actor.watch().clone();
         loop {
+            if let Some(outcome) = status
+                .borrow()
+                .compaction_outcome(uuid, previous_boundary)?
             {
-                let current = status.borrow();
-                if let Some(evidence) = current.last_compaction.as_ref().filter(|evidence| {
-                    !evidence.native_event_id.trim().is_empty()
-                        && previous.as_deref() != Some(evidence.native_event_id.as_str())
-                }) {
-                    return Ok(evidence.native_event_id.clone());
-                }
-                if current.stopped
-                    || current.native_drained
-                    || current.failure.is_some()
-                    || current.source_unknown
-                {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Claude compaction ended before its boundary was observed",
-                    ));
-                }
+                return Ok(outcome);
             }
             status.changed().await.map_err(|_| {
                 Error::new(
@@ -964,17 +1069,13 @@ async fn dispatch_control(
             publish(processor, status);
             let _ = reply.send(result);
         }
-        Control::EndCompact {
-            uuid,
-            dispatched,
-            reply,
-        } => {
-            processor.end_compact(&uuid, dispatched);
+        Control::EndCompact { uuid, end, reply } => {
+            processor.end_compact(&uuid, end);
             publish(processor, status);
             let _ = reply.send(());
         }
         Control::AbortCompact { reply } => {
-            processor.abort_compact();
+            processor.status.abort_compact();
             publish(processor, status);
             let _ = reply.send(());
         }
@@ -1109,7 +1210,6 @@ impl EventProcessor {
             last_input: None,
             manual_compaction_turn: None,
             compact_inputs: HashSet::new(),
-            compact_in_flight: false,
             native_prefix_ended: false,
             prefix_usage: None,
             deny_uncertain: HashSet::new(),
@@ -1282,38 +1382,16 @@ impl EventProcessor {
     /// may register, so every tracked identity belongs to a settled or
     /// running compact and late echoes still match.
     fn begin_compact(&mut self, uuid: String) -> Result<()> {
-        if uuid.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Claude compact requires an exact native input id",
-            ));
-        }
-        if self.compact_in_flight {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "Claude compact is already in flight",
-            ));
-        }
+        self.status.begin_compact(uuid.clone())?;
         self.compact_inputs.insert(uuid);
-        self.compact_in_flight = true;
         Ok(())
     }
 
-    /// Release the single-flight compact gate. A proven never-written
-    /// identity (`dispatched` false) is withdrawn since no echo for it
-    /// can ever arrive; a dispatched identity stays tracked.
-    fn end_compact(&mut self, uuid: &str, dispatched: bool) {
-        if !dispatched {
+    fn end_compact(&mut self, uuid: &str, end: CompactEnd) {
+        self.status.end_compact(uuid, end);
+        if matches!(end, CompactEnd::NotDispatched) {
             self.compact_inputs.remove(uuid);
         }
-        self.compact_in_flight = false;
-    }
-
-    /// Release the single-flight compact gate after host control preempted
-    /// the verb mid-wait. Tracked identities stay: the input may have been
-    /// written, and unassociated echoes are tolerated by the waiter.
-    fn abort_compact(&mut self) {
-        self.compact_in_flight = false;
     }
 
     fn buffer_record(&mut self, record: Value) {
@@ -1620,9 +1698,11 @@ impl EventProcessor {
         }
         self.commit_event("session.context.compacted", native_id, data)
             .await?;
-        self.status.last_compaction = Some(CompactionEvidence {
-            native_event_id: native_event_id.to_owned(),
-        });
+        // Auto and child boundaries remain events, not manual receipts.
+        // Omitted trigger is allowed by older native records.
+        if is_manual_compact_boundary(record) {
+            self.status.note_compact_boundary(native_event_id);
+        }
         self.publish_now();
         if let Some(turn_id) = manual_turn {
             self.manual_compaction_turn = Some(turn_id);
@@ -3630,24 +3710,11 @@ impl EventProcessor {
         if let Some(session_id) = parsed.session_id.as_deref() {
             self.check_session(session_id)?;
         }
-        let mut named_inputs: Vec<&str> = Vec::new();
-        if let Some(uuid) = parsed.user_message_uuid.as_deref() {
-            named_inputs.push(uuid);
-        }
-        named_inputs.extend(parsed.user_message_uuids.iter().map(String::as_str));
-        if self.status.active_turn_id.is_none()
-            && self.pending_turn.is_none()
-            && record.get("subtype").and_then(Value::as_str) == Some("success")
-            && record.get("is_error").and_then(Value::as_bool) == Some(false)
-            && !named_inputs.is_empty()
-            && named_inputs
-                .iter()
-                .all(|uuid| self.compact_inputs.contains(*uuid))
+        if self.pending_turn.is_none()
+            && self
+                .status
+                .accept_compact_result(record, &parsed, &self.compact_inputs)
         {
-            // The compact verb's own terminal: the committed boundary
-            // already carries the compaction fact, so this names no turn
-            // and commits nothing further. The identity stays tracked so
-            // any later duplicate still matches instead of gapping.
             return Ok(());
         }
         let manual_compaction_completed = parsed.terminal_reason.trim().is_empty()
@@ -4176,6 +4243,21 @@ fn is_main_thread_assistant(record: &Value) -> bool {
 /// stays out of this turn's tool records, exactly like assistant text.
 fn is_main_thread_user(record: &Value) -> bool {
     is_main_thread(record)
+}
+
+fn is_manual_compact_boundary(record: &Value) -> bool {
+    is_main_thread(record)
+        && ["compact_metadata", "compactMetadata"]
+            .into_iter()
+            .all(|key| {
+                record.get(key).is_none_or(|metadata| {
+                    metadata.as_object().is_some_and(|metadata| {
+                        metadata
+                            .get("trigger")
+                            .is_none_or(|trigger| trigger == "manual")
+                    })
+                })
+            })
 }
 
 fn is_main_thread(record: &Value) -> bool {
