@@ -183,19 +183,7 @@ impl DesktopApp {
             7 => self.fresh_confirmed(false, context),
             8 => self.inbox_update(inbox_ui::InboxMsg::BulkConfirmed(false), context),
             9 => self.settings_update(SettingsMsg::DaemonConfirmed(false), context),
-            GOAL => {
-                let confirming = self
-                    .goal
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.confirm_clear());
-                let msg = if confirming {
-                    goal_ui::GoalMsg::ClearAnswered(false)
-                } else {
-                    goal_ui::GoalMsg::Closed
-                };
-                self.goal_update(msg, context);
-            }
+            GOAL => self.goal_update(goal_ui::GoalMsg::Closed, context),
             PROJECT => self.assign_update(assignment_ui::AssignMsg::Closed, context),
             TASK_DECISION => self.task_update(task_ui::TaskMsg::CloseDecision, context),
             _ => {}

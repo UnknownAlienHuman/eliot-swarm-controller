@@ -1970,66 +1970,6 @@ pub async fn mail_inbox(
     Ok(reply)
 }
 
-/// A Goal control from the Goal dialog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GoalControl {
-    Pause,
-    Resume,
-    Clear,
-}
-
-impl GoalControl {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pause => "Pause",
-            Self::Resume => "Resume",
-            Self::Clear => "Clear",
-        }
-    }
-}
-
-/// `goal.pause`, `goal.resume` or `goal.clear` on the Agent's Eliot Goal;
-/// the Goal as the daemon left it.
-pub async fn goal_control(
-    data_dir: &Path,
-    mutation_id: String,
-    agent: &str,
-    control: GoalControl,
-) -> Result<eliot_core::api::GoalView> {
-    use eliot_core::api::{GoalClearRequest, GoalMode, GoalPauseRequest, GoalResumeRequest};
-    let agent = agent.to_owned();
-    match control {
-        GoalControl::Pause => {
-            let request = GoalPauseRequest {
-                id: mutation_id,
-                agent,
-                mode: GoalMode::Eliot,
-                reason: Some("Paused by the owner from the desktop.".to_owned()),
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-        GoalControl::Resume => {
-            let request = GoalResumeRequest {
-                id: mutation_id,
-                agent,
-                mode: GoalMode::Eliot,
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-        GoalControl::Clear => {
-            let request = GoalClearRequest {
-                id: mutation_id,
-                agent,
-                mode: GoalMode::Eliot,
-            };
-            let reply = call(data_dir, &request).await?;
-            Ok(reply)
-        }
-    }
-}
-
 /// `git.integrate` through `command.submit`: the daemon merges the pinned
 /// branch commits with the base in its own checkout and runs the project
 /// check; the worktree and the remote stay as they are.
