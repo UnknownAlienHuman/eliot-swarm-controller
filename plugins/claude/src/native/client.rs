@@ -11,6 +11,7 @@
 use eliot_core::ErrorCode;
 use std::process::ExitStatus;
 
+use serde::Serialize;
 use serde_json::Value;
 use tokio::{
     sync::watch,
@@ -148,10 +149,13 @@ impl ClaudeClient {
     /// record plus its terminating newline, so callers can reject an allow
     /// whose `updatedInput` cannot be echoed without changing the input.
     pub fn preflight_control_response(request_id: &str, result: PermissionResult) -> Result<()> {
-        Self::encode_control_response(request_id, result).map(drop)
+        Self::encode_control_response(request_id, &result).map(drop)
     }
 
-    fn encode_control_response(request_id: &str, result: PermissionResult) -> Result<String> {
+    pub(crate) fn encode_control_response(
+        request_id: &str,
+        result: &impl Serialize,
+    ) -> Result<String> {
         encode_frame(
             LABELS.server,
             &OutboundControlResponse {
@@ -189,7 +193,7 @@ impl ClaudeClient {
                 "Claude permission reply requires the exact native request id",
             ));
         }
-        let encoded = Self::encode_control_response(request_id, result)?;
+        let encoded = Self::encode_control_response(request_id, &result)?;
         self.write_encoded(encoded, deadline).await
     }
 
@@ -239,17 +243,7 @@ impl ClaudeClient {
                 "Claude hook reply requires the exact native request id",
             ));
         }
-        let encoded = encode_frame(
-            LABELS.server,
-            &OutboundControlResponse {
-                kind: "control_response",
-                response: OutboundControlResponseBody {
-                    subtype: "success",
-                    request_id: request_id.to_owned(),
-                    response: result,
-                },
-            },
-        )?;
+        let encoded = Self::encode_control_response(request_id, &result)?;
         self.write_encoded(encoded, deadline).await
     }
 
