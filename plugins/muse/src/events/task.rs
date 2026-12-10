@@ -6,18 +6,17 @@ use eliot_core::{
 };
 use eliot_plugin::{
     CommitSink, PeerClient,
-    peer::journal::{Batch, Journal},
+    peer::{
+        journal::Journal,
+        task_source::{self, PublicationErrors},
+    },
 };
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    sync::watch,
-    task::JoinHandle,
-    time::{Instant, timeout_at},
-};
+use tokio::{sync::watch, task::JoinHandle};
 
 const ACK_BUDGET: Duration = Duration::from_secs(25);
 
@@ -30,7 +29,7 @@ struct Source {
     sink: CommitSink,
     policy: SecretPolicy,
     pending: watch::Sender<u64>,
-    published: watch::Receiver<()>,
+    published: watch::Receiver<bool>,
     publisher: JoinHandle<Result<()>>,
     turn_started_at: Mutex<Option<ActiveInstant>>,
 }
@@ -89,13 +88,18 @@ impl TaskSource {
         policy: SecretPolicy,
     ) -> Self {
         let (pending, retained) = watch::channel(0);
-        let (committed, published) = watch::channel(());
-        let publisher = tokio::spawn(publish(
+        let (committed, published) = watch::channel(false);
+        let publisher = tokio::spawn(task_source::publish(
             journal.clone(),
             credential.clone(),
-            daemon,
             retained,
+            daemon,
             committed,
+            ACK_BUDGET,
+            PublicationErrors {
+                attachment_closed: "Muse Task source attachment closed",
+                non_task_frame: "Muse Task journal contains another source",
+            },
         ));
         Self(Arc::new(Source {
             scope,
@@ -238,75 +242,12 @@ impl TaskSource {
     }
 
     pub(super) async fn require_settled(&self) -> Result<()> {
-        let mut published = self.0.published.clone();
-        let until = Instant::now() + ACK_BUDGET;
-        while !self.0.journal.pending().await?.is_empty() {
-            if !matches!(timeout_at(until, published.changed()).await, Ok(Ok(()))) {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Muse Task source has unacknowledged facts",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-async fn publish(
-    journal: Journal,
-    credential: String,
-    mut attachment: watch::Receiver<Option<PeerClient>>,
-    mut retained: watch::Receiver<u64>,
-    committed: watch::Sender<()>,
-) -> Result<()> {
-    loop {
-        let client = attachment
-            .wait_for(|client| client.as_ref().is_some_and(|peer| !peer.is_retired()))
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::TransportClosed,
-                    "Muse Task source attachment closed",
-                )
-            })?
-            .clone()
-            .expect("live attachment checked");
-        let sink = CommitSink::new(client, credential.clone());
-        retained.borrow_and_update();
-        let result = tokio::select! {
-            biased;
-            changed = attachment.changed() => {
-                if changed.is_err() { return Ok(()); }
-                continue;
-            }
-            result = async {
-                for (frame, digest, batch) in journal.pending().await? {
-                    let Batch::Task(batch) = batch else {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, "Muse Task journal contains another source"));
-                    };
-                    sink.publish_retained_task(batch, frame, digest, &journal, Instant::now() + ACK_BUDGET).await?;
-                    committed.send_replace(());
-                }
-                Ok::<_, Error>(())
-            } => result,
-        };
-        if let Err(error) = result {
-            if sink.peer_retired()
-                || matches!(
-                    error.code,
-                    ErrorCode::TransportClosed | ErrorCode::TransportWrite
-                )
-            {
-                if attachment.changed().await.is_err() {
-                    return Ok(());
-                }
-                continue;
-            }
-            return Err(error);
-        }
-        tokio::select! {
-            changed = attachment.changed() => { if changed.is_err() { return Ok(()); } }
-            changed = retained.changed() => { if changed.is_err() { return Ok(()); } }
-        }
+        task_source::require_settled(
+            &self.0.journal,
+            self.0.published.clone(),
+            ACK_BUDGET,
+            "Muse Task source has unacknowledged facts",
+        )
+        .await
     }
 }
