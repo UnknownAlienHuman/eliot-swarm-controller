@@ -89,6 +89,7 @@ pub(super) enum ChatMsg {
     HoldClear(eliot_core::api::ProviderCorrectiveEvidence),
     /// Sign in to the held harness (`auth.login`).
     SignIn,
+    SignInFinished(u64, String, Fallible<String>),
     /// Read the conversation again after live updates stopped.
     LiveRetry,
     /// Add the draft as a note (`inject`).
@@ -491,6 +492,8 @@ pub(super) struct ChatState {
     /// The provider holds with their scopes, read while the open Agent is
     /// held.
     pub(super) holds: Option<(String, Fallible<Vec<eliot_core::ProviderHold>>)>,
+    /// Sign-in feedback belongs to its conversation, not a command submit.
+    pub(super) sign_in_status: Option<(u64, String)>,
     /// The hold the owner chose to wait out (Agent, hold start).
     pub(super) hold_waited: Option<(String, i64)>,
     /// The decision panel's shown item.
@@ -1169,21 +1172,41 @@ impl DesktopApp {
             }
             ChatMsg::HoldClear(evidence) => self.clear_hold(evidence, context),
             ChatMsg::SignIn => {
-                let (Some(harness), Ok(data_dir)) = (
-                    self.chat
-                        .detail
-                        .as_ref()
-                        .map(|detail| detail.harness.clone()),
-                    self.data_dir.clone(),
-                ) else {
+                let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone())
+                else {
                     return;
                 };
-                self.set_status(format!("Requesting a {harness} sign-in…"));
+                let harness = detail.harness.clone();
+                let epoch = self.chat.epoch;
+                self.chat.sign_in_status =
+                    Some((epoch, format!("Requesting a {harness} sign-in…")));
                 let _task = context.spawn_background(move |_| {
                     let result = client::block_on(client::auth_login(&data_dir, &harness, None))
-                        .map(|reply| format!("{:?}", reply.status).to_lowercase());
-                    Message::Chat(ChatMsg::ControlSubmitted("Sign in".to_owned(), result))
+                        .map(|reply| format!("{:?}", reply.status).to_lowercase())
+                        .map_err(|error| error.user_message());
+                    Message::Chat(ChatMsg::SignInFinished(epoch, harness, result))
                 });
+            }
+            ChatMsg::SignInFinished(epoch, harness, result) => {
+                if epoch != self.chat.epoch
+                    || !self
+                        .bound_detail()
+                        .is_ok_and(|detail| detail.harness == harness)
+                {
+                    return;
+                }
+                let note = match result {
+                    Ok(status) => format!("{harness} sign-in: {status}."),
+                    Err(error) => format!("{harness} sign-in was not confirmed: {error}"),
+                };
+                self.chat.sign_in_status = Some((epoch, note));
+                self.queue_reread(
+                    Invalidation {
+                        detail: true,
+                        ..Invalidation::default()
+                    },
+                    context,
+                );
             }
             ChatMsg::LiveRetry => self.start_snapshot(context),
             ChatMsg::NoteRequested => self.add_note(context),
@@ -2010,6 +2033,11 @@ impl DesktopApp {
             _ => {
                 let above: Vec<KeyedView> = [
                     self.hold_strip(context).map(|strip| ("strip", strip)),
+                    self.chat
+                        .sign_in_status
+                        .as_ref()
+                        .filter(|(epoch, _)| *epoch == self.chat.epoch)
+                        .map(|(_, note)| ("sign-in", page_ui::quiet(note))),
                     self.workers_line().map(|line| ("workers", line)),
                 ]
                 .into_iter()

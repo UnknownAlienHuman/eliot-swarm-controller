@@ -6040,6 +6040,7 @@ edits = [
   { stage = 7, what = "Wire the Fluent Inbox route, counts and refresh to the committed waits and owner Envelope projection.", refs = ["apps/swarm-desktop/src/ui/chat_ui.rs:1852"], symbols = ["crate::ui::DesktopApp::inbox_view"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["apps/swarm-desktop/src/ui/chat_ui.rs:479", "apps/swarm-desktop/src/ui/chat_ui.rs:70", "apps/swarm-desktop/src/ui/chat_ui.rs:75", "apps/swarm-desktop/src/ui/chat_ui.rs:78"], symbols = ["eliot_core::api::OwnerDecideResponse", "eliot_core::api::OwnerInboxItem", "eliot_core::api::OwnerInboxItemRef"] },
   { stage = 12, what = "Route the Fluent navigation and settings entry to the accepted trigger configuration view before retiring the legacy automation page.", refs = ["apps/swarm-desktop/src/ui/chat_ui.rs:1855"], symbols = ["automations_page"] },
+  { stage = 12, what = "P10f: keep sign-in completion separate from the currently pending chat mutation." },
 ]
 
 [[entry]]
@@ -7040,6 +7041,7 @@ target = "config.md"
 take = "Display scheduler checkpoints and edit the accepted trigger definition through eliot-client."
 why = "The Fluent settings route is the owner-facing trigger authoring and readback surface."
 src = "checked"
+edits = [{ stage = 12, what = "P10f: reuse the exact revision-bound save ID on an uncertain result; keep refresh and edit completion independent." }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/acp.rs"

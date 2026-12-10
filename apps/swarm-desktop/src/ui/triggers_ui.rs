@@ -2,7 +2,8 @@
 
 use super::*;
 use eliot_core::api::{
-    TriggerCheckpointView, TriggerDefinition, TriggersDefinition, TriggersGetResponse,
+    TriggerCheckpointView, TriggerDefinition, TriggersDefinition, TriggersEditResponse,
+    TriggersGetResponse, inference::sha256_hex,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -13,7 +14,8 @@ pub(super) enum TriggersMsg {
     Loaded(u64, Fallible<TriggersGetResponse>),
     DraftChanged(String),
     Save,
-    Saved(u64, Fallible<TriggersGetResponse>),
+    Saved(String, eliot_core::Result<TriggersEditResponse>),
+    ReloadAccepted,
     RunFolder(String),
     FolderRunFinished(String, String, Fallible<String>),
     Refresh,
@@ -27,7 +29,10 @@ pub(super) struct TriggersState {
     pub(super) checkpoints: Vec<TriggerCheckpointView>,
     pub(super) status: Option<String>,
     pub(super) folder_run_status: std::collections::HashMap<String, String>,
-    pub(super) busy: bool,
+    saving: Option<String>,
+    /// Revision the unsaved draft edits, independent of later reads.
+    draft_revision: Option<i64>,
+    read_error: Option<String>,
     folder_run_busy: Option<String>,
     sequence: u64,
 }
@@ -36,10 +41,69 @@ impl TriggersState {
     pub(super) fn loaded(&self) -> bool {
         self.revision.is_some()
     }
+
+    fn edit_revision(&self) -> Option<i64> {
+        self.draft_revision.or(self.revision)
+    }
+
+    fn busy(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    fn reset_draft(&mut self) {
+        self.draft = self
+            .definition
+            .as_ref()
+            .and_then(|definition| serde_json::to_string_pretty(definition).ok())
+            .unwrap_or_else(|| "{\n  \"trigger\": []\n}".to_owned());
+        self.draft_revision = None;
+    }
+
+    fn can_reload_accepted(&self, ledger: &MutationLedger) -> bool {
+        !self.busy()
+            && self.draft_revision.is_some_and(|base| {
+                self.revision.is_some_and(|current| current > base)
+                    && !serde_json::from_str::<TriggersDefinition>(&self.draft)
+                        .ok()
+                        .and_then(|definition| edit_key(base, &definition).ok())
+                        .is_some_and(|key| ledger.contains(&key))
+            })
+    }
+
+    fn apply_read(&mut self, read: TriggersGetResponse) {
+        self.revision = Some(read.triggers_rev);
+        self.definition = read.definition;
+        self.checkpoints = read.checkpoints;
+        self.read_error = None;
+        if self.draft_revision.is_none() {
+            self.reset_draft();
+        }
+    }
+
+    fn apply_receipt(&mut self, receipt: TriggersEditResponse) {
+        // Replaying a durable edit may return an older receipt than a read
+        // already displayed. Keep the newer accepted projection.
+        if self
+            .revision
+            .is_none_or(|current| current <= receipt.triggers_rev)
+        {
+            self.revision = Some(receipt.triggers_rev);
+            self.definition = Some(receipt.definition);
+        }
+        self.reset_draft();
+    }
+}
+
+fn edit_key(revision: i64, definition: &TriggersDefinition) -> serde_json::Result<String> {
+    serde_json::to_vec(definition)
+        .map(|wire| format!("triggers.edit:{revision}:{}", sha256_hex(&wire)))
 }
 
 impl DesktopApp {
     pub(super) fn load_triggers(&mut self, context: &ComponentContext<Self>) {
+        if self.triggers.busy() {
+            return;
+        }
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
@@ -60,32 +124,50 @@ impl DesktopApp {
         match message {
             TriggersMsg::Loaded(sequence, result) if sequence == self.triggers.sequence => {
                 match result {
-                    Ok(read) => self.apply_triggers_read(read),
-                    Err(error) => self.triggers.status = Some(error),
+                    Ok(read) => self.triggers.apply_read(read),
+                    Err(error) => self.triggers.read_error = Some(error),
                 }
             }
             TriggersMsg::Loaded(_, _) => {}
             TriggersMsg::DraftChanged(text) => {
-                if !self.triggers.busy {
+                if !self.triggers.busy() && self.triggers.draft != text {
+                    self.triggers.draft_revision = self.triggers.edit_revision();
                     self.triggers.draft = text;
                     self.triggers.status = None;
                 }
             }
             TriggersMsg::Save => self.save_triggers(context),
-            TriggersMsg::Saved(sequence, result) if sequence == self.triggers.sequence => {
-                self.triggers.busy = false;
+            TriggersMsg::Saved(key, result) => {
+                if self.triggers.saving.as_deref() != Some(&key) {
+                    return;
+                }
+                self.triggers.saving = None;
+                self.ledger.settle(&key, &result);
                 match result {
-                    Ok(read) => {
-                        self.apply_triggers_read(read);
+                    Ok(receipt) => {
+                        self.triggers.apply_receipt(receipt);
                         self.triggers.status =
                             Some("Accepted trigger definition saved.".to_owned());
+                        self.load_triggers(context);
+                    }
+                    Err(error) if crate::state::uncertain(&error) => {
+                        self.triggers.status = Some(format!(
+                            "Save not confirmed: {}. Saving this definition again keeps the same receipt ID.",
+                            error.user_message()
+                        ));
                     }
                     Err(error) => {
-                        self.triggers.status = Some(format!("Save failed: {error}"));
+                        self.triggers.status =
+                            Some(format!("Save refused: {}", error.user_message()));
                     }
                 }
             }
-            TriggersMsg::Saved(_, _) => {}
+            TriggersMsg::ReloadAccepted => {
+                if self.triggers.can_reload_accepted(&self.ledger) {
+                    self.triggers.reset_draft();
+                    self.triggers.status = None;
+                }
+            }
             TriggersMsg::RunFolder(trigger_id) => self.run_folder_trigger(trigger_id, context),
             TriggersMsg::FolderRunFinished(trigger_id, mutation_id, result) => {
                 if self.triggers.folder_run_busy.as_deref() == Some(trigger_id.as_str()) {
@@ -158,23 +240,14 @@ impl DesktopApp {
         });
     }
 
-    fn apply_triggers_read(&mut self, read: TriggersGetResponse) {
-        let draft = read
-            .definition
-            .as_ref()
-            .and_then(|definition| serde_json::to_string_pretty(definition).ok())
-            .unwrap_or_else(|| "{\n  \"trigger\": []\n}".to_owned());
-        self.triggers.revision = Some(read.triggers_rev);
-        self.triggers.definition = read.definition.clone();
-        self.triggers.draft = draft;
-        self.triggers.checkpoints = read.checkpoints;
-    }
-
     fn save_triggers(&mut self, context: &ComponentContext<Self>) {
+        if self.triggers.busy() {
+            return;
+        }
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        let Some(expected_rev) = self.triggers.revision else {
+        let Some(expected_rev) = self.triggers.edit_revision() else {
             self.triggers.status = Some("Read the accepted definition before saving.".to_owned());
             return;
         };
@@ -185,18 +258,27 @@ impl DesktopApp {
                 return;
             }
         };
-        self.triggers.busy = true;
+        let key = match edit_key(expected_rev, &definition) {
+            Ok(key) => key,
+            Err(error) => {
+                self.triggers.status = Some(format!("Definition could not be encoded: {error}"));
+                return;
+            }
+        };
+        let id = self.ledger.id_for(&key);
+        self.triggers.saving = Some(key.clone());
+        self.triggers.draft_revision = Some(expected_rev);
+        // Invalidate only reads already in flight. Save settlement is bound
+        // to its own exact key, never to a GET sequence.
         self.triggers.sequence += 1;
-        let sequence = self.triggers.sequence;
-        let mutation_id = client::new_mutation_id();
         let _task = context.spawn_background(move |_| {
-            let result = client::block_on(async {
-                eliot_client::edit_triggers(&data_dir, mutation_id, expected_rev, definition)
-                    .await?;
-                eliot_client::get_triggers(&data_dir).await
-            })
-            .map_err(|error| error.user_message());
-            Message::Triggers(TriggersMsg::Saved(sequence, result))
+            let result = client::block_on(eliot_client::edit_triggers(
+                &data_dir,
+                id,
+                expected_rev,
+                definition,
+            ));
+            Message::Triggers(TriggersMsg::Saved(key, result))
         });
     }
 
@@ -208,6 +290,7 @@ impl DesktopApp {
                 vec![KeyedView::new(
                     "refresh",
                     controls::outlined()
+                        .is_enabled(!self.triggers.busy())
                         .content(controls::text("Refresh", tokens::text::BUTTON))
                         .on_click(context.message(Message::Triggers(TriggersMsg::Refresh))),
                 )],
@@ -227,6 +310,7 @@ impl DesktopApp {
             ),
         ));
         let editor = TextBox::new()
+            .is_enabled(!self.triggers.busy() && self.triggers.loaded())
             .text(self.triggers.draft.clone())
             .placeholder_text("{ \"trigger\": [] }")
             .automation_name("Accepted trigger definition JSON")
@@ -238,7 +322,7 @@ impl DesktopApp {
             ));
         let rev = self
             .triggers
-            .revision
+            .edit_revision()
             .map_or_else(|| "Not loaded".to_owned(), |rev| rev.to_string());
         items.push(KeyedView::new(
             "definition",
@@ -255,14 +339,14 @@ impl DesktopApp {
                         "save",
                         controls::filled()
                             .content(controls::text(
-                                if self.triggers.busy {
+                                if self.triggers.busy() {
                                     "Saving…"
                                 } else {
                                     "Save accepted definition"
                                 },
                                 tokens::text::BUTTON,
                             ))
-                            .is_enabled(!self.triggers.busy && self.triggers.loaded())
+                            .is_enabled(!self.triggers.busy() && self.triggers.loaded())
                             .on_click(context.message(Message::Triggers(TriggersMsg::Save))),
                     ),
                 ],
@@ -316,6 +400,23 @@ impl DesktopApp {
             items.push(KeyedView::new(
                 "triggers",
                 page_ui::panel(tokens::spacing::SM, cards),
+            ));
+        }
+        if self.triggers.can_reload_accepted(&self.ledger) {
+            items.push(KeyedView::new(
+                "reload-accepted",
+                controls::outlined()
+                    .content(controls::text(
+                        "Discard draft and load accepted definition",
+                        tokens::text::BUTTON,
+                    ))
+                    .on_click(context.message(Message::Triggers(TriggersMsg::ReloadAccepted))),
+            ));
+        }
+        if let Some(error) = &self.triggers.read_error {
+            items.push(KeyedView::new(
+                "read-error",
+                page_ui::error_line(format!("Accepted triggers could not be refreshed: {error}")),
             ));
         }
         if let Some(status) = &self.triggers.status {
@@ -375,7 +476,7 @@ impl DesktopApp {
                 .automation_name(format!("Run folder intake for {}", trigger.id))
                 .is_enabled(
                     trigger.enabled
-                        && !self.triggers.busy
+                        && !self.triggers.busy()
                         && self.triggers.folder_run_busy.is_none(),
                 )
                 .on_click(context.message(Message::Triggers(TriggersMsg::RunFolder(
