@@ -1046,6 +1046,7 @@ impl Component for DesktopApp {
                 decisions_again: false,
                 decisions_error: None,
                 holds: None,
+                sign_in_status: None,
                 hold_waited: None,
                 decision_at: 0,
                 decide_reason: String::new(),

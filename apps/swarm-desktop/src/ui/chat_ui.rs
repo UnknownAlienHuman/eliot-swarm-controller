@@ -493,7 +493,7 @@ pub(super) struct ChatState {
     /// held.
     pub(super) holds: Option<(String, Fallible<Vec<eliot_core::ProviderHold>>)>,
     /// Sign-in feedback belongs to its conversation, not a command submit.
-    sign_in_status: Option<(u64, String)>,
+    pub(super) sign_in_status: Option<(u64, String)>,
     /// The hold the owner chose to wait out (Agent, hold start).
     pub(super) hold_waited: Option<(String, i64)>,
     /// The decision panel's shown item.
