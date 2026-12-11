@@ -540,7 +540,7 @@ impl Store {
         next: &str,
         observed: &str,
         now: i64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, Option<String>)> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
@@ -548,14 +548,14 @@ impl Store {
                 return Err(stale("Merge test has a different base or state"));
             }
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
-                return Ok(events);
+                return Ok((events, None));
             }
             db!(tx.execute(
                 "UPDATE integration_steps SET state='done',outcome='ok',observed_oid=?2,updated_at=?3 WHERE id=?1",
                 params![id, observed, now],
             ));
             insert_step(tx, next, "squash", &step.candidate, &step.transport, None, now)?;
-            Ok(Vec::new())
+            Ok((Vec::new(), Some(next.to_owned())))
         })
     }
 
@@ -790,7 +790,7 @@ impl Store {
         push_id: &str,
         new_oid: &str,
         now: i64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, Option<String>)> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
@@ -798,7 +798,7 @@ impl Store {
                 return Err(stale("Task squash has no matching preparation intent"));
             }
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
-                return Ok(events);
+                return Ok((events, None));
             }
             db!(tx.execute(
                 "UPDATE integration_steps SET state='done',outcome='ok',new_oid=?2,updated_at=?3 WHERE id=?1",
@@ -810,7 +810,7 @@ impl Store {
                 TaskPublicationMode::Branch | TaskPublicationMode::PullRequest => "push_branch",
             };
             insert_step(tx, push_id, kind, &step.candidate, &step.transport, Some(new_oid), now)?;
-            Ok(Vec::new())
+            Ok((Vec::new(), Some(push_id.to_owned())))
         })
     }
 

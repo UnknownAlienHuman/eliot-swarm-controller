@@ -244,9 +244,59 @@ impl Router {
 
     async fn advance_publication(
         &self,
-        step: TaskIntegrationStep,
+        mut step: TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
+        // These are the only two immediate handoffs: merge test -> squash
+        // -> planned push. The same repository keeps its running slot.
+        for handoffs in 0..=2 {
+            if handoffs != 0 && (*shutdown.borrow() || shutdown.has_changed().is_err()) {
+                break;
+            }
+            let Some(id) = self
+                .advance_publication_step(&step, shutdown.clone())
+                .await?
+            else {
+                break;
+            };
+            if handoffs == 2 || *shutdown.borrow() || shutdown.has_changed().is_err() {
+                break;
+            }
+            let next = match self.inner.store.lock().await.integration_step(&id) {
+                Ok(next) => next,
+                Err(error)
+                    if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if next.candidate != step.candidate
+                || next.transport != step.transport
+                || next.origin_wait_expired
+                || !matches!(
+                    (step.phase, next.phase),
+                    (
+                        IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending,
+                        IntegrationPhase::SquashPlanned
+                    ) | (
+                        IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending,
+                        IntegrationPhase::PushPlanned | IntegrationPhase::BranchPlanned
+                    )
+                )
+            {
+                break;
+            }
+            step = next;
+        }
+        Ok(())
+    }
+
+    async fn advance_publication_step(
+        &self,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Option<String>> {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
             let events = self
@@ -258,7 +308,7 @@ impl Router {
             if let Some(events) = events {
                 self.publish_locked(&events);
                 self.cleanup_publication_view(&step.id);
-                return Ok(());
+                return Ok(None);
             }
         }
         if step.origin_wait_expired {
@@ -267,13 +317,16 @@ impl Router {
                 .store
                 .lock()
                 .await
-                .verify_integration_target(&step);
+                .verify_integration_target(step);
             if let Err(error) = target {
-                return self.defer_unsent_publication(&step, error, &shutdown).await;
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| None);
             }
             let probe = async {
                 let mut git =
-                    PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
+                    PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
                 git.qualify_hardened(step.phase, self.secret_policy_snapshot())
                     .await?;
                 git.qualify_target().await
@@ -290,14 +343,16 @@ impl Router {
                     self.cleanup_publication_view(&step.id);
                 }
                 Err(error) => {
-                    self.defer_unsent_publication(&step, error, &shutdown)
+                    self.defer_unsent_publication(step, error, &shutdown)
                         .await?;
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         match step.phase {
-            MergeTestPlanned | MergeTestSending => self.drive_merge_test(&step, shutdown).await?,
+            MergeTestPlanned | MergeTestSending => {
+                return self.drive_merge_test(step, shutdown).await;
+            }
             SquashPlanned | SquashSending => {
                 let started = self
                     .inner
@@ -306,7 +361,10 @@ impl Router {
                     .await
                     .begin_integration_preparation(&step.id, now_ms());
                 if let Err(error) = started {
-                    return self.defer_unsent_publication(&step, error, &shutdown).await;
+                    return self
+                        .defer_unsent_publication(step, error, &shutdown)
+                        .await
+                        .map(|()| None);
                 }
                 let result = async {
                     let (goal, checks) = self
@@ -316,49 +374,51 @@ impl Router {
                         .await
                         .integration_squash_text_inputs(&step.id)?;
                     let mut git =
-                        PublicationGit::open(&self.inner.data_root, &step, shutdown.clone())
-                            .await?;
-                    git.squash(&step, &goal, &checks, &self.secret_policy_snapshot())
+                        PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+                    git.squash(step, &goal, &checks, &self.secret_policy_snapshot())
                         .await
                 }
                 .await;
                 match result {
                     Ok(new_oid) => {
                         let next = Ulid::generate().to_string();
-                        let events = self.inner.store.lock().await.record_integration_squash(
-                            &step.id,
-                            &next,
-                            &new_oid,
-                            now_ms(),
-                        )?;
+                        let (events, successor) = self
+                            .inner
+                            .store
+                            .lock()
+                            .await
+                            .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
+                        return Ok(successor);
                     }
                     Err(error) => {
-                        self.defer_unsent_publication(&step, error, &shutdown)
+                        self.defer_unsent_publication(step, error, &shutdown)
                             .await?;
                     }
                 }
             }
-            PushPlanned => self.send_publication(&step, shutdown).await?,
-            PushSending | PushUnknown => self.reconcile_publication(&step, shutdown).await?,
+            PushPlanned => self.send_publication(step, shutdown).await?,
+            PushSending | PushUnknown => self.reconcile_publication(step, shutdown).await?,
             BranchPlanned | BranchSending | BranchUnknown => {
-                self.drive_branch_publication(&step, shutdown).await?
+                self.drive_branch_publication(step, shutdown).await?
             }
-            PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(&step, shutdown).await?,
+            PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(step, shutdown).await?,
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn drive_merge_test(
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let result = self.prepare_or_check_rebuild(step, shutdown.clone()).await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(error) => self.defer_unsent_publication(step, error, &shutdown).await,
+    ) -> Result<Option<String>> {
+        match self.prepare_or_check_rebuild(step, shutdown.clone()).await {
+            Ok(successor) => Ok(successor),
+            Err(error) => self
+                .defer_unsent_publication(step, error, &shutdown)
+                .await
+                .map(|()| None),
         }
     }
 
@@ -366,9 +426,10 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if let Some(rebuild) = &step.rebuild {
-            return self.drive_rebuild_checks(step, rebuild, shutdown).await;
+            self.drive_rebuild_checks(step, rebuild, shutdown).await?;
+            return Ok(None);
         }
         if let Some(detail) = self
             .disk_reserve_blocker(Some(std::path::Path::new(
@@ -392,7 +453,7 @@ impl Router {
         };
         if step.candidate.base == base {
             let next = Ulid::generate().to_string();
-            let events = self
+            let (events, successor) = self
                 .inner
                 .store
                 .lock()
@@ -400,12 +461,12 @@ impl Router {
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
             self.cleanup_publication_view(&step.id);
-            return Ok(());
+            return Ok(successor);
         }
         let Some(rebuild) = git.rebuild(step, &base).await? else {
-            return self
-                .finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
-                .await;
+            self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
+                .await?;
+            return Ok(None);
         };
         let (definition, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
@@ -432,9 +493,9 @@ impl Router {
         )
         .is_some()
         {
-            return self
-                .finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
-                .await;
+            self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
+                .await?;
+            return Ok(None);
         }
         let events = self.inner.store.lock().await.record_integration_rebuild(
             &step.id,
@@ -442,7 +503,7 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&events);
-        Ok(())
+        Ok(None)
     }
 
     async fn drive_rebuild_checks(
