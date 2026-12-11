@@ -224,14 +224,9 @@ pub struct InitializeResult {
 }
 
 impl InitializeResult {
-    /// ACP v1 uses `loadSession`; session-capability revisions use `load`.
+    /// ACP v1 requires an explicit `loadSession` before `session/load`.
     pub fn supports_load(&self) -> bool {
         self.agent_capabilities.get("loadSession") == Some(&Value::Bool(true))
-            || self
-                .agent_capabilities
-                .get("sessionCapabilities")
-                .and_then(|capabilities| capabilities.get("load"))
-                .is_some_and(Value::is_object)
     }
 
     /// ACP advertises session resume with an empty capability object.
@@ -240,13 +235,6 @@ impl InitializeResult {
             .get("sessionCapabilities")
             .and_then(|capabilities| capabilities.get("resume"))
             .is_some_and(Value::is_object)
-    }
-
-    /// Antigravity's ACP extension advertises its append field as a boolean.
-    pub fn supports_antigravity_system_prompt_append(&self) -> bool {
-        self.agent_capabilities
-            .pointer("/_meta/antigravity/systemPrompt/append")
-            == Some(&Value::Bool(true))
     }
 }
 

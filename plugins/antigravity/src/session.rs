@@ -123,7 +123,11 @@ fn owner_rules_session_meta(
     let Some(owner_rules) = owner_rules else {
         return Ok(None);
     };
-    if !init.supports_antigravity_system_prompt_append() {
+    if init
+        .agent_capabilities
+        .pointer("/_meta/antigravity/systemPrompt/append")
+        != Some(&Value::Bool(true))
+    {
         return Err(Error::new(
             ErrorCode::OwnerRulesUnavailable,
             "Antigravity did not advertise its system prompt append extension",
@@ -1694,9 +1698,19 @@ impl Session {
             .await;
     }
 
+    fn release_exited_config(&mut self) {
+        if self.native.transport.process_exit_observed() {
+            if let Some(config) = self.hook_config.take() {
+                remove_hook_config(&config);
+            }
+            self.mcp_config.take();
+        }
+    }
+
     /// Native EOF already settles fenced prompt/load and hook waiters. Drain
     /// that task before retiring; `ended` is reserved for actual native End.
     pub async fn retire_native_exit(&mut self) -> Result<()> {
+        self.release_exited_config();
         let drained =
             eliot_plugin::native_lifecycle::drain_native_exit(&mut self.native.transport, async {
                 if let Some(task) = self.task.as_mut() {
@@ -1714,10 +1728,6 @@ impl Session {
             let _ = task.await;
         }
         self.state.lock().await.cancel_pending_steer();
-        self.mcp_config.take();
-        if let Some(config) = self.hook_config.take() {
-            remove_hook_config(&config);
-        }
         self.ready = false;
         drained
     }
@@ -1752,6 +1762,10 @@ impl Session {
         } else {
             self.native.terminate(force, deadline).await
         };
+        // The native close can fail while draining output after its owned
+        // process has exited. Release only the files, not the event task
+        // that still owns pending hook callbacks and native receipts.
+        self.release_exited_config();
         process_exit.map_err(|error| {
             self.client
                 .diagnostic_error(error.with_code(ErrorCode::Unknown))
@@ -1768,10 +1782,6 @@ impl Session {
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity event reader failed"))?;
             self.task = None;
         }
-        if let Some(config) = self.hook_config.take() {
-            remove_hook_config(&config);
-        }
-        self.mcp_config.take();
         if self.ready {
             let mut state = self.state.lock().await;
             state.ended().await?;
