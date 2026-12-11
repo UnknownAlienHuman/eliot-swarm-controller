@@ -1073,7 +1073,26 @@ impl Router {
 }
 
 pub(super) fn check_model_rank(snapshot: &Value) -> Option<(u8, usize)> {
-    eliot_core::cheapest_model_rank(check_model(snapshot)?)
+    let model = check_model(snapshot)?;
+    let harness = snapshot.get("harness").and_then(Value::as_str)?;
+    let route = HarnessCapabilities::of(harness).native_route;
+    if matches!(
+        route,
+        eliot_core::api::harness::NativeRoute::ResponsesProxy { .. }
+    ) {
+        if let Some(binding) = snapshot.get("route_binding") {
+            let binding =
+                serde_json::from_value::<eliot_core::RouteBinding>(binding.clone()).ok()?;
+            binding.validate_for(harness).ok()?;
+            if route.reserves_proxy_provider(&binding.name) {
+                return None;
+            }
+        } else if model.contains('/') {
+            // A proxy-qualified model name does not establish a proxy route.
+            return None;
+        }
+    }
+    eliot_core::cheapest_model_rank(model)
 }
 
 fn check_model(snapshot: &Value) -> Option<&str> {
