@@ -1141,6 +1141,13 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     message => message,
                 };
                 if command_pending && matches!(message, RuntimeMessage::Command { .. } | RuntimeMessage::Snapshot { .. }) {
+                    if deferred.len() >= MAX_PENDING_CALLS {
+                        // An abandoned read must not hold a queue slot behind a long command.
+                        deferred.retain(|message| {
+                            !matches!(message, RuntimeMessage::Snapshot { wait, reply, .. }
+                                if wait.expired() || reply.is_closed())
+                        });
+                    }
                     if deferred.len() < MAX_PENDING_CALLS {
                         deferred.push_back(message);
                     } else {
