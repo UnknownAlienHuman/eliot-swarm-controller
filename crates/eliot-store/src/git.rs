@@ -196,6 +196,7 @@ impl Store {
     }
 
     pub fn git_base_notice_sent(&self, thread: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE thread=?1 AND sender='swarm')",
