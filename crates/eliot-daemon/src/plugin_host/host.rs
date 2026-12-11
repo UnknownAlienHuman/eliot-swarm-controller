@@ -66,7 +66,7 @@ use std::{
 use tokio::process::Command as ProcessCommand;
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot, watch},
-    time::{Instant, timeout_at},
+    time::{Instant, sleep_until, timeout_at},
 };
 use ulid::Ulid;
 
@@ -701,6 +701,7 @@ enum RuntimeMessage {
         generation: i64,
         command_id: String,
         turn_id: Option<String>,
+        wait: SnapshotWait,
         reply: oneshot::Sender<Result<Value>>,
     },
     Stop {
@@ -713,6 +714,84 @@ enum RuntimeMessage {
         restart: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+}
+
+/// One budget from admission through the exact read, with a single claim
+/// shared by the caller deadline and the actor's first RPC poll.
+#[derive(Clone)]
+struct SnapshotWait {
+    deadline: Instant,
+    phase: Arc<AtomicU8>,
+}
+
+impl SnapshotWait {
+    const QUEUED: u8 = 0;
+    const READING: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now() + RPC_DEADLINE,
+            phase: Arc::new(AtomicU8::new(Self::QUEUED)),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn busy() -> Error {
+        Error::new(
+            ErrorCode::Busy,
+            "Agent plugin snapshot did not enter the read slot before its deadline",
+        )
+    }
+
+    fn unknown() -> Error {
+        Error::new(
+            ErrorCode::Unknown,
+            "Agent plugin snapshot was not returned before its deadline",
+        )
+    }
+
+    fn claim(&self, next: u8) -> std::result::Result<u8, u8> {
+        self.phase
+            .compare_exchange(Self::QUEUED, next, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    fn expired_reply(&self) -> Error {
+        if self.claim(Self::EXPIRED) == Err(Self::READING) {
+            Self::unknown()
+        } else {
+            Self::busy()
+        }
+    }
+
+    fn read_deadline(&self) -> Error {
+        if self.phase.load(Ordering::Acquire) == Self::READING {
+            Self::unknown()
+        } else {
+            Self::busy()
+        }
+    }
+
+    async fn receive(
+        &self,
+        response: oneshot::Receiver<Result<Value>>,
+        closed: &'static str,
+    ) -> Result<Value> {
+        tokio::select! {
+            biased;
+            () = sleep_until(self.deadline) => Err(self.expired_reply()),
+            result = response => {
+                if self.expired() {
+                    Err(self.expired_reply())
+                } else {
+                    result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unknown, closed)))
+                }
+            },
+        }
+    }
 }
 
 pub(crate) struct PendingCommand {
@@ -2749,14 +2828,16 @@ impl PluginHost {
             generation: agent.generation,
         };
         let (sender, stderr, credentials) = self.runtime_sender(&key)?;
+        let wait = SnapshotWait::new();
         let (reply, response) = oneshot::channel();
         timeout_at(
-            Instant::now() + RPC_DEADLINE,
+            wait.deadline,
             sender.send(RuntimeMessage::Snapshot {
                 agent_id: agent.id.clone(),
                 generation: agent.generation,
                 command_id: command_id.to_owned(),
                 turn_id: Some(turn_id.to_owned()),
+                wait: wait.clone(),
                 reply,
             }),
         )
@@ -2768,14 +2849,12 @@ impl PluginHost {
                 "owned Agent plugin is no longer available",
             )
         })?;
-        let result = match response.await {
-            Ok(result) => result,
-            Err(_) => Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent plugin ended before the turn snapshot was returned",
-            )),
-        };
-        result.map_err(|error| diagnose_error(error, &stderr, &credentials))
+        wait.receive(
+            response,
+            "Agent plugin ended before the turn snapshot was returned",
+        )
+        .await
+        .map_err(|error| diagnose_error(error, &stderr, &credentials))
     }
 
     /// The start command of the owned generation. A self-started native turn
@@ -2845,6 +2924,7 @@ impl PluginHost {
                 Arc::clone(&entry.endpoint.source_credentials),
             )
         };
+        let wait = SnapshotWait::new();
         let (reply, response) = oneshot::channel();
         sender
             .try_send(RuntimeMessage::Snapshot {
@@ -2852,6 +2932,7 @@ impl PluginHost {
                 generation: agent.generation,
                 command_id,
                 turn_id: turn.map(|(_, turn_id)| turn_id.to_owned()),
+                wait: wait.clone(),
                 reply,
             })
             .map_err(|error| match error {
@@ -2863,14 +2944,12 @@ impl PluginHost {
                     "owned Agent plugin is no longer available",
                 ),
             })?;
-        let result = match response.await {
-            Ok(result) => result,
-            Err(_) => Err(Error::new(
-                ErrorCode::Unknown,
-                "Agent plugin ended before the status snapshot was returned",
-            )),
-        };
-        result.map_err(|error| diagnose_error(error, &stderr, &credentials))
+        wait.receive(
+            response,
+            "Agent plugin ended before the status snapshot was returned",
+        )
+        .await
+        .map_err(|error| diagnose_error(error, &stderr, &credentials))
     }
 
     /// Whether this Agent generation's own terminal write for the exact turn
@@ -4475,6 +4554,7 @@ async fn retire_failed_start(
 fn snapshot_future(
     client: PluginClient,
     turn_id: Option<String>,
+    wait: SnapshotWait,
     stderr: StderrView,
     source_credentials: Arc<[String]>,
     mut completion: PluginSnapshotCompletion,
@@ -4486,14 +4566,26 @@ fn snapshot_future(
             "command_id": completion.command_id.clone(),
             "turn_id": turn_id,
         });
-        let result = client
-            .call("agent.snapshot", params)
-            .await
-            .map_err(|error| redact_native_error(error, &source_credentials))
-            .map(|mut value| {
-                crate::redaction::redact_outcome(&mut value, &source_credentials);
-                value
-            });
+        let result = tokio::select! {
+            biased;
+            () = completion.reply.closed() => Err(wait.read_deadline()),
+            () = sleep_until(wait.deadline) => Err(wait.read_deadline()),
+            result = async {
+                if wait.expired() || wait.claim(SnapshotWait::READING).is_err() {
+                    return Err(SnapshotWait::busy());
+                }
+                if wait.expired() {
+                    return Err(wait.read_deadline());
+                }
+                let result = client.call("agent.snapshot", params).await;
+                if wait.expired() { Err(wait.read_deadline()) } else { result }
+            } => result,
+        }
+        .map_err(|error| redact_native_error(error, &source_credentials))
+        .map(|mut value| {
+            crate::redaction::redact_outcome(&mut value, &source_credentials);
+            value
+        });
         completion.result = diagnose_result(result, &stderr, &source_credentials);
         completion
     })
