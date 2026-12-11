@@ -262,6 +262,8 @@ Review допускает accept/reject; требование доработки
 
 Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
 
+Локальный Owner CLI и Owner MCP связывают повтор Task field-edit с исходными полями и явно заданной ревизией, а не с итоговым определением. Новая admission хранит это доказательство в действующей SQLite-квитанции. Обычный полный edit и Agent fallback сохраняют свои прежние правила. Версия control journal не меняется: после восстановления только из журнала или потери старым daemon приватного доказательства при settlement обычное чтение результата доступно, а field-edit не подтверждает равенство и не повторяет мутацию.
+
 Task field-edit readback соблюдает ту же границу control journal, что исходная мутация: существующий, но ещё не подтверждённый журналом receipt возвращает AdmissionUnknown. CLI и Owner MCP сохраняют исходный id/patch и показывают это ожидание; оно не становится отсутствующим receipt, новым редактированием или success. Историческая квитанция stop/resume и текущая проекция Task остаются разными чтениями по правилу выше.
 
 Fluent opens individual Task decisions in the same Task detail from the Project list and the Owner Inbox. Edit goal keeps the rest of the exact Task definition and uses the existing edit admission, including its pending Integration disposition. Cancel and pause use their existing scoped controls. Gate buttons come from committed Inbox choices, whose revision and frozen arguments are rechecked at admission.

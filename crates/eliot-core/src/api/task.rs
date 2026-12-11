@@ -200,6 +200,77 @@ pub struct TaskAdoptResponse {
     pub state: TaskAdoptionState,
 }
 
+/// The checked human fields, before projecting them onto a Task revision.
+#[derive(Clone, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskFieldEdits {
+    pub goal: Option<String>,
+    pub add_criterion: Vec<String>,
+    pub scope: Option<Vec<String>>,
+    pub constraint: Option<Vec<String>>,
+}
+
+impl TaskFieldEdits {
+    pub fn validate(&self) -> Result<()> {
+        if self.goal.is_none()
+            && self.add_criterion.is_empty()
+            && self.scope.is_none()
+            && self.constraint.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Specify at least one field to edit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn apply(self, definition: &mut TaskDefinition) {
+        if let Some(goal) = self.goal {
+            definition.goal = goal;
+        }
+        definition.criteria.extend(self.add_criterion);
+        if let Some(scope) = self.scope {
+            definition.scope = scope;
+        }
+        if let Some(constraints) = self.constraint {
+            definition.constraints = constraints;
+        }
+    }
+}
+
+pub const TASK_FIELD_EDIT_REPLAY: &str = "task.edit.field_replay";
+
+/// Local Owner field edit identity. The caller's optional revision does
+/// not become the current revision inferred for the complete definition.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFieldEditIntent {
+    pub expected_rev: Option<i64>,
+    pub fields: TaskFieldEdits,
+}
+
+impl TaskFieldEditIntent {
+    pub fn fingerprint(&self) -> Result<String> {
+        self.fields.validate()?;
+        let encoded = serde_json::to_vec(&("task.field_edit.v1", self)).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task field intent could not be encoded",
+            )
+        })?;
+        Ok(super::inference::sha256_hex(&encoded))
+    }
+
+    pub fn validate_retained_response(
+        &self,
+        reply: &TaskMutationResponse,
+        mode: Option<TaskMode>,
+    ) -> Result<()> {
+        validate_task_edit_outcome(reply, self.expected_rev, mode)
+    }
+}
+
 #[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskEditRequest {
@@ -209,6 +280,9 @@ pub struct TaskEditRequest {
     pub expected_rev: i64,
     /// Supply a registered Project ID explicitly to bind a ready legacy Task.
     pub definition: TaskDefinition,
+    /// Checked original human fields for local Owner field edits only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_intent: Option<Box<TaskFieldEditIntent>>,
 }
 
 /// Owner request to cancel one Task at the revision they reviewed.
@@ -1366,6 +1440,18 @@ impl TaskAdoptRequest {
 impl TaskEditRequest {
     pub fn validate(&self) -> Result<()> {
         validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
+        if let Some(intent) = &self.field_intent {
+            intent.fields.validate()?;
+            if intent
+                .expected_rev
+                .is_some_and(|rev| rev != self.expected_rev)
+            {
+                return Err(Error::invalid_field(
+                    "field_intent.expected_rev",
+                    "the explicit Task revision reviewed",
+                ));
+            }
+        }
         self.definition.validate()
     }
 
@@ -1373,70 +1459,82 @@ impl TaskEditRequest {
         if reply.id != self.id || reply.task_id != self.task_id {
             return Err(invalid_reply());
         }
-        match &reply.edit_disposition {
-            None | Some(TaskEditDisposition::AppliedRevision) => {
-                if self.expected_rev.checked_add(1) != Some(reply.rev)
-                    || !matches!(
-                        reply.status,
-                        TaskStatus::Ready
-                            | TaskStatus::Claimed
-                            | TaskStatus::Running
-                            | TaskStatus::Held
-                    )
-                    || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
-                    || reply
-                        .held_reason
-                        .as_deref()
-                        .is_some_and(|reason| !valid_text(reason))
-                    || (self.definition.mode == TaskMode::Aggregate
-                        && reply.status != TaskStatus::Held)
-                    || reply.plan_ready
-                {
-                    return Err(invalid_reply());
-                }
-            }
-            Some(TaskEditDisposition::AcceptedPending) => {
-                if reply.rev != self.expected_rev
-                    || !matches!(
-                        reply.status,
-                        TaskStatus::Ready
-                            | TaskStatus::Claimed
-                            | TaskStatus::Running
-                            | TaskStatus::Integrating
-                            | TaskStatus::Held
-                    )
-                    || reply
-                        .held_reason
-                        .as_deref()
-                        .is_some_and(|reason| !valid_text(reason))
-                {
-                    return Err(invalid_reply());
-                }
-            }
-            Some(TaskEditDisposition::Rejected) => {
-                if reply.rev != self.expected_rev {
-                    return Err(invalid_reply());
-                }
-            }
-            Some(TaskEditDisposition::FollowUpTaskId(child)) => {
-                if reply.rev != self.expected_rev
-                    || reply.status != TaskStatus::Done
-                    || validate_ulid(child).is_err()
-                {
-                    return Err(invalid_reply());
-                }
-            }
-            Some(TaskEditDisposition::SuppressedByCancel) => {
-                if reply.rev != self.expected_rev
-                    || !matches!(reply.status, TaskStatus::Done | TaskStatus::Cancelled)
-                    || reply.held_reason.is_some()
-                {
-                    return Err(invalid_reply());
-                }
+        validate_task_edit_outcome(reply, Some(self.expected_rev), Some(self.definition.mode))
+    }
+}
+
+fn validate_task_edit_outcome(
+    reply: &TaskMutationResponse,
+    expected_rev: Option<i64>,
+    mode: Option<TaskMode>,
+) -> Result<()> {
+    let rev_matches = |applied: bool| {
+        expected_rev.map_or(reply.rev > 0, |expected| {
+            expected.checked_add(i64::from(applied)) == Some(reply.rev)
+        })
+    };
+    match &reply.edit_disposition {
+        None | Some(TaskEditDisposition::AppliedRevision) => {
+            if !rev_matches(true)
+                || !matches!(
+                    reply.status,
+                    TaskStatus::Ready
+                        | TaskStatus::Claimed
+                        | TaskStatus::Running
+                        | TaskStatus::Held
+                )
+                || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
+                || reply
+                    .held_reason
+                    .as_deref()
+                    .is_some_and(|reason| !valid_text(reason))
+                || (mode == Some(TaskMode::Aggregate) && reply.status != TaskStatus::Held)
+                || reply.plan_ready
+            {
+                return Err(invalid_reply());
             }
         }
-        Ok(())
+        Some(TaskEditDisposition::AcceptedPending) => {
+            if !rev_matches(false)
+                || !matches!(
+                    reply.status,
+                    TaskStatus::Ready
+                        | TaskStatus::Claimed
+                        | TaskStatus::Running
+                        | TaskStatus::Integrating
+                        | TaskStatus::Held
+                )
+                || reply
+                    .held_reason
+                    .as_deref()
+                    .is_some_and(|reason| !valid_text(reason))
+            {
+                return Err(invalid_reply());
+            }
+        }
+        Some(TaskEditDisposition::Rejected) => {
+            if !rev_matches(false) {
+                return Err(invalid_reply());
+            }
+        }
+        Some(TaskEditDisposition::FollowUpTaskId(child)) => {
+            if !rev_matches(false)
+                || reply.status != TaskStatus::Done
+                || validate_ulid(child).is_err()
+            {
+                return Err(invalid_reply());
+            }
+        }
+        Some(TaskEditDisposition::SuppressedByCancel) => {
+            if !rev_matches(false)
+                || !matches!(reply.status, TaskStatus::Done | TaskStatus::Cancelled)
+                || reply.held_reason.is_some()
+            {
+                return Err(invalid_reply());
+            }
+        }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1444,12 +1542,27 @@ impl TaskEditRequest {
 pub struct TaskEditGetRequest {
     pub task_id: String,
     pub id: String,
+    /// Check the private local-Owner field-intent fingerprint, not just the ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_intent: Option<String>,
 }
 
 impl TaskEditGetRequest {
     pub fn validate(&self) -> Result<()> {
         validate_ulid(&self.task_id)?;
-        validate_ulid(&self.id)
+        validate_ulid(&self.id)?;
+        if self.field_intent.as_ref().is_some_and(|hash| {
+            hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            return Err(Error::invalid_field(
+                "field_intent",
+                "a lowercase SHA-256 fingerprint",
+            ));
+        }
+        Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {

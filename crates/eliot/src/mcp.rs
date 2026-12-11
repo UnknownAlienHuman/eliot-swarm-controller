@@ -45,7 +45,9 @@ pub use http::run_http;
 
 use std::path::{Path, PathBuf};
 
-use crate::task_edit::{TaskFieldEditPreparation, TaskFieldEdits, prepare_task_field_edit};
+use crate::task_edit::{
+    TaskFieldEditPreparation, TaskFieldEdits, prepare_task_field_edit, read_field_edit_race,
+};
 use eliot_core::api::{
     TaskEditRequest,
     discovery::{Checked, is_mutation_id_method},
@@ -307,9 +309,15 @@ impl ServerHandler for EliotMcpHandler {
                 .await
                 {
                     Ok(TaskFieldEditPreparation::Submit(edit)) => {
-                        client_call_checked(&data_dir, &edit, CheckedReplyShape::ObjectOrNull)
+                        match client_call_checked(&data_dir, &edit, CheckedReplyShape::ObjectOrNull)
                             .await
-                            .map_err(task_edit_call_error)
+                        {
+                            Ok(reply) => Ok(reply),
+                            Err(error) => {
+                                read_field_edit_race(&data_dir, &edit, task_edit_call_error(error))
+                                    .await
+                            }
+                        }
                     }
                     Ok(TaskFieldEditPreparation::Replayed(response)) => Ok(response),
                     Err(error) => {
