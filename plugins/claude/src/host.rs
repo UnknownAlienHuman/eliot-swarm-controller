@@ -1287,7 +1287,7 @@ impl ClaudePlugin {
         }
     }
 
-    async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
+    fn command_session(&mut self, params: &AgentCommandParams) -> Result<&mut AgentSession> {
         let session = self.session.as_mut().ok_or_else(|| {
             Error::new(ErrorCode::BadState, "Claude Agent session has not started")
         })?;
@@ -1298,6 +1298,11 @@ impl ClaudePlugin {
             params.generation,
             "Claude",
         )?;
+        Ok(session)
+    }
+
+    async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
+        let session = self.command_session(&params)?;
         let context = params.context.clone();
         let text = match send_text(&params) {
             Ok(text) => text.to_owned(),
@@ -1326,16 +1331,7 @@ impl ClaudePlugin {
     /// An applied reply proves selector acceptance and unchanged permission
     /// mode. The next bound assistant record identifies the serving model.
     async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
-        })?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
+        let session = self.command_session(&params)?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -1463,16 +1459,7 @@ impl ClaudePlugin {
                 "compact requires an idle session binding",
             ));
         }
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
-        })?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
+        let session = self.command_session(&params)?;
         let command_id = params.command_id.clone();
         session.pending_turn.reconcile();
         if let Err(error) = check_send_ready(session) {
@@ -1567,16 +1554,7 @@ impl ClaudePlugin {
     }
 
     async fn interrupt_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
-        })?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
+        let session = self.command_session(&params)?;
         let status = session.events.status();
         if session.phase == SessionPhase::Stopped
             || !status.ready
@@ -1679,16 +1657,7 @@ impl ClaudePlugin {
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
-        })?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
+        let session = self.command_session(&params)?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -2702,4 +2671,54 @@ fn target_environment(
         secrets: mapped.secrets,
         config_dir,
     })
+}
+
+#[cfg(test)]
+mod command_session_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_session_check_preserves_command_refusals() {
+        let mut plugin = ClaudePlugin::default();
+        let mut request = RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(1),
+            method: "agent.command".into(),
+            params: json!({
+                "agent_id": "a1",
+                "generation": 1,
+                "command_id": "fixture-command",
+                "verb": "send",
+            }),
+        };
+        for verb in [
+            "send",
+            "configure",
+            "compact",
+            "interrupt",
+            "approve",
+            "deny",
+        ] {
+            request.params["verb"] = json!(verb);
+            let error = plugin.command(&request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::BadState, "{verb}");
+            assert_eq!(
+                error.message.as_str(),
+                "Claude Agent session has not started"
+            );
+        }
+
+        request.params["verb"] = json!("compact");
+        request.params["turn_id"] = json!("active-turn");
+        let error = plugin.command(&request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::NativeNotDispatched);
+        assert_eq!(
+            error.message.as_str(),
+            "compact requires an idle session binding"
+        );
+
+        request.params["generation"] = json!(0);
+        let error = plugin.command(&request).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid, "wire identity stays first");
+    }
 }
