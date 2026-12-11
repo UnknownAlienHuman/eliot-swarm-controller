@@ -24,6 +24,7 @@ use eliot_plugin::{
     event_buffer::{BufferedRpcFrame as BufferedNativeFrame, EarlyEventBuffer},
     native_data::{UNCLASSIFIED_NATIVE_EVENT, UnclassifiedDeduper, unclassified},
     native_transport::NativeFrameReceiver,
+    peer::agent_source::AgentPublication,
     protocol::MAX_COMMAND_ID_BYTES,
     session::{
         EVENT_DEADLINE, MessageCommit, StreamSource, attach_final_text,
@@ -230,6 +231,7 @@ pub(crate) struct EventStatus {
     pub active_turn_id: Option<String>,
     pub last_turn: Option<TurnFacts>,
     pub pending_late_item_readbacks: usize,
+    pub source_publication_pending: bool,
     pub failure: Option<String>,
     pub batch_unknown: bool,
     pub source_unknown: bool,
@@ -303,6 +305,8 @@ pub(crate) struct EventHandle {
     actor: EventActor<Control, EventStatus>,
 }
 
+type IntakeFence = Option<(u64, AgentPublication)>;
+
 enum Control {
     CodexHome {
         path: std::path::PathBuf,
@@ -320,7 +324,7 @@ enum Control {
         context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<IntakeFence>>,
     },
     CurrentStatus {
         reply: oneshot::Sender<EventStatus>,
@@ -329,7 +333,7 @@ enum Control {
         thread_id: String,
         turn: Value,
         final_text: Option<String>,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<IntakeFence>>,
     },
     BeginCompaction {
         command_id: String,
@@ -432,6 +436,8 @@ struct EventProcessor {
     /// never summed.
     turn_usage: Option<TurnUsageSnapshots>,
     late_turn_usage: Option<(String, Option<TurnUsageSnapshots>)>,
+    latest_retained: Option<u64>,
+    pending_terminal: Option<(u64, TurnFacts, bool)>,
     first_call_usage: FirstCallUsage,
     thread_model: Option<String>,
     usage_window: ContextWindowTracker,
@@ -514,14 +520,19 @@ impl EventHandle {
         final_text: Option<String>,
         deadline: Instant,
     ) -> Result<()> {
-        self.actor
+        let fence = self
+            .actor
             .call_by(deadline, |reply| Control::SettleReadback {
                 thread_id,
                 turn,
                 final_text,
                 reply,
             })
-            .await?
+            .await??;
+        match fence {
+            Some((frame, publication)) => publication.await_prefix(frame, deadline).await,
+            None => Ok(()),
+        }
     }
     pub async fn ready(
         &self,
@@ -546,15 +557,22 @@ impl EventHandle {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<()> {
-        self.send(|reply| Control::AssociateTurn {
-            command_id,
-            turn_id,
-            context,
-            model,
-            effort,
-            reply,
-        })
-        .await
+        let deadline = Instant::now() + eliot_plugin::event_actor::CONTROL_DEADLINE;
+        let fence = self
+            .actor
+            .call_by(deadline, |reply| Control::AssociateTurn {
+                command_id,
+                turn_id,
+                context,
+                model,
+                effort,
+                reply,
+            })
+            .await??;
+        match fence {
+            Some((frame, publication)) => publication.await_prefix(frame, deadline).await,
+            None => Ok(()),
+        }
     }
 
     pub async fn begin_compaction(
@@ -734,6 +752,8 @@ impl EventProcessor {
             open_tools: BTreeMap::new(),
             turn_usage: None,
             late_turn_usage: None,
+            latest_retained: None,
+            pending_terminal: None,
             first_call_usage: FirstCallUsage::default(),
             thread_model: None,
             usage_window: ContextWindowTracker::default(),
@@ -872,6 +892,7 @@ impl EventProcessor {
             return Err(Error::new(ErrorCode::NativeNotDispatched, reason.clone()));
         }
         if !self.status.ready
+            || self.status.source_publication_pending
             || self.status.active_turn_id.is_some()
             || self.status.active_command_id.is_some()
             || self.status.compaction.is_some()
@@ -1274,7 +1295,7 @@ impl EventProcessor {
         context: Vec<ContextItem>,
         model: Option<String>,
         effort: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<IntakeFence> {
         if !self.status.ready
             || self.status.thread_id.is_none()
             || command_id.trim().is_empty()
@@ -1285,7 +1306,7 @@ impl EventProcessor {
                 "Codex turn association requires a ready exact thread and turn",
             ));
         }
-        if self.status.active_turn_id.is_some() {
+        if self.status.active_turn_id.is_some() || self.status.source_publication_pending {
             return Err(Error::new(
                 ErrorCode::Busy,
                 "Codex already has an associated active turn",
@@ -1328,8 +1349,9 @@ impl EventProcessor {
             effort.as_deref(),
             &next_input_outcomes(&context, &command_id),
         );
-        self.commit_event("turn.started", native_id, data).await?;
-        self.flush_buffer().await
+        self.retain_event("turn.started", native_id, data).await?;
+        self.flush_buffer().await?;
+        Ok(self.publication_fence())
     }
 
     fn begin_compaction(
@@ -1339,6 +1361,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if !self.status.ready
             || self.status.thread_id.is_none()
+            || self.status.source_publication_pending
             || self.status.active_turn_id.is_some()
             || command_id.trim().is_empty()
             || self.writes_blocked
@@ -2047,7 +2070,9 @@ impl EventProcessor {
             &format!("error-{}", self.notice_seq),
             "turn.notice",
         )?;
-        self.commit_event("turn.notice", native_id, data).await
+        self.retain_event("turn.notice", native_id, data)
+            .await
+            .map(|_| ())
     }
 
     async fn record_unclassified_native(
@@ -2086,8 +2111,15 @@ impl EventProcessor {
         Ok(())
     }
 
+    fn last_native_terminal(&self) -> Option<&TurnFacts> {
+        self.pending_terminal
+            .as_ref()
+            .map(|(_, facts, _)| facts)
+            .or(self.status.last_turn.as_ref())
+    }
+
     fn is_last_terminal_turn(&self, turn_id: &str) -> bool {
-        self.status.last_turn.as_ref().is_some_and(|last| {
+        self.last_native_terminal().is_some_and(|last| {
             last.turn_id == turn_id
                 && last.terminal
                 && matches!(
@@ -2338,7 +2370,7 @@ impl EventProcessor {
                     {
                         data["cwd"] = Value::String(command.cwd);
                     }
-                    self.commit_event("tool.started", native_id, data).await?;
+                    self.retain_event("tool.started", native_id, data).await?;
                     self.open_tools.insert(item_id, item_type);
                 }
             }
@@ -2505,9 +2537,18 @@ impl EventProcessor {
             "message.completed",
         )?;
         let is_final = matches!(phase, Some("final_answer") | None);
-        let commit = self.stream_source().commit_message(native_id, data).await?;
+        let observed = if self.sink.agent_progress().is_some()
+            && !text.trim().is_empty()
+            && serde_json::to_vec(&data).is_ok_and(|bytes| bytes.len() <= MAX_EVENT_BYTES)
+        {
+            self.retain_event("message.completed", native_id, data)
+                .await?;
+            true
+        } else {
+            self.stream_source().commit_message(native_id, data).await? == MessageCommit::Committed
+        };
         // A blank reply is no message, so it never overwrites the terminal text.
-        if commit == MessageCommit::Committed && is_final {
+        if observed && is_final {
             self.final_text = Some(text);
         }
         Ok(())
@@ -2638,7 +2679,7 @@ impl EventProcessor {
             data["changed_paths"] = json!(changed_paths);
             data["changed_paths_truncated"] = Value::Bool(truncated);
         }
-        self.commit_event("tool.completed", native_id, data).await?;
+        self.retain_event("tool.completed", native_id, data).await?;
         self.open_tools.remove(&item_id);
         Ok(())
     }
@@ -2659,7 +2700,7 @@ impl EventProcessor {
                 "tool": tool,
                 "status": "unknown",
             });
-            self.commit_event("tool.completed", native_id, data).await?;
+            self.retain_event("tool.completed", native_id, data).await?;
             self.open_tools.remove(&item_id);
         }
         Ok(())
@@ -2707,7 +2748,7 @@ impl EventProcessor {
         {
             let (native_id, data) =
                 late_turn_report(&notification.thread_id, &notification.turn_id, &usage)?;
-            self.commit_event("turn.usage", native_id, data).await?;
+            self.retain_event("turn.usage", native_id, data).await?;
         }
         let sample_turn = self.status.active_turn_id.clone();
         if sample_turn
@@ -2743,7 +2784,7 @@ impl EventProcessor {
                 .thread_id
                 .as_deref()
                 .is_some_and(|thread| params["threadId"].as_str() == Some(thread))
-            && self.status.last_turn.as_ref().is_some_and(|last| {
+            && self.last_native_terminal().is_some_and(|last| {
                 last.terminal
                     && params["turn"]["id"].as_str() == Some(last.turn_id.as_str())
                     && params["turn"]["status"].as_str() == last.status.as_deref()
@@ -2755,10 +2796,10 @@ impl EventProcessor {
         thread_id: &str,
         turn: Value,
         final_text: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<IntakeFence> {
         let params = json!({"threadId": thread_id, "turn": turn});
         if self.is_repeated_terminal("turn/completed", &params) {
-            return Ok(());
+            return Ok(self.publication_fence());
         }
         if self.status.thread_id.as_deref() != Some(thread_id)
             || !self
@@ -2779,7 +2820,12 @@ impl EventProcessor {
         if self.final_text.is_none() {
             self.final_text = final_text;
         }
-        self.complete_turn(params).await
+        self.complete_turn(params).await?;
+        Ok(self.publication_fence())
+    }
+
+    fn publication_fence(&self) -> IntakeFence {
+        self.latest_retained.zip(self.sink.agent_progress())
     }
 
     async fn complete_turn(&mut self, params: Value) -> Result<()> {
@@ -2892,23 +2938,21 @@ impl EventProcessor {
         )?;
         self.close_open_tools(&notification.turn.id, &command_id)
             .await?;
-        let terminal_committed = match self.commit_event("turn.completed", native_id, data).await {
-            Ok(()) => true,
-            Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
-                // The host owns the gap. The terminal notification still proves
-                // these native handles can be released.
-                self.status.source_unknown = true;
-                false
-            }
-            Err(error) => return Err(error),
-        };
-        if terminal_committed {
+        let (terminal_observed, terminal_pending) =
+            match self.retain_event("turn.completed", native_id, data).await {
+                Ok(fence) => (true, fence.map(|(frame, _)| frame)),
+                Err(error) if error.failure_where.as_deref() == Some("plugin.events.put") => {
+                    self.status.source_unknown = true;
+                    (false, None)
+                }
+                Err(error) => return Err(error),
+            };
+        let permission_revoked = notification.turn.status == NativeTurnStatus::Failed
+            && notification.turn.error.as_ref().is_some_and(|error| {
+                error.message.trim() == crate::host::NETWORK_PERMISSION_REVOKED
+            });
+        if terminal_observed {
             self.late_turn_usage = Some((notification.turn.id.clone(), turn_usage_snapshot));
-            self.status.network_permission_revoked |= notification.turn.status
-                == NativeTurnStatus::Failed
-                && notification.turn.error.as_ref().is_some_and(|error| {
-                    error.message.trim() == crate::host::NETWORK_PERMISSION_REVOKED
-                });
         }
         let closed_requests = self
             .transport_requests
@@ -2928,7 +2972,7 @@ impl EventProcessor {
         if notification.turn.status == NativeTurnStatus::Completed {
             self.status.session_history_failure_at = None;
         }
-        self.status.last_turn = Some(TurnFacts {
+        let terminal = TurnFacts {
             command_id,
             turn_id: notification.turn.id,
             status: Some(status_text),
@@ -2941,10 +2985,16 @@ impl EventProcessor {
                 .as_ref()
                 .map(|_| crate::native::types::WITHHELD_LEGACY_EVIDENCE),
             provider_response_withheld_fact: withheld_fact,
-        });
+        };
+        if let Some(frame) = terminal_pending {
+            self.pending_terminal = Some((frame, terminal, permission_revoked));
+        } else {
+            self.status.last_turn = Some(terminal);
+            self.status.network_permission_revoked |= terminal_observed && permission_revoked;
+        }
         self.status.active_turn_id = None;
         self.status.active_command_id = None;
-        if terminal_committed
+        if terminal_observed
             && self.session_usage_turn.as_deref() == Some(completed_turn_id.as_str())
             && let Some(usage) = self.session_usage.clone()
         {
@@ -2954,7 +3004,7 @@ impl EventProcessor {
                 "session",
                 "session.usage",
             )?;
-            self.commit_event("session.usage", native_id, json!({"usage": usage}))
+            self.retain_event("session.usage", native_id, json!({"usage": usage}))
                 .await?;
             self.session_usage_turn = None;
         }
@@ -3077,8 +3127,31 @@ impl EventProcessor {
         if self.status.active_turn_id.as_deref() == Some(turn_id) {
             data["turn_id"] = json!(turn_id);
         }
-        self.commit_event("session.context.compacted", native_id, data)
+        self.retain_event("session.context.compacted", native_id, data)
             .await
+            .map(|_| ())
+    }
+
+    async fn retain_event(
+        &mut self,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<IntakeFence> {
+        if let Some(publication) = self.sink.agent_progress() {
+            let frame = self
+                .stream_source()
+                .retain_agent_event(kind, native_id, data)
+                .await?;
+            self.latest_retained = Some(frame);
+            self.status.source_publication_pending = true;
+            Ok(Some((frame, publication)))
+        } else {
+            self.stream_source()
+                .commit_event(kind, native_id, data)
+                .await?;
+            Ok(None)
+        }
     }
 
     async fn commit_event(&mut self, kind: &str, native_id: String, data: Value) -> Result<()> {
@@ -3468,11 +3541,48 @@ async fn run(
     mut controls: mpsc::Receiver<Control>,
     status_tx: watch::Sender<EventStatus>,
 ) {
+    let publisher = processor
+        .sink
+        .agent_fact_publisher(EVENT_DEADLINE)
+        .map(tokio::spawn);
+    let mut publisher = std::pin::pin!(async {
+        match publisher {
+            Some(run) => run.await.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Codex Agent source publisher task failed",
+                )
+            })?,
+            None => std::future::pending().await,
+        }
+    });
+    let mut publishing = true;
+    let mut publication = processor.sink.agent_progress();
+    let mut watching_publication = true;
     let mut input_failure_reported = false;
     let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
+            changed = async {
+                match publication.as_mut() {
+                    Some(publication) => publication.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if watching_publication => {
+                watching_publication = changed;
+            }
+            result = &mut publisher, if publishing => {
+                publishing = false;
+                processor.writes_blocked = true;
+                processor.status.source_unknown = true;
+                processor.status.batch_unknown = result.as_ref().err().is_none_or(|error| {
+                    error.failure_where.as_deref() != Some("plugin.events.put")
+                });
+                processor.status.failure.get_or_insert_with(|| {
+                    result.err().map_or_else(|| "Codex Agent source publisher stopped".to_owned(), |error| error.message.to_string())
+                });
+            }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {
                     Ok(()) => *stream.borrow_and_update(),
@@ -3530,6 +3640,22 @@ async fn run(
                     processor.handle_stream_state(current).await;
                 }
                 processor.handle_frame(frame).await;
+            }
+        }
+        if let Some(progress) = publication.as_ref() {
+            let acknowledged = |frame| progress.settled(frame).is_some_and(|result| result.is_ok());
+            if processor.latest_retained.is_some_and(acknowledged) {
+                processor.latest_retained = None;
+                processor.status.source_publication_pending = false;
+            }
+            if processor
+                .pending_terminal
+                .as_ref()
+                .is_some_and(|(frame, _, _)| acknowledged(*frame))
+                && let Some((_, terminal, permission_revoked)) = processor.pending_terminal.take()
+            {
+                processor.status.last_turn = Some(terminal);
+                processor.status.network_permission_revoked |= permission_revoked;
             }
         }
         if frames.is_empty() {

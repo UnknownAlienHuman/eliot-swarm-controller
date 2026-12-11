@@ -28,6 +28,7 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
+pub mod agent_source;
 pub mod journal;
 pub mod task_source;
 
@@ -158,8 +159,10 @@ pub struct CommitSink {
     client: PeerClient,
     credential: String,
     agent_journal: Option<AgentJournalSource>,
+    agent_ingress: Option<agent_source::AgentIngress>,
 }
 
+#[derive(Clone)]
 struct AgentJournalSource {
     journal: journal::Journal,
     daemon: watch::Receiver<Option<PeerClient>>,
@@ -450,6 +453,7 @@ impl CommitSink {
             client,
             credential: credential.into(),
             agent_journal: None,
+            agent_ingress: None,
         }
     }
 
@@ -499,10 +503,16 @@ impl CommitSink {
 
     /// Commit one complete event batch and validate its acknowledgement.
     pub async fn commit(&mut self, mut batch: SourceBatch, deadline: Instant) -> Result<BatchAck> {
+        if self.agent_ingress.is_some() {
+            let frame = self.retain_agent_fact(batch).await?;
+            return self
+                .agent_progress()
+                .expect("bound producer")
+                .await_exact(frame, deadline)
+                .await;
+        }
         self.check_batch_events(&mut batch.events)?;
         let offered_count = batch.events.len();
-        let expected_count = i64::try_from(offered_count)
-            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
         let offered_diagnostics = batch
             .events
             .iter()
@@ -511,13 +521,31 @@ impl CommitSink {
         let expected_cursor = batch.cursor.clone();
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
-                let (ack, frame, digest) = self
-                    .put_producer_agent_batch(source, batch, deadline)
+                let (params, frame, digest) =
+                    Self::retain_producer_agent_batch(source, batch).await?;
+                let ack = self
+                    .publish_producer_agent_batch(source, params, frame, digest, deadline, None)
                     .await?;
                 (ack, Some((&source.journal, frame, digest)))
             }
             None => (self.put_batch(batch, deadline).await?, None),
         };
+        self.validate_agent_ack(offered_count, offered_diagnostics, &expected_cursor, &ack)?;
+        if let Some((journal, frame, digest)) = retained {
+            journal.ack(frame, digest, &ack).await?;
+        }
+        Ok(ack)
+    }
+
+    fn validate_agent_ack(
+        &self,
+        offered_count: usize,
+        offered_diagnostics: i64,
+        expected_cursor: &Option<String>,
+        ack: &BatchAck,
+    ) -> Result<()> {
+        let expected_count = i64::try_from(offered_count)
+            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
         let actual_count = match (ack.first_seq, ack.last_seq) {
             (0, 0) => Some(0),
             (first, last) if first > 0 && last >= first => last
@@ -532,22 +560,17 @@ impl CommitSink {
                 .is_some_and(|last| *last >= offered_count)
             || !refused_fields.windows(2).all(|pair| pair[0] < pair[1])
             || actual_count != Some(expected_count - ack.dropped_unclassified)
-            || ack.cursor != expected_cursor
+            || &ack.cursor != expected_cursor
         {
             return Err(self.lost_ack());
         }
-        if let Some((journal, frame, digest)) = retained {
-            journal.ack(frame, digest, &ack).await?;
-        }
-        Ok(ack)
+        Ok(())
     }
 
-    async fn put_producer_agent_batch(
-        &self,
+    async fn retain_producer_agent_batch(
         source: &AgentJournalSource,
         mut batch: SourceBatch,
-        deadline: Instant,
-    ) -> Result<(BatchAck, u64, [u8; 32])> {
+    ) -> Result<(Value, u64, [u8; 32])> {
         let policy = &source.policy;
         if [&batch.agent_id, &batch.batch_id, &batch.source]
             .into_iter()
@@ -571,9 +594,21 @@ impl CommitSink {
             }
             policy.redact_values(&mut event.data);
         }
-        let mut params = batch_params(&batch)?;
+        let params = batch_params(&batch)?;
         let digest = journal::digest(&params)?;
         let frame = source.journal.retain_agent_source(batch, digest).await?;
+        Ok((params, frame, digest))
+    }
+
+    async fn publish_producer_agent_batch(
+        &self,
+        source: &AgentJournalSource,
+        mut params: Value,
+        frame: u64,
+        digest: [u8; 32],
+        deadline: Instant,
+        mut ingress: Option<watch::Receiver<u64>>,
+    ) -> Result<BatchAck> {
         params["runtime_source_frame"] = Value::from(frame);
         let mut daemon = source.daemon.clone();
         let wire_budget = deadline.saturating_duration_since(Instant::now());
@@ -582,9 +617,15 @@ impl CommitSink {
             // The Runtime's daemon-loss bound owns offline retirement. Keep
             // this frame pending and give its Store RPC a wire deadline only
             // when an authenticated attachment is available.
-            let client = daemon
-                .wait_for(|peer| peer.as_ref().is_some_and(|client| !client.is_retired()))
-                .await
+            let client = tokio::select! {
+                client = daemon.wait_for(|peer| peer.as_ref().is_some_and(|client| !client.is_retired())) => client,
+                () = async {
+                    match ingress.as_mut() {
+                        Some(ingress) => { let _ = ingress.wait_for(|_| false).await; }
+                        None => std::future::pending().await,
+                    }
+                } => return Err(Error::new(ErrorCode::TransportClosed, "Agent source ingress closed")),
+            }
                 .map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime attachment closed"))?
                 .clone()
                 .expect("matched attached peer");
@@ -593,7 +634,7 @@ impl CommitSink {
                 .put_prepared_batch(params.clone(), digest, Instant::now() + wire_budget)
                 .await
             {
-                Ok(ack) => return Ok((ack, frame, digest)),
+                Ok(ack) => return Ok(ack),
                 Err(error) if store_writer_recovering(&error) => {
                     crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
                 }

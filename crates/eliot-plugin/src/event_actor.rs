@@ -101,7 +101,7 @@ pub async fn wait_for_status<S, T>(
 
 /// Leave time for the adapter to report a control timeout to the host
 /// before the host's 30-second command reply window closes.
-const CONTROL_DEADLINE: Duration = Duration::from_secs(25);
+pub const CONTROL_DEADLINE: Duration = Duration::from_secs(25);
 
 /// A vendor event loop's typed control mailbox and observable status.
 pub struct EventActor<C, S> {

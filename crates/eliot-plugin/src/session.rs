@@ -1353,6 +1353,63 @@ pub enum MessageCommit {
     Committed,
 }
 
+struct StreamControlBinding {
+    agent_id: String,
+    generation: i64,
+    request_id: Option<String>,
+    turn_id: Option<String>,
+    native_wake: bool,
+}
+
+impl StreamControlBinding {
+    fn matches(&self, ack: &eliot_core::BatchAck) -> bool {
+        !ack.permission_refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != self.agent_id
+                || refusal.generation != self.generation
+                || self.request_id.as_deref() != Some(refusal.request_id.as_str())
+                || self.turn_id.as_deref() != Some(refusal.turn_id.as_str())
+        }) && !ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
+            !self.native_wake || self.turn_id.as_deref() != Some(cancel.turn_id.as_str())
+        })
+    }
+}
+
+fn stream_control_binding(batch: &SourceBatch) -> StreamControlBinding {
+    let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
+        [event] => (
+            (event.kind == "request.opened")
+                .then(|| event.data["request_id"].as_str().map(str::to_owned))
+                .flatten(),
+            event.data["turn_id"].as_str().map(str::to_owned),
+            event.kind == "turn.started"
+                && event.data["native_trigger"].is_string()
+                && event.data["command_id"].is_null(),
+        ),
+        _ => (None, None, false),
+    };
+    StreamControlBinding {
+        agent_id: batch.agent_id.clone(),
+        generation: batch.generation,
+        request_id,
+        turn_id,
+        native_wake,
+    }
+}
+
+pub(crate) fn validate_stream_control_ack(
+    batch: &SourceBatch,
+    ack: &eliot_core::BatchAck,
+) -> Result<()> {
+    if stream_control_binding(batch).matches(ack) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::Unknown,
+            "Agent source acknowledgement binding is invalid",
+        ))
+    }
+}
+
 /// The stream-commit half of a harness event processor: the commit sink, the
 /// host client, the bound identity, and the latches a failed commit sets.
 /// Each plugin builds one per call from its own processor fields.
@@ -1564,6 +1621,27 @@ impl StreamSource<'_> {
         .map(|ack| ack.native_wake_cancel)
     }
 
+    pub async fn retain_agent_event(
+        &mut self,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<u64> {
+        if *self.writes_blocked {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Agent event acknowledgement is unresolved",
+            ));
+        }
+        let batch = self.event_batch(vec![NativeEvent {
+            kind: kind.to_owned(),
+            native_id,
+            data,
+            ts: None,
+        }]);
+        self.sink.retain_agent_fact(batch).await
+    }
+
     async fn commit_event_ack(
         &mut self,
         kind: &str,
@@ -1628,18 +1706,7 @@ impl StreamSource<'_> {
                 format!("{} event acknowledgement is unresolved", self.harness),
             ));
         }
-        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
-            [event] => (
-                (event.kind == "request.opened")
-                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
-                    .flatten(),
-                event.data["turn_id"].as_str().map(str::to_owned),
-                event.kind == "turn.started"
-                    && event.data["native_trigger"].is_string()
-                    && event.data["command_id"].is_null(),
-            ),
-            _ => (None, None, false),
-        };
+        let control = stream_control_binding(&batch);
         let ack = match self
             .sink
             .commit(batch, Instant::now() + EVENT_DEADLINE)
@@ -1664,14 +1731,7 @@ impl StreamSource<'_> {
                 return Err(error);
             }
         };
-        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
-            refusal.agent_id != self.agent_id
-                || refusal.generation != self.generation
-                || request_id.as_deref() != Some(refusal.request_id.as_str())
-                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
-        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
-            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
-        }) {
+        if !control.matches(&ack) {
             *self.writes_blocked = true;
             *self.source_unknown = true;
             *self.failure = Some(format!(

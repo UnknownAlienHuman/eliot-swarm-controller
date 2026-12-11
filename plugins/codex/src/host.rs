@@ -5519,6 +5519,7 @@ impl CodexPlugin {
         // committed event state and native thread readback prove quiescence.
         if session.phase != SessionPhase::Ready
             || !event_status.ready
+            || event_status.source_publication_pending
             || event_status.active_turn_id.is_some()
             || event_status.source_unknown
             || event_status.batch_unknown
@@ -6098,6 +6099,13 @@ impl CodexPlugin {
                     eliot_core::FailureOrigin::Swarm,
                     crate::capabilities::SEND_SOURCE_GATE_EVIDENCE,
                 ));
+        }
+        if event_status.source_publication_pending {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex native facts are awaiting Store acknowledgement",
+            )
+            .with_where("plugin.codex.command.send"));
         }
         if event_status.pending_late_item_readbacks != 0 {
             return Err(Error::new(
