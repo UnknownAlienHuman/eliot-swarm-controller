@@ -5,7 +5,6 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Deserialize)]
 pub(crate) struct Metadata {
@@ -18,6 +17,7 @@ pub(crate) struct Package {
     id: String,
     pub(crate) name: String,
     pub(crate) manifest_path: PathBuf,
+    dependencies: Vec<Dependency>,
 }
 
 impl Metadata {
@@ -51,14 +51,16 @@ impl Workspace {
         clippy::disallowed_types,
         reason = "dev-only Git/Cargo execution owner"
     )]
-    fn command(&self, program: &str, args: &[impl AsRef<OsStr>]) -> Command {
-        print!("== {program}");
-        for arg in args {
-            print!(" {}", arg.as_ref().to_string_lossy());
+    fn command(&self, program: &str, args: &[impl AsRef<OsStr>]) -> std::process::Command {
+        if self.project_target.is_some() {
+            print!("== {program}");
+            for arg in args {
+                print!(" {}", arg.as_ref().to_string_lossy());
+            }
+            println!();
         }
-        println!();
         #[expect(clippy::disallowed_methods, reason = "dev-only local Git/Cargo")]
-        let mut cmd = Command::new(program);
+        let mut cmd = std::process::Command::new(program);
         cmd.args(args).current_dir(&self.root);
         if let Some(target) = &self.project_target {
             // Explicitly supply the empty wrapper on Windows too.
@@ -237,4 +239,62 @@ pub(crate) fn project_check(requested: Option<OsString>, build: bool) -> Result<
     }
     println!("== project check passed");
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    kind: Option<String>,
+}
+
+pub(crate) fn dependency_violations(meta: &Metadata) -> BTreeSet<String> {
+    let local: BTreeSet<_> = meta
+        .members()
+        .map(|package| package.name.as_str())
+        .collect();
+    let mut bad = BTreeSet::new();
+    for package in meta.members() {
+        let name = package.name.as_str();
+        let allowed: &[&str] = match name {
+            "eliot" | "eliot-core" | "swarm-dev" => &[],
+            "eliot-store" | "eliot-plugin" | "eliot-client" => &["eliot-core"],
+            "eliot-daemon" => &["eliot-core", "eliot-store", "eliot-plugin", "eliot-client"],
+            "swarm-desktop" => &["eliot-core", "eliot-client"],
+            _ => &["eliot-core", "eliot-plugin"],
+        };
+        for dependency in &package.dependencies {
+            let target = dependency.name.as_str();
+            if dependency.kind.as_deref() != Some("dev")
+                && local.contains(target)
+                && name != "eliot"
+                && !allowed.contains(&target)
+            {
+                bad.insert(format!("запрещено: {name} -> {target}"));
+            }
+            if target == "rusqlite" && name != "eliot-store" {
+                bad.insert(format!(
+                    "запрещено: {name} -> {target} (разрешено только eliot-store)"
+                ));
+            }
+        }
+    }
+    bad
+}
+
+pub(crate) fn dependencies() -> Result<()> {
+    let meta = Workspace::discover()?.metadata()?;
+    let bad = dependency_violations(&meta);
+    for edge in &bad {
+        println!("{edge}");
+    }
+    println!(
+        "крейтов {}, запрещённых рёбер {}",
+        meta.workspace_members.len(),
+        bad.len()
+    );
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err("forbidden workspace dependency".into())
+    }
 }

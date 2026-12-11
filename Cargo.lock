@@ -2215,8 +2215,12 @@ name = "swarm-dev"
 version = "0.2.0-dev"
 dependencies = [
  "clap",
+ "regex",
  "serde",
  "serde_json",
+ "tar",
+ "toml",
+ "ulid",
 ]
 
 [[package]]
