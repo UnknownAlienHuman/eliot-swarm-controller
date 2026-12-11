@@ -21,14 +21,14 @@ pub async fn require_settled(
 ) -> Result<()> {
     let until = Instant::now() + ack_budget;
     loop {
-        if journal.pending().await?.is_empty() {
+        if journal.is_settled().await? {
             return Ok(());
         }
         match timeout_at(until, published.changed()).await {
             Ok(Ok(())) => continue,
             // The final durable ACK can race the notification channel closing.
             // Only an empty journal proves settlement, not sender closure.
-            Ok(Err(_)) if journal.pending().await?.is_empty() => return Ok(()),
+            Ok(Err(_)) if journal.is_settled().await? => return Ok(()),
             _ => return Err(Error::new(ErrorCode::Unknown, unacknowledged)),
         }
     }

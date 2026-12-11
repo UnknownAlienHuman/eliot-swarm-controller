@@ -393,12 +393,17 @@ impl Journal {
         .await
     }
 
-    pub async fn is_producer_source(&self, frame: u64) -> Result<bool> {
+    /// Check ownership of a frame from an earlier pending snapshot. A frame
+    /// settled since that snapshot is not a host-owned pending frame.
+    pub async fn pending_source_owner(&self, frame: u64, digest: [u8; 32]) -> Result<Option<bool>> {
         self.access(move |state| {
-            Ok(state
-                .pending
-                .get(&frame)
-                .is_some_and(|pending| pending.producer_owned))
+            let Some(pending) = state.pending.get(&frame) else {
+                return Ok(None);
+            };
+            if pending.digest != digest {
+                return Err(integrity("Runtime journal pending frame digest changed"));
+            }
+            Ok(Some(pending.producer_owned))
         })
         .await
     }
@@ -420,6 +425,10 @@ impl Journal {
                 .map(|_| ())
         })
         .await
+    }
+
+    pub(super) async fn is_settled(&self) -> Result<bool> {
+        self.access(|state| Ok(state.pending.is_empty())).await
     }
 
     pub async fn pending(&self) -> Result<Vec<(u64, [u8; 32], Batch)>> {
@@ -947,4 +956,199 @@ fn checksum(header: &[u8], payload: &[u8]) -> u32 {
     !header.iter().chain(payload).fold(!0u32, |crc, byte| {
         (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)]
     })
+}
+
+#[cfg(test)]
+mod source_qualification_tests {
+    use super::*;
+    use crate::peer::task_source::require_settled;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    struct ScratchJournal(PathBuf);
+
+    impl ScratchJournal {
+        fn new() -> Self {
+            Self(
+                std::env::temp_dir()
+                    .join(format!("swarm-source-{}.journal", ulid::Ulid::generate())),
+            )
+        }
+    }
+
+    impl Drop for ScratchJournal {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn exact_ack() -> BatchAck {
+        BatchAck {
+            first_seq: 1,
+            last_seq: 1,
+            cursor: Some("cursor-1".to_owned()),
+            dropped_unclassified: 0,
+            refused_native_fields: Vec::new(),
+            permission_refusal: None,
+            native_wake_cancel: None,
+        }
+    }
+
+    fn event() -> eliot_core::NativeEvent {
+        eliot_core::NativeEvent {
+            native_id: "test-turn".to_owned(),
+            kind: "turn.completed".to_owned(),
+            data: serde_json::json!({"turn_id":"test-turn"}),
+            ts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_source_owner_distinguishes_ownership_and_settlement() {
+        let file = ScratchJournal::new();
+        let binding = Binding {
+            scope: ExecutionScope::AgentGeneration {
+                agent_id: "a1".to_owned(),
+                generation: 1,
+            },
+            start_op_id: "test-agent-start".to_owned(),
+            start_rev: None,
+        };
+        let producer = Journal::open(file.0.clone(), binding.clone(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let reader = Journal::open(file.0.clone(), binding, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = SourceBatch {
+            batch_id: "producer-batch".to_owned(),
+            agent_id: "a1".to_owned(),
+            generation: 1,
+            source: "stream".to_owned(),
+            events: vec![event()],
+            cursor: exact_ack().cursor,
+        };
+        let producer_digest = digest(&serde_json::to_value(&batch).unwrap()).unwrap();
+        let frame = producer
+            .retain_agent_source(batch.clone(), producer_digest)
+            .await
+            .unwrap();
+        let fallback = SourceBatch {
+            batch_id: "legacy-batch".to_owned(),
+            ..batch
+        };
+        let fallback_digest = digest(&serde_json::to_value(&fallback).unwrap()).unwrap();
+        let fallback_frame = producer
+            .source(
+                Batch::Agent {
+                    batch: fallback,
+                    refused: Vec::new(),
+                },
+                fallback_digest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reader.pending().await.unwrap().len(), 2);
+        assert_eq!(
+            reader
+                .pending_source_owner(frame, producer_digest)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            reader
+                .pending_source_owner(fallback_frame, fallback_digest)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            reader
+                .pending_source_owner(frame, fallback_digest)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::SourceIntegrity
+        );
+        assert!(
+            producer
+                .ack(frame, fallback_digest, &exact_ack())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            reader
+                .pending_source_owner(frame, producer_digest)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        producer
+            .ack(frame, producer_digest, &exact_ack())
+            .await
+            .unwrap();
+        producer
+            .reject(fallback_frame, fallback_digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            reader
+                .pending_source_owner(frame, producer_digest)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reader
+                .pending_source_owner(fallback_frame, fallback_digest)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn require_settled_needs_the_durable_task_receipt_not_signal_closure() {
+        let file = ScratchJournal::new();
+        let scope = CommandScope {
+            op_id: "test-task-start".to_owned(),
+            task: "test-task".to_owned(),
+            rev: 1,
+            r#gen: 1,
+            attempt_id: "test-attempt".to_owned(),
+        };
+        let binding = Binding::from(&scope);
+        let writer = Journal::open(file.0.clone(), binding.clone(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let reader = Journal::open(file.0.clone(), binding, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let batch = TaskSourceBatch {
+            scope,
+            batch_id: "test-task-batch".to_owned(),
+            events: vec![event()],
+            cursor: exact_ack().cursor,
+        };
+        let digest = digest(&serde_json::to_value(&batch).unwrap()).unwrap();
+        let frame = writer.source(Batch::Task(batch), digest).await.unwrap();
+        let (published, signal) = watch::channel(false);
+        drop(published);
+        let budget = Duration::from_secs(5);
+        let reason = "test source settlement still pending";
+        let error = require_settled(&reader, signal.clone(), budget, reason)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert_eq!(reader.pending().await.unwrap().len(), 1);
+        writer.ack(frame, digest, &exact_ack()).await.unwrap();
+        require_settled(&reader, signal, budget, reason)
+            .await
+            .unwrap();
+    }
 }

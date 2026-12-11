@@ -1628,18 +1628,6 @@ impl StreamSource<'_> {
                 format!("{} event acknowledgement is unresolved", self.harness),
             ));
         }
-        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
-            [event] => (
-                (event.kind == "request.opened")
-                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
-                    .flatten(),
-                event.data["turn_id"].as_str().map(str::to_owned),
-                event.kind == "turn.started"
-                    && event.data["native_trigger"].is_string()
-                    && event.data["command_id"].is_null(),
-            ),
-            _ => (None, None, false),
-        };
         let ack = match self
             .sink
             .commit(batch, Instant::now() + EVENT_DEADLINE)
@@ -1664,26 +1652,6 @@ impl StreamSource<'_> {
                 return Err(error);
             }
         };
-        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
-            refusal.agent_id != self.agent_id
-                || refusal.generation != self.generation
-                || request_id.as_deref() != Some(refusal.request_id.as_str())
-                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
-        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
-            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
-        }) {
-            *self.writes_blocked = true;
-            *self.source_unknown = true;
-            *self.failure = Some(format!(
-                "{} event acknowledgement binding is unknown",
-                self.harness
-            ));
-            *self.batch_unknown = true;
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!("{} event acknowledgement binding is invalid", self.harness),
-            ));
-        }
         Ok(ack)
     }
 
