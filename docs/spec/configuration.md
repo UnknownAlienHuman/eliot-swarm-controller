@@ -358,10 +358,11 @@ explicit authority from the Owner for the task. Set
 Nonblank custom text supplies the complete shared instruction.
 `settings.read` shows the configured settings and their revision.
 A launch freezes the revision and SHA-256 of the effective text before native dispatch.
-Each resumed generation freezes the current settings snapshot (revision and
-digest) in the Store transaction that commits that generation, replacing the
-retained receipt; an unchanged digest keeps its receipt and delivery state, and
-an explicit opt-out clears the slot so the resumed generation carries no rules.
+First-input launches pin the exact bytes or explicit opt-out at admission.
+Each normal Resume freezes the current settings snapshot in the transaction
+that commits the generation. An unchanged digest keeps its receipt and delivery
+state; opt-out clears the slot. A proved-unsent restart continuation instead
+keeps the original FirstInput decision and refuses an unsettled delivery.
 The snapshot is read under the Store lock that settings saves also hold, in
 the same critical section as that commit, so a save made while a resume is
 being prepared is the one frozen and its digest stays resolvable. The Agent's
@@ -370,9 +371,9 @@ refused resume, or a daemon exit before the new generation commits, leaves the
 previous generation's receipt unchanged.
 Queued launches use the rules available when they start. The built-in rule
 remains available for delivery within a generation that froze it before an
-opt-out or a custom rules change. Delivery resolves custom text by its digest
-from settings. If the custom text changes before a same-generation delivery,
-the operation reports that the retained rules are unavailable. Settings saves reject values detected by the secret policy, redaction
+opt-out or a custom rules change. Legacy digest-only receipts and native setup resolve text by exact digest.
+If that digest cannot be matched, the operation reports that the retained rules
+are unavailable; it never substitutes newer text. Settings saves reject values detected by the secret policy, redaction
 markers, and common credential forms such as bearer tokens and private keys. The
 same validation applies to text read for delivery.
 
@@ -385,7 +386,9 @@ revision. Clearing `text` or sending an empty patch preserves an explicit
 
 The Agent's Store record contains delivery metadata. `agent.get` and
 `swarm show` expose revision, digest, delivery method, status and delivered flag.
-The owner rules text stays out of the Agent and profile readbacks. The unified
+The owner rules text stays out of the Agent and profile readbacks. Pending
+FirstInput bytes are held privately with the receipt and that copy is removed
+on confirmed delivery of the bound SEND. The unified
 settings read warns above 8 KiB of UTF-8 owner rules. The human-readable Agent view
 warns when readable project instruction files total more than 4 KiB of UTF-8 data.
 
@@ -395,9 +398,8 @@ loads the instance's isolated `AGENTS.md`. The Muse and Antigravity adapters dec
 first-input delivery. The daemon appends a fenced owner rules block after any
 quoted project-source data, including when the first input is a later `send`.
 The renderer reserves the exact first-input block and separator before allocating
-space for required and primary instruction sources. A launch with required sources
-freezes the rules revision and digest when it renders those sources. If the settings
-no longer supply that digest at delivery, the launch refuses before native start.
+space for required and primary instruction sources. The source budget and dispatch use the same frozen bytes. A later settings edit
+does not change them; they must still pass the current secret policy before use.
 The [source delivery contract](api.md#cli) covers the shared budget, completeness
 and the queued-launch source snapshot.
 

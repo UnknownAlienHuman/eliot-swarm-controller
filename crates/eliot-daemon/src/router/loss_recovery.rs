@@ -21,8 +21,9 @@ impl Router {
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
         request.target = Some(agent.to_owned());
         request.expected_generation = Some(generation);
-        let PreparedSubmission { request, workspace } =
-            self.prepare_submission(request, &Principal::Owner).await?;
+        let PreparedSubmission {
+            request, workspace, ..
+        } = self.prepare_submission(request, &Principal::Owner).await?;
         let admission = {
             let mut store = self.inner.store.lock().await;
             if !store.process_loss_resume_evidence(agent, generation, event_seq)? {

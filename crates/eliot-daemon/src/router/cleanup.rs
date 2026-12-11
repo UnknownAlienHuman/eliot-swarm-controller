@@ -3370,6 +3370,7 @@ impl Router {
                     PreparedSubmission {
                         request,
                         workspace: None,
+                        owner_rules: None,
                     },
                     SubmissionContext::default(),
                 ) {
@@ -4533,6 +4534,7 @@ impl Router {
                     PreparedSubmission {
                         request,
                         workspace: None,
+                        owner_rules: None,
                     },
                     SubmissionContext::default(),
                 )?

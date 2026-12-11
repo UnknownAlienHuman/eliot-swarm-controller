@@ -1902,7 +1902,9 @@ impl Router {
             trusted_review_labels: None,
         };
         let prepared = self.prepare_submission(request, &Principal::Owner).await?;
-        let PreparedSubmission { request, workspace } = prepared;
+        let PreparedSubmission {
+            request, workspace, ..
+        } = prepared;
         if workspace.is_some() {
             return Err(Error::new(
                 ErrorCode::Unsupported,

@@ -1123,6 +1123,31 @@ pub(crate) fn validate_owner_rules_text(text: &str, policy: &SecretPolicy) -> co
     Ok(())
 }
 
+/// Resolve admitted FirstInput bytes, checking current secret policy even for
+/// a frozen copy. Legacy receipts can still prove their exact settings digest.
+pub(crate) fn first_input_owner_rules<'a>(
+    data_root: &Path,
+    digest: &str,
+    frozen: Option<&'a str>,
+    policy: &SecretPolicy,
+) -> core::Result<std::borrow::Cow<'a, str>> {
+    if let Some(text) = frozen {
+        validate_owner_rules_text(text, policy)?;
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    owner_rules_for_delivery(data_root, digest, policy)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|error| {
+            if error.code == ErrorCode::ProfileError {
+                error
+                    .with_code(ErrorCode::OwnerRulesUnavailable)
+                    .with_message("the settings source for retained owner rules is unavailable")
+            } else {
+                error
+            }
+        })
+}
+
 /// Resolve a retained digest from the sole settings source without retaining another copy.
 pub(crate) fn owner_rules_for_delivery(
     data_root: &Path,

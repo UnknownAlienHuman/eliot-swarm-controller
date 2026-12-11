@@ -4,7 +4,8 @@ use eliot_core::{is_attachment_verb, is_request_reply_verb};
 
 mod targetless;
 
-pub(super) type RenderOwnerRules<'a> = dyn Fn(&OwnerRulesDeliveryView, &str) -> Result<String> + 'a;
+pub(super) type RenderOwnerRules<'a> =
+    dyn Fn(&OwnerRulesDeliveryView, Option<&str>, &str) -> Result<String> + 'a;
 
 pub(super) struct SendDispatch<'a> {
     pub(super) input: &'a mut SendInput,
@@ -249,8 +250,42 @@ fn dispatch_launch_tx(
 
 /// The Owner-rules snapshot a Resume freezes for its new generation; `None`
 /// carries no rules.
-#[derive(Clone, Copy)]
-pub(crate) struct ResumeOwnerRules<'a>(pub(crate) Option<&'a core::api::OwnerRulesDeliveryView>);
+pub(super) type ResumeOwnerRules<'a> = dyn Fn(&str) -> Result<Option<OwnerRulesSnapshot>> + 'a;
+
+pub(super) fn bind_resume_owner_rules_tx(
+    tx: &Transaction<'_>,
+    agent_num: i64,
+    generation: i64,
+    harness: &str,
+    replay_unsent_launch: bool,
+    owner_rules: &ResumeOwnerRules<'_>,
+) -> Result<()> {
+    use eliot_core::api::{HarnessCapabilities, OwnerRulesDeliveryMethod};
+    if replay_unsent_launch
+        && HarnessCapabilities::of(harness).owner_rules_delivery
+            == OwnerRulesDeliveryMethod::FirstInput
+    {
+        // This resume carries the old launch's exact, proved-unsent first
+        // SEND, not a new input. The generation update keeps the same receipt
+        // column. Never replace it (including absence) with current settings.
+        if read_owner_rules_delivery_on(tx, agent_num, Some(generation))?.is_some_and(|stored| {
+            matches!(
+                stored.view.status,
+                OwnerRulesDeliveryStatus::Offered
+                    | OwnerRulesDeliveryStatus::Unknown
+                    | OwnerRulesDeliveryStatus::Delivered
+            )
+        }) {
+            return Err(Error::new(
+                ErrorCode::OwnerRulesUnavailable,
+                "restart cannot replay a launch input whose owner rules may have been sent",
+            ));
+        }
+        return Ok(());
+    }
+    let snapshot = owner_rules(harness)?;
+    super::freeze_generation_owner_rules_tx(tx, agent_num, generation, snapshot.as_ref())
+}
 
 /// Dispatch one `resume`: close the old generation, carry the native
 /// subject forward, and cancel superseded commands.
@@ -266,7 +301,7 @@ fn dispatch_resume_tx(
     agent_num: i64,
     command_generation: i64,
     refreshed_profile_snapshot: Option<&Value>,
-    owner_rules: ResumeOwnerRules<'_>,
+    owner_rules: &ResumeOwnerRules<'_>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -430,7 +465,14 @@ fn dispatch_resume_tx(
             "resume target changed before its new generation was committed",
         ));
     }
-    super::freeze_generation_owner_rules_tx(tx, agent_num, next_generation, owner_rules.0)?;
+    bind_resume_owner_rules_tx(
+        tx,
+        agent_num,
+        next_generation,
+        &agent.harness,
+        restart_fresh_native,
+        owner_rules,
+    )?;
     if agent.chat
         && let Some(workspace) = agent.workspace.as_deref()
     {
@@ -1501,7 +1543,7 @@ impl Store {
         native_store: Option<(&Agent, &core::ProfileStoreResult)>,
         resume_executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
         send: Option<SendDispatch<'_>>,
-        resume_owner_rules: Option<ResumeOwnerRules<'_>>,
+        resume_owner_rules: Option<&ResumeOwnerRules<'_>>,
     ) -> Result<Change<Command>> {
         let tx = self
             .connection

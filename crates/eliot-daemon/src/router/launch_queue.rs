@@ -24,6 +24,7 @@ struct DirectLaunch {
     deadline: Instant,
     principal: String,
     request: SubmitCommand,
+    owner_rules: Option<eliot_store::OwnerRulesSnapshot>,
     workspace: Option<WorkspacePreparationInput>,
     remote: Option<eliot_core::RemoteCallContext>,
     owner_process: Option<OwnerProcess>,
@@ -76,6 +77,7 @@ impl Router {
                     deadline,
                     principal: principal_name(principal),
                     request: request.clone(),
+                    owner_rules: submission.launch_owner_rules().cloned(),
                     workspace,
                     remote: context.remote.cloned(),
                     owner_process: context.owner_process.cloned(),
@@ -171,7 +173,8 @@ impl Router {
             let result = self.admit_submission(
                 &mut store,
                 &job.principal,
-                job.request.clone().into(),
+                CommandSubmission::from(job.request.clone())
+                    .with_launch_owner_rules(job.owner_rules.clone()),
                 job.workspace.clone(),
                 context,
             );
@@ -526,7 +529,8 @@ impl Router {
             }
             let admission = store.admit_launch_intent(
                 intent,
-                prepared.request,
+                CommandSubmission::from(prepared.request)
+                    .with_launch_owner_rules(prepared.owner_rules),
                 prepared.workspace,
                 blocked_scopes,
                 now_ms(),

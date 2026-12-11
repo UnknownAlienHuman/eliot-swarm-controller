@@ -11,7 +11,7 @@ use crate::{common::now_ms, rpc_latency::UserEventDispatchContext};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
-    InjectPoint, Result, SecretPolicy, WorkspacePhase,
+    InjectPoint, Result, SecretPolicy, SubmitCommand, WorkspacePhase,
     api::{
         FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, RouteQualificationBinding,
         configure_uses_native_session,
@@ -32,6 +32,24 @@ mod task_execution;
 /// blip must not strand accepted work, but an unreadable command must never
 /// dispatch.
 const LOAD_COMMAND_READ_ATTEMPTS: usize = 3;
+
+fn launch_owner_rules_receipt(
+    retained: Option<&Value>,
+    legacy: impl FnOnce() -> Result<Option<eliot_core::api::OwnerRulesDeliveryView>>,
+) -> Result<Option<eliot_core::api::OwnerRulesDeliveryView>> {
+    match retained {
+        Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "launch owner rules receipt is malformed",
+                )
+            }),
+        None => legacy(),
+    }
+}
 
 fn disk_reserve_gated(command: &Command) -> bool {
     matches!(
@@ -674,13 +692,16 @@ impl Router {
 
     async fn launch_first_input_owner_rules_reserve(&self, agent: &Agent) -> Result<usize> {
         use eliot_core::api::{OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus};
-        let view = self
+        let snapshot = self
             .inner
             .store
             .lock()
             .await
-            .get_agent_owner_rules_delivery(&agent.id)?;
-        let Some(view) = view else { return Ok(0) };
+            .get_agent_owner_rules_input(&agent.id, Some(agent.generation))?;
+        let Some(snapshot) = snapshot else {
+            return Ok(0);
+        };
+        let view = snapshot.view();
         if view.method != OwnerRulesDeliveryMethod::FirstInput
             || matches!(
                 view.status,
@@ -691,16 +712,25 @@ impl Router {
         {
             return Ok(0);
         }
-        let text = crate::config::settings::owner_rules_for_delivery(
-            &self.inner.data_root,
-            &view.digest,
-            &self.secret_policy_snapshot(),
-        )?;
+        let text = self.resolve_first_input_owner_rules(&view.digest, snapshot.first_input())?;
         Ok(super::instructions::owner_rules_reservation(
             &view.revision,
             &view.digest,
             &text,
         ))
+    }
+
+    pub(super) fn resolve_first_input_owner_rules<'a>(
+        &self,
+        digest: &str,
+        frozen: Option<&'a str>,
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        crate::config::settings::first_input_owner_rules(
+            &self.inner.data_root,
+            digest,
+            frozen,
+            &self.secret_policy_snapshot(),
+        )
     }
 
     async fn capture_launch_owner_rules_delivery(&self, command: &Command, agent: &Agent) -> bool {
@@ -731,18 +761,13 @@ impl Router {
                 return false;
             }
         }
-        let frozen = match command.args.get(super::sources::LAUNCH_OWNER_RULES) {
-            Some(Value::Null) => Ok(None),
-            Some(value) => serde_json::from_value(value.clone())
-                .map(Some)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "launch owner rules receipt is malformed",
-                    )
-                }),
-            None => self.read_owner_rules_receipt(&agent.harness),
-        };
+        let frozen = launch_owner_rules_receipt(
+            command.args.get(super::sources::LAUNCH_OWNER_RULES),
+            || {
+                self.read_owner_rules_snapshot(&agent.harness)
+                    .map(|snapshot| snapshot.map(|snapshot| snapshot.view().clone()))
+            },
+        );
         let view = match frozen {
             Ok(Some(view)) => view,
             Ok(None) => return true,
@@ -785,10 +810,10 @@ impl Router {
         }
     }
 
-    fn read_owner_rules_receipt(
+    fn read_owner_rules_snapshot(
         &self,
         harness: &str,
-    ) -> Result<Option<eliot_core::api::OwnerRulesDeliveryView>> {
+    ) -> Result<Option<eliot_store::OwnerRulesSnapshot>> {
         use eliot_core::api::{
             HarnessCapabilities, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
         };
@@ -799,37 +824,50 @@ impl Router {
         };
         crate::config::settings::validate_owner_rules_text(&text, &self.secret_policy_snapshot())?;
         let method = HarnessCapabilities::of(harness).owner_rules_delivery;
-        Ok(Some(OwnerRulesDeliveryView {
+        let view = OwnerRulesDeliveryView {
             revision,
             digest: eliot_core::api::inference::sha256_hex(text.as_bytes()),
             method,
             status: OwnerRulesDeliveryStatus::Pending,
             delivered: false,
-        }))
+        };
+        eliot_store::OwnerRulesSnapshot::new(
+            view,
+            (method == eliot_core::api::OwnerRulesDeliveryMethod::FirstInput).then_some(text),
+        )
+        .map(Some)
+    }
+
+    pub(super) fn prepare_launch_owner_rules(
+        &self,
+        request: &mut SubmitCommand,
+    ) -> Result<Option<eliot_store::OwnerRulesSnapshot>> {
+        let Some(harness) = super::sources::launch_first_input_harness(request) else {
+            return Ok(None);
+        };
+        let snapshot = self.read_owner_rules_snapshot(harness)?;
+        if snapshot.is_none() {
+            // This existing derived null receipt freezes "no FirstInput
+            // rules", without putting a text copy in the launch arguments.
+            request.args[super::sources::LAUNCH_OWNER_RULES] = Value::Null;
+        }
+        Ok(snapshot)
     }
 
     /// Dispatch a Resume under the Store lock the caller holds. Settings
     /// saves write the Owner-rules source under the same lock, so the
     /// snapshot read here is the one current when the new generation
-    /// commits: its digest stays resolvable for the generation's first input,
-    /// and a refused dispatch writes nothing.
+    /// commits. FirstInput bytes stay frozen for that generation; a refused
+    /// dispatch writes nothing.
     fn dispatch_resume_locked(
         &self,
         store: &mut eliot_store::Store,
         id: &str,
-        command: &Command,
         executable: Option<(&Agent, &RouteQualificationBinding)>,
     ) -> Result<eliot_store::Change<Command>> {
-        let agent_id = command
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "resume has no Agent target"))?;
-        let harness = store
-            .get_agent(agent_id)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
-            .harness;
-        let owner_rules = self.read_owner_rules_receipt(&harness)?;
-        store.dispatch_resume(id, now_ms(), executable, owner_rules.as_ref())
+        store.dispatch_resume(id, now_ms(), executable, |harness| {
+            self.read_owner_rules_snapshot(harness)
+        })
     }
 
     /// Capture launch and resume start inputs: the admitted launch Agent,
@@ -1125,12 +1163,7 @@ impl Router {
                             )
                         }),
                     Some(StartBinding::Resume(expected_agent, binding)) => self
-                        .dispatch_resume_locked(
-                            &mut store,
-                            id,
-                            command,
-                            Some((expected_agent, binding)),
-                        )
+                        .dispatch_resume_locked(&mut store, id, Some((expected_agent, binding)))
                         .map(|change| {
                             (
                                 change.value,
@@ -1181,7 +1214,7 @@ impl Router {
                         ))
                     }
                     None if command.verb == "resume" => self
-                        .dispatch_resume_locked(&mut store, id, command, None)
+                        .dispatch_resume_locked(&mut store, id, None)
                         .map(|change| {
                             (
                                 change.value,
@@ -1190,12 +1223,9 @@ impl Router {
                             )
                         }),
                     None if command.verb == "send" => store
-                        .dispatch_with_context(id, now_ms(), |view, input| {
-                            let text = crate::config::settings::owner_rules_for_delivery(
-                                &self.inner.data_root,
-                                &view.digest,
-                                &self.secret_policy_snapshot(),
-                            )?;
+                        .dispatch_with_context(id, now_ms(), |view, frozen, input| {
+                            let text =
+                                self.resolve_first_input_owner_rules(&view.digest, frozen)?;
                             super::instructions::append_owner_rules(
                                 input,
                                 &view.revision,

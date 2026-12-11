@@ -750,7 +750,8 @@ impl Router {
             self.check_command_admission_mode("launch")?;
             let admission = store.admit_switch_launch(
                 &brief,
-                prepared.request,
+                CommandSubmission::from(prepared.request)
+                    .with_launch_owner_rules(prepared.owner_rules),
                 prepared.workspace,
                 SwitchLaunchCheckout {
                     root: &target_checkout_root,

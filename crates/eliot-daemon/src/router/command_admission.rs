@@ -19,6 +19,7 @@ fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
 pub(crate) struct PreparedSubmission {
     pub(crate) request: SubmitCommand,
     pub(crate) workspace: Option<WorkspacePreparationInput>,
+    pub(super) owner_rules: Option<eliot_store::OwnerRulesSnapshot>,
 }
 
 pub(super) enum SubmissionScope {
@@ -241,7 +242,11 @@ impl Router {
                     .await?;
                 Ok((CommandSubmission::resume_continuation(request, text)?, None))
             } else {
-                let PreparedSubmission { request, workspace } = self
+                let PreparedSubmission {
+                    request,
+                    workspace,
+                    owner_rules,
+                } = self
                     .prepare_submission_with_routing(
                         request,
                         principal,
@@ -254,7 +259,10 @@ impl Router {
                         routing::LaunchRouting::default(),
                     )
                     .await?;
-                Ok((request.into(), workspace))
+                Ok((
+                    CommandSubmission::from(request).with_launch_owner_rules(owner_rules),
+                    workspace,
+                ))
             }
         }
         .await
@@ -326,8 +334,18 @@ impl Router {
         prepared: PreparedSubmission,
         context: SubmissionContext<'_>,
     ) -> Result<Admission> {
-        let PreparedSubmission { request, workspace } = prepared;
-        self.admit_submission(store, principal, request.into(), workspace, context)
+        let PreparedSubmission {
+            request,
+            workspace,
+            owner_rules,
+        } = prepared;
+        self.admit_submission(
+            store,
+            principal,
+            CommandSubmission::from(request).with_launch_owner_rules(owner_rules),
+            workspace,
+            context,
+        )
     }
 
     pub(super) async fn admit_prepared_owner_submission(
@@ -1140,6 +1158,7 @@ impl Router {
             self.hydrate_detach_generation(&mut request).await?;
         }
         let mut workspace = None;
+        let mut owner_rules = None;
         if request.verb == "launch" {
             reject_launch_derived_keys(&request.args)?;
             if self.hydrate_retained_launch(&mut request).await? {
@@ -1218,7 +1237,10 @@ impl Router {
                 }
                 .await;
                 workspace = match frozen {
-                    Ok(input) => input,
+                    Ok(input) => {
+                        owner_rules = self.prepare_launch_owner_rules(&mut request)?;
+                        input
+                    }
                     Err(error) => {
                         // Another identical admission can win while config/Git
                         // readback is in flight. Reuse its original frozen input.
@@ -1249,7 +1271,9 @@ impl Router {
             if let Some(snapshot) = queued_source_snapshot {
                 request.args[sources::RETAINED_SOURCE_SNAPSHOT] = snapshot;
             }
-            let delivered = self.deliver_sources(&mut request).await?;
+            let delivered = self
+                .deliver_sources(&mut request, owner_rules.as_ref())
+                .await?;
             if request.verb == "launch" && !delivered.is_empty() {
                 request.args["instruction_sources"] = json!(delivered);
             }
@@ -1284,7 +1308,11 @@ impl Router {
 
         self.refresh_model_hold_for_submission(&request, principal)
             .await;
-        Ok(PreparedSubmission { request, workspace })
+        Ok(PreparedSubmission {
+            request,
+            workspace,
+            owner_rules,
+        })
     }
 
     pub(super) fn reject_secret_command_args(&self, request: &SubmitCommand) -> Result<()> {

@@ -250,7 +250,7 @@ impl Store {
     pub fn launch_project_manager(
         &mut self,
         request: &ProjectAssignmentLaunchRequest,
-        prepared: Result<(SubmitCommand, Option<WorkspacePreparationInput>)>,
+        prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>,
         owner_process: Option<&OwnerProcess>,
         now: i64,
     ) -> Result<Change<ProjectAssignmentResult>> {
@@ -268,7 +268,8 @@ impl Store {
                 ));
             }
             require_no_retained_root_writers(tx, &request.project, None)?;
-            let (mut launch, preparation) = prepared?;
+            let (mut submission, preparation) = prepared?;
+            let launch = &mut submission.request;
             if launch.id != request.id
                 || launch.verb != "launch"
                 || launch.args["profile"].as_str() != Some(request.profile.as_str())
@@ -319,7 +320,7 @@ impl Store {
             let mut admission = admission::submit_tx(
                 tx,
                 "owner",
-                launch,
+                submission,
                 preparation,
                 now,
                 limits,
