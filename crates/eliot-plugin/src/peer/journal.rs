@@ -393,12 +393,17 @@ impl Journal {
         .await
     }
 
-    pub async fn is_producer_source(&self, frame: u64) -> Result<bool> {
+    /// Check ownership of a frame from an earlier pending snapshot. A frame
+    /// settled since that snapshot is not a host-owned pending frame.
+    pub async fn pending_source_owner(&self, frame: u64, digest: [u8; 32]) -> Result<Option<bool>> {
         self.access(move |state| {
-            Ok(state
-                .pending
-                .get(&frame)
-                .is_some_and(|pending| pending.producer_owned))
+            let Some(pending) = state.pending.get(&frame) else {
+                return Ok(None);
+            };
+            if pending.digest != digest {
+                return Err(integrity("Runtime journal pending frame digest changed"));
+            }
+            Ok(Some(pending.producer_owned))
         })
         .await
     }

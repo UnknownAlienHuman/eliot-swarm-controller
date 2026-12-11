@@ -1098,14 +1098,20 @@ async fn replay_agent_source(
                 ));
             }
         };
-        let batch = if journal.is_producer_source(frame).await? {
-            if !producer_exited {
-                retained = true;
+        let batch = match journal.pending_source_owner(frame, digest).await? {
+            Some(true) => {
+                if !producer_exited {
+                    retained = true;
+                    continue;
+                }
+                prepare_agent_source_frame(host, agent_id, batch).await?
+            }
+            Some(false) => eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?,
+            None => {
+                // A live producer may have appended more since the snapshot.
+                retained |= !producer_exited;
                 continue;
             }
-            prepare_agent_source_frame(host, agent_id, batch).await?
-        } else {
-            eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
         };
         let diagnostic_only = producer_exited
             && batch
