@@ -742,11 +742,12 @@ impl<'a> TaskAdmission<'a> {
             ));
         }
         ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
-        if let Some(trigger) = trigger {
-            trigger.require_current_tx(tx, id)?;
+        let trigger = if let Some(trigger) = trigger {
+            Some((trigger, trigger.require_current_tx(tx, id)?))
         } else {
             validate_id_age(id, now)?;
-        }
+            None
+        };
         if secrets.contains_native_value(&payload) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
@@ -826,8 +827,8 @@ impl<'a> TaskAdmission<'a> {
             now,
             replay_adopt_outcome,
         )?;
-        if let Some(trigger) = trigger {
-            trigger.complete_tx(tx)?;
+        if let Some((trigger, cause)) = trigger {
+            trigger.complete_tx(tx, cause, &mut events)?;
         }
         Ok(Change { value, events })
     }

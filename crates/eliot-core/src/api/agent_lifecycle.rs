@@ -1,7 +1,7 @@
 //! Owner-only durable Agent tree presentation and record removal.
 use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id};
-pub(super) fn validate_ulid(id: &str) -> Result<()> {
+pub(crate) fn validate_ulid(id: &str) -> Result<()> {
     if id.len() == 26
         && id
             .bytes()

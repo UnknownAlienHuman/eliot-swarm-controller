@@ -6856,6 +6856,7 @@ fn ordinary_command_cause(command_id: &str) -> core::EventCause {
         rule: None,
         remote_call: None,
         depth: 0,
+        trigger_path: Vec::new(),
     }
 }
 
@@ -7241,7 +7242,7 @@ fn insert_command(
     cause: &core::EventCause,
 ) -> Result<()> {
     validate_event_cause_shape(cause, Some(command.id))?;
-    if cause.depth != 0 || cause.rule.is_some() {
+    if cause.depth != 0 || cause.rule.is_some() || !cause.trigger_path.is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
             "ordinary command admission must start at cause depth zero",
