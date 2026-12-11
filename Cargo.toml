@@ -13,6 +13,7 @@ members = [
     "plugins/antigravity",
     "plugins/copilot",
     "apps/swarm-desktop",
+    "build/swarm-dev",
 ]
 resolver = "3"
 
