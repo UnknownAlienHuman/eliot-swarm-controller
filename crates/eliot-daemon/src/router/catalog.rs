@@ -3870,6 +3870,6 @@ mod live_catalogue_deadline_tests {
         .err()
         .expect("ready native error must be retained");
         assert_eq!(error.code, ErrorCode::Unavailable);
-        assert_eq!(error.message, "catalogue reader unavailable");
+        assert_eq!(error.message.as_str(), "catalogue reader unavailable");
     }
 }
