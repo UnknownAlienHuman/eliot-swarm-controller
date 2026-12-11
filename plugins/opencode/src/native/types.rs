@@ -417,6 +417,30 @@ pub struct IdleMessage {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MessageTime {
     pub created: i64,
+    /// Installed `firstToken`/`streamed` (`DateTimeUtcFromMillis`): the first
+    /// streamed output token and the end of the provider response body,
+    /// present on assistant messages only. Any unusable value decodes as
+    /// absent so speed metadata can never break the terminal readback.
+    #[serde(
+        default,
+        rename = "firstToken",
+        deserialize_with = "deserialize_optional_millis"
+    )]
+    pub first_token: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_millis")]
+    pub streamed: Option<i64>,
+}
+
+fn deserialize_optional_millis<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| value.as_i64())
+        .filter(|millis| *millis >= 0))
 }
 
 /// Installed OpenCode 2.2.7 `Session.StructuredError`:
