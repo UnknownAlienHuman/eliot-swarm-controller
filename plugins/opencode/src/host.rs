@@ -32,7 +32,7 @@ use eliot_plugin::{
         AgentModelCatalogue, AgentModelsParams, ModelListParams, ModelListPart,
         NativeArchiveParams, NativeDeleteParams, stream_sources,
     },
-    retry::{Readiness, RetryOperation, poll_idempotent, settle_readiness},
+    retry::{Readiness, settle_readiness},
     session::{
         ModelSelection, ResumeSubject, TargetEnvironment, agent_resume_subject,
         attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader,
@@ -2084,29 +2084,7 @@ impl OpenCodePlugin {
         effective["goal_audit_read_only"] = json!(parsed.goal_audit_read_only);
         effective["goal_audit_read_only_verified"] =
             json!(!parsed.goal_audit_read_only || policy_verified);
-        let context_bound = if parsed.goal_audit_read_only {
-            false
-        } else {
-            let hook_timing = crate::native::startup::Step::new("context_bind");
-            let bound = bind_context_hooks(
-                &session.http,
-                &created.id,
-                phase_deadline(cutoff, RPC_TIMEOUT),
-            )
-            .await;
-            drop(hook_timing);
-            bound
-        };
-        let effective = if parsed.goal_audit_read_only {
-            with_context_points(effective, &[])
-        } else if context_bound {
-            with_context_points(
-                effective,
-                &[InjectPoint::NextInput, InjectPoint::TurnSafePoint],
-            )
-        } else {
-            with_context_points(effective, &[InjectPoint::NextInput])
-        };
+        let effective = context_effective(effective, parsed.goal_audit_read_only);
         if (parsed.requested_model.is_some() && !model_verified) || !effort_verified || !location_ok
         {
             return self.fail_created_start(
@@ -2258,15 +2236,7 @@ impl OpenCodePlugin {
                 );
             }
         };
-        let context_bound = bind_context_hooks(&session.http, &retained.id, deadline).await;
-        let effective = if context_bound {
-            with_context_points(
-                effective,
-                &[InjectPoint::NextInput, InjectPoint::TurnSafePoint],
-            )
-        } else {
-            with_context_points(effective, &[InjectPoint::NextInput])
-        };
+        let effective = context_effective(effective, false);
         if let Err(error) = session
             .events
             .resume_ready(
@@ -5125,34 +5095,12 @@ async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()
     result
 }
 
-/// Prove the v1 context-hook binding for one exact session. Only a
-/// verified `version == 1` match may advertise `turn_safe_point`; every
-/// refusal, mismatch or transport loss degrades to `next_input` only
-/// without failing readiness. `bind` is idempotent per session id, so
-/// an uncertain attempt may be repeated boundedly within this deadline.
-async fn bind_context_hooks(
-    http: &crate::native::OpenCodeHttp,
-    session_id: &str,
-    deadline: Instant,
-) -> bool {
-    use std::ops::ControlFlow;
-
-    poll_idempotent(RetryOperation::SessionBinding, deadline, async || {
-        if Instant::now() >= deadline {
-            return ControlFlow::Break(false);
-        }
-        match http.eliot_context_bind(session_id, deadline).await {
-            Ok(output) => {
-                ControlFlow::Break(crate::context_hooks::bind_verified(&output, session_id))
-            }
-            Err(HttpOutcome::Rejected { .. }) => ControlFlow::Break(false),
-            Err(HttpOutcome::Unknown { .. } | HttpOutcome::NotDispatched { .. }) => {
-                ControlFlow::Continue(())
-            }
-        }
-    })
-    .await
-    .unwrap_or(false)
+fn context_effective(effective: Value, goal_audit_read_only: bool) -> Value {
+    if goal_audit_read_only {
+        with_context_points(effective, &[])
+    } else {
+        with_context_points(effective, &[InjectPoint::NextInput])
+    }
 }
 
 /// The first slash separates `providerID`; the full remaining id stays intact.

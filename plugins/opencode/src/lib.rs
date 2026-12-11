@@ -2,7 +2,6 @@
 
 pub mod capabilities;
 pub(crate) mod catalog_presentation;
-mod context_hooks;
 mod events;
 mod host;
 pub mod install;

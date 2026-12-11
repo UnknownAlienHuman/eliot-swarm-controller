@@ -47,18 +47,6 @@ use crate::native::{
     models::ReaderContext,
 };
 
-/// Embedded vendor-native context-hook producer shim. Written verbatim into
-/// the isolated per-Agent config root's auto-discovered `opencode/plugins/`
-/// directory before `serve` starts, so the existing per-Agent server loads
-/// it with no `plugins` config entry (the loader skips configured
-/// single-file paths). The shim opens no listener and calls no Eliot
-/// endpoint: Rust reaches it over the existing authenticated HTTP transport
-/// as RPC `eliot-context`. Original code against the installed OpenCode
-/// 2.0.32 `@opencode/plugin` Promise API; no vendor source copied and no
-/// dependency installed.
-const ELIOT_CONTEXT_PLUGIN: &str = include_str!("eliot-context.ts");
-const ELIOT_CONTEXT_PLUGIN_FILE: &str = "eliot-context.ts";
-
 /// Use the frozen allowlist independently of the assembled environment.
 pub(crate) fn validate_local_provider(
     provider: &LocalProvider,
@@ -509,33 +497,11 @@ impl OwnedServer {
             )
         })?;
         if !launch.goal_audit_read_only {
-            // Vendor-native context-hook producer: one auto-discovered plugin
-            // file under the isolated root, written before `serve` starts. This
-            // adds nothing to `opencode.jsonc` (model/mcp/auth behavior
-            // unchanged) and touches no global user file: only this directory
-            // gains one file, rewritten verbatim on every start.
-            let plugins_dir = config_dir.join("plugins");
-            std::fs::create_dir_all(&plugins_dir).map_err(|error| {
-                Error::new(
-                    ErrorCode::NativeSpawn,
-                    format!("OpenCode per-Agent plugins directory could not be created: {error}"),
-                )
-            })?;
-            std::fs::write(
-                plugins_dir.join(ELIOT_CONTEXT_PLUGIN_FILE),
-                ELIOT_CONTEXT_PLUGIN,
-            )
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::NativeSpawn,
-                    format!("OpenCode per-Agent plugin could not be written: {error}"),
-                )
-            })?;
             // Bundled coordination skill: copy the daemon-materialized
             // canonical files into this isolated root's global skills
             // directory, so the per-Agent server loads `eliot-swarm` natively
             // with no project or user file touched. Rewritten verbatim on
-            // every start, like the context-hook plugin above. A missing
+            // every start. A missing
             // canonical copy fails the start: the Agent must not start
             // believing it has no skill.
             let skill_dir = config_dir.join("skills").join(skill::SKILL_NAME);
