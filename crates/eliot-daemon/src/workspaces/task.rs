@@ -437,13 +437,14 @@ impl WorkspaceManager {
 
     pub(crate) async fn prepare_task_workspace(
         &self,
-        scope: &CommandScope,
-        role: eliot_core::AttemptRole,
+        intent: &TaskRuntimeIntent,
         registration: &ProjectRegistrationView,
-        saved: Option<TaskWorkspaceCustody>,
         task_md: &str,
+        fetch_cloud_base: bool,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
+        let scope = &intent.scope;
+        let role = intent.attempt.role;
         scope.validate()?;
         let git = WorkspaceGit::new()?;
         let launch = if role == eliot_core::AttemptRole::Executor {
@@ -464,7 +465,9 @@ impl WorkspaceManager {
                 "Task Project checkout differs from its launch binding",
             ));
         }
-        let (input, git_scope, ready, prior_process, handoff) = if let Some(saved) = saved {
+        let (input, git_scope, ready, prior_process, handoff) = if let Some(saved) =
+            intent.workspace.clone()
+        {
             let input = saved.preparation.ok_or_else(|| {
                 problem(
                     ErrorCode::SourceIntegrity,
@@ -536,12 +539,16 @@ impl WorkspaceManager {
                         bound_branch,
                     )
                     .await?;
-                let base_oid = if seed.is_some() || explicit_base.is_some() {
-                    frozen.base_oid
+                let base_oid = if fetch_cloud_base && seed.is_none() && explicit_base.is_none() {
+                    task_publication::fetch_workspace_base(
+                        &self.inner.data_root,
+                        registration,
+                        &frozen.base_oid,
+                        shutdown,
+                    )
+                    .await?
                 } else {
-                    let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
-                    self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
-                        .await?
+                    frozen.base_oid
                 };
                 crate::project_registration::verify_project_registration(
                     &self.inner.data_root,
@@ -662,31 +669,35 @@ impl WorkspaceManager {
         task: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let (probe, kind, launch) = {
+        let (probe, launch) = {
             let store = self.inner.store.lock().await;
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
             };
-            (
-                probe,
-                store.task_definition(task)?.0.kind,
-                store.task_launch_binding(task)?,
-            )
+            (probe, store.task_launch_binding(task)?)
         };
         let outcome = async {
             let registration = probe.registration.as_ref().ok_or_else(|| {
                 problem(
                     ErrorCode::Unavailable,
-                    "Restore the Task's registered Project before retrying the base fetch",
+                    "Restore the Task's registered Project before retrying the local Workspace base",
                 )
             })?;
+            if launch
+                .as_ref()
+                .is_some_and(|binding| !binding.matches_project(registration))
+            {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "Task Project checkout differs from its launch binding",
+                ));
+            }
             let git = WorkspaceGit::new()?;
             let base = launch
                 .as_ref()
                 .and_then(|launch| launch.base_oid.as_deref());
             let branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
-            let frozen = self
-                .freeze_task_workspace(
+            self.freeze_task_workspace(
                     &git,
                     &probe.scope,
                     eliot_core::AttemptRole::Executor,
@@ -695,10 +706,6 @@ impl WorkspaceManager {
                     branch,
                 )
                 .await?;
-            if base.is_none() {
-                self.fetch_task_base(registration, frozen.base_oid, kind, shutdown.clone())
-                    .await?;
-            }
             crate::project_registration::verify_project_registration(
                 &self.inner.data_root,
                 registration,
@@ -774,32 +781,6 @@ impl WorkspaceManager {
             return Ok((branch, true));
         }
         Ok((scope.workspace_branch(role), false))
-    }
-
-    async fn fetch_task_base(
-        &self,
-        registration: &ProjectRegistrationView,
-        local_oid: String,
-        kind: eliot_core::api::TaskKind,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<String> {
-        let result = if task_publication::origin_endpoint(registration).is_some() {
-            task_publication::fetch_workspace_base(
-                &self.inner.data_root,
-                registration,
-                &local_oid,
-                shutdown,
-            )
-            .await
-        } else if kind == eliot_core::api::TaskKind::Change {
-            Err(problem(
-                ErrorCode::Unavailable,
-                "Configure an approved origin publication endpoint for the change Task",
-            ))
-        } else {
-            Ok(local_oid)
-        };
-        result.map_err(|error| error.with_where(task_publication::WORKSPACE_BASE_FAILURE))
     }
 
     async fn read_task_workspace_handoff(

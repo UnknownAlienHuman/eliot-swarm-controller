@@ -1105,14 +1105,7 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .prepare_task_workspace(
-                &scope,
-                intent.attempt.role,
-                &project,
-                intent.workspace.clone(),
-                &task_md,
-                shutdown,
-            )
+            .prepare_task_workspace(&intent, &project, &task_md, false, shutdown)
             .await
         {
             Ok(workspace) => workspace,
@@ -1123,19 +1116,6 @@ impl Router {
                         &scope,
                         TaskIntentWork::Dispatch,
                         "task.workspace_custody_unproven",
-                        &error,
-                    )
-                    .await;
-            }
-            Err(error)
-                if error.failure_where.as_deref()
-                    == Some(crate::git_actions::task_publication::WORKSPACE_BASE_FAILURE) =>
-            {
-                return self
-                    .defer_task_intent(
-                        &scope,
-                        TaskIntentWork::WorkspaceBase,
-                        "task.workspace_base_unavailable",
                         &error,
                     )
                     .await;

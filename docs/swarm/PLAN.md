@@ -95,7 +95,7 @@ P7 не нуждается в новом Runtime API из P2: `reserve_task_work
 
 | Срез | Точные источники на f0814bc8 и граница удаления |
 | --- | --- |
-| P7a1: local base и независимые worktrees | `workspaces/task.rs:539–545,660–707,779–803`: fetch используется при launch и infra retry. Перенести оба callers и убрать их helper, не fetch публикации. `task_attempts.rs:7507–7547`: glob blocker вызывается из edit/resume/retry/claim; рядом с claim есть отдельное сравнение с Agent. Удаление одного вызова не закрывает срез |
+| P7a1: local base и независимые worktrees | Обычный локальный launch и старый infra retry используют закреплённую локальную базу без fetch. Cloud launch и публикация сохраняют сетевой путь. Открыто: убрать glob blocker из edit/resume/retry/claim и отдельное сравнение с Agent; сохранить custody конкретного пути |
 | P7a2/P7a3: child и повторное использование checkout | Writing child использует существующее создание managed worktree. Settled checkout fence снимается в текущей cleanup transaction вместе с прежним Agent; successor lineage и незавершённая custody сохраняются. Это отдельные небольшие PR, не prerequisites общего lifecycle |
 | P7b1: отключить периодический обход worktree cache | Периодический reclaim Windows удалён, terminal scratch retirement остаётся. Явный preview Agent/Task по-прежнему не удаляет данные; reclaim при нехватке места сохраняет прежний охват только managed Agent. Кэши могут оставаться дольше. Повторные Git reads проверяются отдельно |
 | P7b: ordinary ACL guard | `worktree_guard.rs` — 850 LF, но `stand_cleanup.rs:2854,2908` также использует prepare/recover. Эти 850 строк нельзя записать как удаление P7b. Сначала убрать ordinary callers и разрешить прежние journals; stand caller остаётся до собственного переноса |

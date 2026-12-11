@@ -31,7 +31,6 @@ use std::{
 const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
-pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 #[cfg(windows)]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
