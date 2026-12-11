@@ -2017,7 +2017,7 @@ impl Store {
     pub fn admit_switch_launch(
         &mut self,
         brief: &PreparedSwitchBrief,
-        mut request: SubmitCommand,
+        mut submission: CommandSubmission,
         preparation: Option<WorkspacePreparationInput>,
         checkout: SwitchLaunchCheckout<'_>,
         policy: &core::SecretPolicy,
@@ -2035,6 +2035,7 @@ impl Store {
             .as_ref()
             .is_some_and(|input| input.generated.is_some());
         let result = (|| {
+            let request = &mut submission.request;
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2359,7 +2360,7 @@ impl Store {
             consume_switch_child_id(&tx, id, &request.id, "launch")?;
             let admission = admission::submit_switch_launch_tx(
                 &tx,
-                request,
+                submission,
                 preparation,
                 now,
                 self.hierarchy_limits,

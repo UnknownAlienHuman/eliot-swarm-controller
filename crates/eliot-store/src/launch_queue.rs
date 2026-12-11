@@ -326,18 +326,19 @@ impl Store {
     pub fn admit_launch_intent(
         &mut self,
         intent: &PendingLaunch,
-        mut request: SubmitCommand,
+        mut submission: CommandSubmission,
         preparation: Option<WorkspacePreparationInput>,
         blocked_scopes: &std::collections::HashSet<String>,
         now: i64,
     ) -> Result<Admission> {
         self.ensure_writer_healthy()?;
         let result = (|| {
+            let request = &mut submission.request;
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            if parent_generation(&tx, &request)? != intent.parent_generation {
+            if parent_generation(&tx, request)? != intent.parent_generation {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "queued launch parent generation changed",
@@ -372,7 +373,7 @@ impl Store {
             let mut admission = admission::submit_tx(
                 &tx,
                 &intent.principal,
-                request,
+                submission,
                 preparation,
                 now,
                 self.hierarchy_limits,

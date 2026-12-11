@@ -1285,7 +1285,7 @@ pub(crate) fn freeze_generation_owner_rules_tx(
     tx: &rusqlite::Transaction<'_>,
     agent_num: i64,
     generation: i64,
-    view: Option<&OwnerRulesDeliveryView>,
+    snapshot: Option<&OwnerRulesSnapshot>,
 ) -> Result<()> {
     let retained: Option<String> = db!(tx.query_row(
         "SELECT owner_rules_delivery FROM agents WHERE id = ?1 AND generation = ?2",
@@ -1296,22 +1296,26 @@ pub(crate) fn freeze_generation_owner_rules_tx(
         .as_deref()
         .map(decode_owner_rules_delivery)
         .transpose()?;
-    let unchanged = match (&retained, view) {
-        (None, None) => true,
-        (Some(stored), Some(view)) => stored.view.digest == view.digest,
-        _ => false,
+    let frozen = match (retained, snapshot) {
+        (None, None) => return Ok(()),
+        (Some(mut stored), Some(snapshot)) if stored.view.digest == snapshot.view.digest => {
+            if stored.view.method != snapshot.view.method
+                || stored.view.status == OwnerRulesDeliveryStatus::Delivered
+                || stored.first_input.is_some()
+                || snapshot.first_input.is_none()
+            {
+                return Ok(());
+            }
+            stored.first_input.clone_from(&snapshot.first_input);
+            Some(stored)
+        }
+        (_, snapshot) => snapshot.map(|snapshot| StoredOwnerRulesDelivery {
+            view: snapshot.view.clone(),
+            input_command_id: None,
+            first_input: snapshot.first_input.clone(),
+        }),
     };
-    if unchanged {
-        return Ok(());
-    }
-    let encoded = view
-        .map(|view| {
-            encode_json(&StoredOwnerRulesDelivery {
-                view: view.clone(),
-                input_command_id: None,
-            })
-        })
-        .transpose()?;
+    let encoded = frozen.as_ref().map(encode_json).transpose()?;
     let changed = db!(tx.execute(
         "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2 AND generation = ?3",
         params![encoded, agent_num, generation],
@@ -1333,7 +1337,23 @@ fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> 
         )
     })?;
     stored.view.validate()?;
+    if let Some(text) = stored.first_input.as_deref() {
+        validate_frozen_owner_rules(&stored.view, text)?;
+    }
     Ok(stored)
+}
+
+fn validate_frozen_owner_rules(view: &OwnerRulesDeliveryView, text: &str) -> Result<()> {
+    if view.method != core::api::OwnerRulesDeliveryMethod::FirstInput
+        || text.len() > core::api::MAX_OWNER_RULES_BYTES
+        || core::api::inference::sha256_hex(text.as_bytes()) != view.digest
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen owner rules do not match their receipt",
+        ));
+    }
+    Ok(())
 }
 
 /// SQLite failure metadata safe to retain independently of the input values.
@@ -1636,10 +1656,37 @@ pub struct WriteAdmission {
 
 /// A single SQLite connection is the Store's writer. All mutations use an
 /// IMMEDIATE transaction and return events only after commit succeeds.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StoredOwnerRulesDelivery {
     view: OwnerRulesDeliveryView,
     input_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_input: Option<String>,
+}
+
+/// Private admission material: only the public receipt is projected to clients.
+#[derive(Clone)]
+pub struct OwnerRulesSnapshot {
+    view: OwnerRulesDeliveryView,
+    first_input: Option<String>,
+}
+
+impl OwnerRulesSnapshot {
+    pub fn new(view: OwnerRulesDeliveryView, first_input: Option<String>) -> Result<Self> {
+        view.validate()?;
+        if let Some(text) = first_input.as_deref() {
+            validate_frozen_owner_rules(&view, text)?;
+        }
+        Ok(Self { view, first_input })
+    }
+
+    pub fn view(&self) -> &OwnerRulesDeliveryView {
+        &self.view
+    }
+
+    pub fn first_input(&self) -> Option<&str> {
+        self.first_input.as_deref()
+    }
 }
 
 #[derive(Default)]
@@ -2901,7 +2948,7 @@ impl Store {
         &mut self,
         id: &str,
         now: i64,
-        render_owner_rules: impl Fn(&OwnerRulesDeliveryView, &str) -> Result<String>,
+        render_owner_rules: impl Fn(&OwnerRulesDeliveryView, Option<&str>, &str) -> Result<String>,
     ) -> Result<Change<ContextDispatch>> {
         self.ensure_writer_healthy()?;
         let command = self.get_command(id)?.ok_or_else(|| {
@@ -2947,8 +2994,8 @@ impl Store {
     }
 
     /// Dispatch an exact admitted Resume. The same transaction that commits
-    /// its new generation freezes `owner_rules` (the current settings
-    /// snapshot, `None` for no rules) and, for an ordinary Agent's retained
+    /// its new generation freezes current Owner rules unless it is replaying
+    /// a proved-unsent FirstInput launch. For an ordinary retained
     /// route, refreshes its pinned executable. A refused dispatch leaves the
     /// previous generation's Owner-rules receipt unchanged.
     pub fn dispatch_resume(
@@ -2956,20 +3003,10 @@ impl Store {
         id: &str,
         now: i64,
         executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
-        owner_rules: Option<&OwnerRulesDeliveryView>,
+        owner_rules: impl Fn(&str) -> Result<Option<OwnerRulesSnapshot>>,
     ) -> Result<Change<Command>> {
-        if let Some(view) = owner_rules {
-            view.validate()?;
-        }
         self.ensure_writer_healthy()?;
-        let result = self.dispatch_inner(
-            id,
-            now,
-            None,
-            executable,
-            None,
-            Some(dispatch::ResumeOwnerRules(owner_rules)),
-        );
+        let result = self.dispatch_inner(id, now, None, executable, None, Some(&owner_rules));
         self.fault_on_persistence_error(&result);
         result
     }
@@ -3127,19 +3164,45 @@ impl Store {
             .transpose()
     }
 
-    /// Read retained delivery evidence without copying the settings text into the Agent.
+    /// Project only the public receipt; never decode private input bytes here.
     pub fn get_agent_owner_rules_delivery(
         &self,
         id: &str,
     ) -> Result<Option<OwnerRulesDeliveryView>> {
-        Ok(self
-            .read_owner_rules_delivery(id)?
-            .map(|stored| stored.view))
+        self.ensure_committed_reads()?;
+        let view: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT owner_rules_delivery -> '$.view' FROM agents WHERE id = ?1",
+                [parse_agent_id(id)?],
+                |row| row.get(0),
+            )
+            .optional())
+        .flatten();
+        view.as_deref()
+            .map(|encoded| {
+                let view: OwnerRulesDeliveryView = decode_typed_json(encoded)?;
+                view.validate()?;
+                Ok(view)
+            })
+            .transpose()
     }
 
-    fn read_owner_rules_delivery(&self, id: &str) -> Result<Option<StoredOwnerRulesDelivery>> {
+    /// Daemon-only input budgeting. Never use this private snapshot for a DTO.
+    pub fn get_agent_owner_rules_input(
+        &self,
+        id: &str,
+        generation: Option<i64>,
+    ) -> Result<Option<OwnerRulesSnapshot>> {
         self.ensure_committed_reads()?;
-        read_owner_rules_delivery_on(&self.connection, parse_agent_id(id)?)
+        Ok(
+            read_owner_rules_delivery_on(&self.connection, parse_agent_id(id)?, generation)?.map(
+                |stored| OwnerRulesSnapshot {
+                    view: stored.view,
+                    first_input: stored.first_input,
+                },
+            ),
+        )
     }
 
     /// Freeze delivery metadata even when a launch has no applicable linked input.
@@ -3154,6 +3217,7 @@ impl Store {
         let stored = StoredOwnerRulesDelivery {
             view: view.clone(),
             input_command_id: None,
+            first_input: None,
         };
         let result = self
             .connection
@@ -6931,6 +6995,7 @@ pub struct CommandSubmission {
     request: SubmitCommand,
     event: Option<core::api::UserEventCommand>,
     continuation_text: Option<String>,
+    launch_owner_rules: Option<OwnerRulesSnapshot>,
 }
 
 impl CommandSubmission {
@@ -6941,6 +7006,7 @@ impl CommandSubmission {
             request,
             event: Some(event),
             continuation_text: None,
+            launch_owner_rules: None,
         })
     }
 
@@ -6956,7 +7022,17 @@ impl CommandSubmission {
             request,
             event: None,
             continuation_text: Some(text),
+            launch_owner_rules: None,
         })
+    }
+
+    pub fn with_launch_owner_rules(mut self, snapshot: Option<OwnerRulesSnapshot>) -> Self {
+        self.launch_owner_rules = snapshot;
+        self
+    }
+
+    pub fn launch_owner_rules(&self) -> Option<&OwnerRulesSnapshot> {
+        self.launch_owner_rules.as_ref()
     }
 
     pub fn request(&self) -> &SubmitCommand {
@@ -6970,6 +7046,7 @@ impl From<SubmitCommand> for CommandSubmission {
             request,
             event: None,
             continuation_text: None,
+            launch_owner_rules: None,
         }
     }
 }
@@ -7257,11 +7334,13 @@ fn update_command_state(
 fn read_owner_rules_delivery_on(
     connection: &Connection,
     agent_num: i64,
+    generation: Option<i64>,
 ) -> Result<Option<StoredOwnerRulesDelivery>> {
     let encoded: Option<Option<String>> = connection
         .query_row(
-            "SELECT owner_rules_delivery FROM agents WHERE id = ?1",
-            [agent_num],
+            "SELECT owner_rules_delivery FROM agents
+             WHERE id = ?1 AND (?2 IS NULL OR generation = ?2)",
+            params![agent_num, generation],
             |row| row.get(0),
         )
         .optional()
@@ -7283,7 +7362,7 @@ fn bind_send_owner_rules_tx(
     render: &dispatch::RenderOwnerRules<'_>,
     now: i64,
 ) -> Result<()> {
-    let mut retained = read_owner_rules_delivery_on(tx, agent_num)?;
+    let mut retained = read_owner_rules_delivery_on(tx, agent_num, None)?;
     if let Some(stored) = &retained
         && stored.view.status == OwnerRulesDeliveryStatus::Offered
     {
@@ -7331,7 +7410,7 @@ fn bind_send_owner_rules_tx(
     {
         if stored.view.method == core::api::OwnerRulesDeliveryMethod::FirstInput {
             let text = core::CommandText::required(&command.args)?.text;
-            let prepared = render(&stored.view, text)?;
+            let prepared = render(&stored.view, stored.first_input.as_deref(), text)?;
             if prepared.len() > MAX_TEXT_BYTES {
                 return Err(Error::new(
                     ErrorCode::FrameTooLarge,
@@ -7415,7 +7494,7 @@ fn update_owner_rules_input_status(
     command_id: &str,
     status: OwnerRulesDeliveryStatus,
 ) -> Result<()> {
-    let Some(mut stored) = read_owner_rules_delivery_on(tx, agent_num)? else {
+    let Some(mut stored) = read_owner_rules_delivery_on(tx, agent_num, None)? else {
         return Ok(());
     };
     if stored.input_command_id.as_deref() != Some(command_id) {
@@ -7423,6 +7502,11 @@ fn update_owner_rules_input_status(
     }
     stored.view.status = status;
     stored.view.delivered = status == OwnerRulesDeliveryStatus::Delivered;
+    if stored.view.delivered {
+        // This transition runs only with exact native SEND acceptance. The
+        // rendered input is retained in its original command, not re-rendered.
+        stored.first_input = None;
+    }
     stored.view.validate()?;
     tx.execute(
         "UPDATE agents SET owner_rules_delivery = ?1 WHERE id = ?2",

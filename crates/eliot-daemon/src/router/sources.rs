@@ -128,6 +128,21 @@ impl SourceSnapshot {
     }
 }
 
+pub(super) fn launch_first_input_harness(request: &SubmitCommand) -> Option<&str> {
+    use eliot_core::api::{HarnessCapabilities, OwnerRulesDeliveryMethod};
+    if request.verb != "launch" {
+        return None;
+    }
+    let harness = request
+        .args
+        .get("profile_snapshot")
+        .and_then(|snapshot| snapshot.get("harness"))
+        .and_then(Value::as_str)
+        .or_else(|| request.args.get("harness").and_then(Value::as_str))?;
+    (HarnessCapabilities::of(harness).owner_rules_delivery == OwnerRulesDeliveryMethod::FirstInput)
+        .then_some(harness)
+}
+
 impl Router {
     pub(super) async fn capture_queued_source_snapshot(
         &self,
@@ -160,6 +175,7 @@ impl Router {
     pub(super) async fn deliver_sources(
         &self,
         request: &mut SubmitCommand,
+        launch_rules: Option<&eliot_store::OwnerRulesSnapshot>,
     ) -> Result<Vec<SourceDelivery>> {
         let Some(sources) = request
             .args
@@ -205,7 +221,9 @@ impl Router {
             .to_owned();
         // The whole input text is persisted with the command, so the
         // delivered content shares the 64 KiB persisted-text bound.
-        let owner_reserve = self.owner_rules_source_reserve(request).await?;
+        let owner_reserve = self
+            .owner_rules_source_reserve(request, launch_rules)
+            .await?;
         let after_rules = available_block_bytes(&text).saturating_sub(owner_reserve);
         // Required files and the later primary instruction are both
         // truncatable. Give each half of the remaining payload, while keeping
@@ -241,23 +259,26 @@ impl Router {
         Ok(block.sources)
     }
 
-    async fn owner_rules_source_reserve(&self, request: &mut SubmitCommand) -> Result<usize> {
-        use eliot_core::api::{
-            OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
-        };
-        let retained = if request.verb == "send" {
-            let Some(agent_id) = request.target.as_deref() else {
+    async fn owner_rules_source_reserve(
+        &self,
+        request: &mut SubmitCommand,
+        launch_rules: Option<&eliot_store::OwnerRulesSnapshot>,
+    ) -> Result<usize> {
+        use eliot_core::api::{OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus};
+        if request.verb == "send" {
+            let Some(id) = request.target.as_deref() else {
                 return Ok(0);
             };
-            self.inner
+            let snapshot = self
+                .inner
                 .store
                 .lock()
                 .await
-                .get_agent_owner_rules_delivery(agent_id)?
-        } else {
-            None
-        };
-        let (revision, digest, text) = if let Some(view) = retained {
+                .get_agent_owner_rules_input(id, request.expected_generation)?;
+            let Some(snapshot) = snapshot else {
+                return Ok(0);
+            };
+            let view = snapshot.view();
             if view.method != OwnerRulesDeliveryMethod::FirstInput
                 || matches!(
                     view.status,
@@ -266,50 +287,33 @@ impl Router {
             {
                 return Ok(0);
             }
-            let text = crate::config::settings::owner_rules_for_delivery(
-                &self.inner.data_root,
+            let text =
+                self.resolve_first_input_owner_rules(&view.digest, snapshot.first_input())?;
+            return Ok(super::instructions::owner_rules_reservation(
+                &view.revision,
                 &view.digest,
-                &self.secret_policy_snapshot(),
-            )?;
-            (view.revision, view.digest, text)
-        } else {
-            let harness = request
-                .args
-                .get("profile_snapshot")
-                .and_then(|snapshot| snapshot.get("harness"))
-                .and_then(Value::as_str)
-                .or_else(|| request.args.get("harness").and_then(Value::as_str));
-            let Some(harness) = harness else { return Ok(0) };
-            let method = eliot_core::api::HarnessCapabilities::of(harness).owner_rules_delivery;
-            if method != OwnerRulesDeliveryMethod::FirstInput {
-                return Ok(0);
-            }
-            let Some((revision, text)) =
-                crate::config::settings::owner_rules_snapshot(&self.inner.data_root)?
-            else {
-                request.args[LAUNCH_OWNER_RULES] = Value::Null;
-                return Ok(0);
-            };
-            crate::config::settings::validate_owner_rules_text(
                 &text,
-                &self.secret_policy_snapshot(),
-            )?;
-            let digest = sha256_hex(text.as_bytes());
-            request.args[LAUNCH_OWNER_RULES] = serde_json::to_value(OwnerRulesDeliveryView {
-                revision: revision.clone(),
-                digest: digest.clone(),
-                method,
-                status: OwnerRulesDeliveryStatus::Pending,
-                delivered: false,
-            })
-            .or_json_error(
-                ErrorCode::Internal,
-                "cannot encode launch owner rules receipt",
-            )?;
-            (revision, digest, text)
+            ));
+        }
+        let Some(snapshot) = launch_rules else {
+            return Ok(0);
         };
+        let view = snapshot.view();
+        // Keep only the existing public-safe source-budget receipt in args.
+        request.args[LAUNCH_OWNER_RULES] = serde_json::to_value(view).or_json_error(
+            ErrorCode::Internal,
+            "cannot encode launch owner rules receipt",
+        )?;
+        let text = snapshot.first_input().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "launch owner rules bytes missing from snapshot",
+            )
+        })?;
         Ok(super::instructions::owner_rules_reservation(
-            &revision, &digest, &text,
+            &view.revision,
+            &view.digest,
+            text,
         ))
     }
 

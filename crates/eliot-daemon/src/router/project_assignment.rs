@@ -296,7 +296,8 @@ impl Router {
             };
             launch.args["registered_project"] = json!(registration.id);
             self.reject_secret_command_args(&launch)?;
-            Ok((launch, preparation))
+            let owner_rules = self.prepare_launch_owner_rules(&mut launch)?;
+            Ok((CommandSubmission::from(launch).with_launch_owner_rules(owner_rules), preparation))
         }
         .await;
         let mut store = self.inner.store.lock().await;

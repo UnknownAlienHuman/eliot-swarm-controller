@@ -2219,14 +2219,14 @@ pub(super) fn submit_tx(
 )]
 pub(super) fn submit_switch_launch_tx(
     tx: &Transaction<'_>,
-    request: SubmitCommand,
+    submission: CommandSubmission,
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
     policy: Option<&capacity::PolicyLoader>,
     replacement: Option<(i64, i64)>,
 ) -> Result<Admission> {
-    if request.verb != "launch" {
+    if submission.request().verb != "launch" {
         return Err(Error::new(
             ErrorCode::BadState,
             "switch launch admission requires a launch command",
@@ -2235,7 +2235,7 @@ pub(super) fn submit_switch_launch_tx(
     submit_tx_mode(
         tx,
         "owner",
-        request.into(),
+        submission,
         preparation,
         now,
         limits,
@@ -2295,6 +2295,7 @@ fn submit_tx_mode(
         mut request,
         event,
         continuation_text,
+        launch_owner_rules,
     } = submission;
     let startup_through = match start {
         StartAdmission::RestartResume { startup_through } => startup_through,
@@ -2555,6 +2556,19 @@ fn submit_tx_mode(
             error
         }
     })?;
+    if let Some(snapshot) = launch_owner_rules.as_ref() {
+        let agent = command
+            .target
+            .as_deref()
+            .filter(|_| command.verb == "launch")
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "frozen launch owner rules have no launch target",
+                )
+            })?;
+        freeze_generation_owner_rules_tx(tx, parse_agent_id(agent)?, 0, Some(snapshot))?;
+    }
     if principal == "owner" && !restart_resume {
         let first_message = match request.kind() {
             Launch | Send => Some(&command),
