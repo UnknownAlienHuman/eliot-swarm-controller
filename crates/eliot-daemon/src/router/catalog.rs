@@ -1692,28 +1692,48 @@ impl Router {
             )
         };
         let route_verified = cache_scope.is_some();
-        let cache_key = match cache_scope {
-            Some(scope) if capabilities.reader_executable_discovery => {
-                let program = profile["cmd"].as_str().map(str::to_owned);
-                let executable = crate::adhoc::blocking_discovery(deadline, move || {
-                    let program = program.as_deref()?;
-                    if !std::path::Path::new(program).is_absolute() {
+        let cache_key = if let Some(scope) = cache_scope {
+            let require_executable = capabilities.reader_executable_discovery;
+            let qualifies_profile_command = capabilities
+                .quota_readback
+                .is_some_and(|quota| quota.uses_profile_command);
+            let program = profile["cmd"]
+                .as_str()
+                .filter(|_| require_executable || qualifies_profile_command)
+                .filter(|program| {
+                    if require_executable {
+                        std::path::Path::new(program).is_absolute()
+                    } else {
+                        eliot_plugin::capabilities::absolute_native_command_refusal(program)
+                            .is_none()
+                    }
+                })
+                .map(str::to_owned);
+            let executable = if let Some(program) = program {
+                crate::adhoc::blocking_discovery(deadline, move || {
+                    let program = program.as_str();
+                    let key = crate::adhoc::VersionKey::read(program, None)?;
+                    if !require_executable
+                        && (eliot_plugin::install::is_script_wrapper(program)
+                            || !eliot_plugin::install::is_native_executable(std::path::Path::new(
+                                program,
+                            ))
+                            || !key.is_current())
+                    {
                         return None;
                     }
-                    crate::adhoc::VersionKey::read(program, None)
+                    Some(key)
                 })
                 .await?
-                .ok_or_else(quota_source_changed)?;
-                Some(QuotaCacheKey {
-                    scope,
-                    executable: Some(executable),
-                })
+            } else {
+                None
+            };
+            if require_executable && executable.is_none() {
+                return Err(quota_source_changed());
             }
-            Some(scope) => Some(QuotaCacheKey {
-                scope,
-                executable: None,
-            }),
-            None => None,
+            Some(QuotaCacheKey { scope, executable })
+        } else {
+            None
         };
         if let Some(key) = &cache_key
             && key.executable.is_none()
