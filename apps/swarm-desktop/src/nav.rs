@@ -217,9 +217,24 @@ impl UiAgent {
 /// The direct-children read of one expanded manager.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Branch {
-    Loading,
-    Loaded { children: Vec<UiAgent>, more: bool },
+    Loading(u64),
+    Loaded {
+        children: Vec<UiAgent>,
+        more: bool,
+        reading: Option<u64>,
+        error: Option<String>,
+    },
     Failed(String),
+}
+
+impl Branch {
+    pub fn reading(&self) -> Option<u64> {
+        match self {
+            Self::Loading(revision) => Some(*revision),
+            Self::Loaded { reading, .. } => *reading,
+            Self::Failed(_) => None,
+        }
+    }
 }
 
 /// One visible row of the navigation list.
@@ -1536,8 +1551,13 @@ fn push(
     let is_expanded = tree && shown.expanded.contains(&agent.id);
     let note = if is_expanded {
         match shown.branches.get(&agent.id) {
-            Some(Branch::Loading) => Some("loading children…".to_owned()),
-            Some(Branch::Failed(error)) => Some(format!("children not read: {error}")),
+            Some(Branch::Loading(_)) => Some("loading children…".to_owned()),
+            Some(
+                Branch::Failed(error)
+                | Branch::Loaded {
+                    error: Some(error), ..
+                },
+            ) => Some(format!("children not read: {error}")),
             Some(Branch::Loaded { more: true, .. }) => Some("more children exist".to_owned()),
             _ => None,
         }

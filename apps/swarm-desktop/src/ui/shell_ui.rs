@@ -270,7 +270,7 @@ pub(super) enum ShellMsg {
     FieldsPrimed(u64),
     /// Expand (true) or collapse an Agent's children.
     ExpandToggled(String, bool),
-    /// Tree epoch, manager id and its direct-children page.
+    /// Read revision, manager id and its direct-children page.
     BranchLoaded(u64, String, Fallible<AgentPage>),
     /// The preferences written to `[desktop]` (or not).
     PreferencesSaved(
@@ -375,8 +375,8 @@ pub(super) struct ShellState {
     /// Direct-children reads of expanded managers.
     pub(super) branches: HashMap<String, Branch>,
     pub(super) expanded: HashSet<String>,
-    /// Tags branch reads; a reply from before a refresh is dropped.
-    pub(super) tree_epoch: u64,
+    /// Assigns a unique revision to each read; the branch owns the pending one.
+    pub(super) branch_revision: u64,
     pub(super) agents_next: Option<String>,
     pub(super) agents_total: usize,
     /// Archived Agents the list leaves out (the fleet line counts the
@@ -929,21 +929,36 @@ impl DesktopApp {
                         self.load_branch(&id, context);
                     }
                 } else {
-                    self.nav.expanded.remove(&id);
+                    self.collapse_branch(id);
                 }
             }
-            ShellMsg::BranchLoaded(epoch, id, page) => {
-                if epoch != self.nav.tree_epoch {
+            ShellMsg::BranchLoaded(revision, id, page) => {
+                if self.nav.branches.get(&id).and_then(Branch::reading) != Some(revision) {
                     return;
                 }
-                let branch = match page {
-                    Ok(page) => Branch::Loaded {
-                        more: page.next.is_some() && page.rows.len() < page.total,
-                        children: page.rows,
-                    },
-                    Err(error) => Branch::Failed(error),
-                };
-                self.nav.branches.insert(id, branch);
+                match page {
+                    Ok(page) => {
+                        self.nav.branches.insert(
+                            id,
+                            Branch::Loaded {
+                                more: page.next.is_some() && page.rows.len() < page.total,
+                                children: page.rows,
+                                reading: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    Err(failure) => {
+                        if let Some(Branch::Loaded { reading, error, .. }) =
+                            self.nav.branches.get_mut(&id)
+                        {
+                            *reading = None;
+                            *error = Some(failure);
+                        } else {
+                            self.nav.branches.insert(id, Branch::Failed(failure));
+                        }
+                    }
+                }
             }
             ShellMsg::RefreshRequested => {
                 self.load_projects(context);
@@ -2120,13 +2135,53 @@ impl DesktopApp {
             .find(|project| project.workspace == self.launch.workspace)
     }
 
+    /// Drop hidden branch data and pending reads, without changing the open Agent.
+    fn collapse_branch(&mut self, id: String) {
+        let mut hidden = vec![id];
+        while let Some(id) = hidden.pop() {
+            let expanded = self.nav.expanded.remove(&id);
+            let cached = self.nav.branches.remove(&id);
+            if !expanded && cached.is_none() {
+                continue;
+            }
+            let children = match cached {
+                Some(Branch::Loaded { children, .. }) => children,
+                _ => Vec::new(),
+            };
+            let belongs_here = |child: &UiAgent| {
+                child.parent.as_deref() == Some(id.as_str())
+                    && !self.nav.agents.iter().any(|listed| {
+                        listed.id == child.id && listed.parent != child.parent
+                    })
+                    && !self.nav.branches.iter().any(|(parent, branch)| {
+                        matches!(branch, Branch::Loaded { children, .. } if children.iter().any(|row| {
+                            row.id == child.id && row.parent.as_ref() == Some(parent)
+                        }))
+                    })
+            };
+            hidden.extend(
+                children
+                    .iter()
+                    .chain(&self.nav.agents)
+                    .filter(|child| self.nav.expanded.contains(&child.id) && belongs_here(child))
+                    .map(|child| child.id.clone()),
+            );
+        }
+    }
+
     /// Read one manager's direct children (`agent.list` with `parent`).
     fn load_branch(&mut self, id: &str, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        if !matches!(self.nav.branches.get(id), Some(Branch::Loaded { .. })) {
-            self.nav.branches.insert(id.to_owned(), Branch::Loading);
+        self.nav.branch_revision = self.nav.branch_revision.wrapping_add(1);
+        let revision = self.nav.branch_revision;
+        if let Some(Branch::Loaded { reading, .. }) = self.nav.branches.get_mut(id) {
+            *reading = Some(revision);
+        } else {
+            self.nav
+                .branches
+                .insert(id.to_owned(), Branch::Loading(revision));
         }
         let request = AgentListRequest {
             limit: AGENT_PAGE,
@@ -2134,10 +2189,10 @@ impl DesktopApp {
             order: AgentListOrder::Recent,
             ..Default::default()
         };
-        let (epoch, id) = (self.nav.tree_epoch, id.to_owned());
+        let id = id.to_owned();
         let _task = context.spawn_background(move |_| {
             let page = load_agents_blocking(&data_dir, &request, None);
-            Message::Shell(ShellMsg::BranchLoaded(epoch, id, page))
+            Message::Shell(ShellMsg::BranchLoaded(revision, id, page))
         });
     }
 
