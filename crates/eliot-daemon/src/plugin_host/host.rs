@@ -3086,20 +3086,41 @@ impl PluginHost {
             );
         }
         for (key, sender) in entries {
-            let (reply, response) = oneshot::channel();
-            if sender
-                .send(RuntimeMessage::DaemonForce { restart, reply })
-                .await
-                .is_ok()
-            {
-                let _ = timeout_at(
-                    Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE,
-                    response,
-                )
-                .await;
-            } else {
-                self.mark_reader_unavailable(&key).await;
-            }
+            let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;
+            // Reserving the mailbox cannot dispatch the force. A queue
+            // timeout is not evidence that the still-owned reader ended.
+            let error = match timeout_at(until, sender.reserve()).await {
+                Ok(Ok(permit)) if Instant::now() < until => {
+                    let (reply, response) = oneshot::channel();
+                    permit.send(RuntimeMessage::DaemonForce { restart, reply });
+                    if matches!(timeout_at(until, response).await, Ok(Ok(_)))
+                        && Instant::now() < until
+                    {
+                        continue;
+                    }
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "daemon force was queued without a timely custody reply",
+                    )
+                }
+                Ok(Err(_)) => {
+                    self.mark_reader_unavailable(&key).await;
+                    continue;
+                }
+                _ => Error::new(
+                    ErrorCode::Busy,
+                    "daemon force was not queued before its deadline",
+                ),
+            };
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.force_mailbox_unsettled",
+                &[
+                    ("agent", &key.id),
+                    ("generation", &key.generation.to_string()),
+                ],
+                Some(&error),
+            );
         }
     }
 
