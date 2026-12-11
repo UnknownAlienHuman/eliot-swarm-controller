@@ -1654,6 +1654,7 @@ impl Router {
         let mut profile = snapshot.ok_or_else(|| {
             Error::new(ErrorCode::ProfileError, "quota requires a native profile")
         })?;
+        let auth_revision = self.inner.catalog_cache.lock_recover().auth_revision;
         let route = crate::config::metadata_route(&profile)?;
         // Universal policy, decided before any reader spawns and before any
         // cache access: an external provider route never reports CLI/keyring
@@ -1708,14 +1709,15 @@ impl Router {
             )
         };
         let route_verified = cache_key.is_some();
-        if let Some(key) = &cache_key
-            && let Some(hit) = self.cached_quota(key)
-        {
-            request.validate_response(&hit)?;
-            return Ok(catalog::ScopedQuota {
-                response: hit,
-                route_verified,
-            });
+        if let Some(key) = &cache_key {
+            let cache = self.inner.catalog_cache.lock_recover();
+            if let Some(hit) = cache.get_quota(key, now_ms(), auth_revision)? {
+                request.validate_response(&hit)?;
+                return Ok(catalog::ScopedQuota {
+                    response: hit,
+                    route_verified,
+                });
+            }
         }
         let mut response = eliot_core::api::HarnessQuotaResponse {
             harness: harness.clone(),
@@ -1802,22 +1804,13 @@ impl Router {
         }
         request.validate_response(&response)?;
         if let Some(key) = cache_key {
-            self.inner
-                .catalog_cache
-                .lock_recover()
-                .insert_quota(key, response.clone());
+            let mut cache = self.inner.catalog_cache.lock_recover();
+            cache.insert_quota(key, response.clone(), auth_revision)?;
         }
         Ok(catalog::ScopedQuota {
             response,
             route_verified,
         })
-    }
-
-    fn cached_quota(&self, key: &ModelSourceIdentity) -> Option<HarnessQuotaResponse> {
-        self.inner
-            .catalog_cache
-            .lock_recover()
-            .get_quota(key, now_ms())
     }
 
     /// Page the installed harness catalogues for the current settings revision.
@@ -2493,6 +2486,13 @@ fn catalog_source_changed() -> Error {
     Error::new(
         ErrorCode::Unavailable,
         "model catalogue source changed during refresh",
+    )
+}
+
+fn quota_source_changed() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "native quota source changed during read",
     )
 }
 
@@ -3374,19 +3374,40 @@ impl CatalogCache {
         self.models.insert(key, entry);
     }
 
-    fn get_quota(&self, key: &ModelSourceIdentity, now: i64) -> Option<HarnessQuotaResponse> {
-        self.quotas
+    fn require_quota_auth_revision(&self, auth_revision: u64) -> Result<()> {
+        if self.auth_revision != auth_revision {
+            return Err(quota_source_changed());
+        }
+        Ok(())
+    }
+
+    fn get_quota(
+        &self,
+        key: &ModelSourceIdentity,
+        now: i64,
+        auth_revision: u64,
+    ) -> Result<Option<HarnessQuotaResponse>> {
+        self.require_quota_auth_revision(auth_revision)?;
+        Ok(self
+            .quotas
             .get(key)
             .filter(|entry| quota_fresh(entry.fetched_at_ms, entry.ttl_ms, now))
-            .cloned()
+            .cloned())
     }
 
     /// Insert under the private canonical identity (`key`); the response
     /// keeps its public display `scope`. The two are separate on purpose:
     /// display is for operators, the key is for cache correctness.
-    fn insert_quota(&mut self, key: ModelSourceIdentity, entry: HarnessQuotaResponse) {
+    fn insert_quota(
+        &mut self,
+        key: ModelSourceIdentity,
+        entry: HarnessQuotaResponse,
+        auth_revision: u64,
+    ) -> Result<()> {
+        self.require_quota_auth_revision(auth_revision)?;
         evict_quotas(&mut self.quotas, entry.fetched_at_ms);
         self.quotas.insert(key, entry);
+        Ok(())
     }
 }
 
@@ -3871,5 +3892,74 @@ mod live_catalogue_deadline_tests {
         .expect("ready native error must be retained");
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert_eq!(error.message.as_str(), "catalogue reader unavailable");
+    }
+}
+
+#[cfg(test)]
+mod quota_auth_revision_tests {
+    use super::*;
+
+    #[test]
+    fn quota_reads_cannot_cross_a_login_invalidation() {
+        let mut cache = CatalogCache::default();
+        let source = ModelSourceIdentity {
+            scope: "fixture-source".to_owned(),
+            pinned_route: false,
+        };
+        let mut reply = HarnessQuotaResponse {
+            harness: "fixture-harness".to_owned(),
+            scope: "fixture-scope".to_owned(),
+            fetched_at_ms: 100,
+            ttl_ms: 1000,
+            credential: "previous-login".to_owned(),
+            status: eliot_core::api::HARNESS_QUOTA_SUPPORTED.to_owned(),
+            note: None,
+            details: None,
+            effective_reserve_percent: 0,
+            reserve_readback: None,
+            observed_usage: Vec::new(),
+        };
+        let previous = cache.auth_revision;
+        cache
+            .insert_quota(source.clone(), reply.clone(), previous)
+            .unwrap();
+        assert_eq!(
+            cache
+                .get_quota(&source, 101, previous)
+                .unwrap()
+                .unwrap()
+                .credential,
+            "previous-login"
+        );
+
+        cache.invalidate_auth();
+        let current = cache.auth_revision;
+        assert_ne!(current, previous);
+        assert_eq!(
+            cache
+                .insert_quota(source.clone(), reply.clone(), previous)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert!(cache.get_quota(&source, 101, current).unwrap().is_none());
+
+        reply.credential = "current-login".to_owned();
+        cache.insert_quota(source.clone(), reply, current).unwrap();
+        assert_eq!(
+            cache
+                .get_quota(&source, 101, previous)
+                .expect_err("stale reader")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(
+            cache
+                .get_quota(&source, 101, current)
+                .unwrap()
+                .unwrap()
+                .credential,
+            "current-login"
+        );
     }
 }
