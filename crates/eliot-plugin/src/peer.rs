@@ -508,6 +508,22 @@ impl CommitSink {
             .iter()
             .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
             .count() as i64;
+        // Freeze control evidence from the offered batch, before producer
+        // redaction or transport. A control ACK is not just a seq range.
+        let agent_id = batch.agent_id.clone();
+        let generation = batch.generation;
+        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
+            [event] => (
+                (event.kind == "request.opened")
+                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
+                    .flatten(),
+                event.data["turn_id"].as_str().map(str::to_owned),
+                event.kind == "turn.started"
+                    && event.data["native_trigger"].is_string()
+                    && event.data["command_id"].is_null(),
+            ),
+            _ => (None, None, false),
+        };
         let expected_cursor = batch.cursor.clone();
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
@@ -534,7 +550,20 @@ impl CommitSink {
             || actual_count != Some(expected_count - ack.dropped_unclassified)
             || ack.cursor != expected_cursor
         {
-            return Err(self.lost_ack());
+            return Err(self.client.lost_batch_ack());
+        }
+        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != agent_id
+                || refusal.generation != generation
+                || request_id.as_deref() != Some(refusal.request_id.as_str())
+                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
+        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
+            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
+        }) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "native event acknowledgement binding is invalid",
+            ));
         }
         if let Some((journal, frame, digest)) = retained {
             journal.ack(frame, digest, &ack).await?;
@@ -588,9 +617,13 @@ impl CommitSink {
                 .map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime attachment closed"))?
                 .clone()
                 .expect("matched attached peer");
-            let sink = CommitSink::new(client.clone(), self.credential.clone());
-            match sink
-                .put_prepared_batch(params.clone(), digest, Instant::now() + wire_budget)
+            match client
+                .put_prepared_batch(
+                    &self.credential,
+                    params.clone(),
+                    digest,
+                    Instant::now() + wire_budget,
+                )
                 .await
             {
                 Ok(ack) => return Ok((ack, frame, digest)),
@@ -645,7 +678,8 @@ impl CommitSink {
         let mut deadline = deadline;
         let ack = loop {
             match self
-                .put_prepared_batch(params.clone(), digest, deadline)
+                .client
+                .put_prepared_batch(&self.credential, params.clone(), digest, deadline)
                 .await
             {
                 Err(error) if store_writer_recovering(&error) => {
@@ -660,7 +694,7 @@ impl CommitSink {
             || ack.last_seq < ack.first_seq
             || (ack.first_seq == 0 && ack.last_seq != 0)
         {
-            return Err(self.lost_ack());
+            return Err(self.client.lost_batch_ack());
         }
         journal.ack(frame, digest, &ack).await?;
         Ok(ack)
@@ -703,50 +737,51 @@ impl CommitSink {
     async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
         let params = batch_params(batch)?;
         let digest = journal::digest(&params)?;
-        self.put_prepared_batch(params, digest, deadline).await
+        self.client
+            .put_prepared_batch(&self.credential, params, digest, deadline)
+            .await
     }
+}
 
+impl PeerClient {
     async fn put_prepared_batch(
         &self,
+        credential: &str,
         mut params: Value,
         digest: [u8; 32],
         deadline: Instant,
     ) -> Result<BatchAck> {
-        params["credential"] = Value::String(self.credential.clone());
-        let prepared = self.client.prepare_call("events.put", params)?;
-        let permit = self
-            .client
-            .acquire_pending(deadline)
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::Timeout {
-                    Error::new(
-                        ErrorCode::Busy,
-                        "event batch could not enter the request queue",
-                    )
-                } else {
-                    error
-                }
-            })?;
-        let value = match self.client.call_prepared(prepared, deadline, permit).await {
+        params["credential"] = Value::from(credential);
+        let prepared = self.prepare_call("events.put", params)?;
+        let permit = self.acquire_pending(deadline).await.map_err(|error| {
+            if error.code == ErrorCode::Timeout {
+                Error::new(
+                    ErrorCode::Busy,
+                    "event batch could not enter the request queue",
+                )
+            } else {
+                error
+            }
+        })?;
+        let value = match self.call_prepared(prepared, deadline, permit).await {
             Ok(value) => value,
             Err(error) if store_writer_recovering(&error) => return Err(error),
             Err(error) if child_gap_pending(&error) => return Err(error),
             Err(error) if is_definite_batch_rejection(error.code.as_str()) => {
                 return Err(error.with_where("plugin.events.put"));
             }
-            Err(_) => return Err(self.lost_ack()),
+            Err(_) => return Err(self.lost_batch_ack()),
         };
-        let received: [u8; 32] =
-            serde_json::from_value(value["batch_digest"].clone()).map_err(|_| self.lost_ack())?;
+        let received: [u8; 32] = serde_json::from_value(value["batch_digest"].clone())
+            .map_err(|_| self.lost_batch_ack())?;
         if received != digest {
-            return Err(self.lost_ack());
+            return Err(self.lost_batch_ack());
         }
-        serde_json::from_value(value).map_err(|_| self.lost_ack())
+        serde_json::from_value(value).map_err(|_| self.lost_batch_ack())
     }
 
-    fn lost_ack(&self) -> Error {
-        self.client.retire();
+    fn lost_batch_ack(&self) -> Error {
+        self.retire();
         Error::new(
             ErrorCode::Unknown,
             "event batch acknowledgement unavailable",
@@ -946,4 +981,156 @@ pub fn is_definite_batch_rejection(code: &str) -> bool {
             | "not_allowed"
             | "stale_generation"
     )
+}
+
+#[cfg(test)]
+mod runtime_receipt_tests {
+    use super::*;
+    use eliot_core::{ExecutionScope, NativeEvent, SecretPolicy};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct JournalFile(std::path::PathBuf);
+
+    impl Drop for JournalFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Receipt {
+        Exact,
+        WrongPermission,
+        WrongWake,
+    }
+
+    async fn check_receipt(kind: Receipt) {
+        let scope = ExecutionScope::AgentGeneration {
+            agent_id: "a1".to_owned(),
+            generation: 1,
+        };
+        let binding = journal::Binding {
+            scope,
+            start_op_id: ulid::Ulid::generate().to_string(),
+            start_rev: None,
+        };
+        let path = JournalFile(binding.path(&std::env::temp_dir()).unwrap());
+        let durable = journal::Journal::open(path.0.clone(), binding, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let (plugin_io, host_io) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(plugin_io);
+        let mut peer = Peer::from_io(read, write);
+        let client = peer.client();
+        let (attached, subscription) = watch::channel(Some(client.clone()));
+        let mut sink = CommitSink::new(client, "fixture-credential");
+        sink.bind_agent_journal(durable.clone(), subscription, SecretPolicy::default());
+        let (event_kind, data) = if matches!(kind, Receipt::WrongWake) {
+            (
+                "turn.started",
+                json!({"turn_id":"t1","native_trigger":"fixture","command_id":null}),
+            )
+        } else {
+            ("request.opened", json!({"turn_id":"t1","request_id":"r1"}))
+        };
+        let batch = SourceBatch {
+            batch_id: ulid::Ulid::generate().to_string(),
+            agent_id: "a1".to_owned(),
+            generation: 1,
+            source: "stream".to_owned(),
+            events: vec![NativeEvent {
+                kind: event_kind.to_owned(),
+                native_id: "fixture-native-event".to_owned(),
+                data,
+                ts: None,
+            }],
+            cursor: Some("c1".to_owned()),
+        };
+        let expected_digest = journal::digest(&batch_params(&batch).unwrap()).unwrap();
+        let _attached = attached;
+        let reader = tokio::spawn(async move { peer.next_request().await });
+        let host = tokio::spawn(async move {
+            let mut io = BufReader::new(host_io);
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let request: RpcRequest = serde_json::from_str(&line).unwrap();
+            assert_eq!(request.method, "events.put");
+            let mut wire = request.params;
+            let object = wire.as_object_mut().unwrap();
+            assert_eq!(object.remove("credential").unwrap(), "fixture-credential");
+            assert!(object.remove("runtime_source_frame").unwrap().is_u64());
+            assert_eq!(journal::digest(&wire).unwrap(), expected_digest);
+            let mut ack =
+                json!({"first_seq":41,"last_seq":41,"cursor":"c1","batch_digest":expected_digest});
+            match kind {
+                Receipt::Exact => {
+                    ack["permission_refusal"] = json!({
+                        "agent_id":"a1","generation":1,"request_id":"r1","turn_id":"t1",
+                        "message":"fixture policy"
+                    });
+                }
+                Receipt::WrongPermission => {
+                    ack["permission_refusal"] = json!({
+                        "agent_id":"a1","generation":2,"request_id":"r1","turn_id":"t1",
+                        "message":"fixture policy"
+                    });
+                }
+                Receipt::WrongWake => {
+                    ack["native_wake_cancel"] =
+                        json!({"turn_id":"another-turn","reason":"fixture","message":"fixture"});
+                }
+            }
+            io.get_mut()
+                .write_all(
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&RpcResponse::success(request.id, ack)).unwrap()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            sink.commit(batch, Instant::now() + std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("receipt fixture must not block");
+        host.await.unwrap();
+        reader.abort();
+        let pending = durable.pending().await.unwrap();
+        match kind {
+            Receipt::Exact => {
+                assert_eq!(outcome.unwrap().last_seq, 41);
+                assert!(pending.is_empty());
+            }
+            _ => {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unknown);
+                assert_eq!(
+                    &*error.message,
+                    "native event acknowledgement binding is invalid"
+                );
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].1, expected_digest);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_permission_ack_settles_the_durable_frame() {
+        check_receipt(Receipt::Exact).await;
+    }
+
+    #[tokio::test]
+    async fn foreign_permission_generation_keeps_the_durable_frame() {
+        check_receipt(Receipt::WrongPermission).await;
+    }
+
+    #[tokio::test]
+    async fn foreign_wake_turn_keeps_the_durable_frame() {
+        check_receipt(Receipt::WrongWake).await;
+    }
 }
