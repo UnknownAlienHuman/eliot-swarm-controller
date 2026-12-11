@@ -2060,8 +2060,8 @@ impl Store {
     }
 
     /// Return a bounded ordered page of unknown-reset holds due for an
-    /// automatic native probe. The Store transaction that admits each
-    /// linked probe SEND claims the scope before any process is spawned.
+    /// scheduled recovery. Only the Store can claim a linked probe SEND
+    /// before its process is spawned.
     pub fn due_provider_probes(
         &self,
         now: i64,
@@ -2079,12 +2079,11 @@ impl Store {
                 "SELECT scope, probe_profile, task_only FROM provider_holds
                  WHERE state = 'held' AND probe_command IS NULL AND task_probe_op IS NULL
                    AND kind IN ('rate_limit','quota','outage','breaker') AND retry_after IS NULL
-                   AND ((next_probe_at IS NOT NULL AND next_probe_at <= ?1)
-                     OR (next_probe_at IS NULL AND automatic_probes >= ?3))
+                   AND next_probe_at <= ?1
                    AND ((task_only=0 AND probe_profile IS NOT NULL)
-                     OR (task_only=1 AND scope IN (SELECT key FROM json_each(?5))))
+                     OR (task_only=1 AND scope IN (SELECT key FROM json_each(?4))))
                    AND probe_outcome_unknown = 0
-                   AND (updated_at < next_probe_at OR updated_at <= ?4)
+                   AND (updated_at < next_probe_at OR updated_at <= ?3)
                  ORDER BY next_probe_at, scope LIMIT ?2",
             )
             .map_err(sql_error!())?;
@@ -2093,7 +2092,6 @@ impl Store {
                 params![
                     now,
                     limit as i64,
-                    core::MAX_AUTOMATIC_PROVIDER_PROBES,
                     now.saturating_sub(BACKGROUND_PROBE_DEFER_MS),
                     encode_json(&routes_by_scope)?,
                 ],
