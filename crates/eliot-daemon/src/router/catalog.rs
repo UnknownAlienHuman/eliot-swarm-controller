@@ -1691,14 +1691,15 @@ impl Router {
                 route_verified,
             });
         }
-        if HarnessCapabilities::of(&harness).reader_executable_discovery {
+        let capabilities = HarnessCapabilities::of(&harness);
+        if capabilities.reader_executable_discovery {
             let candidate = self
                 .catalog_profile_command(&label, &harness, profile["cmd"].as_str(), deadline)
                 .await?;
             crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
         }
-        let retained_quota = HarnessCapabilities::of(&harness).retained_quota;
-        let cache_key = if retained_quota.is_some() {
+        let retained_quota = capabilities.retained_quota;
+        let cache_scope = if retained_quota.is_some() {
             None
         } else {
             model_source_identity(
@@ -1708,7 +1709,30 @@ impl Router {
                 &route.environment,
             )
         };
-        let route_verified = cache_key.is_some();
+        let route_verified = cache_scope.is_some();
+        let cache_key = match cache_scope {
+            Some(scope) if capabilities.reader_executable_discovery => {
+                let program = profile["cmd"].as_str().map(str::to_owned);
+                let executable = crate::adhoc::blocking_discovery(deadline, move || {
+                    let program = program.as_deref()?;
+                    if !std::path::Path::new(program).is_absolute() {
+                        return None;
+                    }
+                    crate::adhoc::VersionKey::read(program, None)
+                })
+                .await?
+                .ok_or_else(quota_source_changed)?;
+                Some(QuotaCacheKey {
+                    scope,
+                    executable: Some(executable),
+                })
+            }
+            Some(scope) => Some(QuotaCacheKey {
+                scope,
+                executable: None,
+            }),
+            None => None,
+        };
         if let Some(key) = &cache_key {
             let cache = self.inner.catalog_cache.lock_recover();
             if let Some(hit) = cache.get_quota(key, now_ms(), auth_revision)? {
@@ -1804,6 +1828,12 @@ impl Router {
         }
         request.validate_response(&response)?;
         if let Some(key) = cache_key {
+            if let Some(executable) = key.executable.clone()
+                && !crate::adhoc::blocking_discovery(deadline, move || executable.is_current())
+                    .await?
+            {
+                return Err(quota_source_changed());
+            }
             let mut cache = self.inner.catalog_cache.lock_recover();
             cache.insert_quota(key, response.clone(), auth_revision)?;
         }
@@ -3040,7 +3070,7 @@ pub(crate) struct CatalogCache {
     models: HashMap<ModelsCacheKey, HarnessModelsResponse>,
     model_reads: HashMap<ModelsCacheKey, ModelRead>,
     discovery: HashMap<(String, CatalogDiscoverySource), DiscoveryGate>,
-    quotas: HashMap<ModelSourceIdentity, HarnessQuotaResponse>,
+    quotas: HashMap<QuotaCacheKey, HarnessQuotaResponse>,
     aggregate: Option<Arc<CachedAggregate>>,
     seed: Option<PersistedCatalogue>,
     aggregate_failure: Option<DiscoveryFailure>,
@@ -3274,6 +3304,12 @@ impl PersistedCatalogue {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+struct QuotaCacheKey {
+    scope: ModelSourceIdentity,
+    executable: Option<crate::adhoc::VersionKey>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct ModelsCacheKey {
     scope: ModelSourceIdentity,
     executable: crate::adhoc::VersionKey,
@@ -3383,7 +3419,7 @@ impl CatalogCache {
 
     fn get_quota(
         &self,
-        key: &ModelSourceIdentity,
+        key: &QuotaCacheKey,
         now: i64,
         auth_revision: u64,
     ) -> Result<Option<HarnessQuotaResponse>> {
@@ -3400,7 +3436,7 @@ impl CatalogCache {
     /// display is for operators, the key is for cache correctness.
     fn insert_quota(
         &mut self,
-        key: ModelSourceIdentity,
+        key: QuotaCacheKey,
         entry: HarnessQuotaResponse,
         auth_revision: u64,
     ) -> Result<()> {
@@ -3846,7 +3882,7 @@ fn evict_models(map: &mut HashMap<ModelsCacheKey, HarnessModelsResponse>, now: i
     }
 }
 
-fn evict_quotas(map: &mut HashMap<ModelSourceIdentity, HarnessQuotaResponse>, now: i64) {
+fn evict_quotas(map: &mut HashMap<QuotaCacheKey, HarnessQuotaResponse>, now: i64) {
     if map.len() < MAX_CACHED_SCOPES {
         return;
     }
@@ -3899,14 +3935,8 @@ mod live_catalogue_deadline_tests {
 mod quota_auth_revision_tests {
     use super::*;
 
-    #[test]
-    fn quota_reads_cannot_cross_a_login_invalidation() {
-        let mut cache = CatalogCache::default();
-        let source = ModelSourceIdentity {
-            scope: "fixture-source".to_owned(),
-            pinned_route: false,
-        };
-        let mut reply = HarnessQuotaResponse {
+    fn quota_fixture_reply() -> HarnessQuotaResponse {
+        HarnessQuotaResponse {
             harness: "fixture-harness".to_owned(),
             scope: "fixture-scope".to_owned(),
             fetched_at_ms: 100,
@@ -3918,7 +3948,62 @@ mod quota_auth_revision_tests {
             effective_reserve_percent: 0,
             reserve_readback: None,
             observed_usage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reader_replacement_changes_the_verified_quota_key() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let file = Scratch(
+            std::env::temp_dir().join(format!("swarm-quota-reader-{}", ulid::Ulid::generate())),
+        );
+        std::fs::write(&file.0, b"first").unwrap();
+        let path = file.0.to_str().unwrap();
+        let before = crate::adhoc::VersionKey::read(path, None).unwrap();
+
+        let mut cache = CatalogCache::default();
+        let revision = cache.auth_revision;
+        let scope = ModelSourceIdentity {
+            scope: "fixture-source".to_owned(),
+            pinned_route: false,
         };
+        let old = QuotaCacheKey {
+            scope: scope.clone(),
+            executable: Some(before.clone()),
+        };
+        cache
+            .insert_quota(old.clone(), quota_fixture_reply(), revision)
+            .unwrap();
+        assert!(cache.get_quota(&old, 101, revision).unwrap().is_some());
+        assert!(before.is_current());
+
+        std::fs::write(&file.0, b"changed reader contents").unwrap();
+        let after = crate::adhoc::VersionKey::read(path, None).unwrap();
+        let fresh = QuotaCacheKey {
+            scope,
+            executable: Some(after.clone()),
+        };
+        assert!(!before.is_current());
+        assert!(after.is_current());
+        assert!(cache.get_quota(&fresh, 101, revision).unwrap().is_none());
+    }
+
+    #[test]
+    fn quota_reads_cannot_cross_a_login_invalidation() {
+        let mut cache = CatalogCache::default();
+        let source = QuotaCacheKey {
+            scope: ModelSourceIdentity {
+                scope: "fixture-source".to_owned(),
+                pinned_route: false,
+            },
+            executable: None,
+        };
+        let mut reply = quota_fixture_reply();
         let previous = cache.auth_revision;
         cache
             .insert_quota(source.clone(), reply.clone(), previous)
