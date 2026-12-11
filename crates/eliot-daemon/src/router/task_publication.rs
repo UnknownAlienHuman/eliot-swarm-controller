@@ -67,19 +67,19 @@ impl Router {
                     running.remove(&repository);
                 }
                 received = events.recv(), if events_open => match received {
-                    Ok(event) if event.kind == "task.review_accepted" && event.source == "daemon"
+                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green") && event.source == "daemon"
                         && running.len() < MAX_REPOSITORIES
                         && !*shutdown.borrow()
                         && (0..RECHECK_INTERVAL.as_millis() as i64).contains(&now_ms().saturating_sub(event.ts)) =>
                     {
-                        let work = self.inner.store.lock().await.reviewed_publication_work(
+                        let work = self.inner.store.lock().await.publication_wake_work(
                             &event, |common_dir| !running.contains_key(common_dir),
                         );
                         // Hints do not replace the scheduled recovery path.
-                        if let Ok(Some((work, reviewed))) = work
+                        if let Ok(Some((work, hinted, check_ticket))) = work
                             && !*shutdown.borrow()
                         {
-                            self.spawn_publication_work(work, Some(reviewed), &shutdown, &mut workers, &mut running);
+                            self.spawn_publication_work(work, Some(hinted), check_ticket, &shutdown, &mut workers, &mut running);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
@@ -145,7 +145,7 @@ impl Router {
             if !recovering {
                 *last_repository = Some(repository.to_owned());
             }
-            self.spawn_publication_work(work, None, shutdown, workers, running);
+            self.spawn_publication_work(work, None, None, shutdown, workers, running);
         }
         Ok(())
     }
@@ -153,7 +153,8 @@ impl Router {
     fn spawn_publication_work(
         &self,
         work: TaskPublicationWork,
-        reviewed: Option<TaskPublicationCandidate>,
+        hinted: Option<TaskPublicationCandidate>,
+        check_ticket: Option<i64>,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<String>,
         running: &mut HashMap<String, bool>,
@@ -185,7 +186,14 @@ impl Router {
                     ..
                 } => {
                     let result = router
-                        .start_publication(&task_id, &project_id, &repository, reviewed, shutdown)
+                        .start_publication(
+                            &task_id,
+                            &project_id,
+                            &repository,
+                            hinted,
+                            check_ticket,
+                            shutdown,
+                        )
                         .await;
                     (task_id, result)
                 }
@@ -209,7 +217,8 @@ impl Router {
         task: &str,
         project: &str,
         repository: &str,
-        reviewed: Option<TaskPublicationCandidate>,
+        hinted: Option<TaskPublicationCandidate>,
+        check_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let candidate = match self.inner.store.lock().await.integration_candidate(task) {
@@ -217,14 +226,18 @@ impl Router {
             Err(error) if publication_preflight_wait(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if reviewed.is_some_and(|reviewed| reviewed != candidate) {
+        if hinted.is_some_and(|hinted| hinted != candidate) {
             return Ok(());
         }
         match self
-            .prepare_publication(&candidate, project, repository)
+            .prepare_publication(&candidate, project, repository, check_ticket)
             .await
         {
-            Ok(step) => self.advance_publication(step, shutdown).await,
+            Ok(Some(step)) => self.advance_publication(step, shutdown).await,
+            Ok(None) => Ok(()),
+            // Only a normally scheduled preflight may record an unadmitted
+            // wait; an old check hint need not still own this queue ticket.
+            Err(error) if check_ticket.is_some() && publication_preflight_wait(&error) => Ok(()),
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
@@ -244,7 +257,8 @@ impl Router {
         candidate: &TaskPublicationCandidate,
         project: &str,
         repository: &str,
-    ) -> Result<TaskIntegrationStep> {
+        check_ticket: Option<i64>,
+    ) -> Result<Option<TaskIntegrationStep>> {
         let registration = {
             let store = self.inner.store.lock().await;
             let registration = store
@@ -271,9 +285,13 @@ impl Router {
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
-        let event = store.plan_task_integration(&id, candidate, &transport, now_ms())?;
+        let Some(event) =
+            store.plan_task_integration(&id, candidate, &transport, check_ticket, now_ms())?
+        else {
+            return Ok(None);
+        };
         self.publish_locked(&[event]);
-        store.integration_step(&id)
+        store.integration_step(&id).map(Some)
     }
 
     async fn advance_publication(
