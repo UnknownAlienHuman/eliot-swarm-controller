@@ -340,52 +340,38 @@ impl OpenCodeHttp {
 
     /// `GET /api/session/{id}`: exact session readback.
     pub async fn get_session(&self, session_id: &str, deadline: Instant) -> Result<SessionInfo> {
-        let path = format!(
-            "/api/session/{}",
-            verified_segment(session_id).map_err(|_| {
-                Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
-            })?
-        );
-        let response = self
-            .send(reqwest::Method::GET, &path, &[], None, deadline)
-            .await
-            .map_err(readback_outcome_as_error)?;
-        if response.status == 200 {
-            let envelope: DataEnvelope<SessionInfo> = serde_json::from_slice(&response.body)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "OpenCode session readback was invalid",
-                    )
-                })?;
-            return Ok(envelope.data);
+        let response = self.session_readback(session_id, deadline).await?;
+        if response.status != 200 {
+            return Err(readback_error("session", &response));
         }
-        Err(readback_error("session", &response))
+        decode_session(&response.body)
     }
 
-    /// Exact absence readback: `Ok(true)` on a 404, `Ok(false)` on
-    /// 200, `Err` on anything ambiguous (a transport failure never proves
-    /// absence). The installed server answers a missing session with an
-    /// EMPTY 404 on every session route; a tagged `SessionNotFoundError`
-    /// body proves the same absence where one is sent.
-    pub async fn session_absent(&self, session_id: &str, deadline: Instant) -> Result<bool> {
+    /// One read establishes whether the exact retained session exists.
+    /// Only a native 404 proves absence; transport and parse errors do not.
+    pub async fn get_retained_session(
+        &self,
+        session_id: &str,
+        deadline: Instant,
+    ) -> Result<Option<SessionInfo>> {
+        let response = self.session_readback(session_id, deadline).await?;
+        match response.status {
+            200 => decode_session(&response.body).map(Some),
+            404 => Ok(None),
+            _ => Err(readback_error("session absence", &response)),
+        }
+    }
+
+    async fn session_readback(&self, session_id: &str, deadline: Instant) -> Result<RawResponse> {
         let path = format!(
             "/api/session/{}",
             verified_segment(session_id).map_err(|_| {
                 Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
             })?
         );
-        let response = self
-            .send(reqwest::Method::GET, &path, &[], None, deadline)
+        self.send(reqwest::Method::GET, &path, &[], None, deadline)
             .await
-            .map_err(readback_outcome_as_error)?;
-        if response.status == 200 {
-            return Ok(false);
-        }
-        if response.status == 404 {
-            return Ok(true);
-        }
-        Err(readback_error("session absence", &response))
+            .map_err(readback_outcome_as_error)
     }
 
     /// One `GET /api/session` (`session.list`) page on this client's owned
@@ -1296,6 +1282,17 @@ fn encode_query(pairs: &[(&str, &str)]) -> String {
     out
 }
 
+fn decode_session(body: &[u8]) -> Result<SessionInfo> {
+    serde_json::from_slice::<DataEnvelope<SessionInfo>>(body)
+        .map(|envelope| envelope.data)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "OpenCode session readback was invalid",
+            )
+        })
+}
+
 fn readback_error(what: &str, response: &RawResponse) -> Error {
     let tag = serde_json::from_slice::<ErrorBody>(&response.body)
         .ok()
@@ -1355,6 +1352,80 @@ async fn pump_sse(
             if frames.send(frame).await.is_err() {
                 return;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_session_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn retained_session_reads_once_and_only_404_proves_absence() {
+        use std::time::Duration;
+        let directory = std::env::current_dir().expect("fixture directory");
+        for (status, body) in [
+            (200, r#"{"data":{"id":"fixture-session"}}"#),
+            (404, ""),
+            (503, "{}"),
+            (200, "not a session envelope"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .expect("private loopback listener");
+            let port = listener.local_addr().unwrap().port();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut wire = BufReader::new(socket);
+                let mut request = String::new();
+                wire.read_line(&mut request).await.unwrap();
+                assert_eq!(
+                    request.trim_end(),
+                    "GET /api/session/fixture-session HTTP/1.1"
+                );
+                let mut auth = false;
+                loop {
+                    request.clear();
+                    assert_ne!(wire.read_line(&mut request).await.unwrap(), 0);
+                    if request == "\r\n" {
+                        break;
+                    }
+                    auth |= request
+                        .to_ascii_lowercase()
+                        .starts_with("authorization: basic ");
+                }
+                assert!(auth, "the single read must retain authentication");
+                let response = format!(
+                    "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                wire.get_mut().write_all(response.as_bytes()).await.unwrap();
+                drop(wire);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                        .await
+                        .is_err(),
+                    "reader opened a second connection"
+                );
+            });
+            let client =
+                OpenCodeHttp::new(port, "fixture-password".to_owned(), &directory).unwrap();
+            let outcome = client
+                .get_retained_session("fixture-session", Instant::now() + Duration::from_secs(2))
+                .await;
+            match (status, body) {
+                (200, value) if value.starts_with('{') => {
+                    assert_eq!(outcome.unwrap().unwrap().id, "fixture-session");
+                }
+                (404, _) => assert!(outcome.unwrap().is_none()),
+                _ => assert_eq!(outcome.unwrap_err().code, ErrorCode::NativeReadback),
+            }
+            tokio::time::timeout(Duration::from_secs(3), peer)
+                .await
+                .expect("loopback peer is bounded")
+                .expect("loopback peer assertions");
         }
     }
 }
