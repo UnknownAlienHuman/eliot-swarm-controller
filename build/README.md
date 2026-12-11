@@ -1,38 +1,19 @@
 # Build support
 
-`git_identity.rs` and `windows_resources.rs` are included by crate build scripts.
+The release build scripts reuse the Git identity and Windows resource helpers in this directory. The standalone dev checker is not part of the Swarm release.
 
 ## Project check
 
-`python build/check.py [base-commit]` is the project check. It needs Python 3.9 or newer and
-the Rust toolchain, on Windows or Linux; no shell is required.
+From the checkout, use the pinned Rust toolchain and Git:
 
-The base is the argument, or `ELIOT_TASK_BASE` when no argument is given. It is
-resolved once to a full commit id, and that id is used for the whole run. The check
-fails without a base.
+`cargo run --locked -p swarm-dev -- project-check origin/main`
 
-Cargo output is isolated from parent `.cargo/config.toml` settings. When
-`ELIOT_ARTIFACT_ROOT` is set, the check uses `<artifact-root>/target` and clears
-`RUSTC_WRAPPER`; without it, the check uses the worktree's ignored `target/project-check/` and
-also clears the wrapper.
+The optional base argument takes precedence over `ELIOT_TASK_BASE`. The checker resolves it once to a full Git commit ID and refuses to proceed without a valid base. It runs workspace formatting and strict Clippy on the changed Cargo packages. Use `project-check --build` when the check must also compile and link all targets of each changed package before Clippy. Tests and a whole-workspace build are not defaults.
 
-Changed files are everything that differs from the base: commits since it, staged and
-unstaged edits, and untracked files that are not ignored. Git output is NUL-delimited
-and renames are not followed.
+Selection includes committed, staged, unstaged and non-ignored untracked paths relative to the base. Git paths are NUL-delimited and renames are not followed. Each path belongs to the deepest containing manifest directory from locked Cargo metadata. Changes to root Cargo/toolchain/lint files, `.cargo/`, a top-level Rust build helper or the dev checker select every workspace member. If no member changed, only formatting runs.
 
-Each changed file is mapped to the workspace member whose manifest directory contains
-it, using the longest match. Members come from `cargo metadata --no-deps --locked`.
+## Task and integration checks
 
-A change to the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`,
-anything under `.cargo/`, or a top-level `build/*.rs` selects every workspace member.
-Changes that touch no member run only the fmt check.
+Build the dev executable from the intended revision with `cargo build --locked --release -p swarm-dev`. Configure the existing check to run its trusted absolute executable path with `project-check --build`; use the native `.exe` on Windows. The runner passes argv directly, so the recipe needs no shell expansion or unverified PATH lookup for the checker. The command still needs the configured Git and pinned Rust tools; it does not install them or change the daemon.
 
-Steps, stopping at the first failure:
-
-1. `cargo fmt --check` for the workspace.
-2. For each selected package, in name order: `cargo build --locked -p <pkg> --all-targets`,
-   then `cargo clippy --locked -p <pkg> --all-targets -- -D warnings`.
-
-```sh
-python build/check.py origin/main
-```
+The Task runner supplies `ELIOT_TASK_BASE` and its artifact root. Child Cargo commands use `<artifact-root>/target` and clear `RUSTC_WRAPPER`. Integration supplies the retained base and private Git index, with no artifact root. The same checker uses `target/project-check` inside the retained scratch checkout; its output stays under the existing integration lease and cleanup. The standalone executable matters here: bootstrapping with `cargo run` inside the retained command would invoke Cargo before the checker applies this isolation.

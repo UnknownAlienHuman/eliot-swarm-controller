@@ -96,6 +96,7 @@ pub(crate) fn historical(ws: &Workspace, revision: &str, directories: &[&str]) -
 // The same offset-preserving lexer supplies SCC/code-map code and Store SQL literals.
 pub(crate) struct Lexed {
     pub(crate) code: String,
+    pub(crate) legacy_disposition_projection: bool,
     pub(crate) strings: Vec<(usize, std::ops::Range<usize>, bool)>,
 }
 
@@ -107,6 +108,7 @@ fn lex(text: &str) -> Result<Lexed> {
     });
     let mut code = text.as_bytes().to_vec();
     let mut strings = Vec::new();
+    let mut legacy_disposition_projection = false;
     let mut offset = 0;
     while let Some(matched) = BOUNDARY.captures_at(text, offset) {
         let token = matched.get(0).expect("whole match");
@@ -122,6 +124,7 @@ fn lex(text: &str) -> Result<Lexed> {
                 match window {
                     b"/*" => {
                         depth += 1;
+                        legacy_disposition_projection = true;
                         end += 2;
                     }
                     b"*/" => {
@@ -137,6 +140,9 @@ fn lex(text: &str) -> Result<Lexed> {
                 + text[end..]
                     .find(&closing)
                     .ok_or("unclosed Rust raw string")?;
+            let body = &text[end..stop];
+            legacy_disposition_projection |= body.contains('"')
+                || body.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 != 0;
             strings.push((start, end..stop, true));
             end = stop + closing.len();
         } else if token.as_str() == "\"" {
@@ -161,6 +167,7 @@ fn lex(text: &str) -> Result<Lexed> {
     }
     Ok(Lexed {
         code: String::from_utf8(code)?,
+        legacy_disposition_projection,
         strings,
     })
 }
@@ -298,14 +305,31 @@ pub(crate) fn report(
     revision: Option<&str>,
 ) -> Result<()> {
     let ws = Workspace::discover()?;
-    let path = Path::new(directory).canonicalize()?;
+    // Historical analysis can name a directory no longer in the working tree.
+    let input = std::path::absolute(directory)?;
+    let path = if revision.is_some() && !input.exists() {
+        input
+            .ancestors()
+            .find_map(|ancestor| {
+                let retained = ancestor.canonicalize().ok()?;
+                Some(retained.join(input.strip_prefix(ancestor).ok()?))
+            })
+            .ok_or("historical Rust source path has no existing ancestor")?
+    } else {
+        input.canonicalize()?
+    };
     let directory = path
         .strip_prefix(&ws.root)?
         .to_str()
         .ok_or("non-UTF-8 source directory")?
         .replace('\\', "/");
     let files = if let Some(revision) = revision {
-        historical(&ws, revision, &[&directory])?
+        let commit = ws.commit(revision.as_ref())?;
+        let found = ws.capture("git", &["cat-file", "-t", &format!("{commit}:{directory}")])?;
+        if found != b"tree\n" {
+            return Err("historical Rust source must be a directory".into());
+        }
+        historical(&ws, &commit, &[&directory])?
     } else {
         if !path.is_dir() {
             return Err("Rust source must be a directory".into());

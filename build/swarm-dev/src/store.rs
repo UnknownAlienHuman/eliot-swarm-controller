@@ -606,14 +606,9 @@ pub(crate) fn check(ws: &Workspace, files: &Sources, base: &str) -> Result<(usiz
 
 pub(crate) fn report(base: &str) -> Result<()> {
     let ws = Workspace::discover()?;
-    let base_ref = format!("{base}^{{commit}}");
-    let resolved = ws.capture(
-        "git",
-        &["rev-parse", "--verify", "--end-of-options", &base_ref],
-    )?;
-    let base = std::str::from_utf8(&resolved)?.trim_end();
+    let base = ws.commit(base.as_ref())?;
     let files = source::current(&ws.root, &["crates/eliot-store", "crates/eliot-daemon"])?;
-    let (_, errors) = check(&ws, &files, base)?;
+    let (_, errors) = check(&ws, &files, &base)?;
     for error in &errors {
         eprintln!("Store ownership: {error}");
     }

@@ -47,7 +47,7 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
       - name: Scoped Clippy and static checks
-        run: cargo clippy --locked --all-targets -p eliot -p eliot-core -p eliot-client -p eliot-store -p eliot-plugin -p eliot-daemon -p eliot-plugin-codex -p eliot-plugin-muse -p eliot-plugin-claude -p eliot-plugin-opencode -p eliot-plugin-antigravity -p swarm-desktop -- -D warnings
+        run: cargo clippy --locked --all-targets -p swarm-dev -p eliot -p eliot-core -p eliot-client -p eliot-store -p eliot-plugin -p eliot-daemon -p eliot-plugin-codex -p eliot-plugin-muse -p eliot-plugin-claude -p eliot-plugin-opencode -p eliot-plugin-antigravity -p swarm-desktop -- -D warnings
       - name: Static compilation of maintained packages (all targets)
         if: inputs.full_validation == true
         # CI enforces static validation only; runtime qualification is actual installed

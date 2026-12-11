@@ -149,7 +149,33 @@ fn type_name(raw: &str) -> String {
 
 fn inspect(source: &Source) -> Result<Info> {
     let raw = source.raw.as_str();
-    let code = source.rust()?.code.as_str();
+    let indexed = source.rust()?;
+    // Preserve the donor disposition lens when lexical boundaries differ.
+    // SCC and Store use the accurate shared index; only code-map resolution uses this view.
+    let projected = if indexed.legacy_disposition_projection {
+        let quoted = re!(r#"(?s)//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])'|"(?:\\.|[^"\\])*""#);
+        quoted.replace_all(raw, |m: &regex::Captures<'_>| {
+            let token = &m[0];
+            if token.starts_with("//") {
+                String::new()
+            } else if token.starts_with("/*") {
+                token
+                    .chars()
+                    .map(|ch| if ch == '\n' { ch } else { ' ' })
+                    .collect()
+            } else if token.starts_with('\'') {
+                "''".into()
+            } else {
+                format!(
+                    "\"\"{}",
+                    "\n".repeat(token.bytes().filter(|byte| *byte == b'\n').count())
+                )
+            }
+        })
+    } else {
+        std::borrow::Cow::Borrowed(indexed.code.as_str())
+    };
+    let code = projected.as_ref();
     let newlines: Vec<_> = code.match_indices('\n').map(|(i, _)| i).collect();
     let line = |i| newlines.partition_point(|nl| *nl < i) + 1;
     let mut info = Info::default();
@@ -191,7 +217,11 @@ fn inspect(source: &Source) -> Result<Info> {
     }
     for implementation in re!(r"\bimpl\s+([^{}]+)\{").captures_iter(&text) {
         let start = implementation.get(0).expect("whole match").end();
-        let end = brace_end(&text, start - 1)?;
+        let end = match brace_end(&text, start - 1) {
+            Ok(end) => end,
+            Err(_) if indexed.legacy_disposition_projection => text.len(),
+            Err(error) => return Err(error),
+        };
         let name = type_name(
             implementation[1]
                 .trim()
@@ -292,7 +322,11 @@ fn inspect(source: &Source) -> Result<Info> {
         info.path_mods.push((
             bare(&m[2]).into(),
             m[1].into(),
-            line(m.get(2).expect("module name").start()),
+            raw.as_bytes()[..m.get(2).expect("module name").start()]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1,
         ));
     }
     for m in re!(r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+((?:r#)?\w+)\s*;").captures_iter(code)

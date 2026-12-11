@@ -1289,7 +1289,7 @@ that branch's check unconfirmed. Unconfirmed effects retain their `unknown` stat
 
 Store commits the integration's scratch and process custody before mutation. Startup and
 the next integration request reconcile interrupted scratch after process exit is proven.
-The integration check receives no `ELIOT_ARTIFACT_ROOT`; `build/check.py` therefore puts
+The integration check receives no `ELIOT_ARTIFACT_ROOT`; `swarm-dev project-check --build` therefore puts
 Cargo output in `target/project-check` under the temporary checkout. That checkout is
 inside the unique integration scratch root, which reconciliation removes only after
 integration process custody is proven closed. A pending cleanup retains the scratch and

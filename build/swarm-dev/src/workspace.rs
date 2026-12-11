@@ -92,6 +92,27 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn commit(&self, requested: &OsStr) -> Result<String> {
+        let mut revision = requested.to_os_string();
+        revision.push("^{commit}");
+        let resolved = self.capture(
+            "git",
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("--end-of-options"),
+                &revision,
+            ],
+        )?;
+        let oid = std::str::from_utf8(&resolved)?.trim_end();
+        if matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(oid.into())
+        } else {
+            Err("Git did not return a full commit ID".into())
+        }
+    }
+
     pub(crate) fn metadata(&self) -> Result<Metadata> {
         let metadata: Metadata = serde_json::from_slice(&self.capture(
             "cargo",
@@ -119,9 +140,7 @@ fn git_path(bytes: &[u8]) -> Result<&OsStr> {
 fn shared(path: &Path) -> bool {
     matches!(
         path.to_str(),
-        Some(
-            "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml" | "clippy.toml" | "build/check.py"
-        )
+        Some("Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml" | "clippy.toml")
     ) || path.starts_with(".cargo")
         || path.starts_with("build/swarm-dev")
         || (path.parent() == Some(Path::new("build")) && path.extension() == Some(OsStr::new("rs")))
@@ -174,34 +193,17 @@ pub(crate) fn project_check(requested: Option<OsString>, build: bool) -> Result<
             ws.root.join("target/project-check")
         },
     );
-    let mut revision = requested.clone();
-    revision.push("^{commit}");
-    let resolved = ws
-        .capture(
-            "git",
-            &[
-                OsStr::new("rev-parse"),
-                OsStr::new("--verify"),
-                OsStr::new("--quiet"),
-                OsStr::new("--end-of-options"),
-                &revision,
-            ],
+    let base = ws.commit(&requested).map_err(|_| {
+        format!(
+            "project check: not a commit: {}",
+            requested.to_string_lossy()
         )
-        .map_err(|_| {
-            format!(
-                "project check: not a commit: {}",
-                requested.to_string_lossy()
-            )
-        })?;
-    let base = std::str::from_utf8(&resolved)?.trim_end();
-    if !(matches!(base.len(), 40 | 64) && base.bytes().all(|byte| byte.is_ascii_hexdigit())) {
-        return Err("project check: Git did not return a full commit ID".into());
-    }
+    })?;
     println!("== base: {base}");
     ws.execute("cargo", &["fmt", "--check"])?;
     let tracked = ws.capture(
         "git",
-        &["diff", "--no-renames", "--name-only", "-z", base, "--"],
+        &["diff", "--no-renames", "--name-only", "-z", &base, "--"],
     )?;
     let untracked = ws.capture("git", &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let paths = tracked

@@ -2,11 +2,11 @@
 
 > Целевые контракты автоматов, сверенные и уточнённые 02.12.2026. Общая суть — [ARCHITECTURE.md](../ARCHITECTURE.md), связи — [GRAPH.md](../GRAPH.md), навигация — [INDEX.md](../INDEX.md).
 
-**Зачем.** Точные форматы и переходы, на которые опираются контроллеры, runtime и интегратор. Это единственное место, где перечислены события Task, канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate, счётчики и причины остановок. Скрипт [check.py](../tools/check.py) читает таблицы прямо из этого файла.
+**Зачем.** Точные форматы и переходы, на которые опираются контроллеры, runtime и интегратор. Это единственное место, где перечислены события Task, канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate, счётчики и причины остановок. Команда `swarm-dev automata` читает таблицы прямо из этого файла.
 
 **Владеет.** Формат task.md; строка Task в Store; таблица событий Task; переходы Task, Attempt, Delivery, IntegrationStep, Gate; fencing по rev/gen/attempt_id; scoped outbox команд Runtime; счётчики Task и правила их сброса; жизненные циклы CheckRun и Workspace; закрытые списки видов Gate и причин Stop; правила subject для Verdict и времени.
 
-**Input and output.** The Markdown tables define the canonical transitions. `check.py` verifies their structure and can compare the implemented Task and Attempt lifecycle rows with the compiled admission reducer. The Task event table defines allowed sources. An event outside its allowed states returns `transition_not_allowed` without changing Task, Attempt, counters or outbox. Final Tasks record late events without changing lifecycle. An allowed event whose guards fail returns `guard_not_satisfied` without effect. The Store rejects stale rev/gen/attempt_id before applying a transition. Agent and command automata have their own contracts.
+**Input and output.** The Markdown tables define the canonical transitions. `swarm-dev automata` verifies their structure and can compare the implemented Task and Attempt lifecycle rows with the compiled admission reducer. The Task event table defines allowed sources. An event outside its allowed states returns `transition_not_allowed` without changing Task, Attempt, counters or outbox. Final Tasks record late events without changing lifecycle. An allowed event whose guards fail returns `guard_not_satisfied` without effect. The Store rejects stale rev/gen/attempt_id before applying a transition. Agent and command automata have their own contracts.
 
 **Инварианты.**
 - Любой эффект Attempt привязан к текущим task_id, rev, gen и attempt_id; результат не текущего Attempt отклоняется до таблицы. claim для Task не в ready отвечает task_busy тоже до таблицы.
@@ -14,11 +14,11 @@
 - Условия строк одной пары взаимоисключающие и покрывают допустимые варианты входа; «—» означает единственную безусловную ветвь.
 - Любое изменение Task, требующее команды Runtime, атомарно записывает scoped command intent с op_id и текущими task_id/rev/gen/attempt_id. Команда публикуется только после COMMIT; неизвестный исход не повторяется вслепую.
 - Живой Attempt — starting или running (parked — не живой, сессия сохранена); не больше одного Runtime в running на Workspace. У каждой роли одно текущее назначение. Отозванный local Attempt занимает Workspace до подтверждённого выхода процесса; пометка orphan сама по себе слот не освобождает. Remote session учитывается в квоте аккаунта до подтверждения терминального состояния провайдером.
-- Каждый Task counter имеет одно правило увеличения, область действия и сброса в таблице ниже; добавление counter, события, вида Gate или причины Stop требует правки спецификации и check.py.
+- Каждый Task counter имеет одно правило увеличения, область действия и сброса в таблице ниже; добавление counter, события, вида Gate или причины Stop требует правки спецификации и `swarm-dev automata`.
 
 **Зависит от.** [core.md](core.md) (сущности). Читают: [task-controller.md](task-controller.md), [runtime.md](runtime.md), [integrator.md](integrator.md).
 
-**Статус.** Целевые переходы обновлены 02.12.2026. `check.py` проверяет структуру и явно поддержанные разбиения условий; совпадение строк не доказывает смысл остальных условий или корректность будущего reducer.
+**Статус.** Целевые переходы обновлены 02.12.2026. `swarm-dev automata` проверяет структуру и явно поддержанные разбиения условий; совпадение строк не доказывает смысл остальных условий или корректность будущего reducer.
 
 **Неподключённый переход, сверка 09.12.2026.** Строки unblocked ниже остаются целевыми: действующего wire-метода task.unblock и соответствующего входа reducer нет. Owner pause, infra и Gate уже имеют свои способы продолжения. Для достижимых blocked:secret_scan и infra:secret_scan штатного возврата/повторной проверки пока нет; [P9g](../backlog.md#p9-точный-вход-и-восстановление) подключает исправление причины и повторную проверку к существующим Task control и CheckRun. До этого изменения таблица не является свидетельством работающего восстановления.
 
@@ -494,7 +494,7 @@ Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and 
 
 ### Условия Gate
 
-Виды Gate — закрытый список: claim, accept_review, merge, replace_executor, dependency, analysis_verdict, cleanup, deploy. Добавление вида — правка спецификации и check.py. Auto и owner проверяют условия своего вида, меняется только источник решения.
+Виды Gate — закрытый список: claim, accept_review, merge, replace_executor, dependency, analysis_verdict, cleanup, deploy. Добавление вида — правка спецификации и `swarm-dev automata`. Auto и owner проверяют условия своего вида, меняется только источник решения.
 
 | Вид Gate | Условия непосредственно перед его целевым действием |
 | --- | --- |
@@ -637,9 +637,9 @@ readback and retains pending controls until settlement.
 
 ### Проверка автоматов
 
-Скрипт [check.py](../tools/check.py) читает таблицы из этого файла; таблица событий и переходы остаются единственным списком. Он проверяет имена машин/колонок, объявление каждого события, все разрешённые пары (состояние, событие), отсутствие строк вне «Где», взаимное исключение и покрытие поддержанных числовых/конечных guard-разбиений, `prev`, достижимость состояний, выход из нефинальных состояний, отсутствие исходящих рёбер из финальных, путь к финалу и состав/сброс счётчиков. `prev` разворачивается только к состояниям, из которых Task действительно могла уйти в held; Gate и held targets учитываются в графе отдельно.
+Команда `swarm-dev automata` читает таблицы из этого файла; таблица событий и переходы остаются единственным списком. Она проверяет имена машин/колонок, объявление каждого события, все разрешённые пары (состояние, событие), отсутствие строк вне «Где», взаимное исключение и покрытие поддержанных числовых/конечных guard-разбиений, `prev`, достижимость состояний, выход из нефинальных состояний, отсутствие исходящих рёбер из финальных, путь к финалу и состав/сброс счётчиков. `prev` разворачивается только к состояниям, из которых Task действительно могла уйти в held; Gate и held targets учитываются в графе отдельно.
 
-Количество состояний, строк переходов и полей counters выводит check.py для проверяемого SHA. Отдельная вручную обновляемая копия этих чисел не задаёт контракт.
+Количество состояний, строк переходов и полей counters выводит `swarm-dev automata` для проверяемого SHA. Отдельная вручную обновляемая копия этих чисел не задаёт контракт.
 
 Проверка смысла свободного русского текста guard невозможна без ручной спецификации его предиката. Для таких условий скрипт ловит дубликаты, безусловные ветки рядом с условными и повторяющиеся значения известных конечных условий; формальное покрытие проверяется для явных числовых и pending-предикатов. Результат — структурная проверка контракта, не доказательство корректности бизнес-смысла.
 

@@ -1,5 +1,5 @@
 # Судьба старого кода: что живёт дальше, что берётся донором, что переписывается, что удаляется.
-# Проверяет docs/swarm/tools/codemap.py (входит в ratchet.py). Формат и правила — docs/swarm/tools/README.md.
+# Проверяет `swarm-dev codemap` (входит в `swarm-dev ratchet`). Формат и правила — docs/swarm/tools/README.md.
 #   fate   keep | donor | rewrite | delete
 #   stage  этап бэклога 0..12, на котором судьба исполняется (keep без правок — 0)
 #   target файл блока в docs/swarm/implementation/ (кроме delete)
@@ -7172,3 +7172,12 @@ edits = [
   { stage = 12, what = "P10h I/O: resolve and open paths through the existing background worker; keep Explorer and default-app behavior distinct." },
   { stage = 12, what = "P10h editor: launch system Notepad on the contained file without extension associations; label existing default-app actions explicitly.", refs = ["apps/swarm-desktop/src/ui/reveal.rs:162-209"] },
 ]
+
+[[entry]]
+path = "build/swarm-dev/"
+fate = "keep"
+stage = 12
+target = "migration.md"
+take = "One standalone development checker for architecture, ownership, migration, and changed-package build selection. Not linked into Swarm runtime or release CLI."
+why = "Keep the existing developer verification gates without requiring an interpreter."
+src = "checked"

@@ -10,7 +10,6 @@ Work rules live in `AGENTS.md`: one item, one branch and one PR; vertical slices
 ## Toolchain
 
 - `rust-toolchain.toml` pins Rust. `rustup` installs it on the first `cargo` call.
-- The architecture tools import standard-library `tomllib`, so use Python 3.11 or newer. Examples below use `python3 -I`; on Windows use `python -I` when that is the Python 3.11+ executable.
 - As a Swarm Agent, build into your artifact root: `CARGO_TARGET_DIR=$ELIOT_ARTIFACT_ROOT/target`. A parent `.cargo/config.toml` can redirect `target-dir`. Read the real path from `cargo metadata --format-version 1 --no-deps` (`target_directory`).
 
 ## Checks before a PR
@@ -18,11 +17,11 @@ Work rules live in `AGENTS.md`: one item, one branch and one PR; vertical slices
 | Change | Run |
 |---|---|
 | Rust | `cargo fmt --check`, then `cargo clippy --locked -p <changed-package> --all-targets -- -D warnings`. |
-| Docs under `docs/swarm`, architecture, dependencies | `python3 -I docs/swarm/tools/ratchet.py` |
-| A `.rs` file added or removed | Give it a fate in `docs/swarm/code-map.toml`. Before a backlog stage, run `python3 -I docs/swarm/tools/codemap.py --open-stage N`. |
+| Docs under `docs/swarm`, architecture, dependencies | `cargo run --locked --release -p swarm-dev -- ratchet` |
+| A `.rs` file added or removed | Give it a fate in `docs/swarm/code-map.toml`. Before a backlog stage, run `cargo run --locked --release -p swarm-dev -- codemap --open-stage N`. |
 | Windows-specific code | Run clippy on Windows. |
 
-- **Keep the current gate.** `AGENTS.md` requires proportional checks and defers new tests and full runtime qualification until the Owner enables them. This skill adds no full-workspace build or live-harness requirement to every PR. `python3 -I build/check.py origin/main` is available when the wider changed-package build is needed; it runs fmt, build and strict Clippy.
+- **Keep the current gate.** `AGENTS.md` requires proportional checks and defers new tests and full runtime qualification until the Owner enables them. This skill adds no full-workspace build or live-harness requirement to every PR. `cargo run --locked -p swarm-dev -- project-check --build origin/main` is available when the wider changed-package build is needed; it runs fmt, build and strict Clippy.
 - **Ratchet false failure.** The ratchet can report a removed `max_cycle` threshold on a branch that never touched `ratchet.toml`. That means `main` gained the threshold after your base. Update from `origin/main` (merge if the branch is already pushed) and rerun. Never edit `ratchet.toml` to pass.
 - **The PR body.** List the checks you actually ran, separately from what you only read. Add a `Contracts` section when a shared contract changes.
 

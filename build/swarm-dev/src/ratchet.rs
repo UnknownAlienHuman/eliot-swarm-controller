@@ -45,23 +45,8 @@ fn baseline_ref(ws: &Workspace) -> Result<String> {
         format!("refs/heads/{branch}"),
         branch.clone(),
     ] {
-        if let Ok(raw) = ws.capture(
-            "git",
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ],
-        ) {
-            let commit = std::str::from_utf8(&raw)?.trim_end();
-            if matches!(commit.len(), 40 | 64)
-                && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                return Ok(commit.into());
-            }
-            return Err(format!("invalid Git baseline result for {reference}").into());
+        if let Ok(commit) = ws.commit(reference.as_ref()) {
+            return Ok(commit);
         }
     }
     Err(format!(
