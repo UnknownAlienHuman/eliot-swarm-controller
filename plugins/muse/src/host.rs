@@ -1726,8 +1726,23 @@ impl MusePlugin {
         }
     }
 
+    fn bound_command_session(&mut self, params: &AgentCommandParams) -> Result<&mut AgentSession> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
+        validate_binding(
+            &session.agent_id,
+            session.generation,
+            &params.agent_id,
+            params.generation,
+            "Muse",
+        )?;
+        Ok(session)
+    }
+
     async fn compact_command(
-        &self,
+        &mut self,
         params: AgentCommandParams,
         deadline: Instant,
     ) -> Result<Value> {
@@ -1737,17 +1752,7 @@ impl MusePlugin {
                 "compact requires an idle session binding",
             ));
         }
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         let status = session.events.status();
         if session.phase != SessionPhase::Ready
             || !status.ready
@@ -1874,17 +1879,7 @@ impl MusePlugin {
     /// and a lost or ambiguous outcome keeps the original operation
     /// available for exact readback without replaying the setter.
     async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -2126,17 +2121,7 @@ impl MusePlugin {
         task_send: Option<task::TaskInputSend<'_>>,
         deadline: Instant,
     ) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -2537,17 +2522,7 @@ impl MusePlugin {
     }
 
     async fn steer_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         if params.request_id.is_some() {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -2806,17 +2781,7 @@ impl MusePlugin {
     }
 
     async fn interrupt_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         let turn_id = params.turn_id.as_deref().filter(|id| !id.is_empty());
         if params.request_id.is_some() {
             return Err(Error::new(
@@ -2947,17 +2912,7 @@ impl MusePlugin {
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Muse",
-        )?;
+        let session = self.bound_command_session(&params)?;
         let (turn_id, request_id) = request_reply_ids(&params, "Muse")?;
         match session
             .events
