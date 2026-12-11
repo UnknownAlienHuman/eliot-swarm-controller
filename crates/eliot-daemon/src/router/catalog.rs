@@ -1092,12 +1092,17 @@ impl Router {
         }) {
             let (scope, credential) =
                 catalog::describe_snapshot(&label, &harness, snapshot.as_ref());
-            let raw = self
-                .inner
-                .plugin_host
-                .agent_models(agent, *generation)
-                .await?;
-            catalog::native_models_response(&harness, "", scope, credential, raw)?
+            let raw = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(crate::adhoc::discovery_timeout());
+                }
+                result = self.inner.plugin_host.agent_models(agent, *generation) => result,
+            };
+            if Instant::now() >= deadline {
+                return Err(crate::adhoc::discovery_timeout());
+            }
+            catalog::native_models_response(&harness, "", scope, credential, raw?)?
         } else {
             self.models_for_snapshot(
                 &harness,
