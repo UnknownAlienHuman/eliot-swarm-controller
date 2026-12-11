@@ -46,4 +46,14 @@ jiff.workspace = true
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(windows)'.dependencies]
+sha2.workspace = true
+windows = { git = "https://github.com/microsoft/windows-rs", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
+] }
 windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

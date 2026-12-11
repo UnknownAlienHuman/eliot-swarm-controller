@@ -5153,13 +5153,22 @@ edits = [{ stage = 6, what = "Preserve group-wide teardown and the restart budge
 
 [[entry]]
 path = "crates/eliot/src/cli/autostart/windows.rs"
-fate = "rewrite"
+fate = "keep"
 stage = 6
 target = "daemon.md"
-take = "задача Планировщика остаётся (выбор 01.12.2026, daemon.md); добавить задачу по событию сбоя с swarm notify при исчерпании лимита перезапусков"
-why = "daemon.md и backlog этап 6: служба SCM работает в сеансе 0 без профиля, харнессы там не войдут, поэтому остаётся задача Планировщика"
+take = "Keep canonical action construction, Owner CLI presentation and the existing Windows scheduled daemon supervisor."
+why = "Keep interactive per-user startup and bounded restart policy; qualify restart and breakaway separately in Stage 6."
 src = "checked"
-edits = [{ stage = 6, what = "Keep the owner-session Task Scheduler principal and bounded restart policy. Qualify daemon task restart with detached Runtime and report confirmed exhausted restarts outside the daemon.", refs = ["crates/eliot/src/cli/autostart/windows.rs:96", "crates/eliot/src/cli/autostart/windows.rs:112", "crates/eliot/src/cli/autostart/windows.rs:184", "crates/eliot/src/cli/autostart/windows.rs:215", "crates/eliot/src/cli/autostart/windows.rs:439"] }]
+edits = [{ stage = 12, what = "P5a: switch both commands to the local Task Scheduler COM adapter; remove PowerShell, interpreter lookup and helper wire parsing.", refs = ["crates/eliot/src/cli/autostart/windows.rs:17", "crates/eliot/src/cli/autostart/windows.rs:28", "crates/eliot/src/cli/autostart/windows.rs:136", "crates/eliot/src/cli/autostart/windows/scheduler.rs:45"], symbols = ["run_scheduled_daemon"] }]
+
+[[entry]]
+path = "crates/eliot/src/cli/autostart/windows/scheduler.rs"
+fate = "keep"
+stage = 12
+target = "daemon.md"
+take = "P5a: one local Task Scheduler COM adapter for dry-run, owned install/update/readback and uninstall; keep canonical root/SID identity, interactive token and least-privilege principal."
+why = "The existing CLI owns registration and removal; no interpreter child process or alternate Task Scheduler owner is needed."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot/src/cli/cleanup.rs"

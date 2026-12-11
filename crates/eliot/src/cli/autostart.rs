@@ -34,7 +34,7 @@ use std::{
     path::{Component, PathBuf},
 };
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -139,7 +139,7 @@ fn canonical_missing_path(path: &Path, label: &str) -> Result<PathBuf, Failure> 
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn safe_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .chars()
