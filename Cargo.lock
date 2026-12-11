@@ -435,10 +435,12 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-util",
  "tower-service",
  "ulid",
+ "windows",
  "windows-sys 0.101.0",
 ]
 
@@ -2766,6 +2768,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
+dependencies = [
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+ "windows-reference",
+ "windows-time",
+]
+
+[[package]]
 name = "windows-collections"
 version = "0.101.0"
 source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
@@ -2808,6 +2823,14 @@ checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 name = "windows-link"
 version = "0.101.0"
 source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
+
+[[package]]
+name = "windows-numerics"
+version = "0.101.0"
+source = "git+https://github.com/microsoft/windows-rs#4d34f8ae6ef92dbb3fdc15ec2b1121cf81662f18"
+dependencies = [
+ "windows-core",
+]
 
 [[package]]
 name = "windows-reactor"

@@ -1,217 +1,18 @@
 use super::super::support::{Failure, print_value};
-use super::{MAX_OUTPUT_BYTES, canonical_data_dir, canonical_path, io_failure, safe_output};
+use super::{canonical_data_dir, canonical_path, io_failure};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 #[expect(
     clippy::disallowed_types,
-    reason = "Windows CLI autostart launches the owner-selected PowerShell helper."
+    reason = "The scheduled action owns its supervised daemon process."
 )]
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
 
-const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
-
-// Fixed code only. Canonical paths and the already-quoted action arguments enter
-// through the child environment, never through script interpolation.
-const TASK_SCHEDULER_SCRIPT: &str = r##"
-$ErrorActionPreference = 'Stop'
-$restartCount = [int]$env:SWARM_AUTOSTART_RESTART_COUNT
-$restartInterval = [string]$env:SWARM_AUTOSTART_RESTART_INTERVAL
-
-function Test-TaskUser($UserId, $Sid) {
-    if ([string]::Equals([string]$UserId, $Sid, [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    if ([string]::IsNullOrWhiteSpace($UserId)) { return $false }
-    try {
-        $account = [Security.Principal.NTAccount]::new([string]$UserId)
-        return $account.Translate([Security.Principal.SecurityIdentifier]).Value -eq $Sid
-    } catch {
-        return $false
-    }
-}
-
-function Test-OwnedTask($Task, $TaskName, $Description, $Sid) {
-    if ($null -eq $Task) { return $false }
-    $definition = $Task.Definition
-    if (-not [string]::Equals([string]$Task.Name, $TaskName, [StringComparison]::Ordinal)) { return $false }
-    if (-not [string]::Equals([string]$definition.RegistrationInfo.Description, $Description, [StringComparison]::Ordinal)) { return $false }
-    $principal = $definition.Principal
-    return ((Test-TaskUser $principal.UserId $Sid) -and [int]$principal.LogonType -eq 3 -and [int]$principal.RunLevel -eq 0)
-}
-
-function Test-ExpectedTask($Task, $TaskName, $Description, $Sid, $Executable, $Arguments) {
-    if (-not (Test-OwnedTask $Task $TaskName $Description $Sid) -or -not $Task.Enabled) { return $false }
-    $definition = $Task.Definition
-    if ($definition.Actions.Count -ne 1 -or $definition.Triggers.Count -ne 1) { return $false }
-
-    $action = $definition.Actions.Item(1)
-    if ([int]$action.Type -ne 0) { return $false }
-    if (-not [string]::Equals([string]$action.Path, $Executable, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    if (-not [string]::Equals([string]$action.Arguments, $Arguments, [StringComparison]::Ordinal)) { return $false }
-
-    $trigger = $definition.Triggers.Item(1)
-    if ([int]$trigger.Type -ne 9 -or -not $trigger.Enabled) { return $false }
-    if (-not (Test-TaskUser $trigger.UserId $Sid)) { return $false }
-
-    $settings = $definition.Settings
-    if (-not $settings.Enabled -or -not $settings.StartWhenAvailable) { return $false }
-    if ($settings.DisallowStartIfOnBatteries -or $settings.StopIfGoingOnBatteries) { return $false }
-    if ([int]$settings.MultipleInstances -ne 2) { return $false }
-    if ([int]$settings.RestartCount -ne $restartCount -or [string]$settings.RestartInterval -ne $restartInterval) { return $false }
-    if ([string]$settings.ExecutionTimeLimit -ne 'PT0S') { return $false }
-    return $true
-}
-
-function Write-Result($State, $Name) {
-    [Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{
-        state = $State
-        task = $Name
-        scope = 'current_user'
-        trigger = 'logon'
-        restart_on_failure = @{ interval_seconds = [int]$env:SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS; max_restarts = $restartCount }
-    }))
-}
-
-function Write-Plan($Operation, $Would, $Action, $Xml) {
-    [Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{
-        state = 'dry_run'
-        operation = $Operation
-        would = $Would
-        task = $taskName
-        description = $description
-        scope = 'current_user'
-        trigger = 'logon'
-        restart_on_failure = @{ interval_seconds = [int]$env:SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS; max_restarts = $restartCount }
-        action = $Action
-        task_xml = $Xml
-        os_mutations = $false
-    }))
-}
-
-function New-DaemonTask($Service, $Description, $Sid, $Executable, $Arguments) {
-    if ([string]::IsNullOrWhiteSpace($Executable) -or -not [IO.Path]::IsPathRooted($Executable)) { throw 'canonical executable is missing' }
-    if ($null -eq $Arguments) { throw 'daemon arguments are missing' }
-    $definition = $Service.NewTask(0)
-    $definition.RegistrationInfo.Author = 'Eliot'
-    $definition.RegistrationInfo.Description = $Description
-    $definition.Principal.UserId = $Sid
-    $definition.Principal.LogonType = 3
-    $definition.Principal.RunLevel = 0
-
-    $trigger = $definition.Triggers.Create(9)
-    $trigger.Enabled = $true
-    $trigger.UserId = $Sid
-
-    $settings = $definition.Settings
-    $settings.Enabled = $true
-    $settings.StartWhenAvailable = $true
-    $settings.DisallowStartIfOnBatteries = $false
-    $settings.StopIfGoingOnBatteries = $false
-    $settings.MultipleInstances = 2
-    $settings.RestartCount = $restartCount
-    $settings.RestartInterval = $restartInterval
-    $settings.ExecutionTimeLimit = 'PT0S'
-
-    $action = $definition.Actions.Create(0)
-    $action.Path = $Executable
-    $action.Arguments = $Arguments
-    return $definition
-}
-
-try {
-    $taskName = $null
-    $root = $env:SWARM_AUTOSTART_DATA_DIR
-    $executable = $env:SWARM_AUTOSTART_EXECUTABLE
-    $arguments = $env:SWARM_AUTOSTART_ARGUMENTS
-    if ([string]::IsNullOrWhiteSpace($root) -or -not [IO.Path]::IsPathRooted($root)) { throw 'canonical data directory is missing' }
-
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $identityPath = $root.TrimEnd([char[]]@('\', '/')).ToUpperInvariant()
-    $identity = $sid.ToUpperInvariant() + "`n" + $identityPath
-    $hasher = [Security.Cryptography.SHA256]::Create()
-    try {
-        $digest = $hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($identity))
-    } finally {
-        $hasher.Dispose()
-    }
-    $hash = [BitConverter]::ToString($digest).Replace('-', '')
-    $taskName = 'Eliot Swarm Daemon ' + $hash
-    $description = 'Eliot per-user daemon autostart v1:' + $hash
-
-    if ($env:SWARM_AUTOSTART_OPERATION -eq 'dry_run_uninstall') {
-        Write-Plan 'uninstall' 'remove_owned_task_if_present' $null $null
-        exit 0
-    }
-
-    $service = New-Object -ComObject 'Schedule.Service'
-    $null = $service.Connect()
-    if ($env:SWARM_AUTOSTART_OPERATION -eq 'dry_run_install') {
-        $definition = New-DaemonTask $service $description $sid $executable $arguments
-        Write-Plan 'install' 'create_or_update_owned_task' @{ path = $executable; arguments = $arguments } $definition.XmlText
-        exit 0
-    }
-    $folder = $service.GetFolder('\')
-    $task = $null
-    try {
-        $task = $folder.GetTask($taskName)
-    } catch {
-        $missing = $_.Exception.HResult -eq -2147024894 -or $_.Exception.HResult -eq -2147216625
-        if (-not $missing) { throw }
-    }
-
-    if ($env:SWARM_AUTOSTART_OPERATION -eq 'install') {
-        if ([string]::IsNullOrWhiteSpace($executable) -or -not [IO.Path]::IsPathRooted($executable)) { throw 'canonical executable is missing' }
-        if ($null -eq $arguments) { throw 'daemon arguments are missing' }
-        $registration = 2 # TASK_CREATE
-        $result = 'installed'
-        if ($null -ne $task) {
-            if (-not (Test-OwnedTask $task $taskName $description $sid)) {
-                throw 'the deterministic task name is occupied by a different task; it was not changed'
-            }
-            if (Test-ExpectedTask $task $taskName $description $sid $executable $arguments) {
-                Write-Result 'already_installed' $taskName
-                exit 0
-            }
-            $registration = 4 # TASK_UPDATE
-            $result = 'updated'
-        }
-
-        $definition = New-DaemonTask $service $description $sid $executable $arguments
-        $null = $folder.RegisterTaskDefinition($taskName, $definition, $registration, $sid, $null, 3, $null)
-        $task = $folder.GetTask($taskName)
-        if (-not (Test-ExpectedTask $task $taskName $description $sid $executable $arguments)) {
-            throw 'Task Scheduler did not retain the exact requested task definition'
-        }
-        Write-Result $result $taskName
-        exit 0
-    }
-
-    if ($env:SWARM_AUTOSTART_OPERATION -eq 'uninstall') {
-        if ($null -eq $task) {
-            Write-Result 'not_installed' $taskName
-            exit 0
-        }
-        if (-not (Test-OwnedTask $task $taskName $description $sid)) {
-            throw 'the task identity or principal differs; use Task Scheduler to review it'
-        }
-        $null = $folder.DeleteTask($taskName, 0)
-        Write-Result 'removed' $taskName
-        exit 0
-    }
-
-    throw 'unknown autostart operation'
-} catch {
-    $message = [string]$_.Exception.Message
-    if ([string]::IsNullOrWhiteSpace($taskName)) {
-        [Console]::Error.WriteLine($message)
-    } else {
-        [Console]::Error.WriteLine("Task Scheduler task '$taskName': $message")
-    }
-    exit 1
-}
-"##;
+mod scheduler;
 
 pub(crate) async fn install(
     data_dir: &Path,
@@ -219,12 +20,7 @@ pub(crate) async fn install(
     dry_run: bool,
 ) -> Result<u8, Failure> {
     let (root, executable, arguments) = canonical_action(data_dir, !dry_run)?;
-    let operation = if dry_run {
-        "dry_run_install"
-    } else {
-        "install"
-    };
-    let result = run_task_scheduler(operation, &root, Some((&executable, &arguments))).await?;
+    let result = scheduler::run(root, Some((executable, arguments)), dry_run).await?;
     report_result(&result, json_output);
     Ok(0)
 }
@@ -343,12 +139,7 @@ pub(crate) async fn uninstall(
     dry_run: bool,
 ) -> Result<u8, Failure> {
     let root = uninstall_data_root(data_dir)?;
-    let operation = if dry_run {
-        "dry_run_uninstall"
-    } else {
-        "uninstall"
-    };
-    let result = run_task_scheduler(operation, &root, None).await?;
+    let result = scheduler::run(root, None, dry_run).await?;
     report_result(&result, json_output);
     Ok(0)
 }
@@ -487,105 +278,6 @@ fn quote_windows_argument(argument: &str) -> String {
     output.extend(std::iter::repeat_n('\\', backslashes * 2));
     output.push('"');
     output
-}
-
-async fn run_task_scheduler(
-    operation: &str,
-    root: &Path,
-    action: Option<(&Path, &str)>,
-) -> Result<Value, Failure> {
-    let limit = eliot_daemon::crash::DAEMON_RESTART_LIMIT;
-    let retry_delay = limit.retry_delay();
-    let restart_interval = if retry_delay.as_secs().is_multiple_of(60) {
-        format!("PT{}M", retry_delay.as_secs() / 60)
-    } else {
-        format!("PT{}S", retry_delay.as_secs())
-    };
-    let powershell = powershell_executable()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs a process owned by this module."
-    )]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This command invokes PowerShell for the requested autostart action."
-    )]
-    let mut command = Command::new(powershell);
-    eliot_plugin::native_cli::hide_console(&mut command);
-    command
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            TASK_SCHEDULER_SCRIPT,
-        ])
-        .env("SWARM_AUTOSTART_OPERATION", operation)
-        .env("SWARM_AUTOSTART_DATA_DIR", root)
-        .env(
-            "SWARM_AUTOSTART_RESTART_COUNT",
-            limit.burst.saturating_sub(1).to_string(),
-        )
-        .env("SWARM_AUTOSTART_RESTART_INTERVAL", restart_interval)
-        .env(
-            "SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS",
-            retry_delay.as_secs().to_string(),
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some((executable, arguments)) = action {
-        command
-            .env("SWARM_AUTOSTART_EXECUTABLE", executable)
-            .env("SWARM_AUTOSTART_ARGUMENTS", arguments);
-    }
-    let output = timeout(POWERSHELL_TIMEOUT, command.output())
-        .await
-        .map_err(|_| {
-            Failure::new(
-                1,
-                "Windows Task Scheduler did not finish within 30 seconds; task state may be unknown",
-            )
-        })?
-        .map_err(|error| io_failure("start the Windows Task Scheduler API", error))?;
-    if output.stdout.len() > MAX_OUTPUT_BYTES || output.stderr.len() > MAX_OUTPUT_BYTES {
-        return Err(Failure::new(
-            1,
-            "Windows Task Scheduler returned oversized output; task state may be unknown",
-        ));
-    }
-    if !output.status.success() {
-        let message = safe_output(&output.stderr);
-        return Err(Failure::new(
-            1,
-            if message.is_empty() {
-                "Windows Task Scheduler rejected the requested operation".to_owned()
-            } else {
-                format!("Windows Task Scheduler rejected the requested operation: {message}")
-            },
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| Failure::new(1, "Windows Task Scheduler returned an invalid result"))
-}
-
-fn powershell_executable() -> Result<PathBuf, Failure> {
-    let system_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| Failure::new(1, "Windows system directory is unavailable"))?;
-    let executable = PathBuf::from(system_root)
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    if !executable.is_absolute() || !executable.is_file() {
-        return Err(Failure::new(
-            1,
-            "Windows PowerShell is unavailable in the system directory",
-        ));
-    }
-    Ok(executable)
 }
 
 fn report_result(result: &Value, json_output: bool) {
