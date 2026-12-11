@@ -715,17 +715,28 @@ impl PluginHost {
             Some(client) => client,
             None => return Ok(None),
         };
-        let value = client
-            .call(
-                "task.start_readback",
-                serde_json::to_value(scope).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task start-readback scope could not be encoded",
-                    )
-                })?,
+        let params = serde_json::to_value(scope).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task start-readback scope could not be encoded",
             )
-            .await?;
+        })?;
+        let until = super::deadline();
+        let timed_out = || {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task start readback exceeded its deadline",
+            )
+        };
+        let value = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(until) => return Err(timed_out()),
+            result = client.call("task.start_readback", params) => result,
+        };
+        if tokio::time::Instant::now() >= until {
+            return Err(timed_out());
+        }
+        let value = value?;
         if value.is_null() {
             return Ok(None);
         }
