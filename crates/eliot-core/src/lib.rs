@@ -271,15 +271,16 @@ fn invalid_capacity_scope() -> Error {
     Error::new(ErrorCode::Invalid, "invalid capacity scope")
 }
 pub use routing::{
-    AcceptedRouteBinding, CYBER_POLICY_REFUSAL, MAX_AUTOMATIC_PROVIDER_PROBES,
-    MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,
-    PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource,
-    ProviderHoldState, ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind,
-    RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision,
-    UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope, frozen_provider_scope_for,
-    growth_switch_authority_matches, handoff_authority_refusal, is_unattributed_provider_hold,
-    model_hold_scope, provider_failover_authority_matches, provider_profile_refusal_marker,
-    provider_response_route_key, provider_switch_authority, withheld_fresh_session_matches,
+    AcceptedRouteBinding, CODEX_AMBIGUOUS_RESPONSE_429, CYBER_POLICY_REFUSAL,
+    MAX_AUTOMATIC_PROVIDER_PROBES, MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS,
+    PROVIDER_MODEL_UNNAMED, PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold,
+    ProviderHoldSource, ProviderHoldState, ProviderModelMismatch, ProviderRestriction,
+    ProviderRestrictionKind, RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason,
+    RoutingDecision, UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope,
+    frozen_provider_scope_for, growth_switch_authority_matches, handoff_authority_refusal,
+    is_unattributed_provider_hold, model_hold_scope, provider_failover_authority_matches,
+    provider_profile_refusal_marker, provider_response_route_key, provider_switch_authority,
+    withheld_fresh_session_matches,
 };
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
