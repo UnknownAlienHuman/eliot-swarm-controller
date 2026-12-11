@@ -234,16 +234,15 @@ async fn serve_agent_mcp(
     let Some(identity) = agent_http_identity(request.headers()) else {
         return rejected(axum::http::StatusCode::UNAUTHORIZED);
     };
-    if eliot_client::verify_explicit_agent_identity(
+    if let Err(error) = eliot_client::verify_explicit_agent_identity(
         &state.data_dir,
         &identity.agent_id,
         identity.generation,
         &identity.token,
     )
     .await
-    .is_err()
     {
-        return rejected(axum::http::StatusCode::UNAUTHORIZED);
+        return rejected(agent_identity_refusal(&error));
     }
     request
         .headers_mut()
@@ -271,6 +270,19 @@ async fn serve_agent_mcp(
     match service.call(request).await {
         Ok(response) => response.map(axum::body::Body::new),
         Err(error) => match error {},
+    }
+}
+
+/// Keep refusals uniform; report only a proven local no-send outage.
+fn agent_identity_refusal(error: &eliot_core::Error) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    if error.code == eliot_core::ErrorCode::Unavailable
+        && error.failure_where.as_deref() == Some("client.rpc.before_send")
+        && error.received_rpc_code().is_none()
+    {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::UNAUTHORIZED
     }
 }
 
