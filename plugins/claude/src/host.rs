@@ -1298,9 +1298,8 @@ impl ClaudePlugin {
             params.generation,
             "Claude",
         )?;
-        let context = params.context.clone();
         let text = match send_text(&params) {
-            Ok(text) => text.to_owned(),
+            Ok(text) => text,
             Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
@@ -1312,14 +1311,14 @@ impl ClaudePlugin {
         if let Err(error) = check_send_ready(session) {
             return Ok(rejected_control(&error.message));
         }
-        let native_content = match with_claimed_context(&text, &context, "Claude") {
+        let native_content = match with_claimed_context(text, &params.context, "Claude") {
             Ok(native_content) => native_content,
             Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
             Err(error) => return Err(error),
         };
-        dispatch_send(session, &params.command_id, native_content, context).await
+        dispatch_send(session, &params.command_id, native_content, params.context).await
     }
 
     /// Change the selector only after confirming the owned CLI is idle.
