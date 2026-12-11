@@ -2963,6 +2963,14 @@ impl Error {
         self
     }
 
+    /// Numeric code of a decoded peer error, never set by a local transport failure.
+    pub fn received_rpc_code(&self) -> Option<i64> {
+        self.rpc_error_code
+            .as_deref()
+            .filter(|code| !code.protocol_reply)
+            .map(|code| code.number)
+    }
+
     pub fn protocol_reply_code(&self) -> Option<i64> {
         self.rpc_error_code
             .as_deref()
