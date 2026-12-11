@@ -656,8 +656,16 @@ pub struct SessionFacts {
     pub cumulative_tokens: SessionCumulativeTotals,
     pub cost_by_unit: Vec<SessionCostTotal>,
     pub snapshots_without_cost: usize,
+    /// Retained snapshots excluded from cumulative totals because their native
+    /// subject is unknown. Point-in-time coverage still includes them.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub snapshots_without_subject: usize,
     pub context_occupancy_supplied: usize,
     pub context_capacity_supplied: usize,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Bounded token aggregates for one Agent role. Per-counter sample counts

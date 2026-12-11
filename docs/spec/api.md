@@ -2083,8 +2083,10 @@ echoes the scope, reports the included Agent, observed-native Agent and generati
 `pruned_through` watermark, groups turn expenditure by native scope with
 `turns_counted`/`turns_without_usage`/per-counter `turns_missing` (no
 cross-scope totals) plus the excluded unknown/running turns the sums skip,
-and carries session subtotals with their supply gaps
-and per-unit costs.
+and carries session subtotals with their supply gaps and per-unit costs.
+`sessions.snapshots_without_subject` (omitted when zero) counts retained
+snapshots excluded from cumulative token and cost totals for lack of native
+session proof; point-in-time context coverage still includes them.
 The swarm_mcp member lists the exact Agent generation and turn with its Swarm
 MCP call and refusal counts. Calls count when tool.started commits; refusals
 count only when the matching tool.completed records an RPC error. Remote HTTP

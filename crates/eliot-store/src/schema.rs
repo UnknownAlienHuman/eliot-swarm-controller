@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = LEGACY_JOURNAL_READBACK_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = SESSION_USAGE_SUBJECT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -97,6 +97,7 @@ const CLEANUP_LISTING_INDEX_VERSION: i64 = 204;
 const CLEANUP_CORRUPT_ARTIFACT_INDEX_VERSION: i64 = 205;
 const AGENT_JOURNAL_CURSOR_VERSION: i64 = 206;
 const LEGACY_JOURNAL_READBACK_VERSION: i64 = 207;
+const SESSION_USAGE_SUBJECT_VERSION: i64 = 208;
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     let has_versions: bool = connection
@@ -3993,6 +3994,21 @@ impl Store {
             self.migrate_sql(
                 "ALTER TABLE work_truth_cursor ADD COLUMN legacy_readback_through INTEGER;",
                 Some(LEGACY_JOURNAL_READBACK_VERSION),
+            )?;
+        }
+        if current < SESSION_USAGE_SUBJECT_VERSION {
+            self.migrate_sql(
+                &format!(
+                    "ALTER TABLE session_usage ADD COLUMN native_scope TEXT;
+                     ALTER TABLE session_usage ADD COLUMN native_ref TEXT
+                       CHECK ((native_scope IS NULL) = (native_ref IS NULL));
+                     UPDATE session_usage AS usage
+                     SET native_scope = ready.native_scope, native_ref = ready.native_ref
+                     FROM ({}) AS ready
+                     WHERE usage.agent = ready.agent AND usage.generation = ready.generation;",
+                    native_events::SESSION_USAGE_READY_SQL
+                ),
+                Some(SESSION_USAGE_SUBJECT_VERSION),
             )?;
         }
         Ok(())
