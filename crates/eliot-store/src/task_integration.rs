@@ -24,7 +24,8 @@ use super::tasks::{
 use super::*;
 use eliot_core::api::{
     ExternalCiCheck, FrozenGitFetch, ProjectGitHubCliView, ProjectGitPublicationView,
-    SecretScanKey, TaskPublicationMode, TaskResult, TaskStatus, TaskVerdictSubject,
+    SecretScanKey, TaskControlResponse, TaskPublicationMode, TaskResult, TaskStatus,
+    TaskVerdictSubject,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, IntegrationTaskOutcome, ProcessIdentity, TaskExecutionEvent,
@@ -328,7 +329,7 @@ impl Store {
         .collect()
     }
 
-    /// Fresh committed review/check hints can wake only their exact ready
+    /// Fresh committed publication hints can wake only their exact ready
     /// FIFO head. The caller may cheaply exclude busy repositories.
     pub fn publication_wake_work(
         &self,
@@ -337,7 +338,7 @@ impl Store {
     ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, Option<i64>)>> {
         if !matches!(
             event.kind.as_str(),
-            "task.review_accepted" | "task.checks_green"
+            "task.review_accepted" | "task.checks_green" | "task.owner_resumed"
         ) || event.source != "daemon"
         {
             return Ok(None);
@@ -366,13 +367,12 @@ impl Store {
             return Ok(None);
         };
         let (task, rev, r#gen) = wake.coordinates();
-        let check_ticket =
-            matches!(wake, PublicationWake::InitialCheck { .. }).then_some(event.seq);
+        let wake_ticket = (!matches!(wake, PublicationWake::Review(_))).then_some(event.seq);
         let repository: Option<String> = db!(tx.query_row(
             "SELECT p.repo_common_dir FROM tasks t JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.status='queued' AND t.queue_ticket>0
+             WHERE t.id=?1 AND t.rev=?2 AND (?3 IS NULL OR t.gen=?3) AND t.status='queued' AND t.queue_ticket>0
                AND (?4 IS NULL OR t.queue_ticket=?4)",
-            params![task, rev, r#gen, check_ticket],
+            params![task, rev, r#gen, wake_ticket],
             |row| row.get(0),
         ).optional());
         let Some(repository) = repository.filter(|repository| repository_idle(repository)) else {
@@ -404,7 +404,7 @@ impl Store {
                     common_dir: repository,
                 },
                 candidate,
-                check_ticket,
+                wake_ticket,
             )
         }))
     }
@@ -598,7 +598,7 @@ impl Store {
         id: &str,
         candidate: &TaskPublicationCandidate,
         transport: &FrozenGitFetch,
-        check_ticket: Option<i64>,
+        wake_ticket: Option<i64>,
         now: i64,
     ) -> Result<Option<Event>> {
         transport.validate()?;
@@ -606,8 +606,8 @@ impl Store {
         self.task_write(|tx| {
             let task = &candidate.author.task;
             let head = queued_publication_ticket_on(tx, task)?;
-            if check_ticket.is_some() && head != check_ticket {
-                // A stale check hint is no longer a preflight for this Task.
+            if wake_ticket.is_some() && head != wake_ticket {
+                // An old queue hint is no longer a preflight for this Task.
                 return Ok(None);
             }
             let state = load_task_execution_state_on(tx, task)?;
@@ -2354,6 +2354,7 @@ fn verify_publication_target(
 
 enum PublicationWake {
     Review(TaskVerdictSubject),
+    OwnerResume(TaskControlResponse),
     InitialCheck {
         scope: CommandScope,
         id: String,
@@ -2365,6 +2366,16 @@ impl PublicationWake {
     fn read(kind: &str, data: &Value) -> Option<Self> {
         match kind {
             "task.review_accepted" => reviewed_code_candidate(data).map(Self::Review),
+            "task.owner_resumed" if data.get("held_reason") == Some(&Value::Null) => {
+                let response = serde_json::from_value::<TaskControlResponse>(data.clone()).ok()?;
+                validate_ulid(&response.id).ok()?;
+                validate_ulid(&response.task_id).ok()?;
+                (response.rev > 0
+                    && response.status == TaskStatus::Queued
+                    && !response.pending
+                    && response.held_reason.is_none())
+                .then_some(Self::OwnerResume(response))
+            }
             "task.checks_green" if data.get("exit_code")?.as_i64() == Some(0) => {
                 let scope =
                     serde_json::from_value::<CommandScope>(data.get("scope")?.clone()).ok()?;
@@ -2382,10 +2393,14 @@ impl PublicationWake {
         }
     }
 
-    fn coordinates(&self) -> (&str, i64, i64) {
+    fn coordinates(&self) -> (&str, i64, Option<i64>) {
         match self {
-            Self::Review(subject) => subject.coordinates(),
-            Self::InitialCheck { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+            Self::Review(subject) => {
+                let (task, rev, generation) = subject.coordinates();
+                (task, rev, Some(generation))
+            }
+            Self::OwnerResume(response) => (&response.task_id, response.rev, None),
+            Self::InitialCheck { scope, .. } => (&scope.task, scope.rev, Some(scope.r#gen)),
         }
     }
 
@@ -2398,6 +2413,26 @@ impl PublicationWake {
             Self::Review(subject) => Ok(publication_subject(candidate) == *subject
                 && publication_review_on(conn, candidate)?
                     .is_some_and(|evidence| evidence.subject == *subject)),
+            Self::OwnerResume(response) => {
+                // Delegated receipts may also name "owner", but only local
+                // Owner controls retain an acknowledged journal frame here.
+                let receipt: Option<String> = db!(conn.query_row(
+                    "SELECT a.receipt FROM task_admissions a JOIN tasks t ON t.id=a.task_id
+                     WHERE a.id=?1 AND a.task_id=?2 AND a.principal='owner' AND a.method='task.resume'
+                       AND a.control_seq>0 AND a.control_record IS NULL
+                       AND length(a.control_hash)=64 AND a.control_hash NOT GLOB '*[^0-9a-f]*'
+                       AND t.rev=?3 AND t.gen=?4 AND t.held_reason IS NULL
+                       AND t.pending_edit_id IS NULL AND json_type(t.pending)='array'
+                       AND json_array_length(t.pending)=0",
+                    params![response.id, response.task_id, response.rev, candidate.author.r#gen],
+                    |row| row.get(0),
+                ).optional());
+                Ok(receipt
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<TaskControlResponse>(raw).ok())
+                    .as_ref()
+                    == Some(response))
+            }
             Self::InitialCheck { scope, id, ids } => {
                 if *scope != candidate.author || *ids != candidate.check_runs {
                     return Ok(false);

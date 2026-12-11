@@ -67,7 +67,7 @@ impl Router {
                     running.remove(&repository);
                 }
                 received = events.recv(), if events_open => match received {
-                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green") && event.source == "daemon"
+                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green" | "task.owner_resumed") && event.source == "daemon"
                         && running.len() < MAX_REPOSITORIES
                         && !*shutdown.borrow()
                         && (0..RECHECK_INTERVAL.as_millis() as i64).contains(&now_ms().saturating_sub(event.ts)) =>
@@ -76,10 +76,10 @@ impl Router {
                             &event, |common_dir| !running.contains_key(common_dir),
                         );
                         // Hints do not replace the scheduled recovery path.
-                        if let Ok(Some((work, hinted, check_ticket))) = work
+                        if let Ok(Some((work, hinted, wake_ticket))) = work
                             && !*shutdown.borrow()
                         {
-                            self.spawn_publication_work(work, Some(hinted), check_ticket, &shutdown, &mut workers, &mut running);
+                            self.spawn_publication_work(work, Some(hinted), wake_ticket, &shutdown, &mut workers, &mut running);
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
@@ -154,7 +154,7 @@ impl Router {
         &self,
         work: TaskPublicationWork,
         hinted: Option<TaskPublicationCandidate>,
-        check_ticket: Option<i64>,
+        wake_ticket: Option<i64>,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<String>,
         running: &mut HashMap<String, bool>,
@@ -191,7 +191,7 @@ impl Router {
                             &project_id,
                             &repository,
                             hinted,
-                            check_ticket,
+                            wake_ticket,
                             shutdown,
                         )
                         .await;
@@ -218,7 +218,7 @@ impl Router {
         project: &str,
         repository: &str,
         hinted: Option<TaskPublicationCandidate>,
-        check_ticket: Option<i64>,
+        wake_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let candidate = match self.inner.store.lock().await.integration_candidate(task) {
@@ -230,14 +230,14 @@ impl Router {
             return Ok(());
         }
         match self
-            .prepare_publication(&candidate, project, repository, check_ticket)
+            .prepare_publication(&candidate, project, repository, wake_ticket)
             .await
         {
             Ok(Some(step)) => self.advance_publication(step, shutdown).await,
             Ok(None) => Ok(()),
             // Only a normally scheduled preflight may record an unadmitted
-            // wait; an old check hint need not still own this queue ticket.
-            Err(error) if check_ticket.is_some() && publication_preflight_wait(&error) => Ok(()),
+            // wait; an old queue hint need not still own this queue ticket.
+            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => Ok(()),
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
@@ -257,7 +257,7 @@ impl Router {
         candidate: &TaskPublicationCandidate,
         project: &str,
         repository: &str,
-        check_ticket: Option<i64>,
+        wake_ticket: Option<i64>,
     ) -> Result<Option<TaskIntegrationStep>> {
         let registration = {
             let store = self.inner.store.lock().await;
@@ -286,7 +286,7 @@ impl Router {
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
         let Some(event) =
-            store.plan_task_integration(&id, candidate, &transport, check_ticket, now_ms())?
+            store.plan_task_integration(&id, candidate, &transport, wake_ticket, now_ms())?
         else {
             return Ok(None);
         };
