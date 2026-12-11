@@ -491,9 +491,10 @@ async fn run_update(
     if !supervised {
         let verification = async {
             let _offline = lock_offline(&startup_path).map_err(Failure::for_read)?;
-            verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
             if schema_advancing {
                 preflight_store(&startup_path, previous.binary, Some(backup.id)).await?;
+            } else {
+                verify_update_backup(&startup_path, backup.id).map_err(Failure::for_read)?;
             }
             Ok::<_, Failure>(())
         }
@@ -1857,10 +1858,7 @@ async fn rollback(
             verify_update_unpublished(path, previous.daemon, &offline)
                 .map_err(Failure::for_read)?;
             require_replacement_replay(previous.replacement_replay)?;
-            let backup_check = match verify_update_backup(path, backup.id) {
-                Ok(()) => preflight_store(path, previous.binary, Some(backup.id)).await,
-                Err(error) => Err(Failure::for_read(error)),
-            };
+            let backup_check = preflight_store(path, previous.binary, Some(backup.id)).await;
             let restore_needed = if let Err(error) = backup_check {
                 // The candidate can reject the backup before touching the original Store.
                 // Prove the previous release can still open a copy before restarting it.

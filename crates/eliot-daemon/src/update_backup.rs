@@ -751,6 +751,7 @@ pub fn copy_rollback_store_for_update_check(
 ) -> Result<PathBuf> {
     let data = DataDir::open_existing(root)?;
     let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
+    point.verify_config_backup(data.path())?;
     copy_database(data.path(), check_id, &point.store)?;
     update_backup_path(data.path(), check_id)
 }
@@ -776,11 +777,7 @@ pub(crate) fn copy_store_to_private_root(
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    ConfigBackup::read_for_store(
-        &root.join(config_backup_name(id)),
-        &point.manifest.backup_hash,
-    )?;
-    Ok(())
+    point.verify_config_backup(root)
 }
 
 pub fn verify_update_unpublished(
@@ -1061,6 +1058,14 @@ struct RuntimeRestorePoint {
 impl RuntimeRestorePoint {
     fn open(root: &Path, id: String) -> Result<Self> {
         Self::open_with_manifest(root, id, verified_backup_manifest)
+    }
+
+    fn verify_config_backup(&self, root: &Path) -> Result<()> {
+        ConfigBackup::read_for_store(
+            &root.join(config_backup_name(&self.id)),
+            &self.manifest.backup_hash,
+        )?;
+        Ok(())
     }
 
     // Retirement uses this only to reject candidates cheaply. It reopens the
@@ -2638,4 +2643,50 @@ fn health_retained_backup_ids(root: &Path) -> Result<BTreeSet<String>> {
 
 fn io_error(context: &str, error: std::io::Error) -> Error {
     Error::new(ErrorCode::PlatformIo, format!("{context}: {error}"))
+}
+
+#[cfg(test)]
+mod backup_config_tests {
+    use super::*;
+
+    #[test]
+    fn config_backup_must_match_the_sealed_store_and_original_config() {
+        struct Scratch(PathBuf, String);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join(CONFIG_FILE));
+                let _ = fs::remove_file(self.0.join(config_backup_name(&self.1)));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let id = ulid::Ulid::generate().to_string();
+        let root = Scratch(
+            std::env::temp_dir().join(format!("swarm-backup-config-{id}")),
+            id.clone(),
+        );
+        crate::platform::data_dir::create_stand_root(&root.0).unwrap();
+        let first_store = eliot_core::task_revision_digest(b"first fixture store");
+        let next_store = eliot_core::task_revision_digest(b"second fixture store");
+        let config = "[daemon]\n";
+        replace_file_atomically(&root.0, CONFIG_FILE, config.as_bytes(), true).unwrap();
+        write_config_backup(&root.0, &id, &first_store).unwrap();
+
+        let backup_name = config_backup_name(&id);
+        let path = root.0.join(&backup_name);
+        let (mut captured, _) = ConfigBackup::read_for_store(&path, &first_store).unwrap();
+        assert_eq!(captured.config.as_deref(), Some(config));
+        assert!(
+            ConfigBackup::read_for_store(&path, &next_store)
+                .is_err_and(|error| error.code == ErrorCode::SourceIntegrity)
+        );
+
+        captured.config = Some("[mail]\n".to_owned());
+        let tampered = serde_json::to_vec(&captured).unwrap();
+        replace_file_atomically(&root.0, &backup_name, &tampered, true).unwrap();
+        assert!(
+            ConfigBackup::read_for_store(&path, &first_store)
+                .is_err_and(|error| error.code == ErrorCode::SourceIntegrity)
+        );
+    }
 }
