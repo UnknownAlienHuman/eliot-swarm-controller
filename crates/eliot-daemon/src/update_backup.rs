@@ -2498,19 +2498,7 @@ pub(crate) fn discard_stale_update_backups(root: &Path) -> Result<StaleBackupSwe
     } else {
         None
     };
-    let candidate_marker = root.join(UPDATE_CANDIDATE_ATTEMPT);
-    let candidate_attempt = if existing_store_file(&candidate_marker)? {
-        validate_private_file(&candidate_marker)?;
-        let bytes = read_private_bytes(&candidate_marker, 4096)?;
-        let marker: UpdateCandidateAttempt = serde_json::from_slice(&bytes)
-            .map_err(|_| restore_gap("invalid update candidate attempt marker"))?;
-        if marker.schema != 1 || update_backup_path(root, &marker.attempt_id).is_err() {
-            return Err(restore_gap("invalid update candidate attempt marker"));
-        }
-        Some(marker.attempt_id)
-    } else {
-        None
-    };
+    let candidate_attempt = read_update_candidate_attempt(root)?.map(|marker| marker.attempt_id);
     let health_retained = health_retained_backup_ids(root)?;
     let mut candidates = BTreeSet::new();
     let entries = fs::read_dir(root)
