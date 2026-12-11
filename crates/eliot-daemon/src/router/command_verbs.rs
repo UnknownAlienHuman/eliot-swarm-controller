@@ -527,6 +527,22 @@ impl Router {
             Ok(mut value) => {
                 let state = match value.get("state").and_then(Value::as_str) {
                     Some("acknowledged") => {
+                        // Preserve only bounded native UUIDs, and redact without
+                        // changing the exact IDs used by the ACK fence.
+                        let mut hint = json!({"still_queued": value.get("still_queued")});
+                        self.redact_native_value(&mut hint);
+                        let still_queued = hint.get("still_queued").filter(|hint| {
+                            hint.as_array().is_some_and(|ids| {
+                                // Quoting/separation makes each UUID 39 bytes.
+                                // Reserve half the frame for other outcome fields.
+                                ids.len() <= eliot_plugin::MAX_EVENT_BYTES / 2 / 39
+                                    && ids.iter().all(|id| {
+                                        id.as_str().is_some_and(
+                                            eliot_plugin::turn_readback::is_native_uuid,
+                                        )
+                                    })
+                            })
+                        });
                         let recorded = {
                             let mut store = self.inner.store.lock().await;
                             store
@@ -534,6 +550,7 @@ impl Router {
                                     id,
                                     value["command_id"].as_str(),
                                     value["turn_id"].as_str(),
+                                    still_queued,
                                     now_ms(),
                                 )
                                 .map(|events| self.publish_locked(&events))

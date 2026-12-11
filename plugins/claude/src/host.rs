@@ -1642,7 +1642,7 @@ impl ClaudePlugin {
             };
             if already_interrupted {
                 return Ok(json!({
-                    "state": "applied", "command_id": command_id, "turn_id": turn_id,
+                    "state": "acknowledged", "command_id": command_id, "turn_id": turn_id,
                 }));
             }
         }
@@ -1667,15 +1667,15 @@ impl ClaudePlugin {
             }
         };
         session.events.mark_interrupted(turn_id).await;
-        let mut applied = json!({
-            "state": "applied",
+        let mut outcome = json!({
+            "state": if params.owner_control { "applied" } else { "acknowledged" },
             "command_id": command_id,
             "turn_id": params.turn_id,
         });
         if let Some(still_queued) = response.get("still_queued").cloned() {
-            applied["still_queued"] = still_queued;
+            outcome["still_queued"] = still_queued;
         }
-        Ok(applied)
+        Ok(outcome)
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
