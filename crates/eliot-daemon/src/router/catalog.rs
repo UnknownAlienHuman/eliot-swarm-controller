@@ -1636,6 +1636,7 @@ impl Router {
         let mut profile = snapshot.ok_or_else(|| {
             Error::new(ErrorCode::ProfileError, "quota requires a native profile")
         })?;
+        let auth_revision = self.inner.catalog_cache.lock_recover().auth_revision;
         let route = crate::config::metadata_route(&profile)?;
         // Universal policy, decided before any reader spawns and before any
         // cache access: an external provider route never reports CLI/keyring
@@ -1672,14 +1673,15 @@ impl Router {
                 route_verified,
             });
         }
-        if HarnessCapabilities::of(&harness).reader_executable_discovery {
+        let capabilities = HarnessCapabilities::of(&harness);
+        if capabilities.reader_executable_discovery {
             let candidate = self
                 .catalog_profile_command(&label, &harness, profile["cmd"].as_str(), deadline)
                 .await?;
             crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
         }
-        let retained_quota = HarnessCapabilities::of(&harness).retained_quota;
-        let cache_key = if retained_quota.is_some() {
+        let retained_quota = capabilities.retained_quota;
+        let cache_scope = if retained_quota.is_some() {
             None
         } else {
             model_source_identity(
@@ -1689,15 +1691,42 @@ impl Router {
                 &route.environment,
             )
         };
-        let route_verified = cache_key.is_some();
-        if let Some(key) = &cache_key
-            && let Some(hit) = self.cached_quota(key)
-        {
-            request.validate_response(&hit)?;
-            return Ok(catalog::ScopedQuota {
-                response: hit,
-                route_verified,
-            });
+        let route_verified = cache_scope.is_some();
+        let cache_key = match cache_scope {
+            Some(scope) if capabilities.reader_executable_discovery => {
+                let program = profile["cmd"].as_str().map(str::to_owned);
+                let executable = crate::adhoc::blocking_discovery(deadline, move || {
+                    let program = program.as_deref()?;
+                    if !std::path::Path::new(program).is_absolute() {
+                        return None;
+                    }
+                    crate::adhoc::VersionKey::read(program, None)
+                })
+                .await?
+                .ok_or_else(quota_source_changed)?;
+                Some(QuotaCacheKey {
+                    scope,
+                    executable: Some(executable),
+                })
+            }
+            Some(scope) => Some(QuotaCacheKey {
+                scope,
+                executable: None,
+            }),
+            None => None,
+        };
+        if let Some(key) = &cache_key {
+            let cache = self.inner.catalog_cache.lock_recover();
+            if cache.auth_revision != auth_revision {
+                return Err(quota_source_changed());
+            }
+            if let Some(hit) = cache.get_quota(key, now_ms()) {
+                request.validate_response(&hit)?;
+                return Ok(catalog::ScopedQuota {
+                    response: hit,
+                    route_verified,
+                });
+            }
         }
         let mut response = eliot_core::api::HarnessQuotaResponse {
             harness: harness.clone(),
@@ -1784,22 +1813,22 @@ impl Router {
         }
         request.validate_response(&response)?;
         if let Some(key) = cache_key {
-            self.inner
-                .catalog_cache
-                .lock_recover()
-                .insert_quota(key, response.clone());
+            if let Some(executable) = key.executable.clone()
+                && !crate::adhoc::blocking_discovery(deadline, move || executable.is_current())
+                    .await?
+            {
+                return Err(quota_source_changed());
+            }
+            let mut cache = self.inner.catalog_cache.lock_recover();
+            if cache.auth_revision != auth_revision {
+                return Err(quota_source_changed());
+            }
+            cache.insert_quota(key, response.clone());
         }
         Ok(catalog::ScopedQuota {
             response,
             route_verified,
         })
-    }
-
-    fn cached_quota(&self, key: &ModelSourceIdentity) -> Option<HarnessQuotaResponse> {
-        self.inner
-            .catalog_cache
-            .lock_recover()
-            .get_quota(key, now_ms())
     }
 
     /// Page the installed harness catalogues for the current settings revision.
@@ -2478,6 +2507,13 @@ fn catalog_source_changed() -> Error {
     )
 }
 
+fn quota_source_changed() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "native quota source changed during read",
+    )
+}
+
 fn invalid_catalog_cursor() -> Error {
     Error::new(
         ErrorCode::Invalid,
@@ -3022,7 +3058,7 @@ pub(crate) struct CatalogCache {
     models: HashMap<ModelsCacheKey, HarnessModelsResponse>,
     model_reads: HashMap<ModelsCacheKey, ModelRead>,
     discovery: HashMap<(String, CatalogDiscoverySource), DiscoveryGate>,
-    quotas: HashMap<ModelSourceIdentity, HarnessQuotaResponse>,
+    quotas: HashMap<QuotaCacheKey, HarnessQuotaResponse>,
     aggregate: Option<Arc<CachedAggregate>>,
     seed: Option<PersistedCatalogue>,
     aggregate_failure: Option<DiscoveryFailure>,
@@ -3256,6 +3292,12 @@ impl PersistedCatalogue {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+struct QuotaCacheKey {
+    scope: ModelSourceIdentity,
+    executable: Option<crate::adhoc::VersionKey>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct ModelsCacheKey {
     scope: ModelSourceIdentity,
     executable: crate::adhoc::VersionKey,
@@ -3356,7 +3398,7 @@ impl CatalogCache {
         self.models.insert(key, entry);
     }
 
-    fn get_quota(&self, key: &ModelSourceIdentity, now: i64) -> Option<HarnessQuotaResponse> {
+    fn get_quota(&self, key: &QuotaCacheKey, now: i64) -> Option<HarnessQuotaResponse> {
         self.quotas
             .get(key)
             .filter(|entry| quota_fresh(entry.fetched_at_ms, entry.ttl_ms, now))
@@ -3366,7 +3408,7 @@ impl CatalogCache {
     /// Insert under the private canonical identity (`key`); the response
     /// keeps its public display `scope`. The two are separate on purpose:
     /// display is for operators, the key is for cache correctness.
-    fn insert_quota(&mut self, key: ModelSourceIdentity, entry: HarnessQuotaResponse) {
+    fn insert_quota(&mut self, key: QuotaCacheKey, entry: HarnessQuotaResponse) {
         evict_quotas(&mut self.quotas, entry.fetched_at_ms);
         self.quotas.insert(key, entry);
     }
@@ -3807,7 +3849,7 @@ fn evict_models(map: &mut HashMap<ModelsCacheKey, HarnessModelsResponse>, now: i
     }
 }
 
-fn evict_quotas(map: &mut HashMap<ModelSourceIdentity, HarnessQuotaResponse>, now: i64) {
+fn evict_quotas(map: &mut HashMap<QuotaCacheKey, HarnessQuotaResponse>, now: i64) {
     if map.len() < MAX_CACHED_SCOPES {
         return;
     }
