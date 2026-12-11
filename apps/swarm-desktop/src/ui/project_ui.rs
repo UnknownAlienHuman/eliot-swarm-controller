@@ -75,7 +75,7 @@ pub(super) enum ProjectMsg {
     Loaded(u64, Group, bool, Fallible<AgentPage>),
     /// The group's next page.
     More(Group),
-    TasksLoaded(u64, u64, Option<String>, Fallible<TaskListResponse>),
+    TasksLoaded(u64, u64, Fallible<TaskListResponse>),
     TaskPage(Option<String>),
     OpenTask(String),
     /// Open this project's check in Settings › Projects.
@@ -121,7 +121,8 @@ pub(super) struct ProjectState {
 #[derive(Clone, Default, PartialEq)]
 struct TaskPage {
     seq: u64,
-    reading: bool,
+    /// A pending request, including `Some(None)` for the first page.
+    pending_after: Option<Option<String>>,
     after: Option<String>,
     loaded: Option<TaskListResponse>,
     error: Option<String>,
@@ -130,7 +131,9 @@ struct TaskPage {
 impl DesktopApp {
     pub(super) fn resnapshot_project_tasks(&mut self, context: &ComponentContext<Self>) {
         if !self.project.id.is_empty() {
-            self.read_committed_tasks(self.project.tasks.after.clone(), context);
+            let page = &self.project.tasks;
+            let after = page.pending_after.as_ref().unwrap_or(&page.after).clone();
+            self.read_committed_tasks(after, context);
         }
     }
 
@@ -168,10 +171,12 @@ impl DesktopApp {
                     self.read_group(group, after, context);
                 }
             }
-            ProjectMsg::TasksLoaded(epoch, seq, after, result) => {
+            ProjectMsg::TasksLoaded(epoch, seq, result) => {
                 let page = &mut self.project.tasks;
-                if epoch == self.project.epoch && seq == page.seq {
-                    page.reading = false;
+                if epoch == self.project.epoch
+                    && seq == page.seq
+                    && let Some(after) = page.pending_after.take()
+                {
                     match result {
                         Ok(loaded) => {
                             page.after = after;
@@ -252,7 +257,7 @@ impl DesktopApp {
     /// A group whose read is still running keeps it: on a busy daemon a read
     /// slower than the poll still lands instead of being replaced.
     pub(super) fn read_project(&mut self, context: &ComponentContext<Self>) {
-        if !self.project.tasks.reading {
+        if self.project.tasks.pending_after.is_none() {
             self.read_committed_tasks(self.project.tasks.after.clone(), context);
         }
         for group in Group::LISTED {
@@ -275,17 +280,12 @@ impl DesktopApp {
         let (id, epoch) = (self.project.id.clone(), self.project.epoch);
         let page = &mut self.project.tasks;
         page.seq += 1;
-        page.reading = true;
+        page.pending_after = Some(after.clone());
         let seq = page.seq;
         let _task = context.spawn_background(move |_| {
-            let read = client::block_on(config_client::project_tasks(
-                &data_dir,
-                id,
-                after.clone(),
-                PAGE,
-            ))
-            .map_err(|error| error.user_message());
-            Message::Project(ProjectMsg::TasksLoaded(epoch, seq, after, read))
+            let read = client::block_on(config_client::project_tasks(&data_dir, id, after, PAGE))
+                .map_err(|error| error.user_message());
+            Message::Project(ProjectMsg::TasksLoaded(epoch, seq, read))
         });
     }
 
@@ -908,7 +908,12 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
     if let Some(error) = &page.error {
         rows.push(KeyedView::new(
             "error",
-            page_ui::read_failed(error, "Retry", !page.reading, read(page.after.clone())),
+            page_ui::read_failed(
+                error,
+                "Retry",
+                page.pending_after.is_none(),
+                read(page.after.clone()),
+            ),
         ));
     }
     if let Some(result) = &page.loaded {
@@ -939,14 +944,14 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
                     .keyed_children(crate::views::slots([
                         page.after.is_some().then(|| {
                             controls::outlined()
-                                .is_enabled(!page.reading)
+                                .is_enabled(page.pending_after.is_none())
                                 .on_click(read(None))
                                 .content(controls::label("First page"))
                                 .into()
                         }),
                         result.next_after.clone().map(|after| {
                             controls::outlined()
-                                .is_enabled(!page.reading)
+                                .is_enabled(page.pending_after.is_none())
                                 .on_click(read(Some(after)))
                                 .content(controls::label("Next page"))
                                 .into()
@@ -954,7 +959,7 @@ fn committed_tasks_panel(page: &TaskPage, context: &mut ViewContext<ProjectView>
                     ])),
             ));
         }
-    } else if page.reading {
+    } else if page.pending_after.is_some() {
         rows.push(KeyedView::new("loading", page_ui::quiet("Reading Tasks…")));
     }
     page_ui::panel(tokens::spacing::SM, rows)
