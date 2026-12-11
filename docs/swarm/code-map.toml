@@ -2650,7 +2650,7 @@ target = "operations.md"
 take = "Discover, measure and reclaim tagged Windows worktree caches with a fresh custody check."
 why = "Bounded cache retention for exact managed Agent and Task worktrees."
 src = "checked"
-edits = [{ stage = 12, what = "P7b1: remove periodic-only sweep and its caller/state; keep explicit preview, pressure reclaim, CachePass and run_cache_slice. The exact periodic function, call block and attributed field occupy 24 LF before any replacement.", refs = ["crates/eliot-daemon/src/router/cleanup/worktree_cache.rs:389-401", "crates/eliot-daemon/src/router/cleanup.rs:3128-3136", "crates/eliot-daemon/src/router/cleanup.rs:132-133"], symbols = ["sweep_worktree_caches", "reclaim_caches_for_disk_reserve", "run_cache_slice", "auto_reclaim_terminal_scratch"] }]
+edits = [{ stage = 12, what = "P7b1: keep cache preview read-only for Agent and Task and pressure reclaim scoped to managed Agent; periodic worktree-cache sweep and its cursor are removed. Terminal scratch stays independent.", symbols = ["reclaim_caches_for_disk_reserve", "run_cache_slice", "auto_reclaim_terminal_scratch"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/command.rs"

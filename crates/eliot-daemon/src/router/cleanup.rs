@@ -130,8 +130,6 @@ pub(super) struct AutomaticCleanupState {
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
     #[cfg(windows)]
-    cache_pass: worktree_cache::CachePass,
-    #[cfg(windows)]
     pub(super) check_cargo_targets:
         Arc<Mutex<crate::git_actions::task_publication::CheckCargoTargets>>,
     #[cfg(windows)]
@@ -3124,15 +3122,6 @@ impl Router {
             crate::logging::record(
                 &self.secret_policy_snapshot(),
                 "daemon.terminal_workspace_scratch_cleanup_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        #[cfg(windows)]
-        if let Err(error) = self.sweep_worktree_caches().await {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.worktree_cache_sweep_failed",
                 &[],
                 Some(&error),
             );
