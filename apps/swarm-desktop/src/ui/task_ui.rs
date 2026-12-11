@@ -176,7 +176,7 @@ impl DesktopApp {
                         .draft
                         .as_ref()
                         .filter(|draft| {
-                            draft.action.choice == action.choice && draft.field == field
+                            draft.item == item && draft.action == action && draft.field == field
                         })
                         .map(|draft| draft.text.clone())
                         .or_else(|| {
