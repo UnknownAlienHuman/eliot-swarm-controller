@@ -692,8 +692,15 @@ impl OpenCodePlugin {
         if let Some(session) = &self.task {
             return Ok(session.runtime_start_readback(initialized));
         }
+        // The Agent slot is installed only after native readiness is
+        // acknowledged. An uncertain later command does not erase its start
+        // identity, and readback must not settle or retry that command.
         let Some(session) = self.session.as_ref().filter(|session| {
-            session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
+            session.start_command_id == offered.start_op_id
+                && (session.phase == SessionPhase::Ready
+                    || (session.phase == SessionPhase::Unknown
+                        && session.stop_command_id.is_none()
+                        && !native_io_blocked(session)))
         }) else {
             return Ok(Value::Null);
         };
