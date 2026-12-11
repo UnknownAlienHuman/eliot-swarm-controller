@@ -4889,9 +4889,8 @@ impl CodexPlugin {
             .await
     }
 
-    /// Settle start readiness for the dispatched thread: deliver the
-    /// coordination skill, read back the MCP inventory, verify the
-    /// effective profile against the frozen plan, commit ready and report.
+    /// Verify the dispatched thread against the frozen profile, deliver the
+    /// coordination skill, read back the MCP inventory, then commit readiness.
     async fn settle_start_readiness(
         &mut self,
         mut session: AgentSession,
@@ -4921,34 +4920,36 @@ impl CodexPlugin {
                 .get("networkAccess")
                 .and_then(Value::as_bool)
                 .map_or_else(String::new, |value| format!(" (networkAccess={value})"));
-            let error = discard_failed_start(
-                &mut session,
-                Error::new(
-                    ErrorCode::ProfileError,
-                    format!(
-                        "Codex returned sandbox type {actual:?}{network} with a policy that does not match the requested {:?} permissions",
-                        plan.permissions
-                    ),
-                )
-                .with_where("plugin.codex.start.sandbox_readback")
-                .with_origin(
-                    eliot_core::FailureOrigin::Harness,
-                    "native thread readback disagreed with the frozen sandbox policy",
+            let error = Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "Codex returned sandbox type {actual:?}{network} with a policy that does not match the requested {:?} permissions",
+                    plan.permissions
                 ),
             )
-            .await;
-            if session.phase == SessionPhase::Unknown {
-                self.session = Some(session);
-                return Err(unconfirmed_start_cleanup_error(
-                    error,
-                    "owned app-server cleanup is unconfirmed; no input was sent",
-                ));
-            }
-            let mut failure = eliot_plugin::session::failed_start_value(&params, error);
-            failure["native_scope"] = json!(session.native_scope);
-            failure["native_ref"] = json!(readback.thread.id);
-            self.failed_start = Some(FailedStart);
-            return Ok(failure);
+            .with_where("plugin.codex.start.sandbox_readback")
+            .with_origin(
+                eliot_core::FailureOrigin::Harness,
+                "native thread readback disagreed with the frozen sandbox policy",
+            );
+            return self.reject_unready_thread(session, &params, error).await;
+        }
+        if !agent_settings_match(
+            &plan,
+            &readback,
+            &selected_model,
+            selected_effort.as_deref(),
+        ) {
+            return self
+                .reject_unready_thread(
+                    session,
+                    &params,
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        "Codex effective model, provider, cwd, approval policy, or reasoning effort did not match the frozen profile",
+                    ),
+                )
+                .await;
         }
         // Expose the daemon-materialized coordination skill before any
         // input is sent: without it the Agent would start believing it has
@@ -5034,14 +5035,6 @@ impl CodexPlugin {
             effective,
             &[InjectPoint::NextInput, InjectPoint::ActiveTurn],
         );
-        // An omitted request accepts the native-selected model as
-        // effective; an explicit request must match exactly.
-        let settings_match = agent_settings_match(
-            &plan,
-            &readback,
-            &selected_model,
-            selected_effort.as_deref(),
-        );
         if let Err(error) = session
             .events
             .ready(
@@ -5059,20 +5052,6 @@ impl CodexPlugin {
                     "Codex thread is known but session.ready was not acknowledged: {}",
                     error.message
                 ),
-            ));
-        }
-        if !settings_match {
-            session.phase = SessionPhase::Ready;
-            let stopped = terminate_session(&mut session, true).await.is_ok();
-            if stopped {
-                session.phase = SessionPhase::Stopped;
-            } else {
-                session.phase = SessionPhase::Unknown;
-            }
-            self.session = Some(session);
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Codex effective model, provider, cwd, approval policy, or reasoning effort did not match the frozen profile",
             ));
         }
         session.phase = SessionPhase::Ready;
@@ -5100,6 +5079,28 @@ impl CodexPlugin {
         session.restart = Some(Box::new(AgentRestart { params, plan }));
         self.session = Some(session);
         Ok(result)
+    }
+
+    /// A thread was identified, but rejected before readiness or any input.
+    async fn reject_unready_thread(
+        &mut self,
+        mut session: AgentSession,
+        params: &AgentStartParams,
+        error: Error,
+    ) -> Result<Value> {
+        let error = discard_failed_start(&mut session, error).await;
+        if session.phase == SessionPhase::Unknown {
+            self.session = Some(session);
+            return Err(unconfirmed_start_cleanup_error(
+                error,
+                "owned app-server cleanup is unconfirmed; no input was sent",
+            ));
+        }
+        let mut failure = eliot_plugin::session::failed_start_value(params, error);
+        failure["native_scope"] = json!(session.native_scope);
+        failure["native_ref"] = json!(session.thread_id);
+        self.failed_start = Some(FailedStart);
+        Ok(failure)
     }
 
     /// Settle a pre-effect start failure after `discard_failed_start`.
