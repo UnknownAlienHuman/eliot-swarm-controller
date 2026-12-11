@@ -7,19 +7,40 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::LazyLock;
 
-pub(crate) type Sources = BTreeMap<String, String>;
+pub(crate) type Sources = BTreeMap<String, Source>;
+
+pub(crate) struct Source {
+    pub(crate) raw: String,
+    pub(crate) rust: Option<Lexed>,
+}
+
+impl Source {
+    pub(crate) fn rust(&self) -> Result<&Lexed> {
+        self.rust
+            .as_ref()
+            .ok_or_else(|| "expected indexed Rust source".into())
+    }
+}
 
 fn wanted(name: &str) -> bool {
     name.ends_with(".rs")
         || (name.starts_with("crates/eliot-store/migrations/") && name.ends_with(".sql"))
 }
 
-fn source_text(bytes: Vec<u8>) -> Result<String> {
+fn source_text(name: &str, bytes: Vec<u8>) -> Result<Source> {
     let mut text = String::from_utf8(bytes)?;
     if text.starts_with('\u{feff}') {
         text.drain(..3);
     }
-    Ok(text)
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    let rust = name
+        .ends_with(".rs")
+        .then(|| lex(&text))
+        .transpose()
+        .map_err(|error| format!("{name}: {error}"))?;
+    Ok(Source { raw: text, rust })
 }
 
 fn collect(root: &Path, directory: &Path, files: &mut Sources) -> Result<()> {
@@ -35,7 +56,8 @@ fn collect(root: &Path, directory: &Path, files: &mut Sources) -> Result<()> {
         if kind.is_dir() {
             collect(root, &path, files)?;
         } else if (kind.is_file() || kind.is_symlink()) && wanted(&name) {
-            files.insert(name, source_text(fs::read(path)?)?);
+            let source = source_text(&name, fs::read(path)?)?;
+            files.insert(name, source);
         }
     }
     Ok(())
@@ -64,19 +86,20 @@ pub(crate) fn historical(ws: &Workspace, revision: &str, directories: &[&str]) -
         if entry.header().entry_type().is_file() && wanted(&name) {
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes)?;
-            files.insert(name, source_text(bytes)?);
+            let source = source_text(&name, bytes)?;
+            files.insert(name, source);
         }
     }
     Ok(files)
 }
 
 // The same offset-preserving lexer supplies SCC/code-map code and Store SQL literals.
-pub(crate) struct Lexed<'a> {
+pub(crate) struct Lexed {
     pub(crate) code: String,
-    pub(crate) strings: Vec<(usize, &'a str, bool)>,
+    pub(crate) strings: Vec<(usize, std::ops::Range<usize>, bool)>,
 }
 
-pub(crate) fn lex(text: &str) -> Result<Lexed<'_>> {
+fn lex(text: &str) -> Result<Lexed> {
     static BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r#"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hash>#{0,255})")|"|'(?:\\(?:u\{[a-fA-F0-9_]+\}|x[a-fA-F0-9]{2}|.)|[^'\\\n])'"#,
@@ -114,7 +137,7 @@ pub(crate) fn lex(text: &str) -> Result<Lexed<'_>> {
                 + text[end..]
                     .find(&closing)
                     .ok_or("unclosed Rust raw string")?;
-            strings.push((start, &text[end..stop], true));
+            strings.push((start, end..stop, true));
             end = stop + closing.len();
         } else if token.as_str() == "\"" {
             let bytes = text.as_bytes();
@@ -126,7 +149,7 @@ pub(crate) fn lex(text: &str) -> Result<Lexed<'_>> {
                     _ => end += 1,
                 }
             }
-            strings.push((start, &text[start_body..end], false));
+            strings.push((start, start_body..end, false));
             end += 1;
         }
         for byte in &mut code[start..end] {
@@ -190,7 +213,7 @@ pub(crate) fn scc(files: &Sources, directory: &str) -> Result<Scc> {
     let mut graph = vec![BTreeSet::new(); modules.len()];
     for (name, first, single, text) in paths {
         let node = modules.binary_search(&first).expect("indexed module");
-        let code = lex(text).map_err(|error| format!("{name}: {error}"))?.code;
+        let code = &text.rust()?.code;
         let mut attach = |target: &str| {
             if let Ok(idx) = modules.binary_search(&target)
                 && idx != node
@@ -198,7 +221,7 @@ pub(crate) fn scc(files: &Sources, directory: &str) -> Result<Scc> {
                 graph[node].insert(idx);
             }
         };
-        for capture in EDGE.captures_iter(&code) {
+        for capture in EDGE.captures_iter(code) {
             if &capture[1] == "super" && !single {
                 continue;
             }
@@ -306,4 +329,21 @@ pub(crate) fn report(
     } else {
         Err("Rust module cycle exceeds limit".into())
     }
+}
+
+/// Preserve the legacy report coordinate convention, including bare CR.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = &str> {
+    static BREAK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\r\n|[\n\r\x0b\x0c\x1c-\x1e\x85\u{2028}\u{2029}]")
+            .expect("constant source line breaks")
+    });
+    let mut lines = BREAK.split(text).peekable();
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        if line.is_empty() && lines.peek().is_none() {
+            None
+        } else {
+            Some(line)
+        }
+    })
 }

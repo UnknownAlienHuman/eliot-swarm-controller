@@ -254,12 +254,7 @@ fn analyze(files: &Sources) -> Result<Analysis> {
             let relative = path.strip_prefix(STORE)?;
             (relative.starts_with("src/") && relative.ends_with(".rs")).then_some((relative, raw))
         })
-        .map(|(path, raw)| {
-            Ok((
-                path,
-                source::lex(raw).map_err(|error| format!("{path}: {error}"))?,
-            ))
-        })
+        .map(|(path, raw)| Ok((path, raw.rust()?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     if sources.is_empty() {
         return Err("missing Store Rust source".into());
@@ -306,7 +301,7 @@ fn analyze(files: &Sources) -> Result<Analysis> {
         }) {
             continue;
         }
-        let raw = &files[&format!("{STORE}{path}")];
+        let raw = &files[&format!("{STORE}{path}")].raw;
         let mut migrations = Vec::new();
         for fun in function.captures_iter(&src.code) {
             if migration_helper(path, &fun[1]) {
@@ -319,7 +314,8 @@ fn analyze(files: &Sources) -> Result<Analysis> {
                 }
             }
         }
-        for (start, literal, is_raw) in src.strings {
+        for &(start, ref literal, is_raw) in &src.strings {
+            let literal = &raw[literal.clone()];
             if test_spans[path].iter().any(|span| span.contains(&start)) {
                 continue;
             }
@@ -351,7 +347,7 @@ fn analyze(files: &Sources) -> Result<Analysis> {
                         .push(format!("{location}: SQL include not found: {include}"));
                     continue;
                 };
-                sql = Cow::Borrowed(data);
+                sql = Cow::Borrowed(&data.raw);
             }
             let normalized = SQL.comments.replace_all(&sql, |c: &regex::Captures<'_>| {
                 if c.name("comment").is_some() {

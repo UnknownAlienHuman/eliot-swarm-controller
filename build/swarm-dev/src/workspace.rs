@@ -17,6 +17,7 @@ pub(crate) struct Package {
     id: String,
     pub(crate) name: String,
     pub(crate) manifest_path: PathBuf,
+    pub(crate) targets: Vec<Target>,
     dependencies: Vec<Dependency>,
 }
 
@@ -239,6 +240,13 @@ pub(crate) fn project_check(requested: Option<OsString>, build: bool) -> Result<
     }
     println!("== project check passed");
     Ok(())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Target {
+    pub(crate) name: String,
+    pub(crate) kind: Vec<String>,
+    pub(crate) src_path: PathBuf,
 }
 
 #[derive(Deserialize)]

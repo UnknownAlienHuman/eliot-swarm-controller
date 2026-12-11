@@ -16,6 +16,13 @@ allowed_violations = []
 "crates/eliot-plugin/src" = 0
 "crates/eliot-store/src" = 0
 "plugins/claude/src" = 0
+"apps/swarm-desktop/src" = 10
+"build/swarm-dev/src" = 0
+"plugins/antigravity/src" = 7
+"plugins/codex/src" = 5
+"plugins/copilot/src" = 0
+"plugins/muse/src" = 5
+"plugins/opencode/src" = 3
 
 [store_owners]
 max_legacy_writer_pairs = 0
@@ -33,3 +40,10 @@ spec = "docs/swarm/implementation/automata.md"
 "crates/eliot-plugin/src" = []
 "crates/eliot-store/src" = []
 "plugins/claude/src" = []
+"apps/swarm-desktop/src" = [["autonomy_view","config_view","controls","monitor_view","ui","views"],["chat","client","monitor","nav","picker","settings","settings_model","shortcuts","startup","state"]]
+"build/swarm-dev/src" = []
+"plugins/antigravity/src" = [["capabilities","events","host","mcp","profile","session","task"]]
+"plugins/codex/src" = [["capabilities","discovery","events","history","host"]]
+"plugins/copilot/src" = []
+"plugins/muse/src" = [["capabilities","events","host","native","quota"]]
+"plugins/opencode/src" = [["context_hooks","events","host"],["local_provider","native"]]

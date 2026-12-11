@@ -1,5 +1,9 @@
+mod automata;
+mod codemap;
+mod ratchet;
 mod source;
 mod store;
+mod target_docs;
 mod workspace;
 
 use clap::{Parser, Subcommand};
@@ -16,6 +20,23 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Run the complete architecture ratchet.
+    Ratchet,
+    /// Check the code map or report a selected stage.
+    Codemap {
+        #[arg(long, conflicts_with = "open_stage", value_parser = clap::value_parser!(u8).range(0..=12))]
+        stage: Option<u8>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=12))]
+        open_stage: Option<u8>,
+    },
+    /// Check documented state machines and optionally compare the compiled reducer.
+    Automata {
+        path: std::path::PathBuf,
+        #[arg(long)]
+        reducer: bool,
+    },
+    /// Check target architecture documents for current source coupling.
+    TargetDocs,
     /// Mint a local Task ULID (does not create a Task).
     TaskId,
     /// Validate current Store SQL ownership against a historical commit.
@@ -47,6 +68,14 @@ enum Mode {
 
 fn run() -> Result<()> {
     match Args::parse().command {
+        Mode::Ratchet => ratchet::run(),
+        Mode::Codemap { stage, open_stage } => codemap::report(match (stage, open_stage) {
+            (Some(n), _) => codemap::Mode::Stage(n),
+            (_, Some(n)) => codemap::Mode::OpenStage(n),
+            _ => codemap::Mode::Default,
+        }),
+        Mode::Automata { path, reducer } => automata::report(&path, reducer),
+        Mode::TargetDocs => target_docs::report(),
         Mode::TaskId => {
             println!("{}", ulid::Ulid::generate());
             Ok(())
