@@ -906,7 +906,8 @@ impl PluginHost {
             .map_err(|_| crate::adhoc::discovery_timeout())??;
         let registration = self.register_metadata_reader_slot(slot)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_quota(profile, environment, stop_rx).await
+            host.read_quota(profile, environment, deadline, stop_rx)
+                .await
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
@@ -916,6 +917,7 @@ impl PluginHost {
         &self,
         profile: Value,
         environment: Value,
+        deadline: Instant,
         mut stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<Value> {
         if stop.borrow().is_some() {
@@ -924,6 +926,12 @@ impl PluginHost {
                     ErrorCode::Cancelled,
                     "quota.read was cancelled before spawn",
                 )),
+                cleanup: ReaderCleanup::Confirmed,
+            };
+        }
+        if let Err(error) = require_quota_read_time(deadline) {
+            return MetadataRead {
+                result: Err(error),
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
@@ -939,15 +947,7 @@ impl PluginHost {
             .map_or("quota.read", |readback| readback.method)
             .to_owned();
         let opened = self
-            .open_reader_with_cleanup(
-                &AgentKey {
-                    id: "quota-read".to_owned(),
-                    generation: 0,
-                },
-                &harness,
-                &profile,
-                &environment,
-            )
+            .open_quota_reader(&harness, &profile, &environment, deadline)
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
@@ -966,6 +966,7 @@ impl PluginHost {
                 environment,
             })
             .map_err(|_| Error::new(ErrorCode::Internal, "quota.read params encoding failed"))?;
+            require_quota_read_time(deadline)?;
             let value = reader.client.call("quota.read", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "quota.read")?;
             let details = value
@@ -989,10 +990,9 @@ impl PluginHost {
             }
             Ok(value)
         };
-        let result = tokio::select! {
-            result = read => result,
-            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
-        };
+        // Bound the native RPCs, not the opener or close: once a process
+        // exists the reader still owns its cleanup and interactive slot.
+        let result = bounded_quota_rpc(deadline, &mut stop, read).await;
         let result = result.map_err(|error| {
             let message = error.message.clone();
             if message.contains(&checked) {
@@ -1834,6 +1834,29 @@ fn history_environment(profile: &Value) -> Value {
     Value::Object(environment)
 }
 
+fn require_quota_read_time(deadline: Instant) -> Result<()> {
+    (Instant::now() < deadline)
+        .then_some(())
+        .ok_or_else(crate::adhoc::discovery_timeout)
+}
+
+async fn bounded_quota_rpc(
+    deadline: Instant,
+    stop: &mut watch::Receiver<Option<Instant>>,
+    read: impl Future<Output = Result<Value>>,
+) -> Result<Value> {
+    let read = async {
+        require_quota_read_time(deadline)?;
+        read.await
+    };
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
+        _ = tokio::time::sleep_until(deadline) => Err(crate::adhoc::discovery_timeout()),
+        result = read => require_quota_read_time(deadline).and(result),
+    }
+}
+
 fn cleanup_state(cleanup_confirmed: bool) -> ReaderCleanup {
     if cleanup_confirmed {
         ReaderCleanup::Confirmed
@@ -1936,4 +1959,44 @@ fn validate_page(
 
 fn valid_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod quota_deadline_tests {
+    use super::*;
+    use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn native_quota_deadline_preserves_expiry_cancellation_and_timely_results() {
+        let (cancel, mut stop) = watch::channel(None);
+        let expired = Instant::now() - Duration::from_millis(1);
+        let refusal = bounded_quota_rpc(expired, &mut stop, async {
+            panic!("expired quota read was polled");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::Timeout);
+
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let stalled = bounded_quota_rpc(deadline, &mut stop, pending())
+            .await
+            .unwrap_err();
+        assert_eq!(stalled.code, ErrorCode::Timeout);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = json!({"fixture":true});
+        assert_eq!(
+            bounded_quota_rpc(deadline, &mut stop, ready(Ok(reply.clone())))
+                .await
+                .unwrap(),
+            reply
+        );
+        cancel.send_replace(Some(deadline));
+        let cancelled = bounded_quota_rpc(deadline, &mut stop, async {
+            panic!("cancelled quota read was polled");
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(cancelled.code, ErrorCode::Cancelled);
+    }
 }
