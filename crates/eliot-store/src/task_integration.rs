@@ -240,6 +240,19 @@ pub enum TaskPublicationWork {
     },
 }
 
+impl TaskPublicationWork {
+    pub fn repository_and_recovery(&self) -> (&str, bool) {
+        match self {
+            Self::Step {
+                common_dir,
+                recovering,
+                ..
+            } => (common_dir, *recovering),
+            Self::Candidate { common_dir, .. } => (common_dir, false),
+        }
+    }
+}
+
 pub struct TaskPushTarget<'a> {
     pub transport: &'a FrozenGitFetch,
     pub old_oid: &'a str,
@@ -252,11 +265,36 @@ enum CiReadback {
     Retained,
 }
 
+// The filter limits repositories, never Tasks, before computing FIFO heads.
+macro_rules! publication_queue_heads {
+    ($repository_filter:literal) => {
+        concat!(
+            "WITH heads AS (
+             SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
+             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             WHERE t.status IN ('queued','review') AND t.queue_ticket>0
+               AND json_extract(t.result,'$.kind')='change' ",
+            $repository_filter,
+            "
+             GROUP BY p.repo_common_dir
+         ), queued_publications AS (
+         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir FROM tasks t
+         JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+         JOIN project_registrations p ON p.id=t.project_id
+         JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
+         WHERE t.status='queued' AND a.status IN ('parked','stopped')
+           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
+                          AND s.state IN ('planned','sending','unknown'))
+         )"
+        )
+    };
+}
+
 impl Store {
     pub fn task_publication_work(&self, after: Option<&str>) -> Result<Vec<TaskPublicationWork>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(&format!(
-            "{PUBLICATION_QUEUE_HEADS}, work AS (
+            "{}, work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id FROM integration_steps
                  WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
                    AND NOT COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)
@@ -264,7 +302,8 @@ impl Store {
                  SELECT common_dir,task_id,project_id FROM queued_publications
              )
              SELECT common_dir,operation_id,project_id FROM work
-             ORDER BY (?1 IS NOT NULL AND common_dir<=?1),common_dir,operation_id LIMIT 32"
+             ORDER BY (?1 IS NOT NULL AND common_dir<=?1),common_dir,operation_id LIMIT 32",
+            publication_queue_heads!("")
         )));
         let rows = db!(statement.query_map([after], |row| Ok((
             row.get::<_, String>(0)?,
@@ -287,6 +326,82 @@ impl Store {
             }
         })
         .collect()
+    }
+
+    /// A fresh, committed CodeCandidate review may wake only its exact
+    /// ready FIFO head. The caller may cheaply exclude busy repositories.
+    pub fn reviewed_publication_work(
+        &self,
+        event: &Event,
+        repository_idle: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate)>> {
+        if event.kind != "task.review_accepted" || event.source != "daemon" {
+            return Ok(None);
+        }
+        self.ensure_committed_reads()?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
+        let row: Option<String> = db!(tx
+            .query_row(
+                "SELECT data FROM events
+             WHERE seq=?1 AND ts=?2 AND kind='task.review_accepted' AND source='daemon'",
+                params![event.seq, event.ts],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(data) = row else {
+            return Ok(None);
+        };
+        let data: Value = decode_step(&data)?;
+        if event.data != data {
+            return Ok(None);
+        }
+        let Some(subject) = reviewed_code_candidate(&data) else {
+            return Ok(None);
+        };
+        let (task, rev, r#gen) = subject.coordinates();
+        let repository: Option<String> = db!(tx.query_row(
+            "SELECT p.repo_common_dir FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.status='queued' AND t.queue_ticket>0",
+            params![task, rev, r#gen],
+            |row| row.get(0),
+        ).optional());
+        let Some(repository) = repository.filter(|repository| repository_idle(repository)) else {
+            return Ok(None);
+        };
+        let candidate = match current_candidate(&tx, task) {
+            Ok(candidate) => candidate,
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if publication_subject(&candidate) != subject
+            || !publication_review_on(&tx, &candidate)?
+                .is_some_and(|evidence| evidence.subject == subject)
+        {
+            return Ok(None);
+        }
+
+        let mut statement = db!(tx.prepare_cached(&format!(
+            "{} SELECT project_id FROM queued_publications WHERE task_id=?2",
+            publication_queue_heads!("AND p.repo_common_dir=?1")
+        )));
+        let project: Option<String> = db!(statement
+            .query_row(params![repository, task], |row| row.get(0))
+            .optional());
+        Ok(project.map(|project_id| {
+            (
+                TaskPublicationWork::Candidate {
+                    task_id: task.to_owned(),
+                    project_id,
+                    common_dir: repository,
+                },
+                candidate,
+            )
+        }))
     }
 
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
@@ -1992,22 +2107,6 @@ fn retry_rebuild_check(
     .map(Some)
 }
 
-const PUBLICATION_QUEUE_HEADS: &str = "WITH heads AS (
-             SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
-             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.status IN ('queued','review') AND t.queue_ticket>0
-               AND json_extract(t.result,'$.kind')='change'
-             GROUP BY p.repo_common_dir
-         ), queued_publications AS (
-         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir FROM tasks t
-         JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
-         JOIN project_registrations p ON p.id=t.project_id
-         JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
-         WHERE t.status='queued' AND a.status IN ('parked','stopped')
-           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
-                          AND s.state IN ('planned','sending','unknown'))
-         )";
-
 /// Name what currently keeps a queued change Task out of `queued_publications`,
 /// then check whether its frozen Candidate is readable. None means this
 /// repository is eligible for publication work.
@@ -2115,7 +2214,13 @@ pub(crate) fn queued_publication_blocker_on(
 
 fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
     let mut statement = db!(conn.prepare_cached(&format!(
-        "{PUBLICATION_QUEUE_HEADS} SELECT EXISTS(SELECT 1 FROM queued_publications WHERE task_id=?1)"
+        "{} SELECT EXISTS(SELECT 1 FROM queued_publications WHERE task_id=?1)",
+        publication_queue_heads!(
+            "AND p.repo_common_dir=(
+                 SELECT project.repo_common_dir FROM tasks task
+                 JOIN project_registrations project ON project.id=task.project_id WHERE task.id=?1
+             )"
+        )
     )));
     statement
         .query_row([task], |row| row.get(0))
@@ -2235,19 +2340,46 @@ fn verify_publication_target(
     Ok(publication.clone())
 }
 
-fn publication_review_on(
-    conn: &Connection,
-    candidate: &TaskPublicationCandidate,
-) -> Result<Option<ReviewEvidence>> {
+fn reviewed_code_candidate(data: &Value) -> Option<TaskVerdictSubject> {
+    let subject: TaskVerdictSubject = serde_json::from_value(data.get("subject")?.clone()).ok()?;
+    let TaskVerdictSubject::CodeCandidate { task_id, .. } = &subject else {
+        return None;
+    };
+    let wrapper = match data.get("decided_by")?.as_str()? {
+        "owner" => data.get("task_id")?,
+        "auto" => data.pointer("/scope/task")?,
+        _ => return None,
+    };
+    if wrapper.as_str() != Some(task_id)
+        || data
+            .get("task_id")
+            .is_some_and(|task| task.as_str() != Some(task_id))
+        || (data.get("scope").is_some()
+            && data.pointer("/scope/task").and_then(Value::as_str) != Some(task_id))
+    {
+        return None;
+    }
+    Some(subject)
+}
+
+fn publication_subject(candidate: &TaskPublicationCandidate) -> TaskVerdictSubject {
     let scope = &candidate.author;
-    let subject = TaskVerdictSubject::CodeCandidate {
+    TaskVerdictSubject::CodeCandidate {
         task_id: scope.task.clone(),
         rev: scope.rev,
         r#gen: scope.r#gen,
         base: candidate.base.clone(),
         tree: candidate.tree.clone(),
         commit: candidate.commit.clone(),
-    };
+    }
+}
+
+fn publication_review_on(
+    conn: &Connection,
+    candidate: &TaskPublicationCandidate,
+) -> Result<Option<ReviewEvidence>> {
+    let scope = &candidate.author;
+    let subject = publication_subject(candidate);
     if let Some(receipt) = accepted_code_review_on(conn, &subject)? {
         return Ok(Some(ReviewEvidence { subject, receipt }));
     }
