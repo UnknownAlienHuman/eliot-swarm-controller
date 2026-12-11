@@ -340,7 +340,14 @@ struct FailedStart;
 enum SessionPhase {
     Ready,
     Unknown,
+    ReplacingTransport,
     Stopped,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeStartView {
+    Identity,
+    Replay,
 }
 
 struct AgentSession {
@@ -2067,7 +2074,11 @@ pub(crate) async fn run_attached(
         }
         let is_shutdown = request.method == "shutdown";
         let result = if request.method == "runtime.start_readback" {
-            plugin.runtime_start_readback(binding.as_ref(), &request.params)
+            plugin.runtime_start_readback(
+                binding.as_ref(),
+                &request.params,
+                RuntimeStartView::Identity,
+            )
         } else if let Some(command_id) = compact_reservation_id(&request) {
             // Boxed (not stack-pinned) so dropping the task on preemption
             // ends its plugin borrow and the gate cleanup below compiles.
@@ -2287,7 +2298,8 @@ impl CodexPlugin {
             }
             let params = serde_json::to_value(binding)
                 .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime start binding"))?;
-            let result = self.runtime_start_readback(Some(binding), &params)?;
+            let result =
+                self.runtime_start_readback(Some(binding), &params, RuntimeStartView::Replay)?;
             if result.is_null() {
                 return Err(Error::new(
                     ErrorCode::Unknown,
@@ -2304,6 +2316,7 @@ impl CodexPlugin {
         &self,
         binding: Option<&eliot_plugin::peer::journal::Binding>,
         params: &Value,
+        view: RuntimeStartView,
     ) -> Result<Value> {
         let offered: eliot_plugin::peer::journal::Binding =
             decode(params, "invalid Runtime start readback")?;
@@ -2319,7 +2332,27 @@ impl CodexPlugin {
         let instance_dir = &initialized.instance_dir;
         let manifest = codex_manifest().with_protocol(initialized.protocol);
         if let Some(session) = self.session.as_ref().filter(|session| {
-            session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
+            // A retained failed start also has a session slot, but only
+            // an acknowledged, settings-verified start records this plan.
+            // Identity readback never settles a later command or a start replay.
+            let retained_identity = matches!(view, RuntimeStartView::Identity)
+                && session.phase == SessionPhase::Unknown
+                && session.restart.is_some()
+                && session.stop_command_id.is_none()
+                && !session.native.transport.process_exit_observed()
+                && *session.native.stream_state().borrow() == StreamState::Open
+                && !session.native_scope.is_empty()
+                && session
+                    .thread_id
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_empty())
+                && matches!(
+                    &offered.scope,
+                    eliot_core::ExecutionScope::AgentGeneration { agent_id, generation }
+                        if agent_id == &session.agent_id && *generation == session.generation
+                );
+            session.start_command_id == offered.start_op_id
+                && (session.phase == SessionPhase::Ready || retained_identity)
         }) && let Some(thread) = &session.thread_id
         {
             return Ok(
@@ -5958,7 +5991,7 @@ impl CodexPlugin {
             ));
         }
         let retire = session.events.begin_restart(client.clone()).await?;
-        session.phase = SessionPhase::Unknown;
+        session.phase = SessionPhase::ReplacingTransport;
         retire.send_replace(true);
         let until = Instant::now() + RPC_TIMEOUT;
         session
@@ -6135,9 +6168,9 @@ impl CodexPlugin {
                     result.map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?
                 }
                 Err(_) => {
-                    // restart_agent marks the session unknown when it starts
-                    // retiring the old transport. A timeout in preparation
-                    // leaves that transport available for another SEND.
+                    // Once retirement starts, SEND stays blocked until the
+                    // replacement is proved. A preparation timeout leaves
+                    // the original transport available for another SEND.
                     return Err(restart_deadline_error());
                 }
             }
