@@ -27,6 +27,21 @@
 
 Два вида — cron и on_event — создают Task либо сообщение через обычный admission. Канонические identity, checkpoint и обработка отказов — [config.md](config.md#триггеры-расписание-и-события). Backpressure и потеря ACK не отключают trigger и не теряют pending firing; повтор использует прежний id. Постоянный отказ отключает только затронутую ревизию с уведомлением. Scheduler владеет operational checkpoint, config API — принятым определением.
 
+
+For direct trigger admissions, Store records the original firing ID and the
+path of stable trigger IDs on the events emitted by the action, in the same
+transaction that commits the ordinary receipt and advances the pending
+cursor. A different trigger may react, but Store consumes a match without
+reserving a firing if its ID is already on that path (even after a revision
+edit), or the path has already reached the 256-ID configured fleet bound
+across edits. Cron starts a new path. An unreadable cause or a missing
+selected Event holds at the existing history-gap fence; a transient
+admission retry keeps its firing ID and checks the old receipt first. Older
+unmarked events have no recorded path; Store does not reconstruct ancestry
+from their sequence, event kind, or present trigger definitions. The direct
+admission guard does not imply ancestry for later Task terminal or other
+downstream events; that part of P9b remains open.
+
 The legacy cutover checks configured owner and project automation and retained
 Rule, timer and Run outcomes before starting trigger dispatch. Resolve a
 reported legacy command with its original ID on the previous release.

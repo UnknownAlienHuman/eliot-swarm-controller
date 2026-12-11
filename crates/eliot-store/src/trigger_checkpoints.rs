@@ -141,7 +141,11 @@ pub struct TriggerAdmission<'a> {
 
 impl TriggerAdmission<'_> {
     /// Called inside ordinary admission, after checking its original receipt.
-    pub(super) fn require_current_tx(self, tx: &Transaction<'_>, id: &str) -> Result<()> {
+    pub(super) fn require_current_tx(
+        self,
+        tx: &Transaction<'_>,
+        id: &str,
+    ) -> Result<core::EventCause> {
         let Self { trigger_id, firing } = self;
         if id != firing.id {
             return Err(Error::new(
@@ -165,27 +169,78 @@ impl TriggerAdmission<'_> {
                 "trigger firing was superseded",
             ));
         };
-        if let Some(seq) = source {
-            let present: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)",
-                    [seq],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())?;
-            if !present {
-                return Err(Error::new(
-                    ErrorCode::HistoryGap,
-                    "pending trigger Event is missing",
-                ));
-            }
+        let mut path = source
+            .map(|seq| event_trigger_path(tx, seq))
+            .transpose()?
+            .unwrap_or_default();
+        // Current selection already checked these rules. Keep the exact same
+        // fence when replaying a still-pending firing from before upgrade.
+        if !can_follow(&path, trigger_id) {
+            return Err(Error::new(
+                ErrorCode::HistoryGap,
+                "pending firing repeats or exceeds its trigger ancestry",
+            ));
         }
-        Ok(())
+        path.push(trigger_id.to_owned());
+        Ok(core::EventCause {
+            command_id: id.to_owned(),
+            rule: None,
+            depth: 0,
+            remote_call: None,
+            trigger_path: path,
+        })
     }
 
-    pub(super) fn complete_tx(self, tx: &Transaction<'_>) -> Result<()> {
+    pub(super) fn complete_tx(
+        self,
+        tx: &Transaction<'_>,
+        cause: core::EventCause,
+        events: &mut [Event],
+    ) -> Result<()> {
+        for event in events {
+            annotate_new_event_cause_tx(tx, event, cause.clone())?;
+        }
         clear_pending_tx(tx, self.trigger_id, self.firing)
     }
+}
+
+fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
+    let evidence: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT source, cause FROM events WHERE seq=?1",
+            [seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    match evidence {
+        Some((_, None)) => Ok(Vec::new()),
+        Some((source, Some(raw))) => {
+            let cause = serde_json::from_str::<core::EventCause>(&raw)
+                .ok()
+                .filter(|cause| {
+                    cause.validate().is_ok()
+                        && (cause.trigger_path.is_empty() || source == "daemon")
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::HistoryGap,
+                        "pending Event causal proof is unreadable",
+                    )
+                })?;
+            Ok(cause.trigger_path)
+        }
+        None => Err(Error::new(
+            ErrorCode::HistoryGap,
+            "pending trigger Event is missing",
+        )),
+    }
+}
+
+fn can_follow(path: &[String], trigger_id: &str) -> bool {
+    // IDs, not revisions: editing a trigger cannot restart a causal chain.
+    // The configured fleet-size limit also bounds chains across edits.
+    path.len() < MAX_TRIGGERS && !path.iter().any(|ancestor| ancestor == trigger_id)
 }
 
 /// Scheduler outcomes that may advance or hold the durable cursor.
@@ -255,7 +310,7 @@ impl Store {
         source: TriggerSlotSource,
         matches: bool,
     ) -> Result<Option<TriggerFiringView>> {
-        let pending = if matches {
+        let mut pending = if matches {
             let digest = canonical::digest(&json!([
                 "trigger-firing",
                 checkpoint.trigger_id,
@@ -280,10 +335,17 @@ impl Store {
                 TriggerSlotSource::Cron => {}
                 TriggerSlotSource::Event => {
                     let floor = retention::coverage_pruned_through(tx)?;
-                    let present: bool = tx
-                        .query_row("SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get(0))
-                        .map_err(sql_error!())?;
-                    if checkpoint.cursor < floor || !present {
+                    if checkpoint.cursor < floor {
+                        return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
+                    }
+                    if matches {
+                        let ancestry = event_trigger_path(tx, cursor)?;
+                        if !can_follow(&ancestry, &checkpoint.trigger_id) {
+                            pending = None;
+                        }
+                    } else if !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get::<_, bool>(0),
+                    ).map_err(sql_error!())? {
                         return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
                     }
                 }

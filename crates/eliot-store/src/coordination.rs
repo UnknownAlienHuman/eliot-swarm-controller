@@ -2332,22 +2332,18 @@ impl Store {
                     && request.thread.as_deref() == Some(digest_thread(&request.id).as_str())
             });
         let service_sender = !matches!(kind, MailSendKind::Ordinary);
-        if let MailSendKind::Trigger(trigger) = kind {
-            trigger.require_current_tx(&tx, &request.id)?;
-        } else if attention_write {
-            validate_ulid(&request.id)?;
-        } else if digest_exempt {
-            // Authorized digest-delivery conversion: the id is already an
-            // admitted durable digest whose first delivery is still pending,
-            // and the mail targets exactly the frozen parent recipient on
-            // the frozen completion thread, so its age is the registration's
-            // age rather than a new write's.
-            // The format rule still applies; mail and delivered mark commit
-            // atomically below so a restart never recomputes a changed body.
-            validate_ulid(&request.id)?;
+        let trigger = if let MailSendKind::Trigger(trigger) = kind {
+            Some((trigger, trigger.require_current_tx(&tx, &request.id)?))
         } else {
-            validate_external_call_id(&tx, &request.id, now)?;
-        }
+            if attention_write || digest_exempt {
+                // The existing attention/digest registration owns the age.
+                // Keep validating its binding format, not a new write deadline.
+                validate_ulid(&request.id)?;
+            } else {
+                validate_external_call_id(&tx, &request.id, now)?;
+            }
+            None
+        };
 
         let definition = MailDefinitionArgs {
             to: request.to.clone(),
@@ -2409,8 +2405,8 @@ impl Store {
                 now,
             )?;
         }
-        if let MailSendKind::Trigger(trigger) = kind {
-            trigger.complete_tx(&tx)?;
+        if let Some((trigger, cause)) = trigger {
+            trigger.complete_tx(&tx, cause, &mut events)?;
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(MailSendResult {

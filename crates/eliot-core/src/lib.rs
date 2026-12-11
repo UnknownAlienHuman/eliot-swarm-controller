@@ -1156,8 +1156,28 @@ pub struct EventCause {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     pub depth: u8,
+    /// Store-owned ancestry of a direct trigger action. The command_id is its
+    /// original firing ID, not an Agent command. Older events omit this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "decode_trigger_path"
+    )]
+    pub trigger_path: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_call: Option<RemoteCallContext>,
+}
+
+fn decode_trigger_path<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    let path = Vec::<String>::deserialize(decoder)?;
+    if path.is_empty() {
+        return Err(serde::de::Error::custom(
+            "trigger ancestry marker cannot be empty",
+        ));
+    }
+    Ok(path)
 }
 
 impl EventCause {
@@ -1182,6 +1202,24 @@ impl EventCause {
                 ErrorCode::Invalid,
                 "event cause rule must be nonempty",
             ));
+        }
+        if !self.trigger_path.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            if self.trigger_path.len() > api::MAX_TRIGGERS
+                || self.rule.is_some()
+                || self.remote_call.is_some()
+                || self.depth != 0
+                || self
+                    .trigger_path
+                    .iter()
+                    .any(|id| !api::definitions::valid_id(id) || !seen.insert(id))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid trigger event ancestry",
+                ));
+            }
+            api::agent_lifecycle::validate_ulid(&self.command_id)?;
         }
         Ok(())
     }
