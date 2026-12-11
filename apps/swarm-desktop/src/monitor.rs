@@ -1126,10 +1126,28 @@ impl AttentionReport {
     }
 }
 
-/// The attention reports one refresh read and the cursor after them.
+#[derive(Clone, Debug)]
+enum AttentionChange {
+    Report(AttentionReport),
+    GenerationStarted { agent: String, generation: i64 },
+}
+
+impl AttentionChange {
+    fn from_event(event: &eliot_core::Event) -> Option<Self> {
+        if event.kind == "agent.starting" && event.source == "daemon" {
+            return Some(Self::GenerationStarted {
+                agent: event.agent.clone()?,
+                generation: event.generation?,
+            });
+        }
+        AttentionReport::from_event(event).map(Self::Report)
+    }
+}
+
+/// The attention updates one refresh read, in journal order, and their cursor.
 #[derive(Clone, Debug)]
 pub struct AttentionRead {
-    pub reports: Vec<AttentionReport>,
+    changes: Vec<AttentionChange>,
     pub next: i64,
 }
 
@@ -1517,7 +1535,17 @@ impl Monitor {
     }
 
     fn take_attention(&mut self, read: AttentionRead) {
-        for report in read.reports {
+        for change in read.changes {
+            let report = match change {
+                AttentionChange::Report(report) => report,
+                AttentionChange::GenerationStarted { agent, generation } => {
+                    // Starting a later generation is positive evidence; absence
+                    // from a truncated list or a failed read is not.
+                    self.incidents
+                        .retain(|(id, old), _| id != &agent || *old >= generation);
+                    continue;
+                }
+            };
             let key = (report.agent.clone(), report.generation);
             match report.phase.as_str() {
                 "incident" => {
@@ -1826,7 +1854,7 @@ enum Read {
     Cancelled,
 }
 
-/// The attention reports after `cursor` (or, on the first read, from
+/// Attention reports and generation starts after `cursor` (or, on the first read, from
 /// `ATTENTION_WINDOW_MS` back) toward the current high-water mark, at most
 /// `ATTENTION_SCAN_PAGES` reads per refresh. A backlog larger than that
 /// continues from where this refresh stopped, so a busy journal never holds
@@ -1839,7 +1867,7 @@ pub async fn read_attention(
 ) -> Result<AttentionRead, String> {
     let filter = eliot_core::api::EventsFilter {
         agents: Vec::new(),
-        kinds: vec![ATTENTION_KIND.to_owned()],
+        kinds: vec![ATTENTION_KIND.to_owned(), "agent.starting".to_owned()],
         sources: Vec::new(),
     };
     let bounds = client::events_bounds(data_dir, &filter)
@@ -1869,10 +1897,10 @@ pub async fn read_attention(
     .await
     .map_err(|error| error.to_string())?;
     Ok(AttentionRead {
-        reports: scan
+        changes: scan
             .events
             .iter()
-            .filter_map(AttentionReport::from_event)
+            .filter_map(AttentionChange::from_event)
             .collect(),
         next: scan.next,
     })
