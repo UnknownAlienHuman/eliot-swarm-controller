@@ -1130,18 +1130,18 @@ harnesses. Approved same-harness profiles can set their model and effort under t
 native authority and captured credential bindings.
 Every frozen account or proxy capacity scope of the parent
 is kept with the same bounds, alongside the child's own scopes; conflicting bounds
-reject. Control is narrowed or equal. The daemon freezes `profile_snapshot`. An Agent
-child shares the parent's workspace by default. It can request its own Swarm-managed
-worktree and branch in the same repository. A supplied workspace must match the
-parent's. Creating a child worktree requires the parent to be on a local branch.
-The frozen base is the parent's `HEAD` by default. An explicit base must resolve
-to that branch tip or one of its ancestors. Swarm applies the integration branch
+reject. Control is narrowed or equal. The daemon freezes `profile_snapshot`. A fresh Agent-issued child
+launch creates its own Swarm-managed worktree and branch in the same repository.
+A supplied workspace must match the parent's source checkout; it is not the child's
+destination. The parent must be on a local branch.
+The frozen base is the parent's `HEAD` by default. An explicit base requires a
+`worktree` argument and must resolve to that branch tip or one of its ancestors. Swarm applies the integration branch
 name rules and refuses an existing branch for a new child. The Store verifies the
 parent's retained repository identity and reserves the branch at admission.
 It creates the branch and checkout under the usual managed-worktree preparation
 path, leaves the parent's checkout and index intact, and retains the child's branch
-for integration and proof-based cleanup. Children inherit the project policy in
-either workspace mode. Fanout limits (`[daemon.limits]`, checked at launch and re-parent admission)
+for integration and proof-based cleanup. Children inherit the project policy.
+Exact retries keep their retained preparation. Fanout limits (`[daemon.limits]`, checked at launch and re-parent admission)
 prevent accidental new work but never hide an Agent row that already exists.
 Above-limit children remain visible with no widened identity/control; over-limit
 admission reads `fanout_limit` and persists nothing. Terminal Agents (stopped,
