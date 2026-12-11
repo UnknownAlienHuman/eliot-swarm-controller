@@ -92,15 +92,18 @@ impl Router {
                 ),
             ));
         }
-        let response = receipt.response.ok_or_else(|| {
+        let response = receipt.response.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
                 "Task edit receipt has no mutation response",
             )
         })?;
-        request.validate_response(&response)?;
+        request.validate_response(response)?;
         store.ensure_task_control_receipt_durable(&request.id)?;
-        task_reply(response)
+        if let Some(fingerprint) = &request.field_intent {
+            receipt.require_field_intent(&request.task_id, fingerprint)?;
+        }
+        task_reply(response.clone())
     }
 
     pub(super) async fn task_gate_get(
@@ -270,6 +273,9 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
+        if request.field_intent.is_some() {
+            require_owner(principal)?;
+        }
         if matches!(principal, Principal::Agent { .. }) {
             let store = self.inner.store.lock().await;
             store.require_project_manager_task_project(
@@ -335,6 +341,7 @@ impl Router {
             task_id: task_id.to_owned(),
             expected_rev,
             definition,
+            field_intent: None,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "Task edit could not be encoded"))?;
         self.task_edit(RpcParams::new(&request), principal)

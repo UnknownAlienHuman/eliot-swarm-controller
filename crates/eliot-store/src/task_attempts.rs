@@ -8144,16 +8144,91 @@ impl Store {
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
         use super::tasks::TaskAdmissionOutcome;
-        let admission =
-            self.task_admission(principal, &request.id, "task.edit", request, secrets, now)?;
+        let intent = request.field_intent.as_deref();
+        if intent.is_some() {
+            if principal != "owner" || self.delegated_task_fence().is_some() {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Task field intent requires the local Owner",
+                ));
+            }
+            request.validate()?;
+        }
+        let fingerprint = intent
+            .map(core::api::TaskFieldEditIntent::fingerprint)
+            .transpose()?;
+        // The released rollback reader only decodes the old full-definition
+        // payload. Keep journal bytes and digest unchanged; receipt-only field
+        // evidence is unverified if the Store must be rebuilt from that journal.
+        let canonical_request = intent.map(|_| {
+            let mut full = request.clone();
+            full.field_intent = None;
+            full
+        });
+        let admission = self.task_admission(
+            principal,
+            &request.id,
+            "task.edit",
+            canonical_request.as_ref().unwrap_or(request),
+            secrets,
+            now,
+        )?;
         self.ensure_committed_reads()?;
-        if let Some(value) = admission.replay_on(&self.connection)? {
+        if intent.is_none()
+            && let Some(value) = admission.replay_on(&self.connection)?
+        {
             return Ok(Change::without_events(value));
         }
         self.task_write(|tx| {
+            // Both clients may have seen NotFound; the existing admission
+            // transaction has the final word before any second effect.
+            if let (Some(intent), Some(fingerprint)) = (intent, &fingerprint)
+                && let Some(receipt) = super::tasks::task_edit_receipt_on(tx, &request.id)?
+            {
+                receipt.require_field_intent(&request.task_id, fingerprint)?;
+                let value = receipt.response.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task edit receipt has no mutation response",
+                    )
+                })?;
+                if value.id != request.id || value.task_id != request.task_id {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task edit response does not match its receipt",
+                    ));
+                }
+                intent.validate_retained_response(&value, Some(request.definition.mode))?;
+                if request.validate_response(&value).is_err() {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Original field edit already admitted; read its matching receipt",
+                    )
+                    .with_where(core::api::TASK_FIELD_EDIT_REPLAY));
+                }
+                return Ok(Change::without_events(value));
+            }
             admission.commit_with(tx, |tx, payload| {
                 scope_admission?;
-                let task = task_summary(tx, &request.task_id)?;
+                let task = if let Some(intent) = intent {
+                    let (task, mut projected) =
+                        super::tasks::task_definition_on(tx, &request.task_id)?;
+                    if task.rev == request.expected_rev {
+                        if projected.project_id.is_empty() {
+                            projected.project_id.clone_from(&task.project_id);
+                        }
+                        intent.fields.clone().apply(&mut projected);
+                        if projected != request.definition {
+                            return Err(Error::invalid_field(
+                                "definition",
+                                "the original fields applied to the exact Task revision",
+                            ));
+                        }
+                    }
+                    task
+                } else {
+                    task_summary(tx, &request.task_id)?
+                };
                 let integrating = super::tasks::task_has_open_integration_tx(tx, &task.task_id)?;
                 let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
                     let (revision, workflow) = super::tasks::accepted_task_workflow(tx)?;
@@ -8174,52 +8249,58 @@ impl Store {
                     .with_where("task.edit.edit_pending"));
                 }
                 let mut events = Vec::new();
-                let (response, receipt, event_kind) = if integrating || dependency_policy.is_some()
-                {
-                    if integrating {
-                        validate_deferred_task_edit_on(tx, request, &task)?;
+                let (response, mut receipt, event_kind) =
+                    if integrating || dependency_policy.is_some() {
+                        if integrating {
+                            validate_deferred_task_edit_on(tx, request, &task)?;
+                        } else {
+                            super::tasks::validate_task_edit_on(tx, request, &task)?;
+                        }
+                        let response = pending_task_edit_response(&task, &request.id);
+                        let mut receipt = json!({"response":response, "request":payload});
+                        if let Some(workflow_rev) = dependency_policy {
+                            let policy_rev = db!(tx.query_row(
+                                "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+                                [&task.task_id],
+                                |row| row.get(0),
+                            ));
+                            let view = core::api::TaskGateView {
+                                id: request.id.clone(),
+                                task_id: task.task_id,
+                                rev: task.rev,
+                                r#gen: task.r#gen,
+                                workflow_rev,
+                                policy_rev,
+                                subject: core::api::TaskGateSubject::Dependency {
+                                    edit_id: request.id.clone(),
+                                    definition_digest: dependency_definition_digest(request)?,
+                                    depends: request.definition.depends.clone(),
+                                },
+                                state: core::api::TaskGateState::Open,
+                            };
+                            events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
+                            receipt["gate"] = json!(view);
+                        } else {
+                            super::tasks::append_task_pending_tx(
+                                tx,
+                                &task.task_id,
+                                &json!({"kind":"edit","id":request.id}),
+                                now,
+                            )?;
+                        }
+                        (response, receipt, "task.edit_pending")
                     } else {
-                        super::tasks::validate_task_edit_on(tx, request, &task)?;
+                        let (response, gate_events) = apply_task_edit_tx(tx, request, task, now)?;
+                        events.extend(gate_events);
+                        let receipt = json!(response);
+                        (response, receipt, "task.edited")
+                    };
+                if let Some(fingerprint) = &fingerprint {
+                    if receipt.get("response").is_none() {
+                        receipt = json!({"response":receipt});
                     }
-                    let response = pending_task_edit_response(&task, &request.id);
-                    let mut receipt = json!({"response":response, "request":payload});
-                    if let Some(workflow_rev) = dependency_policy {
-                        let policy_rev = db!(tx.query_row(
-                            "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
-                            [&task.task_id],
-                            |row| row.get(0),
-                        ));
-                        let view = core::api::TaskGateView {
-                            id: request.id.clone(),
-                            task_id: task.task_id,
-                            rev: task.rev,
-                            r#gen: task.r#gen,
-                            workflow_rev,
-                            policy_rev,
-                            subject: core::api::TaskGateSubject::Dependency {
-                                edit_id: request.id.clone(),
-                                definition_digest: dependency_definition_digest(request)?,
-                                depends: request.definition.depends.clone(),
-                            },
-                            state: core::api::TaskGateState::Open,
-                        };
-                        events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
-                        receipt["gate"] = json!(view);
-                    } else {
-                        super::tasks::append_task_pending_tx(
-                            tx,
-                            &task.task_id,
-                            &json!({"kind":"edit","id":request.id}),
-                            now,
-                        )?;
-                    }
-                    (response, receipt, "task.edit_pending")
-                } else {
-                    let (response, gate_events) = apply_task_edit_tx(tx, request, task, now)?;
-                    events.extend(gate_events);
-                    let receipt = json!(response);
-                    (response, receipt, "task.edited")
-                };
+                    receipt["field_intent_v1"] = json!(fingerprint);
+                }
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
                     response,

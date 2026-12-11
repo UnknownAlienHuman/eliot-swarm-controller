@@ -2151,19 +2151,7 @@ impl Store {
 
     pub fn task_definition(&self, task_id: &str) -> Result<(TaskSummary, TaskDefinition)> {
         self.ensure_committed_reads()?;
-        let sql = format!(
-            "SELECT {TASK_SUMMARY_COLUMNS},p.definition FROM tasks t
-            JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev WHERE t.id=?1"
-        );
-        let (summary, definition): (_, String) = self
-            .connection
-            .query_row(&sql, [task_id], |row| {
-                Ok((read_summary(row)?, row.get(13)?))
-            })
-            .optional()
-            .map_err(sql_error!())?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
-        Ok((summary, decode(&definition)?))
+        task_definition_on(&self.connection, task_id)
     }
 
     pub fn require_project_manager_task(&self, principal: &str, task_id: &str) -> Result<()> {
@@ -4087,6 +4075,29 @@ pub struct TaskEditReceipt {
     pub method: String,
     pub task_id: String,
     pub response: Option<TaskMutationResponse>,
+    field_intent: Option<String>,
+}
+
+impl TaskEditReceipt {
+    pub fn require_field_intent(&self, task_id: &str, fingerprint: &str) -> Result<()> {
+        if self.method != "task.edit" || self.task_id != task_id {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task operation ID belongs to another method or Task",
+            ));
+        }
+        match self.field_intent.as_deref() {
+            Some(retained) if retained == fingerprint => Ok(()),
+            Some(_) => Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task operation ID belongs to different original edit fields",
+            )),
+            None => Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "The original Task edit fields cannot be verified. Read the existing receipt with task.edit.get without a field intent; do not repeat this edit.",
+            )),
+        }
+    }
 }
 
 impl Store {
@@ -4094,36 +4105,45 @@ impl Store {
     /// retry. The caller verifies the bound method and task.
     pub fn task_edit_receipt(&self, id: &str) -> Result<Option<TaskEditReceipt>> {
         self.ensure_committed_reads()?;
-        let row: Option<(String, String, String)> = self
-            .connection
-            .query_row(
-                "SELECT method, task_id, receipt FROM task_admissions WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((method, task_id, receipt)) = row else {
-            return Ok(None);
-        };
-        let response = (method == "task.edit")
-            .then(|| {
-                let value: Value = decode(&receipt)?;
-                let response = value.get("response").cloned().unwrap_or(value);
-                serde_json::from_value(response).map_err(|_| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task admission receipt is invalid",
-                    )
-                })
-            })
-            .transpose()?;
-        Ok(Some(TaskEditReceipt {
-            method,
-            task_id,
-            response,
-        }))
+        task_edit_receipt_on(&self.connection, id)
     }
+}
+
+pub(super) fn task_edit_receipt_on(db: &Connection, id: &str) -> Result<Option<TaskEditReceipt>> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT method, task_id, receipt FROM task_admissions WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((method, task_id, receipt)) = row else {
+        return Ok(None);
+    };
+    let (response, field_intent) = if method == "task.edit" {
+        let value: Value = decode(&receipt)?;
+        let field_intent = value
+            .get("field_intent_v1")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let response = value.get("response").cloned().unwrap_or(value);
+        let response = serde_json::from_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task admission receipt is invalid",
+            )
+        })?;
+        (Some(response), field_intent)
+    } else {
+        (None, None)
+    };
+    Ok(Some(TaskEditReceipt {
+        method,
+        task_id,
+        response,
+        field_intent,
+    }))
 }
 
 /// The caller has already resolved the exact Owner decision and its daemon-minted action ID.
@@ -4213,6 +4233,24 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
     Ok(())
 }
 
+pub(super) fn task_definition_on(
+    db: &Connection,
+    task_id: &str,
+) -> Result<(TaskSummary, TaskDefinition)> {
+    let sql = format!(
+        "SELECT {TASK_SUMMARY_COLUMNS},p.definition FROM tasks t
+        JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev WHERE t.id=?1"
+    );
+    let (summary, definition): (_, String) = db
+        .query_row(&sql, [task_id], |row| {
+            Ok((read_summary(row)?, row.get(13)?))
+        })
+        .optional()
+        .map_err(sql_error!())?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
+    Ok((summary, decode(&definition)?))
+}
+
 pub(super) fn validate_task_edit_on(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
@@ -4300,21 +4338,43 @@ pub(super) fn finish_dependency_edit_tx(
     task: &str,
     receipt: &TaskMutationResponse,
 ) -> Result<()> {
-    let changed = db!(tx.execute(
-        "UPDATE task_admissions SET receipt=?3 WHERE id=?1 AND task_id=?2 AND method='task.edit'
-         AND json_extract(receipt,'$.gate.subject.kind')='dependency'",
-        params![receipt.id, task, encode_json(receipt)?],
-    ));
-    if changed != 1 {
+    if receipt.task_id != task {
         return Err(Error::new(
             ErrorCode::StaleSubject,
             "The dependency edit is no longer pending",
         ));
     }
+    finish_task_edit_receipt_tx(tx, &receipt.id, task, &receipt, true)?;
     db!(tx.execute(
         "UPDATE tasks SET pending_edit_id=NULL WHERE id=?1 AND pending_edit_id=?2",
         params![task, receipt.id],
     ));
+    Ok(())
+}
+
+/// Pending edits change their outcome, not the original local Owner input.
+fn finish_task_edit_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    task: &str,
+    response: &impl serde::Serialize,
+    dependency: bool,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=CASE
+            WHEN json_type(receipt,'$.field_intent_v1')='text'
+            THEN json_object('response',json(?3),'field_intent_v1',json_extract(receipt,'$.field_intent_v1'))
+            ELSE ?3 END
+         WHERE id=?1 AND task_id=?2 AND method='task.edit'
+           AND (NOT ?4 OR json_extract(receipt,'$.gate.subject.kind')='dependency')",
+        params![id, task, encode_json(response)?, dependency],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The Task edit is no longer pending",
+        ));
+    }
     Ok(())
 }
 
@@ -5349,10 +5409,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
             receipt.status = summary.status;
             receipt.held_reason = summary.held_reason;
             receipt.edit_disposition = Some(core::api::TaskEditDisposition::Rejected);
-            db!(tx.execute(
-                "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
-                params![edit_id, encode_json(&receipt)?],
-            ));
+            finish_task_edit_receipt_tx(tx, &receipt.id, &receipt.task_id, &receipt, false)?;
             db!(tx.execute("UPDATE tasks SET pending_edit_id=NULL WHERE id=?1", [task]));
             rejected_edit = Some(insert_task_event(
                 tx,
@@ -5417,10 +5474,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
         receipt.edit_disposition = Some(eliot_core::api::TaskEditDisposition::FollowUpTaskId(
             child_id.clone(),
         ));
-        db!(tx.execute(
-            "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
-            params![edit_id, encode_json(&receipt)?],
-        ));
+        finish_task_edit_receipt_tx(tx, &receipt.id, &receipt.task_id, &receipt, false)?;
         db!(tx.execute(
             "UPDATE tasks SET pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
             params![task, now],
@@ -5486,10 +5540,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
     };
     receipt.held_reason = stop.then(|| "blocked:owner_stop".to_owned());
     receipt.edit_disposition = Some(eliot_core::api::TaskEditDisposition::AppliedRevision);
-    db!(tx.execute(
-        "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
-        params![edit_id, encode_json(&receipt)?]
-    ));
+    finish_task_edit_receipt_tx(tx, &receipt.id, &receipt.task_id, &receipt, false)?;
     insert_task_event(
         tx,
         now,
@@ -5549,14 +5600,19 @@ fn suppress_pending_edit_receipt_tx(
             "Pending Task edit wrapper is invalid",
         )
     })?;
+    let task = response["task_id"]
+        .as_str()
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Pending Task edit response has no Task",
+            )
+        })?
+        .to_owned();
     response["edit_disposition"] = json!(eliot_core::api::TaskEditDisposition::SuppressedByCancel);
     response["status"] = json!(status);
     response["held_reason"] = Value::Null;
-    db!(tx.execute(
-        "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
-        params![edit_id, encode_json(&response)?],
-    ));
-    Ok(())
+    finish_task_edit_receipt_tx(tx, edit_id, &task, &response, false)
 }
 
 pub(super) fn rebased_review_deadline(conn: &Connection, task: &str) -> Result<Option<i64>> {

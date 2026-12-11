@@ -3,7 +3,7 @@ use super::{
     reads::print_task_usage,
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
-use crate::task_edit::{TaskFieldEditPreparation, prepare_task_field_edit};
+use crate::task_edit::{TaskFieldEditPreparation, prepare_task_field_edit, read_field_edit_race};
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
     TaskAdoptRequest, TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
@@ -385,6 +385,7 @@ async fn run_command(
                     })?,
                     definition: edit_definition(path, definition_json, &data_dir, &task_id).await?,
                     task_id,
+                    field_intent: None,
                 };
                 mutate_and_print!(&data_dir, json_output, request)
             } else {
@@ -392,6 +393,28 @@ async fn run_command(
                     .await
                     .map_err(Failure::for_read)?
                 {
+                    TaskFieldEditPreparation::Submit(request) if request.field_intent.is_some() => {
+                        let response = match super::support::call_typed(
+                            &data_dir,
+                            TaskEditRequest::METHOD,
+                            &request,
+                        )
+                        .await
+                        {
+                            Ok(reply) => {
+                                request
+                                    .validate_response(&reply)
+                                    .map_err(Failure::invalid_response)?;
+                                reply
+                            }
+                            Err(error) => read_field_edit_race(&data_dir, &request, error)
+                                .await
+                                .map_err(Failure::for_mutation)?,
+                        };
+                        let result = super::support::encode_checked_reply(&request, &response)?;
+                        print_value(&result, json_output);
+                        Ok(0)
+                    }
                     TaskFieldEditPreparation::Submit(request) => {
                         mutate_and_print!(&data_dir, json_output, request)
                     }

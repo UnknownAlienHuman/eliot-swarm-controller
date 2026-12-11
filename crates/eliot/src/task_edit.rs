@@ -3,20 +3,14 @@
 use eliot_client::{CheckedCallError, CheckedReplyShape, client_call_checked};
 use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
-    MAX_TASK_DEFINITION_BYTES, REDACTION_MARKER, TaskDefinition, TaskEditGetRequest,
-    TaskEditRequest, TaskGetRequest, TaskMutationResponse, inference::sha256_hex,
+    MAX_TASK_DEFINITION_BYTES, REDACTION_MARKER, TASK_FIELD_EDIT_REPLAY, TaskDefinition,
+    TaskEditGetRequest, TaskEditRequest, TaskFieldEditIntent, TaskGetRequest, TaskMutationResponse,
+    inference::sha256_hex,
 };
 use eliot_core::{Error, ErrorCode};
 use std::path::Path;
 
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct TaskFieldEdits {
-    pub(crate) goal: Option<String>,
-    pub(crate) add_criterion: Vec<String>,
-    pub(crate) scope: Option<Vec<String>>,
-    pub(crate) constraint: Option<Vec<String>>,
-}
+pub(crate) use eliot_core::api::TaskFieldEdits;
 
 /// A field edit ready to submit, or the original outcome when its
 /// mutation id was already admitted for this task.
@@ -32,26 +26,49 @@ pub(crate) async fn prepare_task_field_edit(
     expected_rev: Option<i64>,
     fields: TaskFieldEdits,
 ) -> eliot_core::Result<TaskFieldEditPreparation> {
-    if fields.goal.is_none()
-        && fields.add_criterion.is_empty()
-        && fields.scope.is_none()
-        && fields.constraint.is_none()
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Specify at least one field to edit",
-        ));
+    let intent = TaskFieldEditIntent {
+        expected_rev,
+        fields,
+    };
+    // Read exact intent before rebuilding on a newer definition. A denied
+    // Owner-only read lets the existing Agent caller use the raw edit path.
+    let owner_read = match read_task_field_receipt(data_dir, &id, &task_id, &intent).await {
+        Ok(response) => return Ok(TaskFieldEditPreparation::Replayed(response)),
+        Err(error) if error.code == ErrorCode::NotFound => true,
+        Err(error) if error.code == ErrorCode::NotAllowed => false,
+        Err(error) => return Err(error),
+    };
+    match project_task_field_edit(data_dir, &id, &task_id, &intent).await {
+        Ok(mut request) => {
+            request.field_intent = owner_read.then(|| Box::new(intent));
+            Ok(TaskFieldEditPreparation::Submit(request))
+        }
+        // After the absent receipt read, a winner may already have moved
+        // the revision or appended the criterion we tried to project.
+        Err(error)
+            if owner_read
+                && matches!(error.code, ErrorCode::StaleRevision | ErrorCode::Invalid) =>
+        {
+            match read_task_field_receipt(data_dir, &id, &task_id, &intent).await {
+                Ok(response) => Ok(TaskFieldEditPreparation::Replayed(response)),
+                Err(readback) if readback.code == ErrorCode::NotFound => Err(error),
+                Err(readback) => Err(readback),
+            }
+        }
+        Err(error) => Err(error),
     }
-    // Probe by mutation id before rebuilding: a retry must present the
-    // original outcome instead of re-applying additive fields onto the
-    // already-edited definition, which mis-validates as duplicate criteria.
-    if let Some(response) = probe_task_edit_receipt(data_dir, &id, &task_id).await? {
-        return Ok(TaskFieldEditPreparation::Replayed(response));
-    }
+}
+
+async fn project_task_field_edit(
+    data_dir: &Path,
+    id: &str,
+    task_id: &str,
+    intent: &TaskFieldEditIntent,
+) -> eliot_core::Result<TaskEditRequest> {
     let mut read = TaskGetRequest {
-        task_id: task_id.clone(),
+        task_id: task_id.to_owned(),
         section: "definition".to_owned(),
-        rev: expected_rev,
+        rev: intent.expected_rev,
         content_digest: None,
         offset: None,
     };
@@ -100,52 +117,64 @@ pub(crate) async fn prepare_task_field_edit(
             "Task definition Project does not match",
         ));
     }
-    if let Some(goal) = fields.goal {
-        definition.goal = goal;
-    }
-    definition.criteria.extend(fields.add_criterion);
-    if let Some(scope) = fields.scope {
-        definition.scope = scope;
-    }
-    if let Some(constraints) = fields.constraint {
-        definition.constraints = constraints;
-    }
+    intent.fields.clone().apply(&mut definition);
     let request = TaskEditRequest {
-        id,
-        task_id,
+        id: id.to_owned(),
+        task_id: task_id.to_owned(),
         expected_rev: rev,
         definition,
+        field_intent: None,
     };
     request.validate()?;
-    Ok(TaskFieldEditPreparation::Submit(request))
+    Ok(request)
 }
 
-/// Read back the retained receipt for a Task edit mutation id, if the
-/// daemon admitted it for this task. A missing receipt means a fresh id.
-/// A pending journal acknowledgement is not absence. The owner-only
-/// read is not authorized for agent callers; that denial still falls through.
-async fn probe_task_edit_receipt(
+/// A typed replay marker is emitted only after the Store proved equal
+/// original intent. Read once with that intent; never submit another edit.
+pub(crate) async fn read_field_edit_race(
+    data_dir: &Path,
+    request: &TaskEditRequest,
+    error: Error,
+) -> eliot_core::Result<TaskMutationResponse> {
+    if error.code != ErrorCode::Conflict
+        || error.failure_where.as_deref() != Some(TASK_FIELD_EDIT_REPLAY)
+    {
+        return Err(error);
+    }
+    let Some(intent) = request.field_intent.as_deref() else {
+        return Err(error);
+    };
+    read_task_field_receipt(data_dir, &request.id, &request.task_id, intent)
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::NotFound {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "The exact Task field edit receipt could not be verified; do not repeat the edit.",
+                )
+            } else {
+                error
+            }
+        })
+}
+
+async fn read_task_field_receipt(
     data_dir: &Path,
     id: &str,
     task_id: &str,
-) -> eliot_core::Result<Option<TaskMutationResponse>> {
+    intent: &TaskFieldEditIntent,
+) -> eliot_core::Result<TaskMutationResponse> {
     let probe = TaskEditGetRequest {
         task_id: task_id.to_owned(),
         id: id.to_owned(),
+        field_intent: Some(intent.fingerprint()?),
     };
-    match client_call_checked(data_dir, &probe, CheckedReplyShape::ObjectOrNull).await {
-        Ok(response) => Ok(Some(response)),
-        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error))
-            if error.code == ErrorCode::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error))
-            if matches!(error.code, ErrorCode::Unknown | ErrorCode::NotAllowed) =>
-        {
-            Ok(None)
-        }
-        Err(CheckedCallError::Call(error) | CheckedCallError::Reply(error)) => Err(error),
-        Err(_) => Ok(None),
-    }
+    let response = client_call_checked(data_dir, &probe, CheckedReplyShape::ObjectOrNull)
+        .await
+        .map_err(|error| match error {
+            CheckedCallError::Call(error) | CheckedCallError::Reply(error) => error,
+            _ => eliot_client::unreadable_daemon_result(TaskEditGetRequest::METHOD),
+        })?;
+    intent.validate_retained_response(&response, None)?;
+    Ok(response)
 }
