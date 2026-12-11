@@ -1176,7 +1176,10 @@ async fn replay_exited_child_frame(
     producer: (&str, i64),
     batch: SourceBatch,
 ) -> Result<Option<BatchAck>> {
-    let prepared = prepare_agent_source_frame(host, producer.0, batch.clone()).await;
+    let child_id = batch.agent_id.clone();
+    let child_generation = batch.generation;
+    let source = batch.source.clone();
+    let prepared = prepare_agent_source_frame(host, producer.0, batch).await;
     let mut store = host.store.lock().await;
     store.ensure_committed_reads()?;
     let attempt = match prepared {
@@ -1213,7 +1216,12 @@ async fn replay_exited_child_frame(
                         | ErrorCode::StaleGeneration
                 ) =>
         {
-            let events = store.record_unreplayable_child_gap(producer, &batch, now_ms())?;
+            let events = store.record_unreplayable_child_gap(
+                producer,
+                (&child_id, child_generation),
+                &source,
+                now_ms(),
+            )?;
             host.bus.publish(&events);
             Ok(None)
         }
