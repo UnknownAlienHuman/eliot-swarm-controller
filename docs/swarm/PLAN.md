@@ -38,8 +38,8 @@ Git, Cargo, native harness, Basalt, WinUI/Win32 и SQLite остаются вн�
 
 | Область | Текущий источник и вызывающие | Решение |
 | --- | --- | --- |
-| Architecture tooling — 3 028 Python-строк | `docs/swarm/tools/{ratchet,deps,scc,check,codemap,target_docs,store_owners}.py`; CI `.github/workflows/architecture.yml`, AGENTS и build skill | P3: один dev-only Rust executable; один проход исходников, текущие baselines и проверки. Не добавлять DSL или plugin framework для проверок |
-| Проверка проекта — 164 строки | `build/check.py`; пример `policy.check`, automation/build skills. Check runner запускает настроенную команду, а не hardcoded Python | P3: прямые Cargo-команды либо тот же dev executable для выбора изменённых packages. Сохранить смысл `ELIOT_TASK_BASE`; fmt и минимальный Clippy по умолчанию |
+| Architecture tooling | `swarm-dev ratchet`; CI `.github/workflows/architecture.yml`, AGENTS и build skill | P3: один dev-only Rust executable, общий индекс исходников, текущие baselines и проверки; без свёртки guards и Store ownership до числа |
+| Проверка проекта | `swarm-dev project-check`; пример `policy.check`, automation/build skills. Check runner запускает настроенную команду, а не hardcoded Python | P3: `ELIOT_TASK_BASE` и private target сохранены; fmt и минимальный Clippy по умолчанию, build/link через явный `--build` |
 | Иконки — удалён 121 LF | Неиспользуемый генератор удалён; сохранённый ICO и его встраивание в Windows не менялись | Этот срез P3 не меняет сборку и CI |
 | Local models — 613 строк | `extensions/local-model/swarm_local.py`, extension example, local-model docs, skills | P4: небольшой Rust executable через существующий extension runner и client. Без собственного общего process scanner, нового daemon и копии inference engine |
 | OpenCode context — 381 строка TS плюс Rust bridge | `plugins/opencode/src/native/eliot-context.ts`; include/write в `native/server.rs`, `context_hooks.rs`, HTTP RPC/types, host/events | P6: удалить собственный native context plugin и его bridge; использовать проверенные Rust HTTP/SSE и NextInput. Изменение возможностей описано ниже |
@@ -109,7 +109,7 @@ LF в таблице — размеры текущих участков, не о
 
 Retired Goal mutation router уже replay-only. Его удаление требует нулевого drain **и** фактического prune обычных receipts с учётом retention, clock skew и rollback; `retention.rs:1308–1309` отдельно удерживает `goal.round` с Running. Для него остаётся минимальный ID/digest→unknown reader до settlement. `goal.get`, Task Goal/result, project-check worker и Git work-truth — действующие consumers. Retired checkpoint reset RPC уже удалён; P9c проверяет оставшиеся старые intents и совместимость, не обещает ещё раз удалить отсутствующий код.
 
-P3 объединяет реальные повторные source scans: code-map, SCC и Store-owner scripts отдельно читают Rust и разбирают комментарии/строки. Один source index в dev executable обслуживает эти проверки; их разные предметные правила сохраняются. Построчный перенос 3 028 Python LF в Rust оставит повторные парсеры и не докажет сокращение.
+В P3 общий source index заменяет отдельное чтение Rust в code-map, SCC и Store-owner проверках. Их предметные правила сохраняются; совместимость старого лексического вида code-map учитывается отдельно от общего разбора SCC и Store. Сам перенос языка не доказывает сокращение строк.
 
 ### Убрать ожидания из публикации и проверок
 
@@ -213,7 +213,7 @@ Daemon и Store вместе занимают 285 852 физических Rust-
 | Config, update, diagnostics, dev tooling | 2 |
 | **Всего** | **50** |
 
-Последняя строка особенно жёсткая: текущий один Python tooling уже превышает этот бюджет. Его перенос 1:1 в Rust не считается оптимизацией. До каждого среза удалить лишнее поведение и повторный источник, затем переносить оставшееся. Бюджет desktop также требует пересмотра реализации экранов, а не обещания автоматически удалить 60k строк.
+Последняя строка особенно жёсткая: сам текущий dev tooling превышает этот бюджет. P3 объединяет запуск и владение проверками, не закрывая целевой бюджет строк. До каждого среза удалить лишнее поведение и повторный источник, затем переносить оставшееся. Бюджет desktop также требует пересмотра реализации экранов, а не обещания автоматически удалить 60k строк.
 
 В каждом PR показать base/head, объём затронутого механизма и всего продукта, добавлено/удалено/чистую разницу и удалённые callers. Смена языка, перенос в иной crate/repository, форматирование и скрытие за feature flag не дают экономии. Встроенный script остаётся частью объёма родительского файла. Не удалять тесты или требуемые harness/ordinary chat/WinUI ради числа.
 
@@ -226,7 +226,7 @@ Daemon и Store вместе занимают 285 852 физических Rust-
 5. Сначала код, fmt и минимальный Clippy изменённых packages; Windows-specific код требует Windows Clippy. Новые тесты и полный runtime/benchmark прогон отложены до готовности продукта по указанию владельца. Чтение и компиляция не закрывают оставшуюся live qualification этапов 6/9/11.
 6. Зафиксировать реальный результат в PR и отметить только выполненный checkbox. Если нужное поведение уже общее, закрыть как no_change с конкретными callers/evidence; не добавлять новую абстракцию. При положительной чистой разнице объяснить обязательный результат и удаляемый долг, не называть это достигнутым сокращением.
 
-P3 заменяет текущие Python checkers и их команды одним Rust entrypoint в том же PR. До его слияния действующие проверки остаются рабочими; новых Python helpers не добавлять. После P3 все инструкции, CI, examples и skills переходят на существующую Rust-команду. В этом плане она целевая и пока не выдаётся за доступную.
+P3 заменяет старые dev checkers одним Rust entrypoint. Поддерживаемые команды находятся в [tools/README.md](tools/README.md), а политика changed-package build остаётся явной в [build/README.md](../../build/README.md).
 
 ## Доноры и история решений
 

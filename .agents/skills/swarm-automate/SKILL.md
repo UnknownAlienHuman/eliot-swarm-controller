@@ -115,7 +115,7 @@ text = "Run the nightly audit"
 
 ```toml
 [checks.rust]
-run = "python -I build/check.py"
+run = "/opt/swarm-tools/swarm-dev project-check --build"
 gate = "merge"
 artifact = "subject.commit"
 
@@ -127,7 +127,7 @@ independence = "prefer"
 mode = "squash"
 ```
 
-This check runs inside a Task check runner, which supplies `ELIOT_TASK_BASE`. An ad-hoc invocation of `build/check.py` needs an explicit base argument. Configure only the checks required by the project's current validation policy.
+Replace the example path with the absolute path of the approved standalone dev binary built from the intended revision (on Windows, the native `.exe`). The Task check runner supplies `ELIOT_TASK_BASE`; an ad-hoc invocation passes the base explicitly. See [Build support](../../../build/README.md) for the Task and integration output roots. Configure only the checks required by the project's current validation policy.
 
 ## Manager patterns
 

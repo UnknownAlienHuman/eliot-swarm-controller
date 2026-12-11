@@ -78,14 +78,15 @@
 | [implementation/security.md](implementation/security.md) | Секреты, права агентов и полномочия |
 | [implementation/store.md](implementation/store.md) | Store: единственная правда (eliot-store) |
 | [implementation/task-controller.md](implementation/task-controller.md) | Task controller: цикл задачи до готовности |
-| [tools/README.md](tools/README.md) | Скрипты проверок |
-| [tools/check.py](tools/check.py) | проверка автоматов по таблицам |
-| [tools/codemap.py](tools/codemap.py) | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) |
-| [tools/deps.py](tools/deps.py) | запрещённые рёбра крейтов (храповик) |
-| [tools/ratchet.py](tools/ratchet.py) | храповик: граф, автоматы, карта, целевые документы и неослабление порогов |
-| [tools/target_docs.py](tools/target_docs.py) | Границы целевых контрактов и состав этапов 1–12 |
+| [tools/README.md](tools/README.md) | Инструменты проверок |
+| `swarm-dev automata` | проверка автоматов по таблицам |
+| `swarm-dev codemap` | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) |
+| `swarm-dev deps` | запрещённые рёбра крейтов (храповик) |
+| `swarm-dev ratchet` | храповик: граф, автоматы, карта, целевые документы и неослабление порогов |
+| `swarm-dev target-docs` | Границы целевых контрактов и состав этапов 1–12 |
 | [tools/ratchet.toml](tools/ratchet.toml) | пороги храповика (текущие числа main) |
-| [tools/scc.py](tools/scc.py) | самый большой цикл модулей (храповик) |
+| `swarm-dev scc` | самый большой цикл модулей (храповик) |
+| `swarm-dev store-owners` | фактические владельцы production SQL writers |
 | [archive/DONORS.md](archive/DONORS.md) | Архив: доноры, проверенные по коду |
 | [archive/HISTORY.md](archive/HISTORY.md) | Архив: история версий архитектуры |
 | [archive/INVENTORY.md](archive/INVENTORY.md) | Архив: инвентаризация старых возможностей |
@@ -144,5 +145,5 @@
 | 15. Сквозные сценарии: проверка v2.6 | [implementation/scenarios.md](implementation/scenarios.md) |
 | Приложение А. Доноры: что проверено по коду и что берём | [archive/DONORS.md](archive/DONORS.md) |
 | Приложение Б. История версий | [archive/HISTORY.md](archive/HISTORY.md) |
-| Приложение В. Скрипты проверок | [tools/check.py](tools/check.py), [tools/scc.py](tools/scc.py), [tools/deps.py](tools/deps.py) (по нескольку строк: README) |
+| Приложение В. Инструменты проверок | `swarm-dev automata`, `swarm-dev scc`, `swarm-dev deps` (по нескольку строк: README) |
 | Приложение Г. Инвентаризация: старые возможности и их судьба | [archive/INVENTORY.md](archive/INVENTORY.md) |

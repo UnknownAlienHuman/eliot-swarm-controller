@@ -1,6 +1,6 @@
 name: Architecture ratchet
 
-# Храповик архитектуры (docs/swarm/tools/ratchet.py): запрещённые рёбра крейтов,
+# Храповик архитектуры (swarm-dev ratchet): запрещённые рёбра крейтов,
 # циклы модулей, автоматы, карта старого кода и целевые документы.
 # Автоматы собирают пример reducer_table; кэш Cargo ускоряет повторные прогоны.
 # Пороги сравниваются с базовой веткой PR и не могут стать слабее.
@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Cache Cargo (reducer build)
+      - name: Cache Cargo (dev checker and reducer exporter)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -37,4 +37,4 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
       - name: Ratchet (architecture and target docs)
-        run: python3 -I docs/swarm/tools/ratchet.py
+        run: cargo run --locked --release -p swarm-dev -- ratchet

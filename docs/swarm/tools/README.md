@@ -1,24 +1,20 @@
-# Скрипты проверок
+# Инструменты разработки
 
-> [Исходная спецификация v2.6](../archive/spec-v2.6.md) хранится в архиве. Текущие документы правятся вручную. Храповик для CI — [ratchet.py](ratchet.py) с порогами в [ratchet.toml](ratchet.toml).
+`swarm-dev` — один dev-only Rust executable. Git и закреплённый Rust toolchain нужны; Python для этой сборки и проверок не нужен. [Пороги храповика](ratchet.toml) сверяются с базовой веткой; сначала используется `SWARM_RATCHET_BASE_REF`, затем `GITHUB_BASE_REF`, иначе `main`. CI загружает полную историю.
 
-**Переход на Pure Rust.** [P3 в backlog](../backlog.md#p3-rust-инструменты-разработки) заменяет эти legacy Python-инструменты одним dev-only Rust executable, переключает CI и активные инструкции и удаляет старые файлы в одном PR. До его слияния команды ниже описывают реально существующий checker. Новые Python helpers не добавляются; перенос семи программ один к одному или отключение gate ради смены языка не является выполнением P3.
+Запуск из корня:
 
-Запуск:
-- `python3 -I check.py ../implementation/automata.md` — актуальные канонические автоматы по таблицам. Архивная v2.6 не содержит всех обязательных полей нового checker.
-- `python3 -I deps.py <корень репозитория>` — запрещённые рёбра крейтов.
-- `python3 -I scc.py <src-dir> [предел]` — все SCC размера ≥ 2 и максимальный размер; `--json` даёт машинный результат, `--revision <git-ref>` читает источник из Git без второго worktree.
-- `python3 -I docs/swarm/tools/codemap.py` из корня репозитория — манифест судьбы старого кода [code-map.toml](../code-map.toml), подробно в разделе «codemap.py» ниже. The default checks closed stages, the earliest unfinished stage and any stage whose backlog section says `Open alongside earlier stages.` Use `--stage N` to preview and `--open-stage N` to audit an open stage.
-- `python3 -I docs/swarm/tools/target_docs.py` из корня репозитория — ссылки на текущий Rust-код в целевых документах.
-- `python3 -I docs/swarm/tools/ratchet.py` из корня репозитория — все проверки и сравнение порогов с базовой веткой (`GITHUB_BASE_REF`, `SWARM_RATCHET_BASE_REF` или локальный `main`). CI загружает полную историю, чтобы база была доступна.
+- `cargo run --locked --release -p swarm-dev -- ratchet` — полный архитектурный gate. Он повторно использует Cargo metadata и индекс исходников в одном процессе.
+- `cargo run --locked --release -p swarm-dev -- codemap --open-stage N` — аудит открытого этапа. Без аргументов проверяются закрытые, первый незакрытый и явно открытые параллельные этапы. `--stage N` показывает и проверяет выбранный этап.
+- После сборки доступны также `deps`, `scc <src-dir> [limit] [--json] [--revision <git-ref>]`, `target-docs`, `store-owners --base <git-ref>`, `automata <spec-path> [--reducer]` и `task-id`. Исторический SCC читает дерево Git без второго checkout.
+- Обычная и retained проверка проекта: [Build support](../../../build/README.md).
 
----
+[В архиве](../archive/spec-v2.6.md) сохранена исходная спецификация v2.6; старые команды относятся к Git-ревизиям до P3. Не запускайте их вместо текущего gate.
 
-## Приложение В. Скрипты проверок
+## Правила проверок
 
-Скрипты на Python 3 без внешних библиотек. Читают файлы и ничего не пишут. Результаты в разделах 14 [↗](../INDEX.md#карта-разделов) и 14а получены ими на коммите 541507c4; в 2.6 scc.py научился видеть use crate::{…} и super::, deps.py — зависимости целевых платформ, поэтому числа выросли: код не изменился, скрипты стали точнее.
 
-### check.py — автоматы
+### automata — автоматы
 
 The ratchet passes `--reducer` to compare the Task and Attempt tables with
 `cargo run --locked -p eliot-core --example reducer_table`. The example needs
@@ -33,21 +29,23 @@ export. Counts include expanded source states. Stage 4 owns the deferred
 cancel rows for integration holds and `integrating`. Equal rows do not prove
 equal guard semantics.
 
-Использование из корня: `python3 -I docs/swarm/tools/check.py docs/swarm/implementation/automata.md`. Скрипт читает события и переходы из канонических таблиц, проверяет достижимость, разрешённые пары, перечисленные числовые/конечные разбиения, fencing и правила счётчиков. Некоторые проверки используют именованные правила конкретных событий; при изменении контракта нужно обновлять таблицы и соответствующий checker. Свободный текст условий не является формально исполняемым языком.
+Использование из корня: `cargo run --locked --release -p swarm-dev -- automata docs/swarm/implementation/automata.md`. Скрипт читает события и переходы из канонических таблиц, проверяет достижимость, разрешённые пары, перечисленные числовые/конечные разбиения, fencing и правила счётчиков. Некоторые проверки используют именованные правила конкретных событий; при изменении контракта нужно обновлять таблицы и соответствующий checker. Свободный текст условий не является формально исполняемым языком.
 
 Числовое сравнение сохраняет conjunction одной строки и названные признаки children/session/result/queue; непонятый текст ограничивает сравнение одинаковым текстовым scope. Полнота интервала проверяется для одного счётчика в таком scope; несколько связанных счётчиков не считаются произвольным декартовым произведением. Pending-пути явно перебирают cancel/edit/budget/owner_stop и возможность resume; Verdict/Gate проверяют известные виды. Это ограниченный разбор текущего контракта, не универсальный язык guards и не замена смыслового review.
 
-### deps.py — граф крейтов
+### deps — граф крейтов
 
-Текущий скрипт читает workspace members и обычные/build зависимости, включая target-specific секции. Проверяет разрешённые внутренние рёбра из GRAPH.md и отдельное правило rusqlite только в Store, в том числе в dev-dependencies. Сам deps.py сообщает все нарушения; ratchet разрешает лишь точные строки allowed_violations из baseline. Это не проверка графа Cargo features или полного Rust type graph.
+Команда использует Cargo metadata для workspace members и обычные/build зависимости, включая target-specific секции. Проверяет разрешённые внутренние рёбра из GRAPH.md и отдельное правило rusqlite только в Store, в том числе в dev-dependencies. Команда `deps` сообщает все нарушения; ratchet разрешает лишь точные строки allowed_violations из baseline. Это не проверка графа Cargo features или полного Rust type graph.
 
-Реализация этапа 0, владелец — архитектурные CLI: dependency alias разрешается через `package`, у `workspace = true` — через workspace.dependencies, прежде чем сравнивать реальные имена пакетов. Повтор одного ребра в нескольких cfg-секциях считается один раз. Все объявленные target-секции читаются независимо от ОС запуска; обычный внутренний dev-edge не смешивается с production/build графом, запрет rusqlite применяется ко всем видам зависимости. Пустой граф без нарушений — 0; нарушения — 1; отсутствующий/невалидный manifest или неразрешимое имя workspace member — явная диагностика и ненулевой выход, не чистый граф.
+Один владелец — архитектурный checker: dependency alias разрешается через `package`, у `workspace = true` — через workspace.dependencies, прежде чем сравнивать реальные имена пакетов. Повтор одного ребра в нескольких cfg-секциях считается один раз. Все объявленные target-секции читаются независимо от ОС запуска; обычный внутренний dev-edge не смешивается с production/build графом, запрет rusqlite применяется ко всем видам зависимости. Пустой граф без нарушений — 0; нарушения — 1; отсутствующий/невалидный manifest или неразрешимое имя workspace member — явная диагностика и ненулевой выход, не чистый граф.
 
 Принимаемые случаи: разрешённое ребро, разрешённый target-specific edge, alias к разрешённому package, отсутствующая внешняя зависимость из ONLY_IN. Отклоняемые: plugin → plugin, desktop → daemon/Store, core → внутренний крейт, rusqlite вне Store даже под cfg/dev, новое исключение ratchet или оставленное исключение для уже исчезнувшего ребра. Эти случаи задают поведение реализации; новые fixtures/test-run отложены по политике владельца.
 
-### scc.py — циклы модулей
+### scc — циклы модулей
 
 Скрипт собирает текстовый граф верхнеуровневых Rust-модулей по `crate::`, вложенным `use crate::{...}` и корневому `super::`, затем считает SCC. Комментарии (включая вложенные block comments), обычные/raw строки и char literals не образуют рёбер; пробелы вокруг `::`, ASCII-имена с заглавной буквой и raw identifiers поддержаны. Не-ASCII/неподдерживаемое имя файлового модуля даёт явный отказ, не пустой граф. Соседние подмодули одного верхнего модуля не являются отдельными узлами. Макросы, динамическое разрешение имён и cfg-комбинации полностью не моделируются. Ratchet ограничивает максимальный размер и состав SCC по правилу ниже; это проверка текстового графа, не доказательство отсутствия произвольных Rust-зависимостей.
+
+Gate охватывает все Cargo packages. Первые baseline для добавленных в P3 roots измерены на исходниках Git, а не приняты из редактируемой таблицы. Новый dev-only пакет также проверяется; он не входит в сборку релиза.
 
 В ratchet.toml таблица `cycle_members`: ключ — относительный src-dir, значение — список SCC, каждая как отсортированный список имён модулей. Записываются только компоненты размера ≥ 2; одиночный модуль и self-reference не создают цикл между модулями. Эталон берётся из основной ветки тем же способом, что текущий ratchet baseline. Начальный состав формируется из исходников базового SHA `e251d0da` и проверяется тем же анализатором через Git archive; таблица в первом PR сама не может разрешить новый цикл. После появления таблицы будущие PR сравниваются с сохранённым составом основной ветки.
 
@@ -61,17 +59,17 @@ equal guard semantics.
 
 Реестр охватывает таблицы текущей живой схемы, не каждое историческое имя миграции. DDL/перенос данных в schema migration и тестовые fixtures помечаются как migration/test и не становятся production owner. Owner выбирается по предметной ответственности из core.md и существующему Store API; старые Goal/Rule таблицы до их этапа сохраняют существующего владельца. Не нужно создавать модуль на каждую таблицу или заранее переносить весь SQL.
 
-На первом PR реестр фиксирует точные дополнительные writers как legacy_writers; после этого ratchet сравнивает множества `(table, writer)` с основной веткой и допускает только сокращение. Новая таблица получает одного owner и пустое legacy_writers. Новый/неразобранный динамический writer требует явного разбора источника и не считается автоматически допустимым. Проверка входит в ratchet на этапе 1; форматирование/поиск SQL не выдаётся за полный Rust call graph. Исчезнувший writer удаляется из baseline вместе с его вызовами. Изменение owner — перенос всех затронутых DML/callers в одном срезе; вторую записываемую копию таблицы не создают.
+На первом PR реестр фиксирует точные дополнительные writers как legacy_writers; после этого ratchet сравнивает множества `(table, writer)` с основной веткой и допускает только сокращение. Новая таблица получает одного owner и пустое legacy_writers. Новый/неразобранный динамический writer требует явного разбора источника и не считается автоматически допустимым. Проверка входит в `ratchet`; форматирование/поиск SQL не выдаётся за полный Rust call graph. Исчезнувший writer удаляется из baseline вместе с его вызовами. Изменение owner — перенос всех затронутых DML/callers в одном срезе; вторую записываемую копию таблицы не создают.
 
 On first registration, the checker derives the baseline from Git source. Existing migration-only tables and trigger-maintained projections record the module responsible for their schema or read API, even when that module issues no production DML. Caller paths are checked for existence and their API use is reviewed against the daemon source.
 
-### target_docs.py — ссылки в целевых документах
+### target-docs — ссылки в целевых документах
 
 Проверяет `backlog.md` этапов 1–12, `implementation/**/*.md`, `ARCHITECTURE.md` и `GRAPH.md`. Ищет пути `.rs` с номерами строк, квалифицированные Rust-пути на строках, названных в `code-map.refs`, и старые Rust-символы, явно внесённые в поля `symbols` code-map. Для каждого этапа 1–12 проверяет наличие и непустое содержание полей `Цель`, `Что появляется`, `Что удаляется`, `Критерии приёмки`, `Зависимости` и `На реальной машине`. В каждом implementation-файле разрешён один отдельный абзац `Донор:`, в котором можно назвать исходные файлы и символы.
 
 Исторические STATUS/archive, AGENTS/RULES и документация скриптов не входят в область проверки. Guard проверяет только явные пути и символы; он не находит незаписанные в code-map старые имена и не является полным графом вызовов Rust.
 
-### codemap.py — судьба старого кода
+### codemap — судьба старого кода
 
 Читает [code-map.toml](../code-map.toml) и дерево `.rs` в crates/, plugins/, apps/, build/. Что проверяется:
 
@@ -89,6 +87,7 @@ On first registration, the checker derives the baseline from Git source. Existin
 
 - Method calls use a receiver inferred from a parameter, typed local or simple constructor. A common method name such as `push` or `entry` needs a non-standard receiver with one defining file. Other method names may fall back to a single defining file when receiver inference is inconclusive.
 - Macro invocations use their own lookup. A custom macro must resolve to one `macro_rules!` definition file through its path, an import or a crate export. Standard macros such as bare `matches!` never resolve through a same-named function. The scanner preserves explicit import edges and does not expand macros, follow string paths or perform Rust type checking.
+- Code-map сохраняет прежнюю модель лексической видимости, если границы разбора строки или комментария расходятся с общим Rust индексом. Номера `#[path]` указывают на фактическое объявление, не на отступ после удаления строк; область SCC/Store не меняется. Это не Rust type checking.
 - Верность судьбы по коду не проверяется: записи с src = inferred исполнитель сверяет при открытии этапа.
 - Правки, не занесённые в refs или symbols, машинно не подтверждаются. Статическая карта не доказывает, что поведение изменено так, как задумано.
 - Удаление явной записи сравнивается с базовой веткой: путь, бывший в базе и пропавший сейчас, — ошибка, если он остался в дереве или запись была delete/donor (такие записи остаются после удаления файла). Ratchet называет удалённые пути.

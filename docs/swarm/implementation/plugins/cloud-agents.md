@@ -55,6 +55,8 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 
 **Prepare the Owner window.** Use the registered production Project whose `git.publication.github_cli.repository` is `UnknownAlienHuman/eliot-swarm-controller` and whose base is `main`. Use the approved Windows daemon binary containing #1875 and #1942, the existing GitHub CLI user login through the forge process, and route `copilot-qualification` with its one-slot account. Obtain Owner approval for the live call, configuration window, and daemon replacements before changing anything.
 
+Build the dev tool from the intended repository revision with Cargo and set `$swarmDev` to the approved absolute path of its native executable, as described in [Build support](../../../../build/README.md). `task-id` only mints a local identifier; it does not start a Task or call a provider.
+
 Run setup in the Owner control terminal and keep it open. Record the previous settings, routes and workflow values and revisions for restoration. Retain `pull_request` publication, add `cloud:copilot-qualification` to the Project's profiles, and bind the approved numeric repository and user IDs in [`git.publication.hardened`](github.md). Make Copilot the unique highest-priority eligible executor for this Project, with an empty fallback list and a free account slot. Verify through policy readback that the applicable rules require a PR to `main`, forbid force-push and deletion, and give the provider no bypass.
 
 ```powershell
@@ -81,12 +83,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not read Owner Settings' }
 $workflowRev = $workflowBefore.workflow_rev
 $routesRev = $routesBefore.routes_rev
 $settingsRev = $settingsBefore.revision
-$task = @'
-import secrets, time
-n = (int(time.time()*1000) << 80) | secrets.randbits(80)
-alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-print("".join(alphabet[(n >> i) & 31] for i in range(125, -1, -5)))
-'@ | python -I -
+$task = & $swarmDev task-id
 if ($LASTEXITCODE -ne 0 -or [string]$task -cnotmatch '^[0-7][0-9A-HJKMNP-TV-Z]{25}$') { throw 'Could not mint a Task ID' }
 ```
 

@@ -952,7 +952,7 @@ async fn run_policy_check(
         CheckEnvironment {
             task_base: Some(base_oid),
             // `local_process_command` clears ambient variables, so leaving this
-            // unset selects build/check.py's worktree-local target/project-check.
+            // unset selects the native project checker's worktree-local target/project-check.
             // The integration lease owns and removes the containing scratch root.
             artifact_root: None,
         },
