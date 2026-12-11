@@ -137,6 +137,64 @@ pub(super) fn write_git_source_status_tx(
 }
 
 impl Store {
+    /// Before reconstructing an event-derived mail request, prove that the
+    /// source is still retained and distinguish committed and unbound IDs.
+    pub fn git_base_notice_admitted(
+        &self,
+        after: i64,
+        seq: i64,
+        id: &str,
+        agent: &str,
+        generation: i64,
+    ) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        self.require_retained(after)?;
+        if !db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND kind='git.upstream_moved'
+             AND source='git' AND agent=?2 AND generation=?3)",
+            params![seq, parse_agent_id(agent)?, generation],
+            |row| row.get::<_, bool>(0),
+        )) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Git notice source no longer matches",
+            ));
+        }
+        let receipt = self
+            .connection
+            .query_row(
+                "SELECT w.principal='owner' AND w.method='mail.send'
+                AND json_array_length(w.result,'$.deliveries')=1 AND EXISTS(
+                   SELECT 1 FROM messages m
+                   WHERE m.delivery_id=w.id||'/'||?2
+                     AND m.delivery_id=json_extract(w.result,'$.deliveries[0].delivery_id')
+                     AND m.sender='swarm' AND m.sender_generation IS NULL
+                     AND m.mode='queue' AND m.reply_to_delivery IS NULL
+                     AND substr(m.thread,1,9)='git-base:' AND length(m.thread)=73
+                     AND substr(m.thread,10) NOT GLOB '*[^0-9a-f]*'
+                     AND 'a'||m.recipient=?2 AND m.recipient_generation=?3
+                     AND ?2=json_extract(w.result,'$.deliveries[0].recipient')
+                     AND ?3=json_extract(w.result,'$.deliveries[0].recipient_generation')
+                ) FROM writes w WHERE w.id=?1",
+                params![id, agent, generation],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        match receipt {
+            Some(true) => Ok(true),
+            None => Ok(false),
+            Some(false) => Err(Error::new(
+                ErrorCode::IdConflict,
+                "Git notice ID has no matching committed mail",
+            )),
+        }
+    }
+
+    pub fn require_git_base_notice_id(&self, id: &str, now: i64) -> Result<()> {
+        validate_external_call_id(&self.connection, id, now)
+    }
+
     pub fn git_base_notice_sent(&self, thread: &str) -> Result<bool> {
         self.connection
             .query_row(

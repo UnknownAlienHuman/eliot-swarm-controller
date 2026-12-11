@@ -618,17 +618,27 @@ impl DiffCheckout {
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
-        [&self.root, &self.git_dir, &self.common_dir]
+        self.same_identity_checked(other).unwrap_or(false)
+    }
+
+    pub(crate) fn same_identity_checked(&self, other: &Self) -> Result<bool> {
+        for (left, right) in [&self.root, &self.git_dir, &self.common_dir]
             .into_iter()
             .zip([&other.root, &other.git_dir, &other.common_dir])
-            .all(|(left, right)| {
-                same_path(&left.path, &right.path)
-                    && left.directory_identities(1).is_ok_and(|identity| {
-                        right
-                            .directory_identities(1)
-                            .is_ok_and(|other| identity == other)
-                    })
-            })
+        {
+            let identity = |dir: &Directory| {
+                dir.directory_identities(1).map_err(|_| {
+                    problem(
+                        ErrorCode::Unavailable,
+                        "cannot read the Git directory identity",
+                    )
+                })
+            };
+            if !same_path(&left.path, &right.path) || identity(left)? != identity(right)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn head(&self) -> Result<String> {
@@ -689,14 +699,19 @@ impl DiffCheckout {
         Ok(directories)
     }
 
-    pub(crate) fn on_branch(&self, branch: &str, oid: &str) -> bool {
-        let matches_branch = self
-            .git_dir
-            .file("HEAD")
-            .and_then(|file| read_diff_metadata(file, 4096))
-            .and_then(|bytes| line(&bytes))
-            .is_ok_and(|head| head.strip_prefix("ref: refs/heads/") == Some(branch));
-        matches_branch && self.head().is_ok_and(|head| head == oid)
+    pub(crate) fn on_branch(&self, branch: &str, oid: &str) -> Result<bool> {
+        let head = line(&read_diff_metadata(self.git_dir.file("HEAD")?, 4096)?)?;
+        if is_git_oid(&head) {
+            return Ok(false);
+        }
+        let reference = head
+            .strip_prefix("ref: ")
+            .filter(|reference| {
+                reference.starts_with("refs/heads/") && eliot_core::api::valid_diff_path(reference)
+            })
+            .ok_or_else(|| problem(ErrorCode::Unavailable, "cannot resolve the checkout HEAD"))?;
+        Ok(reference.strip_prefix("refs/heads/") == Some(branch)
+            && self.reference_oid(reference)? == oid)
     }
 
     pub(crate) fn base_dependency(
@@ -704,8 +719,16 @@ impl DiffCheckout {
         base: &str,
         oid: &str,
     ) -> Option<eliot_core::GitBaseDependency> {
+        self.base_dependency_checked(base, oid).ok().flatten()
+    }
+
+    pub(crate) fn base_dependency_checked(
+        &self,
+        base: &str,
+        oid: &str,
+    ) -> Result<Option<eliot_core::GitBaseDependency>> {
         if base == "HEAD" || is_git_oid(base) {
-            return None;
+            return Ok(None);
         }
         let reference = if base.starts_with("refs/") {
             base.to_owned()
@@ -721,11 +744,11 @@ impl DiffCheckout {
             verified: false,
         };
         if !dependency.valid() {
-            return None;
+            return Ok(None);
         }
-        dependency.tip = self.read_reference_oid(&dependency.reference).ok()?;
+        dependency.tip = self.read_reference_oid(&dependency.reference)?;
         dependency.verified = dependency.tip.as_deref() == Some(oid);
-        Some(dependency)
+        Ok(Some(dependency))
     }
 
     pub(crate) fn origin_default(&self) -> Result<eliot_core::GitUpstreamTip> {

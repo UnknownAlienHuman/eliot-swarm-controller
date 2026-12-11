@@ -9,8 +9,50 @@ use eliot_core::{
 use eliot_store::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::atomic::Ordering;
-use tokio::sync::{broadcast, watch};
+use std::{sync::atomic::Ordering, time::Duration};
+use tokio::{
+    sync::{broadcast, watch},
+    time::Instant,
+};
+
+// One short window on the original Event clock, including probes and backoff.
+const GIT_NOTICE_WINDOW_MS: i64 = 45_000;
+const GIT_NOTICE_PROBE_TIME: Duration = Duration::from_secs(12);
+
+fn git_notice_event(event: &Event) -> bool {
+    event.kind == "git.upstream_moved" && event.source == "git"
+}
+
+fn git_notice_id(event: &Event, agent: &str, generation: i64) -> Result<String> {
+    let ts = u64::try_from(event.ts)
+        .ok()
+        .filter(|ts| *ts < (1u64 << 48))
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "invalid Git notice event time"))?;
+    let digest = Sha256::digest(format!(
+        "git-base-notice:{}:{agent}:{generation}",
+        event.seq
+    ));
+    let mut entropy = [0; 16];
+    entropy[6..].copy_from_slice(&digest[..10]);
+    Ok(ulid::Ulid::from_parts(ts, u128::from_be_bytes(entropy)).to_string())
+}
+
+fn git_notice_deadline(event: &Event) -> Instant {
+    let remaining = event
+        .ts
+        .saturating_add(GIT_NOTICE_WINDOW_MS)
+        .saturating_sub(now_ms());
+    Instant::now() + Duration::from_millis(remaining.clamp(0, GIT_NOTICE_WINDOW_MS) as u64)
+}
+
+// Git read/preview errors can clear even when their underlying parser uses
+// SourceIntegrity. Only malformed retained Event data is a terminal refusal.
+fn git_notice_probe_failed(_: Error) -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "cannot prove the retained Git notice",
+    )
+}
 
 fn matches_git_notice_binding(
     store: &Store,
@@ -31,11 +73,9 @@ fn matches_git_notice_binding(
 fn git_notice_refs_current(
     checkout: &crate::workspace_git::DiffCheckout,
     moved: &GitUpstreamMoved,
-) -> bool {
-    checkout.on_branch(&moved.branch, &moved.head)
-        && checkout
-            .origin_default()
-            .is_ok_and(|tip| tip == moved.upstream)
+) -> Result<bool> {
+    Ok(checkout.on_branch(&moved.branch, &moved.head)?
+        && checkout.origin_default()? == moved.upstream)
 }
 
 async fn retired_git_base(
@@ -59,8 +99,15 @@ async fn retired_git_base(
             deadline,
         )
         .await?;
-    if ancestor.code != 0 {
-        return Ok(None);
+    match ancestor.code {
+        0 => {}
+        1 => return Ok(None),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "cannot read recorded Git base ancestry",
+            ));
+        }
     }
     if let Some(deleted) = moved.base_deleted.as_ref()
         && deleted.valid()
@@ -69,7 +116,7 @@ async fn retired_git_base(
         && deleted.tip.is_none()
         && let Some(reference) = workspace.base_ref.as_deref()
         && checkout
-            .base_dependency(reference, base)
+            .base_dependency_checked(reference, base)?
             .is_some_and(|now| now.reference == deleted.reference && now.tip.is_none())
     {
         return Ok(Some(format!(
@@ -77,18 +124,20 @@ async fn retired_git_base(
             deleted.reference
         )));
     }
-    if moved.previous_oid != moved.upstream.oid
-        && prove_containment(git, binding.common_dir, base, &moved.previous_oid, deadline)
-            .await
-            .is_err_and(|error| error.code == ErrorCode::ContentNotAtTip)
-        && prove_containment(git, binding.common_dir, base, &moved.upstream.oid, deadline)
-            .await
-            .is_ok()
-    {
-        return Ok(Some(format!(
-            "Recorded base {} at {base} is now contained in upstream.",
-            workspace.base_ref.as_deref().unwrap_or("commit")
-        )));
+    if moved.previous_oid != moved.upstream.oid {
+        let contained = |oid| async move {
+            match prove_containment(git, binding.common_dir, base, oid, deadline).await {
+                Ok(()) => Ok(true),
+                Err(error) if error.code == ErrorCode::ContentNotAtTip => Ok(false),
+                Err(error) => Err(error),
+            }
+        };
+        if !contained(&moved.previous_oid).await? && contained(&moved.upstream.oid).await? {
+            return Ok(Some(format!(
+                "Recorded base {} at {base} is now contained in upstream.",
+                workspace.base_ref.as_deref().unwrap_or("commit")
+            )));
+        }
     }
     Ok(None)
 }
@@ -116,31 +165,43 @@ pub(crate) async fn run_context_notes(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
+    let mut progress = router.progress_receiver();
     let mut cursor = router.inner.store.lock().await.context_notes_cursor()?;
     router.note_worker_task_running("context_notes");
     'consume: loop {
-        if *shutdown.borrow() {
-            return Ok(());
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            mode = progress.wait_for(|_| {
+                router.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
+                    || router.is_restart_requested() || router.is_force_requested()
+            }) => {
+                mode.map_err(|_| Error::new(ErrorCode::Unavailable, "context note progress channel closed"))?;
+            }
         }
         let page = {
             let mut store = router.inner.store.lock().await;
             // Restart seals the Store and publishes its mode under this lock.
-            if router.is_restart_requested() {
+            if router.is_restart_requested() || router.is_force_requested() {
                 break;
+            }
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            if router.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                continue;
             }
             let bounds = store.event_bounds()?;
             if cursor < bounds.pruned_through {
-                crate::logging::record(
-                    &router.secret_policy_snapshot(),
-                    "daemon.context_notes_retention_gap",
-                    &[],
-                    Some(&Error::new(
-                        ErrorCode::HistoryGap,
-                        "context notes cursor fell behind event retention",
-                    )),
-                );
+                let skipped = store.skip_context_notes(
+                    cursor,
+                    bounds.pruned_through,
+                    &format!("Context events {} through {} were pruned before processing; any Git notices in that range cannot be reconstructed.", cursor + 1, bounds.pruned_through),
+                    now_ms(),
+                )?;
+                router.publish_locked(&[skipped]);
+                router.signal_progress();
                 cursor = bounds.pruned_through;
-                store.advance_context_notes_cursor(cursor)?;
             }
             let page = store.read_events(cursor, 128, Some(bounds.hi))?;
             if page.is_empty() && cursor < bounds.hi {
@@ -153,26 +214,59 @@ pub(crate) async fn run_context_notes(
             let mut page = page.into_iter().peekable();
             while let Some(event) = page.next() {
                 let mut seq = event.seq;
-                if !has_context_note_subject(&event) {
+                let failed = if git_notice_event(&event) {
+                    match router
+                        .retry_git_base_notice(&event, cursor, &mut shutdown)
+                        .await
+                    {
+                        Err(error) if error.code == ErrorCode::Cancelled => break 'consume,
+                        Err(error) if error.code == ErrorCode::HistoryGap => continue 'consume,
+                        result => result?,
+                    }
+                } else if !has_context_note_subject(&event) {
                     // Facts without an Agent generation cannot produce a
                     // note, notice, or wake. Checkpoint the whole inert run.
-                    while let Some(skipped) = page.next_if(|event| !has_context_note_subject(event))
-                    {
+                    while let Some(skipped) = page.next_if(|event| {
+                        !git_notice_event(event) && !has_context_note_subject(event)
+                    }) {
                         seq = skipped.seq;
                     }
-                } else if let Err(error) = router.note_committed_fact(&event).await {
-                    crate::logging::record(
-                        &router.secret_policy_snapshot(),
-                        "daemon.context_note_fact_failed",
-                        &[("seq", &event.seq.to_string()), ("event_kind", &event.kind)],
-                        Some(&error),
-                    );
-                }
+                    None
+                } else {
+                    if let Err(error) = router.note_committed_fact(&event).await {
+                        crate::logging::record(
+                            &router.secret_policy_snapshot(),
+                            "daemon.context_note_fact_failed",
+                            &[("seq", &event.seq.to_string()), ("event_kind", &event.kind)],
+                            Some(&error),
+                        );
+                    }
+                    None
+                };
                 let mut store = router.inner.store.lock().await;
-                if router.is_restart_requested() {
+                if router.is_restart_requested() || router.is_force_requested() {
                     break 'consume;
                 }
-                store.advance_context_notes_cursor(seq)?;
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+                if router.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
+                    || (git_notice_event(&event) && store.event_bounds()?.pruned_through > cursor)
+                {
+                    continue 'consume;
+                }
+                if let Some(reason) = failed {
+                    let skipped = store.skip_context_notes(
+                        cursor,
+                        seq,
+                        &format!("Git upstream notice at event {seq} was not delivered: {reason}."),
+                        now_ms(),
+                    )?;
+                    router.publish_locked(&[skipped]);
+                    router.signal_progress();
+                } else {
+                    store.advance_context_notes_cursor(seq)?;
+                }
                 cursor = seq;
             }
             continue;
@@ -181,6 +275,7 @@ pub(crate) async fn run_context_notes(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return Ok(()); }
             }
+            _ = progress.wait_for(|_| router.is_restart_requested() || router.is_force_requested()) => break,
             event = events.recv() => {
                 if matches!(event, Err(broadcast::error::RecvError::Closed)) {
                     return Err(Error::new(ErrorCode::Unavailable, "context note event bus is closed"));
@@ -212,9 +307,6 @@ impl Router {
     async fn note_committed_fact(&self, event: &Event) -> Result<()> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok(());
-        }
-        if event.kind == "git.upstream_moved" && event.source == "git" {
-            return self.deliver_git_base_notice(event).await;
         }
         self.note_native_auth_hold(event).await?;
         self.reconcile_launch_refusal(event).await?;
@@ -261,10 +353,117 @@ impl Router {
         self.publish_fact_note(change)
     }
 
-    async fn deliver_git_base_notice(&self, event: &Event) -> Result<()> {
+    async fn retry_git_base_notice(
+        &self,
+        event: &Event,
+        cursor: i64,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<&'static str>> {
         let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
-            return Ok(());
+            return Ok(Some("the retained event has no Agent generation"));
         };
+        let Ok(id) = git_notice_id(event, agent, generation) else {
+            return Ok(Some("the retained event has an invalid timestamp"));
+        };
+        let deadline = git_notice_deadline(event);
+        let mut retry_at = Instant::now();
+        let mut delay = Duration::from_secs(1);
+        let mut progress = self.progress_receiver();
+        let mut stopping = progress.clone();
+        loop {
+            let paused = async {
+                tokio::time::sleep_until(retry_at).await;
+                progress
+                    .wait_for(|_| self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::Unavailable,
+                            "context note progress channel closed",
+                        )
+                    })
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopping| *stopping) => {
+                    return Err(Error::new(ErrorCode::Cancelled, "context notes are stopping"));
+                }
+                _ = stopping.wait_for(|_| self.is_restart_requested() || self.is_force_requested()) => {
+                    return Err(Error::new(ErrorCode::Cancelled, "context notes are stopping"));
+                }
+                ready = paused => ready?,
+            }
+            if self.is_restart_requested() || self.is_force_requested() {
+                return Err(Error::new(
+                    ErrorCode::Cancelled,
+                    "context notes are stopping",
+                ));
+            }
+            let admitted = self
+                .inner
+                .store
+                .lock()
+                .await
+                .git_base_notice_admitted(cursor, event.seq, &id, agent, generation);
+            let expired = Instant::now() >= deadline
+                || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS);
+            let error = match admitted {
+                Ok(true) => return Ok(None),
+                Ok(false) if expired => return Ok(Some("the original retry window expired")),
+                Ok(false) => match self
+                    .deliver_git_base_notice(
+                        event,
+                        cursor,
+                        (&id, agent, generation),
+                        deadline,
+                        shutdown,
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(None),
+                    Err(error) => error,
+                },
+                Err(error)
+                    if expired
+                        && !matches!(
+                            error.code,
+                            ErrorCode::SourceIntegrity | ErrorCode::IdConflict
+                        ) =>
+                {
+                    // Don't claim failure while the actual commit remains unreadable.
+                    return Err(error);
+                }
+                Err(error) => error,
+            };
+            match error.code {
+                ErrorCode::Cancelled | ErrorCode::HistoryGap => return Err(error),
+                ErrorCode::SourceIntegrity | ErrorCode::Invalid | ErrorCode::Unsupported => {
+                    return Ok(Some(
+                        "the retained event or notice is malformed or unsupported",
+                    ));
+                }
+                ErrorCode::IdExpired => return Ok(Some("the original retry window expired")),
+                ErrorCode::IdConflict => {
+                    return Ok(Some("the original mail ID cannot be safely reused"));
+                }
+                _ => {}
+            }
+            retry_at = deadline.min(Instant::now() + delay);
+            delay = (delay * 2).min(Duration::from_secs(4));
+            // Even at expiry the next iteration checks committed mail before
+            // classifying failure; it cannot start another Git probe.
+        }
+    }
+
+    async fn deliver_git_base_notice(
+        &self,
+        event: &Event,
+        cursor: i64,
+        (id, agent, generation): (&str, &str, i64),
+        deadline: Instant,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<()> {
         let moved: GitUpstreamMoved = serde_json::from_value(event.data.clone()).or_json_error(
             ErrorCode::SourceIntegrity,
             "invalid retained Git ref movement",
@@ -277,6 +476,13 @@ impl Router {
         };
         if !eliot_core::api::is_git_oid(&moved.previous_oid)
             || !eliot_core::api::is_git_oid(&moved.head)
+            || moved.previous_oid.len() != moved.head.len()
+            || moved.upstream.oid.len() != moved.head.len()
+            || moved.workspace.is_empty()
+            || moved
+                .base_deleted
+                .as_ref()
+                .is_some_and(|base| !base.valid())
             || moved.branch.len() > 256
             || !eliot_core::api::valid_diff_path(&moved.branch)
         {
@@ -298,15 +504,25 @@ impl Router {
                         == eliot_core::workspace_path_key(&moved.workspace)
             })
         };
+        if Instant::now() >= deadline || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS) {
+            return Err(Error::new(
+                ErrorCode::IdExpired,
+                "Git notice retry window elapsed",
+            ));
+        }
+        let probe_deadline = deadline.min(Instant::now() + GIT_NOTICE_PROBE_TIME);
+        self.inner
+            .store
+            .lock()
+            .await
+            .require_git_base_notice_id(id, now_ms())?;
         let checkout = crate::workspace_git::DiffCheckout::open(
             &moved.workspace,
             workspace
                 .as_ref()
                 .map(|workspace| workspace.repo_common_dir.as_str()),
-        )?;
-        if !git_notice_refs_current(&checkout, &moved) {
-            return Ok(());
-        }
+        )
+        .map_err(git_notice_probe_failed)?;
         let binding = checkout.binding();
         let scope =
             eliot_core::workspace_path_key(&binding.common_dir.to_string_lossy()).into_owned();
@@ -330,61 +546,75 @@ impl Router {
         {
             return Ok(());
         }
-        let git = crate::git_monitor::GitProbe::new()?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+        if !git_notice_refs_current(&checkout, &moved).map_err(git_notice_probe_failed)? {
+            return Ok(());
+        }
+        let git = crate::git_monitor::GitProbe::new().map_err(git_notice_probe_failed)?;
         let base = match workspace.as_ref() {
-            Some(workspace) => {
-                retired_git_base(&git, &checkout, workspace, &moved, deadline).await?
-            }
+            Some(workspace) => retired_git_base(&git, &checkout, workspace, &moved, probe_deadline)
+                .await
+                .map_err(git_notice_probe_failed)?,
             None => None,
         };
         let conflicts = if moved.previous_oid != moved.upstream.oid {
-            match crate::git_actions::preview_conflicting_paths(
+            crate::git_actions::preview_conflicting_paths(
                 &self.inner.data_root,
                 &git,
                 binding.common_dir,
                 &moved.upstream.oid,
                 &moved.head,
-                deadline,
+                probe_deadline,
             )
             .await
-            {
-                Ok(paths) => paths,
-                Err(_) if base.is_some() => Vec::new(),
-                Err(error) => return Err(error),
-            }
+            .map_err(git_notice_probe_failed)?
         } else {
             Vec::new()
         };
         if base.is_none() && conflicts.is_empty() {
             return Ok(());
         }
-        let rechecked = crate::workspace_git::DiffCheckout::open(
-            &moved.workspace,
-            binding.common_dir.to_str(),
-        )?;
-        if !checkout.same_identity(&rechecked) || !git_notice_refs_current(&rechecked, &moved) {
+        let rechecked =
+            crate::workspace_git::DiffCheckout::open(&moved.workspace, binding.common_dir.to_str())
+                .map_err(git_notice_probe_failed)?;
+        if !checkout
+            .same_identity_checked(&rechecked)
+            .map_err(git_notice_probe_failed)?
+        {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Git notice checkout identity changed during preview",
+            ));
+        }
+        if !git_notice_refs_current(&rechecked, &moved).map_err(git_notice_probe_failed)? {
             return Ok(());
         }
         let mut store = self.inner.store.lock().await;
+        if self.is_restart_requested() || self.is_force_requested() || *shutdown.borrow() {
+            return Err(Error::new(
+                ErrorCode::Cancelled,
+                "context notes are stopping",
+            ));
+        }
         let config = self.inner.monitoring.git_base_notice_config();
         if !config.enabled
-            || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
             || !matches_git_notice_binding(&store, agent, generation, &moved)?
+            || store.git_base_notice_admitted(cursor, event.seq, id, agent, generation)?
             || store.git_base_notice_sent(&thread)?
         {
             return Ok(());
         }
-        let digest = Sha256::digest(format!(
-            "git-base-notice:{}:{agent}:{generation}",
-            event.seq
-        ));
-        let mut entropy = [0; 16];
-        entropy[6..].copy_from_slice(&digest[..10]);
-        let id = ulid::Ulid::from_parts(
-            u64::try_from(event.ts).unwrap_or(0),
-            u128::from_be_bytes(entropy),
-        );
+        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Git notice admission is paused",
+            ));
+        }
+        if Instant::now() >= deadline || now_ms() >= event.ts.saturating_add(GIT_NOTICE_WINDOW_MS) {
+            return Err(Error::new(
+                ErrorCode::IdExpired,
+                "Git notice retry window elapsed",
+            ));
+        }
         let mut text = format!(
             "Branch {} against origin/{} at {}.",
             moved.branch, upstream_branch, moved.upstream.oid
@@ -394,7 +624,7 @@ impl Router {
         }
         append_git_conflicts(&mut text, &conflicts);
         let request = MailSendRequest {
-            id: id.to_string(),
+            id: id.to_owned(),
             to: vec![agent.to_owned()],
             mode: MailMode::Queue,
             wake: config.wake
