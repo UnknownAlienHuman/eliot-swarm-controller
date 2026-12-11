@@ -425,7 +425,11 @@ pub(crate) async fn run_attached(
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
 ) -> Result<()> {
     let detached = binding.is_some();
-    let agent_expiry = wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone());
+    let daemon_loss_ms = eliot_core::api::LimitsDefinition::default()
+        .daemon_lost_min
+        .saturating_mul(60_000);
+    let agent_expiry =
+        wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone(), daemon_loss_ms);
     tokio::pin!(agent_expiry);
     let mut plugin = OpenCodePlugin {
         binding: binding.clone(),
@@ -444,7 +448,7 @@ pub(crate) async fn run_attached(
                 biased;
                 result = &mut agent_expiry => {
                     native_retirement = match result {
-                        Ok(()) => plugin.record_agent_retirement().await,
+                        Ok(()) => plugin.retire_lost_agent().await,
                         Err(error) => Err(error),
                     };
                     native_endpoint_retired = true;
@@ -551,6 +555,7 @@ pub(crate) async fn run_attached(
 async fn wait_for_agent_attachment_loss(
     binding: Option<&Binding>,
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    limit_ms: u64,
 ) -> Result<()> {
     let (
         Some(Binding {
@@ -562,32 +567,42 @@ async fn wait_for_agent_attachment_loss(
     else {
         return std::future::pending().await;
     };
-    let limit = eliot_core::api::LimitsDefinition::default()
-        .daemon_lost_min
-        .saturating_mul(60_000);
+    let attachment_closed = |_| {
+        Error::new(
+            ErrorCode::TransportClosed,
+            "OpenCode Runtime attachment closed",
+        )
+    };
     loop {
         let connected = daemon
             .borrow_and_update()
             .as_ref()
             .is_some_and(|peer| !peer.is_retired());
         if connected {
-            daemon.changed().await.map_err(|_| {
-                Error::new(
-                    ErrorCode::TransportClosed,
-                    "OpenCode Runtime attachment closed",
-                )
-            })?;
+            daemon.changed().await.map_err(attachment_closed)?;
             continue;
         }
         let lost_at = task::ActiveInstant::now()?;
         loop {
-            let left = lost_at.time_left(limit)?;
+            let left = lost_at.time_left(limit_ms)?;
             if left == 0 {
+                // A ready reattachment or a closed watch is not an expiry.
+                if daemon
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|peer| !peer.is_retired())
+                {
+                    break;
+                }
+                if daemon.has_changed().map_err(attachment_closed)? {
+                    continue;
+                }
                 return Ok(());
             }
             tokio::select! {
+                biased;
                 changed = daemon.changed() => {
-                    changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Runtime attachment closed"))?;
+                    changed.map_err(attachment_closed)?;
                     if daemon.borrow_and_update().as_ref().is_some_and(|peer| !peer.is_retired()) {
                         break;
                     }
@@ -599,6 +614,32 @@ async fn wait_for_agent_attachment_loss(
 }
 
 impl OpenCodePlugin {
+    async fn retire_lost_agent(&mut self) -> Result<()> {
+        // Preserve the retirement marker/result even when leader exit cannot
+        // be proved. No Store ACK or drain is attempted without attachment.
+        let error = self
+            .record_agent_retirement()
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "OpenCode Agent daemon-loss deadline elapsed",
+                )
+            });
+        if let Some(session) = self.session.as_mut()
+            && session
+                .server
+                .terminate(true, Instant::now() + RPC_TIMEOUT)
+                .await
+                .is_err()
+        {
+            let message = format!("{}; OpenCode serve exit was not confirmed", error.message);
+            return Err(error.with_message(message));
+        }
+        Err(error)
+    }
+
     async fn record_agent_retirement(&self) -> Result<()> {
         if let (Some(binding), Some(instance)) = (&self.binding, &self.initialized)
             && let Some((journal, _)) = self.runtime_source(Path::new(&instance.store_root)).await?
@@ -612,10 +653,7 @@ impl OpenCodePlugin {
                 )
                 .await?;
         }
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            "OpenCode Agent daemon-loss deadline elapsed",
-        ))
+        Ok(())
     }
 
     fn agent_start_binding(&self, params: &AgentStartParams) -> Result<()> {
