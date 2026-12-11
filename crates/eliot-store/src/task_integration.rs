@@ -278,7 +278,7 @@ macro_rules! publication_queue_heads {
             "
              GROUP BY p.repo_common_dir
          ), queued_publications AS (
-         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir FROM tasks t
+         SELECT t.id AS task_id,t.project_id,p.repo_common_dir AS common_dir,t.queue_ticket FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
@@ -328,14 +328,18 @@ impl Store {
         .collect()
     }
 
-    /// A fresh, committed CodeCandidate review may wake only its exact
-    /// ready FIFO head. The caller may cheaply exclude busy repositories.
-    pub fn reviewed_publication_work(
+    /// Fresh committed review/check hints can wake only their exact ready
+    /// FIFO head. The caller may cheaply exclude busy repositories.
+    pub fn publication_wake_work(
         &self,
         event: &Event,
         repository_idle: impl FnOnce(&str) -> bool,
-    ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate)>> {
-        if event.kind != "task.review_accepted" || event.source != "daemon" {
+    ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, Option<i64>)>> {
+        if !matches!(
+            event.kind.as_str(),
+            "task.review_accepted" | "task.checks_green"
+        ) || event.source != "daemon"
+        {
             return Ok(None);
         }
         self.ensure_committed_reads()?;
@@ -346,8 +350,8 @@ impl Store {
         let row: Option<String> = db!(tx
             .query_row(
                 "SELECT data FROM events
-             WHERE seq=?1 AND ts=?2 AND kind='task.review_accepted' AND source='daemon'",
-                params![event.seq, event.ts],
+             WHERE seq=?1 AND ts=?2 AND kind=?3 AND family='task' AND source='daemon'",
+                params![event.seq, event.ts, event.kind],
                 |row| row.get(0),
             )
             .optional());
@@ -358,14 +362,17 @@ impl Store {
         if event.data != data {
             return Ok(None);
         }
-        let Some(subject) = reviewed_code_candidate(&data) else {
+        let Some(wake) = PublicationWake::read(&event.kind, &data) else {
             return Ok(None);
         };
-        let (task, rev, r#gen) = subject.coordinates();
+        let (task, rev, r#gen) = wake.coordinates();
+        let check_ticket =
+            matches!(wake, PublicationWake::InitialCheck { .. }).then_some(event.seq);
         let repository: Option<String> = db!(tx.query_row(
             "SELECT p.repo_common_dir FROM tasks t JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.status='queued' AND t.queue_ticket>0",
-            params![task, rev, r#gen],
+             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.status='queued' AND t.queue_ticket>0
+               AND (?4 IS NULL OR t.queue_ticket=?4)",
+            params![task, rev, r#gen, check_ticket],
             |row| row.get(0),
         ).optional());
         let Some(repository) = repository.filter(|repository| repository_idle(repository)) else {
@@ -378,10 +385,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        if publication_subject(&candidate) != subject
-            || !publication_review_on(&tx, &candidate)?
-                .is_some_and(|evidence| evidence.subject == subject)
-        {
+        if !wake.matches_candidate(&tx, &candidate)? {
             return Ok(None);
         }
 
@@ -400,6 +404,7 @@ impl Store {
                     common_dir: repository,
                 },
                 candidate,
+                check_ticket,
             )
         }))
     }
@@ -593,15 +598,21 @@ impl Store {
         id: &str,
         candidate: &TaskPublicationCandidate,
         transport: &FrozenGitFetch,
+        check_ticket: Option<i64>,
         now: i64,
-    ) -> Result<Event> {
+    ) -> Result<Option<Event>> {
         transport.validate()?;
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let task = &candidate.author.task;
+            let head = queued_publication_ticket_on(tx, task)?;
+            if check_ticket.is_some() && head != check_ticket {
+                // A stale check hint is no longer a preflight for this Task.
+                return Ok(None);
+            }
             let state = load_task_execution_state_on(tx, task)?;
             if current_candidate(tx, task)? != *candidate
-                || !queued_publication_head_on(tx, task)?
+                || head.is_none()
                 || transport.advertised_oid != candidate.base
                 || transport.source_ref != "refs/heads/main"
             {
@@ -612,7 +623,7 @@ impl Store {
                 reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
             insert_step(tx, id, "merge_test", candidate, transport, None, now)?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
-            integration_event(tx, task, id, "task.integration_planned", now)
+            integration_event(tx, task, id, "task.integration_planned", now).map(Some)
         })
     }
 
@@ -2212,9 +2223,9 @@ pub(crate) fn queued_publication_blocker_on(
     }
 }
 
-fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
+fn queued_publication_ticket_on(conn: &Connection, task: &str) -> Result<Option<i64>> {
     let mut statement = db!(conn.prepare_cached(&format!(
-        "{} SELECT EXISTS(SELECT 1 FROM queued_publications WHERE task_id=?1)",
+        "{} SELECT queue_ticket FROM queued_publications WHERE task_id=?1",
         publication_queue_heads!(
             "AND p.repo_common_dir=(
                  SELECT project.repo_common_dir FROM tasks task
@@ -2224,6 +2235,7 @@ fn queued_publication_head_on(conn: &Connection, task: &str) -> Result<bool> {
     )));
     statement
         .query_row([task], |row| row.get(0))
+        .optional()
         .map_err(sql_error!())
 }
 
@@ -2338,6 +2350,73 @@ fn verify_publication_target(
         .with_where("publication.hardened.forge_steps"));
     }
     Ok(publication.clone())
+}
+
+enum PublicationWake {
+    Review(TaskVerdictSubject),
+    InitialCheck {
+        scope: CommandScope,
+        id: String,
+        ids: Vec<String>,
+    },
+}
+
+impl PublicationWake {
+    fn read(kind: &str, data: &Value) -> Option<Self> {
+        match kind {
+            "task.review_accepted" => reviewed_code_candidate(data).map(Self::Review),
+            "task.checks_green" if data.get("exit_code")?.as_i64() == Some(0) => {
+                let scope =
+                    serde_json::from_value::<CommandScope>(data.get("scope")?.clone()).ok()?;
+                scope.validate().ok()?;
+                let id = data.get("check_run_id")?.as_str()?;
+                let ids: Vec<String> =
+                    serde_json::from_value(data.get("check_run_ids")?.clone()).ok()?;
+                ids.iter().any(|run| run == id).then(|| Self::InitialCheck {
+                    scope,
+                    id: id.to_owned(),
+                    ids,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn coordinates(&self) -> (&str, i64, i64) {
+        match self {
+            Self::Review(subject) => subject.coordinates(),
+            Self::InitialCheck { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+        }
+    }
+
+    fn matches_candidate(
+        &self,
+        conn: &Connection,
+        candidate: &TaskPublicationCandidate,
+    ) -> Result<bool> {
+        match self {
+            Self::Review(subject) => Ok(publication_subject(candidate) == *subject
+                && publication_review_on(conn, candidate)?
+                    .is_some_and(|evidence| evidence.subject == *subject)),
+            Self::InitialCheck { scope, id, ids } => {
+                if *scope != candidate.author || *ids != candidate.check_runs {
+                    return Ok(false);
+                }
+                // Only the initial last successful CheckRun can own a green
+                // event's queue ticket. Verify that exact retained receipt too.
+                match super::check_runs::publication_check_receipts_on(
+                    conn,
+                    scope,
+                    candidate.workflow_rev,
+                    ids,
+                ) {
+                    Ok(receipts) => Ok(receipts.iter().any(|(run, _)| run == id)),
+                    Err(error) if error.code == ErrorCode::StaleSubject => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
 }
 
 fn reviewed_code_candidate(data: &Value) -> Option<TaskVerdictSubject> {
