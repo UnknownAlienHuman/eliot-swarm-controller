@@ -153,14 +153,7 @@ impl Router {
         if let Err(error) = self
             .inner
             .workspaces
-            .prepare_task_workspace(
-                scope,
-                AttemptRole::Executor,
-                &project,
-                intent.workspace.clone(),
-                &prompt,
-                shutdown.clone(),
-            )
+            .prepare_task_workspace(&intent, &project, &prompt, true, shutdown.clone())
             .await
         {
             if transient_admission_change(&error) {

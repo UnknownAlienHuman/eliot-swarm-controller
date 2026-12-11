@@ -2413,15 +2413,6 @@ pub(super) mod runtime {
                 {
                     return Ok(Vec::new());
                 }
-                if work == TaskIntentWork::WorkspaceBase
-                    && (kind != "start" || state != "planned"
-                        || load_task_runtime_intent_on(tx, scope)?.is_none_or(|intent| {
-                            intent.attempt.status != AttemptStatus::Starting
-                                || scope.validate_for(&intent.attempt).is_err()
-                        }))
-                {
-                    return Ok(Vec::new());
-                }
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
@@ -2434,7 +2425,7 @@ pub(super) mod runtime {
                     failures: failures.saturating_add(1),
                     retry_at_ms,
                     recover_start,
-                    workspace_base: work == TaskIntentWork::WorkspaceBase,
+                    workspace_base: false,
                     infra_probe_failures: None,
                     expire_at_ms: if work == TaskIntentWork::ExpireClaim {
                         Some(retry_at_ms)
@@ -2451,13 +2442,6 @@ pub(super) mod runtime {
                     "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
                     params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
                 ).map_err(sql_error!())?;
-                if work == TaskIntentWork::WorkspaceBase {
-                    super::super::coordination::sync_owner_wait_tx(
-                        tx, &format!("task-workspace:{}", scope.task),
-                        Some(&task_workspace_owner_wait(Some(retry_at_ms))), now,
-                    )?;
-                    return Ok(events);
-                }
                 if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
                     if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
                         return Ok(events);
@@ -6173,7 +6157,6 @@ pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
-    WorkspaceBase,
     Readback,
     RecoverStart,
     ExpireClaim,
@@ -6182,11 +6165,10 @@ pub enum TaskIntentWork {
 pub(super) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
     core::api::OwnerWait {
         reason: "task_workspace_base_unavailable".into(),
-        next_step: "Swarm will retry the approved origin/main fetch before reserving a Workspace."
-            .into(),
+        next_step: "Swarm will recheck the registered checkout and local Workspace base.".into(),
         next_at_ms: retry_at_ms,
         owner_action: Some(
-            "Check the Project's approved origin endpoint and its availability.".into(),
+            "Restore the registered checkout or its exact local base commit.".into(),
         ),
     }
 }
