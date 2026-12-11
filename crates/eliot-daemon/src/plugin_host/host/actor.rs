@@ -10,7 +10,7 @@ use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::{
     AgentActorConfig, MAX_PENDING_SNAPSHOT_READS, PendingFailure, PendingSnapshotFuture,
     PendingSteerFuture, PluginClient, PluginCommandCompletion, PluginSnapshotCompletion, RPC_GRACE,
-    RuntimeMessage, STOP_GRACE, agent_command_params, cleanup_actor, cleanup_startup,
+    RuntimeMessage, STOP_GRACE, SnapshotWait, agent_command_params, cleanup_actor, cleanup_startup,
     complete_plugin_command, custody_label, drain_owned_source_reader, fence_command_routing,
     fence_runtime_generation, initialize_agent, is_failed_start_result, mark_lost_state,
     mark_lost_state_with_exit, prepare_queued_stop_call, record_plugin_error, redact_native_error,
@@ -1133,6 +1133,13 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     }
                     break;
                 };
+                let message = match message {
+                    RuntimeMessage::Snapshot { wait, reply, .. } if wait.expired() || reply.is_closed() => {
+                        let _ = reply.send(Err(SnapshotWait::busy()));
+                        continue;
+                    }
+                    message => message,
+                };
                 if command_pending && matches!(message, RuntimeMessage::Command { .. } | RuntimeMessage::Snapshot { .. }) {
                     if deferred.len() < MAX_PENDING_CALLS {
                         deferred.push_back(message);
@@ -1256,7 +1263,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                             }
                         }
                     }
-                    RuntimeMessage::Snapshot { agent_id, generation, command_id, turn_id, reply } => {
+                    RuntimeMessage::Snapshot { agent_id, generation, command_id, turn_id, wait, reply } => {
                         if pending_snapshots.len() >= MAX_PENDING_SNAPSHOT_READS {
                             let _ = reply.send(Err(Error::new(
                                 ErrorCode::Busy,
@@ -1266,6 +1273,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                             pending_snapshots.push(snapshot_future(
                                 client.clone(),
                                 turn_id,
+                                wait,
                                 stderr.clone(),
                                 Arc::clone(source_credentials),
                                 PluginSnapshotCompletion {
