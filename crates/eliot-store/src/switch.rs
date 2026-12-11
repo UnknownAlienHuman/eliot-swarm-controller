@@ -54,6 +54,37 @@ pub(super) fn delete_agent_tree_successors_tx(tx: &Transaction<'_>) -> rusqlite:
     )
 }
 
+/// Release only the settled owner of the deleted Agent's exact retained
+/// checkout. A differently keyed checkout or an in-flight switch is not
+/// evidence of ownership released by this delete.
+pub(super) fn release_deleted_checkout_owners_tx(
+    tx: &Transaction<'_>,
+    agents: &[Agent],
+) -> Result<()> {
+    let mut release = tx
+        .prepare_cached(
+            "DELETE FROM switch_checkout_owners
+             WHERE checkout_key=?1 AND agent=?2 AND generation=?3 AND switch_command IS NULL",
+        )
+        .map_err(sql_error!())?;
+    for agent in agents {
+        if agent.observe_only || !matches!(agent.state, AgentState::Stopped | AgentState::Failed) {
+            continue;
+        }
+        if let Some(workspace) = agent.workspace.as_deref() {
+            let key = core::workspace_path_key(workspace);
+            release
+                .execute(params![
+                    key.as_ref(),
+                    parse_agent_id(&agent.id)?,
+                    agent.generation
+                ])
+                .map_err(sql_error!())?;
+        }
+    }
+    Ok(())
+}
+
 pub type SwitchLiveCheckout = (String, i64, String, String);
 
 pub struct SwitchReservation<'a> {
