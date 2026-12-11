@@ -763,18 +763,13 @@ async fn launch_runtime(
         ),
     )
     .await;
-    match bootstrapped {
-        Ok(Ok(true)) => Ok(Some(child)),
-        failure => {
-            if !kill_failed_runtime_family(&mut child, pid).await {
-                return Ok(Some(child));
-            }
-            match failure {
-                Ok(result) => result.map(|_| None),
-                Err(_) => Ok(None),
-            }
-        }
+    if !matches!(bootstrapped, Ok(Ok(true))) {
+        signal_failed_runtime_family(&mut child, pid);
     }
+    // The supervisor's existing reaper owns the exact direct child, even on
+    // failure. Leave its listener and restart polling free to run; this does
+    // not report family closure or a successful launch to the daemon.
+    Ok(Some(child))
 }
 
 async fn forward_runtime_bootstrap(
@@ -817,40 +812,12 @@ async fn forward_runtime_bootstrap(
     Ok(true)
 }
 
-/// Grace for confirming a failed Runtime launch's family is gone after its
-/// group kill. SIGKILLed members release sockets in milliseconds; members
-/// that outlive this window are unkillable.
-const GROUP_EMPTY_GRACE: Duration = Duration::from_secs(5);
-
-/// Kill a failed Runtime launch's whole family: birth-checked group SIGKILL
-/// first (grandchildren may hold socket resources unknown to later
-/// launches), then the direct child, then reap and wait boundedly for group
-/// emptiness. The result only proves whether the direct child was reaped;
-/// a failed launch never reports success or proves absence of native effects.
-async fn kill_failed_runtime_family(child: &mut Child, pid: u32) -> bool {
-    let deadline = tokio::time::Instant::now() + GROUP_EMPTY_GRACE;
+/// Signal the exact process group before the direct child can be reaped.
+fn signal_failed_runtime_family(child: &mut Child, pid: u32) {
     if let Ok(group) = super::capture_process_group_identity(pid) {
         let _ = super::terminate_process_group(&group);
     }
     let _ = child.start_kill();
-    if !matches!(
-        tokio::time::timeout_at(deadline, child.wait()).await,
-        Ok(Ok(_))
-    ) {
-        return false;
-    }
-    loop {
-        match super::recorded_process_group_empty(pid) {
-            Ok(true) => return true,
-            _ if tokio::time::Instant::now() >= deadline => return true,
-            _ => {
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline),
-                )
-                .await;
-            }
-        }
-    }
 }
 
 fn socket_address(root: &Path) -> Result<SocketAddr> {
