@@ -422,6 +422,10 @@ impl Journal {
         .await
     }
 
+    pub(super) async fn is_settled(&self) -> Result<bool> {
+        self.access(|state| Ok(state.pending.is_empty())).await
+    }
+
     pub async fn pending(&self) -> Result<Vec<(u64, [u8; 32], Batch)>> {
         self.access(|state| {
             Ok(state
