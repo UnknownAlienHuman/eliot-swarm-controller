@@ -6958,7 +6958,7 @@ fn edit_task_execution_tx(
     let state = load_task_execution_state_on(tx, task_id)?;
     let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
     let scope_conflict = if active && unmet_dependency.is_none() {
-        task_writer_scope_blockers_on(tx, task_id, definition)?
+        task_writer_scope_blockers_on(tx, task_id, definition, state.current_attempt.as_ref())?
             .into_iter()
             .next()
     } else {
@@ -7325,7 +7325,7 @@ pub(super) fn task_held_resume_on(
             AttemptStatus::Parked | AttemptStatus::Stopped
         ) && !(attempt.status == AttemptStatus::Lost
             && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-    }) || !task_writer_scope_blockers_on(tx, &state.task_id, definition)?.is_empty()
+    }) || !task_writer_scope_blockers_on(tx, &state.task_id, definition, None)?.is_empty()
     {
         return Ok(None);
     }
@@ -7486,13 +7486,100 @@ fn validate_task_credential_digest(digest: &str) -> Result<()> {
     Ok(())
 }
 
+// This refines only live edit: fresh claims have no selected checkout yet,
+// and parked writers still need the existing conservative resume gate.
+struct OwnedExecutorWorkspace {
+    parent: std::path::PathBuf,
+    identity: Option<String>,
+}
+
+fn running_edit_workspace(
+    tx: &Transaction<'_>,
+    task: &str,
+    attempt: &TaskAttempt,
+    project: &str,
+) -> Result<Option<OwnedExecutorWorkspace>> {
+    if attempt.role != AttemptRole::Executor || attempt.status != AttemptStatus::Running {
+        return Ok(None);
+    }
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT c.workspace_json FROM tasks t JOIN task_attempts a ON a.task_id=t.id
+             JOIN task_attempt_custody c ON (c.task_id,c.gen,c.attempt_id)=(a.task_id,a.gen,a.attempt_id)
+             WHERE t.id=?1 AND a.gen=?2 AND a.attempt_id=?3 AND t.current_attempt_id=a.attempt_id
+               AND t.gen=a.gen AND t.rev=a.authorized_rev AND t.status='running'
+               AND t.project_id=?4 AND a.authorized_rev=?5
+               AND a.status='running' AND a.native_work='observed' AND a.role='executor'
+               AND c.workspace_state='ready' AND c.workspace_ready=1 AND c.workspace_json IS NOT NULL",
+            params![task, attempt.r#gen, attempt.id, project, attempt.authorized_rev],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    Ok(raw
+        .as_deref()
+        .and_then(|raw| owned_executor_workspace(raw, task, attempt.r#gen, project)))
+}
+
+fn owned_executor_workspace(
+    raw: &str,
+    task: &str,
+    generation: i64,
+    project: &str,
+) -> Option<OwnedExecutorWorkspace> {
+    use std::path::{Component, Path};
+
+    // A canonical ULID and positive generation give each Task a distinct
+    // ASCII slot even on case-insensitive filesystems.
+    if generation < 1 || validate_ulid(task).ok()?.to_string() != task {
+        return None;
+    }
+    let saved: StoredTaskWorkspace = serde_json::from_str(raw).ok()?;
+    let prep = saved.preparation;
+    let slot = format!("{task}-g{generation}");
+    let path = Path::new(&prep.worktree_path);
+    let parent = path.parent()?;
+    if saved.handoff.is_some()
+        || saved
+            .worktree_identity
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        || prep.project != project
+        || prep.requested_branch.strip_prefix("swarm/") != Some(slot.as_str())
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+        || path.file_name()?.to_str()? != slot
+        || parent.file_name()?.to_str()? != "swarm"
+        || parent.parent()?.file_name()?.to_str()? != "worktrees"
+    {
+        return None;
+    }
+    Some(OwnedExecutorWorkspace {
+        parent: parent.to_owned(),
+        identity: saved.worktree_identity,
+    })
+}
+
 fn task_writer_scope_blockers_on(
     tx: &Transaction<'_>,
     task_id: &str,
     definition: &TaskDefinition,
+    editing: Option<&TaskAttempt>,
 ) -> Result<Vec<String>> {
+    let edited_workspace = editing
+        .map(|attempt| running_edit_workspace(tx, task_id, attempt, &definition.project_id))
+        .transpose()?
+        .flatten();
     let mut statement = tx.prepare_cached(
-        "SELECT DISTINCT t.id,p.definition FROM tasks t JOIN task_attempts a ON a.task_id=t.id
+        "SELECT DISTINCT t.id,p.definition,
+             CASE WHEN ?3 AND a.status='running' AND a.role='executor' AND a.native_work='observed'
+                       AND t.status='running' AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+                       AND a.authorized_rev=t.rev AND c.workspace_state='ready' AND c.workspace_ready=1
+                  THEN c.workspace_json END,
+             CASE WHEN ?3 THEN a.gen END
+         FROM tasks t JOIN task_attempts a ON a.task_id=t.id
          JOIN export_pending p ON p.task_id=t.id AND p.rev=a.authorized_rev
          LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
          WHERE t.project_id=?1 AND t.id<>?2
@@ -7502,25 +7589,52 @@ fn task_writer_scope_blockers_on(
          ORDER BY t.id",
     ).map_err(sql_error!())?;
     let rows = statement
-        .query_map(params![definition.project_id, task_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
+        .query_map(
+            params![definition.project_id, task_id, edited_workspace.is_some()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
         .map_err(sql_error!())?;
     let mut blockers = Vec::new();
     for row in rows {
-        let (other_id, raw) = row.map_err(sql_error!())?;
+        let (other_id, raw, workspace, generation) = row.map_err(sql_error!())?;
         let other: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
             Error::new(
                 ErrorCode::SourceIntegrity,
                 "stored active Task definition is invalid",
             )
         })?;
-        if definition.scope.iter().any(|left| {
-            other
-                .scope
-                .iter()
-                .any(|right| eliot_core::api::claim_globs_overlap(left, right).unwrap_or(true))
-        }) && blockers.last() != Some(&other_id)
+        let mut same_identity = false;
+        if let Some(edited) = &edited_workspace
+            && let Some(other) =
+                workspace
+                    .as_deref()
+                    .zip(generation)
+                    .and_then(|(raw, generation)| {
+                        owned_executor_workspace(raw, &other_id, generation, &definition.project_id)
+                    })
+        {
+            same_identity = edited.identity.is_some() && edited.identity == other.identity;
+            // A recorded alias defeats path spelling. Otherwise sibling slots
+            // prove distinct retained reservations, not a fresh filesystem check.
+            if !same_identity && edited.parent == other.parent {
+                continue;
+            }
+        }
+        if (same_identity
+            || definition.scope.iter().any(|left| {
+                other
+                    .scope
+                    .iter()
+                    .any(|right| eliot_core::api::claim_globs_overlap(left, right).unwrap_or(true))
+            }))
+            && blockers.last() != Some(&other_id)
         {
             blockers.push(other_id);
         }
@@ -8016,7 +8130,7 @@ fn continue_parked_task_tx(
     ));
     let definition = serde_json::from_str(&definition)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Task definition is invalid"))?;
-    if !task_writer_scope_blockers_on(tx, task, &definition)?.is_empty()
+    if !task_writer_scope_blockers_on(tx, task, &definition, None)?.is_empty()
         || task_account_capacity_blocker_on(tx, &attempt.route_binding, None)?.is_some()
     {
         return Ok(Vec::new());
@@ -10165,7 +10279,7 @@ impl Store {
                 );
             }
         }
-        let scope_blockers = task_writer_scope_blockers_on(tx, &input.task_id, &definition)?;
+        let scope_blockers = task_writer_scope_blockers_on(tx, &input.task_id, &definition, None)?;
         if !scope_blockers.is_empty() {
             push_blocker(
                 &mut blockers,
