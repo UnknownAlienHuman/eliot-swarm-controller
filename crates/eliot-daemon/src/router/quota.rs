@@ -143,7 +143,12 @@ impl Router {
                     let result = router
                         .inner
                         .plugin_host
-                        .quota(profile, route.environment, Instant::now() + READ_BUDGET)
+                        .quota(
+                            profile,
+                            route.environment,
+                            None,
+                            Instant::now() + READ_BUDGET,
+                        )
                         .await
                         .and_then(|raw| allowance_details(raw, unavailable));
                     let mut read = account.cached.lock_recover();
