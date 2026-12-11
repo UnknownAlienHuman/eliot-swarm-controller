@@ -907,6 +907,17 @@ pub(super) fn apply_task_turn_outcome_tx(
     let provider_outage = outcome.outcome == core::TurnOutcome::Failure
         && outcome.origin.as_deref() == Some("provider")
         && restriction.is_none();
+    if provider_outage
+        && outcome
+            .native_error
+            .as_ref()
+            .and_then(|error| error.code.as_deref())
+            == Some(core::CODEX_AMBIGUOUS_RESPONSE_429)
+    {
+        // Untyped retry exhaustion gives no route evidence. Keep the
+        // terminal outcome, but do not create a Hold or reset a streak.
+        return Ok(Change::without_events(None));
+    }
     let kind = if provider_outage {
         Some(ProviderRestrictionKind::Outage)
     } else if outcome.breaker_failure() {

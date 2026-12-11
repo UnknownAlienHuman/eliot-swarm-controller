@@ -605,9 +605,25 @@ impl NativeTurnError {
         }
     }
 
+    /// Codex retains this status after the upstream replay/refusal reason
+    /// was lost. A numeric 429 here alone proves neither rate nor effect.
+    pub(crate) fn ambiguous_response_429(&self) -> bool {
+        self.codex_error_info
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .filter(|variants| variants.len() == 1)
+            .and_then(|variants| variants.get("responseTooManyFailedAttempts"))
+            .and_then(|details| details.get("httpStatusCode"))
+            .and_then(serde_json::Value::as_u64)
+            == Some(429)
+    }
+
     /// Project only structured upstream restriction codes. Free text,
     /// extra details, unrelated statuses and unknown future variants stay inert.
     pub(crate) fn provider_restriction(&self) -> Option<ProviderRestriction> {
+        if self.ambiguous_response_429() {
+            return None;
+        }
         let error_info = self.codex_error_info.as_ref()?;
         match error_info {
             serde_json::Value::String(code) => {

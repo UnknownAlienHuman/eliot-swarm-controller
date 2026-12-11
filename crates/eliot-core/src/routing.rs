@@ -500,6 +500,10 @@ impl RouteBinding {
 /// provider's structured cyber-policy refusal, never from message text.
 pub const CYBER_POLICY_REFUSAL: &str = "cyber_policy";
 
+/// This exact native retry-exhaustion response does not prove a provider
+/// restriction, outage, or whether upstream already performed work.
+pub const CODEX_AMBIGUOUS_RESPONSE_429: &str = "codex_ambiguous_response_429";
+
 /// Structured provider restriction facts accepted from an exact native result.
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

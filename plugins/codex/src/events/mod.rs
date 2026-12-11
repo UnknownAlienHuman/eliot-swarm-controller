@@ -3245,6 +3245,10 @@ pub(crate) fn task_native_fact(
                     data["origin"] = json!("provider");
                     data["origin_evidence"] =
                         json!("CodexErrorInfo reports a structured upstream failure");
+                    if error.ambiguous_response_429() {
+                        data["native_error"] =
+                            json!({"code": eliot_core::CODEX_AMBIGUOUS_RESPONSE_429});
+                    }
                 }
                 let restriction = withheld
                     .map(|_| eliot_core::ProviderRestriction {
@@ -3610,14 +3614,14 @@ pub(crate) fn attach_native_error(
     policy: &SecretPolicy,
 ) {
     let Some(error) = error else { return };
-    eliot_plugin::session::attach_native_error_with_code(
-        data,
-        Some(&error.message),
+    let code = if error.is_cyber_policy_refusal() {
+        Some(eliot_core::CYBER_POLICY_REFUSAL)
+    } else {
         error
-            .is_cyber_policy_refusal()
-            .then_some(eliot_core::CYBER_POLICY_REFUSAL),
-        policy,
-    );
+            .ambiguous_response_429()
+            .then_some(eliot_core::CODEX_AMBIGUOUS_RESPONSE_429)
+    };
+    eliot_plugin::session::attach_native_error_with_code(data, Some(&error.message), code, policy);
 }
 
 fn native_error_notice_kind(error: &NativeTurnError, will_retry: bool) -> NativeNoticeKind {
