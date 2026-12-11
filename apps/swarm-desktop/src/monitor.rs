@@ -1968,9 +1968,9 @@ pub struct RefreshPlan {
     /// (now and then) the stopped rows.
     pub fleet: bool,
     pub selected: Option<String>,
-    /// Read the selected Agent's usage and diagnosis too (its selection or
-    /// generation changed); else only `agent.get`.
-    pub detail_full: bool,
+    /// Generation whose auxiliary detail is cached for `selected`;
+    /// `None` forces a full read.
+    pub cached_detail_generation: Option<i64>,
     pub stopped: bool,
     pub attention_cursor: Option<i64>,
     /// Lost or failed generations whose loss origin to read.
@@ -1989,7 +1989,7 @@ pub async fn refresh(
     let RefreshPlan {
         fleet,
         selected,
-        detail_full,
+        cached_detail_generation,
         stopped,
         attention_cursor,
         losses,
@@ -2036,7 +2036,7 @@ pub async fn refresh(
                 Ok(read) => read,
                 Err(error) => return Read::Detail(Box::new(Err(error.to_string()))),
             };
-            if !detail_full {
+            if cached_detail_generation == Some(read.agent.generation) {
                 return Read::Detail(Box::new(Ok(DetailRead {
                     agent: read,
                     usage: Err(String::new()),
