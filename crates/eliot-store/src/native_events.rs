@@ -347,6 +347,7 @@ impl Store {
         id: &str,
         reported_command: Option<&str>,
         reported_turn: Option<&str>,
+        still_queued: Option<&Value>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
@@ -389,14 +390,22 @@ impl Store {
                 ));
             }
             let mut events = Vec::new();
-            let acknowledged: bool = db!(tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM events WHERE agent=?1 AND generation=?2
+            let retained: Option<Option<String>> =
+                db!(tx.query_row(
+                "SELECT data -> '$.still_queued' FROM events WHERE agent=?1 AND generation=?2
                    AND kind='command.interrupt_acknowledged' AND source='daemon'
-                   AND json_extract(data,'$.command_id')=?3)",
-                params![agent, generation, id],
+                   AND json_extract(data,'$.command_id')=?3
+                   AND json_extract(data,'$.turn_id')=?4 ORDER BY seq LIMIT 1",
+                params![agent, generation, id, turn_id],
                 |row| row.get(0),
-            ));
-            if !acknowledged {
+            ).optional());
+            let still_queued = if let Some(retained) = retained {
+                retained.as_deref().map(decode_json).transpose()?
+            } else {
+                let mut data = json!({"command_id":id, "turn_id":turn_id});
+                if let Some(still_queued) = still_queued {
+                    data["still_queued"] = still_queued.clone();
+                }
                 events.push(insert_daemon_command_event(
                     &tx,
                     now,
@@ -404,11 +413,13 @@ impl Store {
                     Some(agent),
                     Some(generation),
                     id,
-                    json!({"command_id":id, "turn_id":turn_id}),
+                    data,
                 )?);
-            }
+                still_queued.cloned()
+            };
             if let Some(outcome) = interrupt_ack_terminal_on(&tx, agent, generation, turn_id)? {
-                let event = settle_acknowledged_interrupt_tx(&tx, id, turn_id, outcome, now)?;
+                let event =
+                    settle_acknowledged_interrupt_tx(&tx, id, turn_id, outcome, still_queued, now)?;
                 events.push(event.commit(&tx, agent, generation, now)?);
             }
             commit_transaction(tx, &self.write_faulted)?;
@@ -462,14 +473,18 @@ fn settle_acknowledged_interrupt_tx(
     id: &str,
     turn_id: &str,
     terminal_outcome: TurnOutcome,
+    still_queued: Option<Value>,
     now: i64,
 ) -> Result<PendingCommandEvent> {
-    let outcome = json!({
+    let mut outcome = json!({
         "state": "applied",
         "command_id": id,
         "turn_id": turn_id,
         "interrupt_confirmed": terminal_outcome == TurnOutcome::Interrupted,
     });
+    if let Some(still_queued) = still_queued {
+        outcome["still_queued"] = still_queued;
+    }
     update_command_state(tx, id, CommandState::Applied, Some(&outcome), None, now)?;
     Ok(PendingCommandEvent {
         command_id: id.to_owned(),
@@ -488,23 +503,29 @@ pub(super) fn settle_acknowledged_interrupts_tx(
     now: i64,
 ) -> Result<Vec<PendingCommandEvent>> {
     let mut statement = db!(tx.prepare_cached(
-        "SELECT c.id FROM commands c
-         WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
-           AND c.state IN ('dispatched','unknown')
-           AND EXISTS (SELECT 1 FROM events e WHERE e.agent=c.target AND e.generation=c.generation
+        "SELECT c.id, ack.data -> '$.still_queued' FROM commands c
+         JOIN events ack ON ack.seq = (SELECT e.seq FROM events e
+           WHERE e.agent=c.target AND e.generation=c.generation
              AND e.kind='command.interrupt_acknowledged' AND e.source='daemon'
              AND json_extract(e.data,'$.command_id')=c.id
-             AND json_extract(e.data,'$.turn_id')=c.turn_id)
+             AND json_extract(e.data,'$.turn_id')=c.turn_id ORDER BY e.seq LIMIT 1)
+         WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
+           AND c.state IN ('dispatched','unknown')
          ORDER BY c.rowid"
     ));
-    let ids = db!(
-        statement.query_map(params![agent, generation, turn_id], |row| row
-            .get::<_, String>(0))
+    let rows = db!(
+        statement.query_map(params![agent, generation, turn_id], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?
+        )))
     )
     .collect::<rusqlite::Result<Vec<_>>>()
     .map_err(sql_error!())?;
-    ids.iter()
-        .map(|id| settle_acknowledged_interrupt_tx(tx, id, turn_id, terminal_outcome, now))
+    rows.into_iter()
+        .map(|(id, raw)| {
+            let still_queued = raw.as_deref().map(decode_json).transpose()?;
+            settle_acknowledged_interrupt_tx(tx, &id, turn_id, terminal_outcome, still_queued, now)
+        })
         .collect()
 }
 
