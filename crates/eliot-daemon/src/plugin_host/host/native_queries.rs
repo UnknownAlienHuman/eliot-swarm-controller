@@ -56,6 +56,7 @@ pub(super) struct Reader {
     _slot: OwnedSemaphorePermit,
     stop: watch::Sender<Option<Instant>>,
     done: watch::Receiver<ReaderCleanup>,
+    quota_source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -784,7 +785,7 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let registration = self.register_metadata_reader_slot(slot)?;
+        let registration = self.register_metadata_reader_slot(slot, None)?;
         self.spawn_metadata_reader(registration, move |host, mut stop| async move {
             const METHOD: &str = "task.hooks.qualify";
             let harness = profile["harness"].as_str().unwrap_or_default();
@@ -865,7 +866,7 @@ impl PluginHost {
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let registration = self.register_metadata_reader_slot(slot)?;
+        let registration = self.register_metadata_reader_slot(slot, None)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_model_catalogue(request, stop_rx).await
         })
@@ -889,6 +890,7 @@ impl PluginHost {
         &self,
         profile: Value,
         environment: Value,
+        quota_source: Option<String>,
         deadline: Instant,
     ) -> Result<Value> {
         if !profile
@@ -901,10 +903,20 @@ impl PluginHost {
                 "harness.quota needs a supported native profile",
             ));
         }
+        let conflict = || {
+            quota_source.as_deref().and_then(|source| {
+                quota_reader_conflict(&self.state.readers.lock_recover(), source)
+            })
+        };
+        if let Some(error) = conflict() {
+            return Err(error);
+        }
         let slot = tokio::time::timeout_at(deadline, self.discovery_slot())
             .await
-            .map_err(|_| crate::adhoc::discovery_timeout())??;
-        let registration = self.register_metadata_reader_slot(slot)?;
+            .map_err(|_| crate::adhoc::discovery_timeout())
+            .and_then(std::convert::identity)
+            .map_err(|error| conflict().unwrap_or(error))?;
+        let registration = self.register_metadata_reader_slot(slot, quota_source)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
             host.read_quota(profile, environment, deadline, stop_rx)
                 .await
@@ -1426,7 +1438,7 @@ impl PluginHost {
                 }
                 tokio::sync::TryAcquireError::NoPermits => readers_busy(),
             })?;
-        self.register_metadata_reader_slot(slot)
+        self.register_metadata_reader_slot(slot, None)
     }
 
     // Admitted launches wait fairly before opening any metadata process. The
@@ -1440,12 +1452,13 @@ impl PluginHost {
             .acquire_owned()
             .await
             .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery admission is closed"))?;
-        self.register_metadata_reader_slot(slot)
+        self.register_metadata_reader_slot(slot, None)
     }
 
     fn register_metadata_reader_slot(
         &self,
         slot: OwnedSemaphorePermit,
+        quota_source: Option<String>,
     ) -> Result<ReaderRegistration> {
         let id = Ulid::generate().to_string();
         let (stop_tx, stop_rx) = watch::channel(None);
@@ -1457,12 +1470,19 @@ impl PluginHost {
                 "discovery admission is closed",
             ));
         }
+        if let Some(error) = quota_source
+            .as_deref()
+            .and_then(|source| quota_reader_conflict(&readers, source))
+        {
+            return Err(error);
+        }
         readers.insert(
             id.clone(),
             Reader {
                 _slot: slot,
                 stop: stop_tx,
                 done: done_rx,
+                quota_source,
             },
         );
         Ok((id, stop_rx, done_tx))
@@ -1865,6 +1885,23 @@ fn cleanup_state(cleanup_confirmed: bool) -> ReaderCleanup {
     }
 }
 
+// Registration owns the source through native cleanup, even after cache invalidation.
+fn quota_reader_conflict(readers: &HashMap<String, Reader>, source: &str) -> Option<Error> {
+    let reader = readers
+        .values()
+        .find(|reader| reader.quota_source.as_deref() == Some(source))?;
+    let unconfirmed =
+        *reader.done.borrow() == ReaderCleanup::Unknown || reader.done.has_changed().is_err();
+    Some(if unconfirmed {
+        Error::new(
+            ErrorCode::Unknown,
+            "quota reader cleanup is unconfirmed for this source",
+        )
+    } else {
+        Error::new(ErrorCode::Busy, "quota source already has an owned reader")
+    })
+}
+
 fn metadata_reader_count(readers: &Mutex<HashMap<String, Reader>>) -> usize {
     readers.lock_recover().len()
 }
@@ -1965,6 +2002,51 @@ fn valid_text(value: &str, max: usize) -> bool {
 mod quota_deadline_tests {
     use super::*;
     use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn quota_source_and_slot_remain_owned_after_unknown_cleanup() {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let slots = Arc::new(Semaphore::new(2));
+        let readers = Mutex::new(HashMap::new());
+        let register = |source: &str| {
+            let slot = slots.clone().try_acquire_owned().unwrap();
+            let (stop, _) = watch::channel(None);
+            let (done, seen) = watch::channel(ReaderCleanup::Pending);
+            readers.lock_recover().insert(
+                source.to_owned(),
+                Reader {
+                    _slot: slot,
+                    stop,
+                    done: seen,
+                    quota_source: Some(source.to_owned()),
+                },
+            );
+            done
+        };
+        let unknown = register("same");
+        let confirmed = register("different");
+        assert_eq!(
+            quota_reader_conflict(&readers.lock_recover(), "same")
+                .unwrap()
+                .code,
+            ErrorCode::Busy
+        );
+        assert!(quota_reader_conflict(&readers.lock_recover(), "unrelated").is_none());
+        settle_metadata_reader(&readers, "same", unknown, ReaderCleanup::Unknown);
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(
+            quota_reader_conflict(&readers.lock_recover(), "same")
+                .unwrap()
+                .code,
+            ErrorCode::Unknown
+        );
+        settle_metadata_reader(&readers, "different", confirmed, ReaderCleanup::Confirmed);
+        assert_eq!(slots.available_permits(), 1);
+        assert!(quota_reader_conflict(&readers.lock_recover(), "different").is_none());
+        assert!(quota_reader_conflict(&readers.lock_recover(), "same").is_some());
+    }
 
     #[tokio::test]
     async fn native_quota_deadline_preserves_expiry_cancellation_and_timely_results() {
