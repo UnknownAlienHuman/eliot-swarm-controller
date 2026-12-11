@@ -22,7 +22,7 @@ allowed_violations = []
 "plugins/codex/src" = 5
 "plugins/copilot/src" = 0
 "plugins/muse/src" = 5
-"plugins/opencode/src" = 3
+"plugins/opencode/src" = 2
 
 [store_owners]
 max_legacy_writer_pairs = 0
@@ -46,4 +46,4 @@ spec = "docs/swarm/implementation/automata.md"
 "plugins/codex/src" = [["capabilities","discovery","events","history","host"]]
 "plugins/copilot/src" = []
 "plugins/muse/src" = [["capabilities","events","host","native","quota"]]
-"plugins/opencode/src" = [["context_hooks","events","host"],["local_provider","native"]]
+"plugins/opencode/src" = [["events","host"],["local_provider","native"]]

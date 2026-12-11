@@ -5873,11 +5873,9 @@ src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/context_hooks.rs"
-fate = "keep"
-stage = 8
-target = "plugins/opencode.md"
-take = "Keep current AgentGeneration context polling. A server event alone does not supply a Task Stop decision."
-why = "The existing ordinary Agent context polling starts at context_hooks.rs:28 and binds session and consumer evidence at :100."
+fate = "delete"
+stage = 6
+why = "P6 removes the bundled context shim and its AgentGeneration polling bridge for new OpenCode generations; NextInput uses the existing SEND path. Already-running older adapters retain the shared hook ABI."
 src = "checked"
 
 [[entry]]

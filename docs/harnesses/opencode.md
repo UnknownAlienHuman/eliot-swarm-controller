@@ -154,7 +154,7 @@ generation Job keeps custody of both processes and their descendants.
 | launch | installed `POST /api/session` with the workspace directory, no input; per-Agent `serve` on loopback with a generated `OPENCODE_PASSWORD` and per-Agent `XDG_CONFIG_HOME`; OpenCode resolves its default database for native login. The adapter starts `serve` in the [selected launch environment](#authentication); exact session/model/directory echo required before Eliot `session.ready`; an exact `GET /api/model` row supplies model limits and allowed effort variants; a missing row is advisory. The installed server resolves inference availability on the turn. Readiness is the installed `GET /api/config` proving the live server honors the per-Agent roots (password plus our config document path), polled to a 60 s bound inside one 75 s start envelope that leaves 15 s for shared retirement and settlement. The adapter reports the failing phase, dispatch evidence and any exact session ID from the create reply or the owned server’s early `session.created` event. The daemon retires the owned process tree. A confirmed pre-create refusal releases capacity after exit and source drain. A lost or invalid create reply or verification failure after creation remains `unknown`. Swarm records any exact session identity as a native-session artifact for Owner reconciliation. Each create is dispatched once |
 | send | installed `POST /api/session/{id}/prompt`; the 200 inbox id is intermediate, applied needs the exact input-to-execution association on SSE (`session.inbox.enqueued`/`delivered` plus `session.execution.started`; turn id is the exact `started` event id) |
 | steer | exact-turn `POST /api/session/{id}/prompt` with explicit `delivery: steer` (v2.2.7 `Session.Inbox.Delivery`); the exact-turn gate refuses a finished turn as stale without a write, applied needs the input delivered on SSE while the exact turn stays active (native joins it at a step boundary, never a new turn here); terminal-first, cancelled, unwatched, or timed-out consumption is unknown with an exact `DELETE .../inbox/{inboxID}` whose removal must then be proven by inbox-list absence plus a stream-observed cancel — anything unproven latches the session unknown so no later send/Goal dispatches behind the unresolved input (the native 204 also covers the no-op, so it proves nothing alone) |
-| inject | `next_input` prepends inside the next `POST /api/session/{id}/prompt`; `turn_safe_point` claims through the authenticated `hook.event` channel (`hook=before_model`) and resolves to the vendor-native `context` hook (RPC `eliot-context` v1 `bind`/`next`/`resolve` over the existing authenticated HTTP transport) only after a verified v1 session binding; a hook never binds by copying its last-user message id without proving actual inbox delivery to the current turn, and only a confirmed `applied`/`empty` resolve emits a `hook.before_model` receipt; the poll paces repeat `next` offers of one still-pending hook with bounded backoff instead of hot-polling, and the first offer always forwards immediately |
+| inject | New Agent generations advertise `next_input`: prepend context on the next real `POST /api/session/{id}/prompt`. `soonest` selects that point, explicit `turn_safe_point` is unsupported, and a turn ending does not send a prompt. |
 | interrupt | installed `POST /api/session/{id}/interrupt` (`{"interrupted": bool}`); the exact-turn gate refuses a finished turn as stale without a write, `interrupted:true` applies and the terminal pair settles the turn |
 | stop | ordinary busy Stop: one installed exact-session interrupt guarded by the captured turn, then a bounded wait for that turn's SSE terminal; interrupt acknowledgement alone is not evidence. Read-only idle-leg checks and `GET /api/session/{id}` prove retention, then the owned server ends through generation custody. Missing terminal evidence retains an unknown turn; failed idle/retention readback still proceeds to bounded owned-server cleanup and makes the stop unknown. Idle Stop retains the native quiesce preflight. Force skips the cooperative wait and retention readback. Neither stop deletes the retained native session or touches another Agent |
 | detach | explicitly stop controlling/observing as defined, leaving native service/session alive |
@@ -479,13 +479,19 @@ access. Failed turns retain the native
 error message and the effective model where known. The chat's **Pick another
 model** action opens the Agent's live picker without retrying the failed input.
 
+## Context cutover
+
+New generation config roots do not install the Eliot context plugin. An
+already-running older owned server may still have it loaded, and its accepted
+or uncertain claims keep their original generation, turn and outcome. Updating
+the daemon alone neither restarts that server nor deletes its configuration.
+
 ## Agent skill delivery (`eliot-swarm`)
 
 At spawn, the plugin copies the daemon-materialized canonical skill files
 into the isolated per-Agent global skills directory
 (`<instance>/config/opencode/skills/eliot-swarm/`, under the redirected
-`XDG_CONFIG_HOME`), rewritten verbatim on every start like the
-`eliot-context.ts` plugin file. The per-Agent server then loads
+`XDG_CONFIG_HOME`), rewritten verbatim on every start. The per-Agent server then loads
 `eliot-swarm` natively with no project or user file touched. A missing
 canonical copy fails the start. Implementation:
 [`plugins/opencode/src/native/server.rs`](../../plugins/opencode/src/native/server.rs)

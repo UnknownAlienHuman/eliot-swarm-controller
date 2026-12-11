@@ -543,9 +543,10 @@ or override that identity in the callback. The shared wire DTOs are named `HookE
 and `HookResponse`; their field catalog belongs in the [protocol DTO module](../../crates/eliot-plugin/src/protocol.rs),
 while this spec owns their semantics. A callback reports
 `before_tool` (Claude Code `PreToolUse`), `after_tool` (Claude Code `PostToolUse` or
-`PostToolUseFailure`), or `before_model` (OpenCode `context` hook and
-Antigravity `PreInvocation`), its exact `turn_id`, and an opaque `consumer_id`; the response
-carries `context[]` as shared Core `ContextItem` values.
+`PostToolUseFailure`), or `before_model` (Antigravity `PreInvocation`; legacy
+OpenCode context hooks only in already-running older instances), its exact
+`turn_id`, and an opaque `consumer_id`; the response carries `context[]` as
+shared Core `ContextItem` values.
 
 For `turn_safe_point`, the host rechecks the authenticated generation, captured turn and
 expiry, then commits FIFO claims in existing command rows before returning the response.
@@ -1353,16 +1354,15 @@ moving unclaimed `soonest` inserts to the next input at turn end substitutes for
 the Stop hook. Store cancels an unclaimed explicit `turn_safe_point` insert
 when its captured turn ends.
 
-The OpenCode `context` hook (`before_model`) is the second consumer. The Rust host binds
-the native session over RPC `eliot-context` version 1 (`bind`/`next`/`resolve` on the
-existing authenticated HTTP transport) before readiness and advertises `turn_safe_point`
-only after a verified v1 binding. An owned longpoll claims through the same authenticated
-`hook.event` channel before the vendor `resolve` mutates the native system draft. A
-confirmed `applied` or `empty` emits a receipt. OpenCode rebuilds that draft between
-tool calls. The plugin keeps the applied parts with the same exact native input so
-later drafts include them. The next input gets its own context.
+New OpenCode generations publish only `next_input` in the effective
+`context_points` (none for a read-only Goal auditor). An explicit
+`turn_safe_point` is unsupported. Context waits for the next real SEND;
+there is no synthetic prompt on turn end. This does not alter the shared
+hook ABI: an already-running older OpenCode adapter can still report exact
+receipts. Its retained claims are settled by the original turn and consumer
+binding; a lost receipt does not prove non-delivery.
 
-The Antigravity `PreInvocation` hook (`before_model`) is the third consumer. The adapter
+The Antigravity `PreInvocation` hook (`before_model`) is a separate consumer. The adapter
 stages a private generation-scoped hook group in a dedicated hook-only directory's
 `.agents/hooks.json` (the only `--add-dir` native root; the private instance directory
 is never exposed) invoking an authenticated helper command. When the vendor runner executes the hook, the helper connects to the session-owned
