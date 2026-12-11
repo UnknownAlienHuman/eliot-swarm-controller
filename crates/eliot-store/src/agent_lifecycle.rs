@@ -569,6 +569,7 @@ impl Store {
         let (members, current) = current_agent_tree_tx(&tx, root, None, false)?;
         verify_agent_delete_snapshot(expected, &current)?;
         delete_tree_tx(&tx, &members, now)?;
+        switch::release_deleted_checkout_owners_tx(&tx, &current)?;
         let result = AgentTreeResponse {
             agent: agent.to_owned(),
             affected: members.len(),

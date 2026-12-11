@@ -3906,7 +3906,7 @@ target = "cli-mcp.md"
 why = "Move Task outcome delivery to Task state and keep ordinary Agent lifecycle, handoff and approvals."
 src = "checked"
 edits = [
-  { stage = 12, what = "P7a3: remove only stale settled checkout ownership in the same deletion transaction after external cleanup; preserve active/unknown fences and agent_successors lineage, including a terminal successor retained as proof for a surviving source.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:997-1014", "crates/eliot-store/src/switch.rs:133-174", "crates/eliot-store/src/switch.rs:189-226"] },
+  { stage = 12, what = "P7a3: the existing successful delete transaction releases only the matching settled checkout, Agent and generation; preserve unmatched old keys, active/unknown fences and successor lineage.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:569-587", "crates/eliot-store/src/switch.rs:57-86"], symbols = ["release_deleted_checkout_owners_tx", "finish_agent_delete"] },
   { stage = 6, what = "Keep the archive blocker and its native-child state owner. Consider replayed terminal facts only after the existing source transaction commits.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:181"] },
   { stage = 7, what = "Preserve already-admitted ordinary Agent mail and digest receipts through cutover. Drain Task-owned notifications before retiring the legacy rows in favor of parent Events and Envelopes.", refs = ["crates/eliot-store/src/agent_lifecycle.rs:1100", "crates/eliot-store/src/agent_lifecycle.rs:1102"] },
 ]
