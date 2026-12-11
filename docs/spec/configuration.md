@@ -249,10 +249,9 @@ fresh root,
 the managers are the installed ones of `codex`, `claude` and `opencode` in that
 order (the harnesses that can disable native subagents per session), otherwise the
 first installed profile in name order. Each manager has `control = "tree"` and
-`child_profiles` listing the other installed bootstrap profiles. Bootstrap writes
-`native_subagents = "deny"` for managers whose harness can enforce it. If
-Muse or Antigravity is the fallback manager, bootstrap leaves the field
-omitted and its effective value is `allow`. The `default`
+`child_profiles` listing the other installed bootstrap profiles. Bootstrap leaves
+`native_subagents` omitted for Codex and Claude; it still writes `"deny"` for
+OpenCode. A Muse or Antigravity fallback preserves its native policy. The `default`
 routing role lists the managers followed by the other installed profiles in name
 order, so routing passes over one whose quota is used up or whose provider is on
 hold and starts the task on the next. The `worker` routing role and each manager's
@@ -571,15 +570,16 @@ check in [api](api.md) and [coordination](coordination.md#claims-and-hierarchy).
 A profile selects its harness-native subagent surface in `native_subagents`:
 `deny` asks the harness plugin to disable its native subagent tool for the
 session so delegation goes through Swarm (`launch` with `role` or an allowed
-profile, claims, mail, `wait`/`digest`). When omitted, it defaults to `deny`
-for Codex, Claude and OpenCode, and to `allow` for Muse and Antigravity,
-independent of `child_profiles`. An
-explicit `native_subagents = "allow"` opts that profile into native subagents
-and remains valid for audit or other profiles that rely on them. The frozen
-value is captured in the profile snapshot and reported truthfully in effective
-settings, the desktop Profiles view and `swarm why`. Ad-hoc Owner launches use the same
-default. Resume uses the retained snapshot unchanged; the new default applies
-when a new launch snapshot is frozen, not when an existing Agent resumes.
+profile, claims, mail, `wait`/`digest`). When omitted, a newly resolved Codex,
+Claude, Muse or Antigravity profile preserves native behavior (`allow`);
+OpenCode still defaults to `deny`, independently of `child_profiles`.
+`allow` does not force-enable a feature disabled by the native harness.
+The effective setting is frozen with the launch snapshot and reported in
+effective settings, the desktop Profiles view and `swarm why`.
+Ad-hoc Owner launches use the same default. A saved profile with an omitted
+setting uses the new default at its next freeze; an explicit saved `deny`
+(including one written by earlier bootstrap) and existing frozen snapshots
+are unchanged. Explicit denial on restricted provider probes is unchanged.
 
 Muse and Antigravity have no verified per-session switch. A launch with
 `deny` on either harness returns `unsupported` before native process start,

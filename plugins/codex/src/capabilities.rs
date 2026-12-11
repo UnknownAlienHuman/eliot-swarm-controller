@@ -142,7 +142,10 @@ pub fn declaration() -> HarnessCapabilities {
             script_wrapper_cmd: true,
             project_doc_max_bytes: true,
             cyber_access_program: true,
-            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+            native_subagents_policy: Some(NativeSubagentsPolicy {
+                default_allowed: true,
+                can_deny: true,
+            }),
             ..ProfileCapabilities::default()
         },
         quota_readback: Some(NativeQuotaReadback {
