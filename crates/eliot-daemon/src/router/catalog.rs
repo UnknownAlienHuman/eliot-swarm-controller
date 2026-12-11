@@ -49,6 +49,24 @@ struct ModelReadOptions {
     mode: ModelReadMode,
 }
 
+async fn live_catalogue_until(
+    deadline: Instant,
+    read: impl Future<Output = Result<ModelCatalogue>>,
+) -> Result<ModelCatalogue> {
+    if Instant::now() >= deadline {
+        return Err(crate::adhoc::discovery_timeout());
+    }
+    let result = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline.into()) => return Err(crate::adhoc::discovery_timeout()),
+        result = read => result,
+    };
+    if Instant::now() >= deadline {
+        return Err(crate::adhoc::discovery_timeout());
+    }
+    result
+}
+
 impl Router {
     pub(super) async fn routes_qualification(
         &self,
@@ -1092,11 +1110,11 @@ impl Router {
         }) {
             let (scope, credential) =
                 catalog::describe_snapshot(&label, &harness, snapshot.as_ref());
-            let raw = self
-                .inner
-                .plugin_host
-                .agent_models(agent, *generation)
-                .await?;
+            let raw = live_catalogue_until(
+                deadline,
+                self.inner.plugin_host.agent_models(agent, *generation),
+            )
+            .await?;
             catalog::native_models_response(&harness, "", scope, credential, raw)?
         } else {
             self.models_for_snapshot(
@@ -3816,5 +3834,42 @@ fn evict_quotas(map: &mut HashMap<ModelSourceIdentity, HarnessQuotaResponse>, no
         && let Some(key) = map.keys().next().cloned()
     {
         map.remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod live_catalogue_deadline_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_catalogue_wait_keeps_the_discovery_deadline() {
+        let unpolled = std::future::poll_fn(|_| panic!("expired live read was polled"));
+        let expired = live_catalogue_until(Instant::now(), unpolled)
+            .await
+            .err()
+            .expect("expired discovery");
+        assert_eq!(expired.code, ErrorCode::Timeout);
+
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let stalled = live_catalogue_until(deadline, std::future::pending());
+        let timeout = tokio::time::timeout(Duration::from_secs(1), stalled)
+            .await
+            .expect("stalled live read must not hold the caller")
+            .err()
+            .expect("stalled live read times out");
+        assert_eq!(timeout.code, ErrorCode::Timeout);
+        assert!(Instant::now() >= deadline);
+
+        let error = live_catalogue_until(Instant::now() + Duration::from_secs(5), async {
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "catalogue reader unavailable",
+            ))
+        })
+        .await
+        .err()
+        .expect("ready native error must be retained");
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message.as_str(), "catalogue reader unavailable");
     }
 }
