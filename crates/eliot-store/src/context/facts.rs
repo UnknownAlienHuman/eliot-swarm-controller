@@ -28,6 +28,46 @@ impl Store {
         result
     }
 
+    /// Only the ordered context worker can report a skipped range. The
+    /// Owner notice and cursor advance are one durable outcome across restart.
+    pub fn skip_context_notes(
+        &mut self,
+        after: i64,
+        through: i64,
+        message: &str,
+        now: i64,
+    ) -> Result<Event> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = db!(self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate));
+            if db!(tx.execute(
+                "UPDATE context_notes_cursor SET seq=?2 WHERE id=1 AND seq=?1 AND seq<?2",
+                params![after, through],
+            )) != 1
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "context-note cursor changed",
+                ));
+            }
+            let event = insert_daemon_event(
+                &tx,
+                now,
+                "x.user.notify",
+                "daemon",
+                None,
+                None,
+                json!({"title":"Git notice unavailable", "message":message}),
+            )?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(event)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     pub fn task_card_has_handoff(&self, agent: &str, generation: i64) -> Result<bool> {
         let agent = parse_agent_id(agent)?;
         self.connection

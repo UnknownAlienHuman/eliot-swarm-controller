@@ -1256,8 +1256,14 @@ produces no mail. Preview output objects stay in the daemon's private Git
 directory and never change checkout refs, index or working files.
 
 Swarm uses the existing context-note cursor and mail admission. Retained mail
-deduplicates by repository, topic branch and upstream tip. A conflict may wake
-an idle manager under the ordinary mail gates. For a retired base alone,
+deduplicates by repository, topic branch and upstream tip. Before rebuilding a
+request, the daemon checks whether the original mail was already committed.
+Transient read or admission errors retry against the original event for up to
+45 seconds from its timestamp. Daemon admission pauses do not renew that window.
+A proven stale or irrelevant fact is a no-op. When processing can resume,
+a malformed or exhausted notice or a pruned event range records an Owner
+notification with the cursor checkpoint rather than inventing missing data.
+A conflict may wake an idle manager under the ordinary mail gates. For a retired base alone,
 waking requires queued input whose preceding retained Git observation identifies
 that manager's branch, workspace and generation.
 The [Owner settings](configuration.md#daemon-and-automation-settings) control
