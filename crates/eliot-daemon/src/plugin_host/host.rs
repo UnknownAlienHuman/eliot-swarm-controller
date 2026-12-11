@@ -541,8 +541,23 @@ impl StartingPlugin {
                     &bootstrap,
                 )
                 .await?;
-                let stream = runtime_platform::attach(&bootstrap, &identity, true).await?;
-                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let attached = async {
+                    let stream = runtime_platform::attach(&bootstrap, &identity, true).await?;
+                    let owned = OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
+                    Ok((stream, owned))
+                }
+                .await;
+                let (stream, owned) = match attached {
+                    Ok(attached) => attached,
+                    Err(error) => {
+                        // Activation happened, but no caller owns a plugin connection yet.
+                        // Keep the committed identity and original failure for recovery.
+                        if let Ok(root) = runtime_platform::DetachedProcess::open(identity) {
+                            let _ = root.terminate();
+                        }
+                        return Err(error);
+                    }
+                };
                 let owned = custodies
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
