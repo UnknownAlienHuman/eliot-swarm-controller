@@ -414,7 +414,7 @@ pub(crate) async fn list_models(
     let probe_result: Result<Vec<NativeModelEntry>> = async {
         let client = probe.client();
         route
-            .verify_effective_config(&client, &cwd, metadata_secrets, None, false)
+            .verify_reader_config(&client, &cwd, metadata_secrets)
             .await?;
         let (entries, _) = collect_model_pages(
             &client,
@@ -1148,6 +1148,7 @@ pub(crate) fn pinned_launch_for_binding(
 }
 
 /// Verify on the controlled process after its single initialize/initialized pair.
+/// Return only the validated read's effective config for this operation.
 /// The caller retains the normal event reader; no discard drainer is installed.
 pub(crate) async fn verify_initialized_store(
     client: &NativeClient,
@@ -1155,14 +1156,16 @@ pub(crate) async fn verify_initialized_store(
     binding: &NativeStoreBinding,
     cwd: &Path,
     metadata_secrets: &[String],
-) -> Result<()> {
+) -> Result<Value> {
     let (home, root) = binding_paths(binding)?;
     reject_secrets(
         &serde_json::to_value(binding).map_err(|_| unverified_store())?,
         metadata_secrets,
     )?;
-    let observed = read_store(client, &json!({}), &initialized.codex_home, cwd).await?;
-    validate_pin(home, root, &observed)
+    let (observed, mut read) =
+        read_store_config(client, &json!({}), &initialized.codex_home, cwd).await?;
+    validate_pin(home, root, &observed)?;
+    Ok(read["config"].take())
 }
 
 /// Archive scope gate: the frozen binding's scope must equal the canonical

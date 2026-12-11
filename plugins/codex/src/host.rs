@@ -5210,7 +5210,7 @@ impl CodexPlugin {
                 )
             })?;
 
-        crate::discovery::verify_initialized_store(
+        let config = crate::discovery::verify_initialized_store(
             client,
             &initialized,
             context.store,
@@ -5230,19 +5230,19 @@ impl CodexPlugin {
                 error
             }
         })?;
-        let native_scope = context.store.native_scope.clone();
-        let codex_home = PathBuf::from(&context.store.home);
-
         let catalogue_changed = context
             .route
             .verify_effective_config(
-                client,
-                workspace,
+                &config,
                 context.metadata_secrets,
                 context.catalogue_digest,
                 context.resuming,
             )
             .await?;
+
+        drop(config);
+        let native_scope = context.store.native_scope.clone();
+        let codex_home = PathBuf::from(&context.store.home);
 
         // Requested vs observed MCP surface is read after thread dispatch
         // (see `read_mcp_status`): the installed `mcpServerStatus/list`

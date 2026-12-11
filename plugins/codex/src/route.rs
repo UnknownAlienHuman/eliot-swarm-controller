@@ -287,16 +287,13 @@ impl CodexRoute {
         variables.retain(|(key, _)| !env_name_matches(key, name));
     }
 
-    /// Verify the effective route in the cwd the native operation will use.
-    /// No thread or input is dispatched before this check.
-    pub(super) async fn verify_effective_config(
+    /// The standalone catalogue reader does not verify a frozen store.
+    pub(super) async fn verify_reader_config(
         &self,
         client: &NativeClient,
         cwd: &Path,
         metadata_secrets: &[String],
-        expected_catalogue: Option<&str>,
-        resuming: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let response = client
             .call_unbounded(
                 "config/read",
@@ -311,6 +308,18 @@ impl CodexRoute {
         let config = response
             .get("config")
             .ok_or_else(|| route_error("Codex config/read omitted effective config"))?;
+        self.verify_config(config, metadata_secrets)
+    }
+
+    /// Verify the route against the effective config already read in this
+    /// operation's cwd. Codex includeLayers adds only layer metadata.
+    pub(super) async fn verify_effective_config(
+        &self,
+        config: &Value,
+        metadata_secrets: &[String],
+        expected_catalogue: Option<&str>,
+        resuming: bool,
+    ) -> Result<bool> {
         self.verify_config(config, metadata_secrets)?;
         if let Some(old) = expected_catalogue {
             let new = model_catalogue_digest(config).await?;
