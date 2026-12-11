@@ -1864,7 +1864,7 @@ fn live_session_snapshot(
             "Claude turn snapshot could not be encoded",
         )
     })?;
-    let mut state = if event_status.batch_unknown || event_status.source_unknown {
+    let mut state = if process_exited || event_status.batch_unknown || event_status.source_unknown {
         "unknown"
     } else if event_status.active_turn_id.is_some() {
         "busy"
