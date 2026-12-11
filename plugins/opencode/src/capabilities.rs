@@ -81,7 +81,10 @@ pub fn declaration() -> HarnessCapabilities {
             },
             route_scope_secret_names: &["OPENCODE_CONFIG_CONTENT"],
             local_provider: Some(crate::local_provider::PROFILE),
-            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+            native_subagents_policy: Some(NativeSubagentsPolicy {
+                default_allowed: true,
+                can_deny: true,
+            }),
             ..ProfileCapabilities::default()
         },
         model_reader: ModelReaderOptions {

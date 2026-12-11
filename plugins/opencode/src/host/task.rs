@@ -613,14 +613,17 @@ impl OpenCodePlugin {
             Error::new(ErrorCode::ProfileError, "OpenCode Task profile is missing")
         })?;
         if profile.get("harness").and_then(Value::as_str) != Some("opencode")
-            || profile.get("native_subagents").and_then(Value::as_str) == Some("allow")
             || profile.get("goal_audit_read_only").and_then(Value::as_bool) == Some(true)
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "OpenCode Task requires OpenCode with native subagents denied",
+                "OpenCode Task requires OpenCode without the read-only Goal audit profile",
             ));
         }
+        // Match ordinary launch: only frozen allow omits the denial;
+        // legacy snapshots without this field retain the deny behavior.
+        let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
+        let deny_native_subagents = native_subagents != Some("allow");
         let workspace = PathBuf::from(&params.workspace);
         let program = frozen_start_program(profile, "OpenCode")?;
         let data_root = PathBuf::from(&params.task_data_root);
@@ -707,7 +710,7 @@ impl OpenCodePlugin {
                 swarm_data_dir: data_root,
                 swarm_environment: Vec::new(),
                 remote_mcp: None,
-                native_subagents: Some("deny".to_owned()),
+                native_subagents: native_subagents.map(str::to_owned),
                 goal_audit_read_only: false,
                 task_scope: true,
             },
@@ -764,13 +767,13 @@ impl OpenCodePlugin {
                 (retained.native_ref, true)
             }
             None => {
-                let permissions = Self::subagent_deny_permissions();
+                let permissions = deny_native_subagents.then(Self::subagent_deny_permissions);
                 let created = http
                     .create_session(
                         &format!("eliot-task-{}", params.scope.attempt_id),
                         Some(&model_ref),
                         &workspace.to_string_lossy(),
-                        Some(&permissions),
+                        permissions.as_deref(),
                         phase_deadline(until, RPC_TIMEOUT),
                         &mut None,
                     )
@@ -802,7 +805,7 @@ impl OpenCodePlugin {
             !loc.directory.trim().is_empty() && paths_equal(Path::new(&loc.directory), &workspace)
         }) {
             Err("workspace")
-        } else if !OpenCodeHttp::session_subagent_deny_verified(&session) {
+        } else if deny_native_subagents && !OpenCodeHttp::session_subagent_deny_verified(&session) {
             Err("native subagent denial")
         } else {
             Ok(())
