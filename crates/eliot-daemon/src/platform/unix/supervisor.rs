@@ -286,11 +286,10 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     Request::Launch(request) if from_daemon => {
                         let active_binary = handoff.as_ref().filter(|plan| matches!(plan.phase, UpdatePhase::Candidate(_)))
                             .map_or(executable.as_path(), |plan| plan.update.binary.as_path());
-                        if let Ok(Ok(Some(runtime))) = tokio::time::timeout(
-                            LAUNCH_TIMEOUT,
-                            launch_runtime(stream, request, std::process::id(), self_birth, &root, active_binary),
-                        ).await {
-                            runtimes.push(runtime);
+                        if let Ok(Some(child)) =
+                            launch_runtime(stream, request, std::process::id(), self_birth, &root, active_binary).await
+                        {
+                            runtimes.push(child);
                         }
                     }
                     Request::Commit { attempt } if from_daemon => {
@@ -692,6 +691,8 @@ fn update_unconfirmed() -> Error {
     )
 }
 
+/// Return a child for the existing reaper when bootstrap succeeds or when
+/// cleanup could not reap a failed launch. This is not a launch receipt.
 async fn launch_runtime(
     mut stream: UnixStream,
     request: LaunchRequest,
@@ -700,6 +701,7 @@ async fn launch_runtime(
     root: &Path,
     executable: &Path,
 ) -> Result<Option<Child>> {
+    let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     if request.environment.len() > MAX_ENVIRONMENT
         || request.workspace.is_empty()
         || !valid_harness(&request.harness)
@@ -740,28 +742,53 @@ async fn launch_runtime(
     );
     command.process_group(0);
     command.kill_on_drop(true);
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| io_error("spawn detached Runtime", error))?;
-    let pid = child
-        .id()
-        .ok_or_else(|| Error::new(ErrorCode::ProcessCustodyUnknown, "Runtime child has no PID"))?;
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        return Ok(Some(child));
+    };
+    let bootstrapped = tokio::time::timeout_at(
+        deadline,
+        forward_runtime_bootstrap(
+            &mut stream,
+            &mut child,
+            pid,
+            supervisor_pid,
+            supervisor_birth,
+        ),
+    )
+    .await;
+    if !matches!(bootstrapped, Ok(Ok(true))) {
+        signal_failed_runtime_family(&mut child, pid);
+    }
+    // The supervisor's existing reaper owns the exact direct child, even on
+    // failure. Leave its listener and restart polling free to run; this does
+    // not report family closure or a successful launch to the daemon.
+    Ok(Some(child))
+}
+
+async fn forward_runtime_bootstrap(
+    stream: &mut UnixStream,
+    child: &mut Child,
+    pid: u32,
+    supervisor_pid: u32,
+    supervisor_birth: u64,
+) -> Result<bool> {
     let identity =
         super::runtime::supervised_child_identity(pid, supervisor_pid, supervisor_birth)?;
-    write_record(&mut stream, &identity).await?;
-    let nonce = match read_record::<String>(&mut stream).await {
+    write_record(stream, &identity).await?;
+    let nonce = match read_record::<String>(stream).await {
         Ok(nonce) if !nonce.is_empty() && nonce.len() <= 256 => nonce,
-        _ => {
-            kill_failed_runtime_family(&mut child, pid).await;
-            return Ok(None);
-        }
+        _ => return Ok(false),
     };
-    let bootstrap: Bootstrap = match read_record(&mut stream).await {
+    let bootstrap: Bootstrap = match read_record(stream).await {
         Ok(bootstrap) => bootstrap,
-        Err(_) => {
-            kill_failed_runtime_family(&mut child, pid).await;
-            return Ok(None);
-        }
+        Err(_) => return Ok(false),
     };
     let stdin = child
         .stdin
@@ -782,38 +809,15 @@ async fn launch_runtime(
         .flush()
         .await
         .map_err(|error| io_error("flush Runtime bootstrap", error))?;
-    Ok(Some(child))
+    Ok(true)
 }
 
-/// Grace for confirming a failed Runtime launch's family is gone after its
-/// group kill. SIGKILLed members release sockets in milliseconds; members
-/// that outlive this window are unkillable.
-const GROUP_EMPTY_GRACE: Duration = Duration::from_secs(5);
-
-/// Kill a failed Runtime launch's whole family: birth-checked group SIGKILL
-/// first (grandchildren may hold socket resources unknown to later
-/// launches), then the direct child, then reap and wait boundedly for group
-/// emptiness. Best effort: the launch has already failed, so the caller
-/// still reports no Runtime either way.
-async fn kill_failed_runtime_family(child: &mut Child, pid: u32) {
+/// Signal the exact process group before the direct child can be reaped.
+fn signal_failed_runtime_family(child: &mut Child, pid: u32) {
     if let Ok(group) = super::capture_process_group_identity(pid) {
         let _ = super::terminate_process_group(&group);
     }
     let _ = child.start_kill();
-    let _ = child.wait().await;
-    let deadline = tokio::time::Instant::now() + GROUP_EMPTY_GRACE;
-    loop {
-        match super::recorded_process_group_empty(pid) {
-            Ok(true) => return,
-            _ if tokio::time::Instant::now() >= deadline => return,
-            _ => {
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline),
-                )
-                .await;
-            }
-        }
-    }
 }
 
 fn socket_address(root: &Path) -> Result<SocketAddr> {
