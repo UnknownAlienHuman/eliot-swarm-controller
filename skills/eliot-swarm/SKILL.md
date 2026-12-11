@@ -22,7 +22,7 @@ Use `swarm_search(query)` to discover caller-visible operations and their argume
 
 ## Delegate when needed
 
-For an ordinary Agent, `child.run` inherits the profile and, by default, the parent's workspace. For a writing child, provide `text` and `worktree: ""`: Swarm creates a separate managed worktree and branch. Optional `base` selects a reachable commit/ref from the parent branch. Shared workspaces suit read-only delegation or explicitly coordinated writes.
+For an ordinary Agent, `child.run` inherits the profile and starts the child in a separate managed worktree. Supply `text`; the workspace is created automatically. A named `worktree` selects the child branch. To pin `base`, pass `worktree: ""` or a branch name and choose a commit/ref reachable from the parent's branch.
 
 Set `wait_ms` if you need the result before continuing. When `completion_wake` is `pending`, continue your work or end the turn and receive the result by mail. Retain the launch ID and payload before sending; a lost reply can be recovered by the supported same-ID readback/replay. If the result is truncated, use `agent.result` with the exact `id`, `generation` and `turn_id`. A new ID would start new work.
 

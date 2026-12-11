@@ -1413,8 +1413,8 @@ impl Router {
 
     /// Whether a top-level launch gets its own prepared worktree without any
     /// flag: Owner launches in a registered project whose `workspace` setting
-    /// is not `shared` (the default for registered projects). Workers keep
-    /// sharing their parent's worktree; chats never mint one.
+    /// is not `shared` (the default for registered projects). Child preparation
+    /// is handled separately; chats never mint a worktree.
     async fn auto_worktree_for_top_level(
         &self,
         principal: &Principal,
@@ -1552,15 +1552,18 @@ impl Router {
         self.freeze_project_command_guards(request).await?;
         // A requested branch name always wins, but even an explicit branch
         // lands in the standard directory. A bare `--worktree` (an empty
-        // value) or a top-level launch in a `worktree`-mode project generates
-        // the standard branch instead. Agent children opt in explicitly.
+        // value), a top-level launch in a `worktree`-mode project, or a fresh
+        // Agent child generates the standard branch instead. The child's
+        // inherited workspace is its source, never its destination.
         let requested = launch
             .worktree
             .as_deref()
             .filter(|branch| !branch.is_empty());
-        // A bare --worktree still requests preparation.
-        let explicit_worktree = launch.worktree.is_some();
-        if !explicit_worktree
+        // Admission retains the actual preparation, not a synthesized
+        // caller argument. Old and new same-ID retries use retained input.
+        let child_worktree = matches!(principal, Principal::Agent { .. });
+        if !child_worktree
+            && launch.worktree.is_none()
             && request.args.get("auto_worktree").is_none()
             && !self.auto_worktree_for_top_level(principal, request).await?
         {
@@ -1596,7 +1599,6 @@ impl Router {
         // freezing the new worktree against the project's registered checkout.
         let retained_workspace =
             LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?;
-        let child_worktree = matches!(principal, Principal::Agent { .. }) && explicit_worktree;
         if child_worktree && registered_checkout.is_none() {
             registered_checkout = self
                 .inner

@@ -19,12 +19,12 @@ deciding whether another action is necessary.
 
 ## Delegation
 
-`child.run` is available to ordinary Agents. It inherits the caller's profile and,
-unless requested otherwise, its workspace. The initial request is
-`{id, text, sources?, profile?, worktree?, base?, wait_ms?}`. Set `worktree: ""`
-for a separate managed branch/worktree for a writing child. A named `worktree`
-requests that managed branch; `base` must be reachable from the parent's current
-branch tip. It returns immediately by default and
+`child.run` is available to ordinary Agents. It inherits the caller's profile and
+creates a separate managed worktree from the parent's local branch. The initial
+request is `{id, text, sources?, profile?, worktree?, base?, wait_ms?}`.
+Omit `worktree` or pass `""` for a generated branch; a name requests that managed
+branch. An explicit `base` requires `worktree` and must be reachable from the
+parent's current branch tip. It returns immediately by default and
 wakes the parent with the pending result. Supply a positive `wait_ms` to wait now.
 A returned id reads the same child's result with `{id, wait_ms?}`.
 

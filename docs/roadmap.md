@@ -376,7 +376,7 @@ sections, and [OpenCodex](harnesses/opencodex.md) only for the proxy task.
       durable native edit attribution.
 - [x] **L3.2 Workspaces.** Top-level launches in registered projects default to
       managed worktrees; `workspace = "shared"` keeps the registered checkout.
-      Children share their parent's workspace unless a child worktree is requested.
+      Fresh Agent-issued child launches default to a separate managed worktree.
       Creation freezes the base OID and uses one preparation row, explicit setup
       and no replay of unknown setup. Exact readback and clean-only removal preserve
       the branch.
