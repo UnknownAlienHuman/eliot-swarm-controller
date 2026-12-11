@@ -1521,6 +1521,12 @@ impl Monitor {
             let key = (report.agent.clone(), report.generation);
             match report.phase.as_str() {
                 "incident" => {
+                    if self.detail.as_ref().is_some_and(|cached| {
+                        let agent = &cached.read.agent.agent;
+                        agent.id == report.agent && agent.generation > report.generation
+                    }) {
+                        continue;
+                    }
                     self.incidents.insert(
                         key,
                         Incident {
@@ -1751,6 +1757,16 @@ impl Monitor {
             }
         };
         let identity = &read.agent.agent;
+        // Positive Agent readback is enough to retire older incident entries;
+        // a missing row, failed read or absent recovery event is not.
+        if self.detail.as_ref().is_none_or(|cached| {
+            let previous = &cached.read.agent.agent;
+            previous.id != identity.id || previous.generation < identity.generation
+        }) {
+            self.incidents.retain(|(id, generation), _| {
+                id != &identity.id || *generation >= identity.generation
+            });
+        }
         // Its samples feed the same history as a fleet row's, so Details ›
         // Activity & resources has them without the Agents page.
         if let ObservationView::Data(data) = &read.agent.observation {
