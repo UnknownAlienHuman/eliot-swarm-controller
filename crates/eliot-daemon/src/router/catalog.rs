@@ -1636,6 +1636,7 @@ impl Router {
         let mut profile = snapshot.ok_or_else(|| {
             Error::new(ErrorCode::ProfileError, "quota requires a native profile")
         })?;
+        let auth_revision = self.inner.catalog_cache.lock_recover().auth_revision;
         let route = crate::config::metadata_route(&profile)?;
         // Universal policy, decided before any reader spawns and before any
         // cache access: an external provider route never reports CLI/keyring
@@ -1690,14 +1691,18 @@ impl Router {
             )
         };
         let route_verified = cache_key.is_some();
-        if let Some(key) = &cache_key
-            && let Some(hit) = self.cached_quota(key)
-        {
-            request.validate_response(&hit)?;
-            return Ok(catalog::ScopedQuota {
-                response: hit,
-                route_verified,
-            });
+        if let Some(key) = &cache_key {
+            let cache = self.inner.catalog_cache.lock_recover();
+            if cache.auth_revision != auth_revision {
+                return Err(quota_source_changed());
+            }
+            if let Some(hit) = cache.get_quota(key, now_ms()) {
+                request.validate_response(&hit)?;
+                return Ok(catalog::ScopedQuota {
+                    response: hit,
+                    route_verified,
+                });
+            }
         }
         let mut response = eliot_core::api::HarnessQuotaResponse {
             harness: harness.clone(),
@@ -1784,22 +1789,16 @@ impl Router {
         }
         request.validate_response(&response)?;
         if let Some(key) = cache_key {
-            self.inner
-                .catalog_cache
-                .lock_recover()
-                .insert_quota(key, response.clone());
+            let mut cache = self.inner.catalog_cache.lock_recover();
+            if cache.auth_revision != auth_revision {
+                return Err(quota_source_changed());
+            }
+            cache.insert_quota(key, response.clone());
         }
         Ok(catalog::ScopedQuota {
             response,
             route_verified,
         })
-    }
-
-    fn cached_quota(&self, key: &ModelSourceIdentity) -> Option<HarnessQuotaResponse> {
-        self.inner
-            .catalog_cache
-            .lock_recover()
-            .get_quota(key, now_ms())
     }
 
     /// Page the installed harness catalogues for the current settings revision.
@@ -2475,6 +2474,13 @@ fn catalog_source_changed() -> Error {
     Error::new(
         ErrorCode::Unavailable,
         "model catalogue source changed during refresh",
+    )
+}
+
+fn quota_source_changed() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "native quota source changed during read",
     )
 }
 
