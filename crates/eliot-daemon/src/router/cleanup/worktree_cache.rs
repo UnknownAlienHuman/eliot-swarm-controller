@@ -338,8 +338,7 @@ impl Router {
         };
         let mut items = Vec::new();
         let (complete, park) = loop {
-            let Ok(slice) =
-                timeout_at(deadline, self.run_cache_slice(&mut pass, project, false)).await
+            let Ok(slice) = timeout_at(deadline, self.run_cache_slice(&mut pass, project)).await
             else {
                 break (false, false);
             };
@@ -384,19 +383,6 @@ impl Router {
             token
         });
         Ok((items, next, !complete && !park))
-    }
-
-    pub(super) async fn sweep_worktree_caches(&self) -> Result<()> {
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Ok(());
-        }
-        let mut pass = std::mem::take(&mut self.inner.automatic_cleanup.lock_recover().cache_pass);
-        let result = self.run_cache_slice(&mut pass, None, true).await;
-        if !result.as_ref().is_ok_and(|(_, done)| *done) {
-            self.inner.automatic_cleanup.lock_recover().cache_pass = pass;
-        }
-        let (items, _) = result?;
-        self.record_cache_reclaim(items).await
     }
 
     pub(in crate::router) async fn reclaim_caches_for_disk_reserve(
@@ -622,7 +608,6 @@ impl Router {
         &self,
         pass: &mut CachePass,
         project: Option<&str>,
-        reclaim: bool,
     ) -> Result<(Vec<CleanupWorktreeCache>, bool)> {
         let deadline = Instant::now() + SCAN_BUDGET;
         for _ in 0..WORKSPACES_PER_SLICE {
@@ -661,7 +646,7 @@ impl Router {
             else {
                 continue;
             };
-            let items = self.cache_items(&updated.binding, caches, reclaim).await?;
+            let items = self.cache_items(&updated.binding, caches).await?;
             if !finished {
                 pass.active = Some(updated);
             }
@@ -715,14 +700,8 @@ impl Router {
         &self,
         scan: &CacheWorkspace,
         caches: Vec<TaggedWorktreeCache>,
-        reclaim: bool,
     ) -> Result<Vec<CleanupWorktreeCache>> {
-        let deadline = Instant::now()
-            + if reclaim {
-                RETENTION_BUDGET
-            } else {
-                SCAN_BUDGET
-            };
+        let deadline = Instant::now() + SCAN_BUDGET;
         let Some((caches, git_check)) = self.screen_cache_targets(scan, caches, deadline).await
         else {
             return Ok(Vec::new());
@@ -730,49 +709,14 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let mut items = Vec::new();
         for cache in caches {
-            let cache_path = cache.path.clone();
             let path = cache.path.to_string_lossy().into_owned();
-            let cache_id = cache.identity.clone();
-            let bytes = if reclaim {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                let (bytes, error) = match self
-                    .reclaim_cache(scan, cache, Arc::clone(&git_check), deadline, None)
-                    .await
-                {
-                    Ok(Some(result)) => result,
-                    Ok(None) => continue,
-                    Err(error) => (0, Some(error)),
-                };
-                if let Some(error) = error {
-                    let log_path = cache_log_path(&self.inner.data_root, &cache_path);
-                    let mut ids = vec![("cache_id", cache_id.as_str())];
-                    if let Some(path) = log_path.as_deref() {
-                        ids.push(("path", path));
-                    }
-                    crate::logging::record(
-                        &policy,
-                        "daemon.worktree_cache_cleanup_failed",
-                        &ids,
-                        Some(&error),
-                    );
-                    if bytes == 0 {
-                        continue;
-                    }
-                }
-                Some(bytes)
-            } else {
-                let root = scan.root.clone();
-                let identity = scan.identity.clone();
-                tokio::task::spawn_blocking(move || {
-                    measure_tagged_cache(&root, &identity, &cache, deadline).ok()
-                })
-                .await
-                .map_err(|_| {
-                    Error::new(ErrorCode::Internal, "worktree cache size did not settle")
-                })?
-            };
+            let root = scan.root.clone();
+            let identity = scan.identity.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                measure_tagged_cache(&root, &identity, &cache, deadline).ok()
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "worktree cache size did not settle"))?;
             items.push(CleanupWorktreeCache {
                 owner: scan.workspace.scope(),
                 worktree: policy.redact_bounded(&scan.root.to_string_lossy(), 4096),
@@ -780,7 +724,7 @@ impl Router {
                 bytes,
             });
         }
-        if !reclaim && git_check.confirm().is_err() {
+        if git_check.confirm().is_err() {
             return Ok(Vec::new());
         }
         Ok(items)
