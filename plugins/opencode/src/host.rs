@@ -315,9 +315,7 @@ struct AgentSession {
     start_command_id: String,
     phase: SessionPhase,
     session_id: Option<String>,
-    native_scope: String,
     server: OwnedServer,
-    http: crate::native::OpenCodeHttp,
     events: EventHandle,
     stop_command_id: Option<String>,
     resources_proved_closed: bool,
@@ -709,7 +707,7 @@ impl OpenCodePlugin {
         };
         let manifest = opencode_manifest().with_protocol(initialized.protocol);
         Ok(
-            json!({"native_scope":session.native_scope,"native_ref":native_ref,
+            json!({"native_scope":session.server.native_scope(),"native_ref":native_ref,
             "instance_dir":initialized.instance_dir,"manifest":manifest}),
         )
     }
@@ -1730,7 +1728,7 @@ impl OpenCodePlugin {
                 });
             }
         };
-        let http = server.http().clone();
+        let http = server.http();
         // Subscribe before session create/input: the stream must observe the
         // session's whole durable sequence starting at `session.created`.
         let subscribe_timing = crate::native::startup::Step::new("subscribe");
@@ -1766,9 +1764,7 @@ impl OpenCodePlugin {
             start_command_id: parsed.params.command_id.clone(),
             phase: SessionPhase::Unknown,
             session_id: None,
-            native_scope: String::new(),
             server,
-            http,
             events,
             stop_command_id: None,
             resources_proved_closed: false,
@@ -1841,7 +1837,6 @@ impl OpenCodePlugin {
         envelope: Instant,
     ) -> Result<CreateOutcome> {
         let _timing = crate::native::startup::Step::new("session_create_verify");
-        session.native_scope = session.server.native_scope().to_owned();
         let mut model_catalogue = ModelCatalogueReadback::default();
         if let Some(requested) = parsed.requested_model.as_deref() {
             let requested_variant = parsed
@@ -1850,7 +1845,7 @@ impl OpenCodePlugin {
                 .and_then(|model_ref| model_ref.variant.as_deref());
             let _timing = crate::native::startup::Step::new("model_catalogue");
             let deadline = phase_deadline(create_cutoff(envelope), START_CATALOGUE_READY_BUDGET);
-            let catalogue = match session.http.list_native_models(deadline).await {
+            let catalogue = match session.server.http().list_native_models(deadline).await {
                 Ok(catalogue) => catalogue,
                 Err(error) => {
                     let failure = Error::new(
@@ -1913,7 +1908,8 @@ impl OpenCodePlugin {
             && let Some(preview_cutoff) = cutoff.checked_sub(RPC_TIMEOUT)
             && Instant::now() < preview_cutoff
             && let Ok(Some(default)) = session
-                .http
+                .server
+                .http()
                 .default_model(phase_deadline(
                     preview_cutoff,
                     std::time::Duration::from_secs(5),
@@ -1928,7 +1924,8 @@ impl OpenCodePlugin {
         }
         let create_timing = crate::native::startup::Step::new("session_create");
         let created = session
-            .http
+            .server
+            .http()
             .create_session(
                 &title,
                 parsed.model_ref.as_ref(),
@@ -2053,13 +2050,22 @@ impl OpenCodePlugin {
         let permission_deadline = phase_deadline(cutoff, RPC_TIMEOUT);
         let (readback, missing_ruleset) = if parsed.goal_audit_read_only {
             (
-                Self::readback_audit_read_only(&session.http, &created.id, permission_deadline)
-                    .await,
+                Self::readback_audit_read_only(
+                    session.server.http(),
+                    &created.id,
+                    permission_deadline,
+                )
+                .await,
                 "OpenCode audit permission ruleset is missing or widened",
             )
         } else if deny_native_subagents {
             (
-                Self::readback_subagent_deny(&session.http, &created.id, permission_deadline).await,
+                Self::readback_subagent_deny(
+                    session.server.http(),
+                    &created.id,
+                    permission_deadline,
+                )
+                .await,
                 "OpenCode session deny ruleset is missing",
             )
         } else {
@@ -2124,8 +2130,7 @@ impl OpenCodePlugin {
         envelope: Instant,
     ) -> Result<Value> {
         let resume = parsed.resume.as_ref().expect("resume subject admitted");
-        session.native_scope = session.server.native_scope().to_owned();
-        if session.native_scope != resume.native_scope {
+        if session.server.native_scope() != resume.native_scope {
             return self.fail_unstarted(
                 &parsed.params,
                 session,
@@ -2247,7 +2252,7 @@ impl OpenCodePlugin {
         if let Err(error) = session
             .events
             .resume_ready(
-                session.native_scope.clone(),
+                session.server.native_scope().to_owned(),
                 retained.id.clone(),
                 effective.clone(),
             )
@@ -2267,7 +2272,7 @@ impl OpenCodePlugin {
             "generation": parsed.params.generation,
             "command_id": parsed.params.command_id,
             "state": "ready",
-            "native_scope": session.native_scope.clone(),
+            "native_scope": session.server.native_scope(),
             "native_ref": retained.id,
             "requested": {
                 "model": parsed.requested_model,
@@ -2289,7 +2294,8 @@ impl OpenCodePlugin {
         deadline: Instant,
     ) -> Result<SessionInfo> {
         let retained = session
-            .http
+            .server
+            .http()
             .get_retained_session(native_ref, deadline)
             .await
             .map_err(|error| {
@@ -2355,7 +2361,8 @@ impl OpenCodePlugin {
         deadline: Instant,
     ) -> Result<(usize, usize, usize)> {
         let inbox = session
-            .http
+            .server
+            .http()
             .list_inbox(session_id, deadline)
             .await
             .map_err(|error| {
@@ -2368,7 +2375,8 @@ impl OpenCodePlugin {
                 )
             })?;
         let permissions = session
-            .http
+            .server
+            .http()
             .list_permissions(session_id, deadline)
             .await
             .map_err(|error| {
@@ -2381,7 +2389,8 @@ impl OpenCodePlugin {
                 )
             })?;
         let forms = session
-            .http
+            .server
+            .http()
             .list_forms(session_id, deadline)
             .await
             .map_err(|error| {
@@ -2439,7 +2448,8 @@ impl OpenCodePlugin {
             return Ok(ModelCatalogueReadback::default());
         }
         let catalogue = session
-            .http
+            .server
+            .http()
             .list_native_models(deadline)
             .await
             .map_err(|error| {
@@ -2501,7 +2511,8 @@ impl OpenCodePlugin {
         } else {
             let timing = crate::native::startup::Step::new("mcp_inventory");
             let observation =
-                observe_mcp_servers(&session.http, phase_deadline(cutoff, RPC_TIMEOUT)).await;
+                observe_mcp_servers(session.server.http(), phase_deadline(cutoff, RPC_TIMEOUT))
+                    .await;
             drop(timing);
             gate_mcp_inventory(observation.2.as_deref())?;
             observation
@@ -2519,7 +2530,8 @@ impl OpenCodePlugin {
             ));
         }
         let documents = session
-            .http
+            .server
+            .http()
             .get_config(phase_deadline(cutoff, RPC_TIMEOUT))
             .await
             .map_err(|error| {
@@ -2581,7 +2593,8 @@ impl OpenCodePlugin {
         deadline: Instant,
     ) -> Result<Value> {
         let current = session
-            .http
+            .server
+            .http()
             .get_session(session_id, deadline)
             .await
             .map_err(|error| {
@@ -2628,10 +2641,16 @@ impl OpenCodePlugin {
             deny_native_subagents && !OpenCodeHttp::session_subagent_deny_verified(&current);
         if repair_needed {
             let existing = current.permissions.clone().unwrap_or_default();
-            Self::resume_repair_subagent_deny(&session.http, session_id, &existing, deadline)
-                .await?;
+            Self::resume_repair_subagent_deny(
+                session.server.http(),
+                session_id,
+                &existing,
+                deadline,
+            )
+            .await?;
             let repaired = session
-                .http
+                .server
+                .http()
                 .get_session(session_id, deadline)
                 .await
                 .map_err(|error| {
@@ -2690,15 +2709,20 @@ impl OpenCodePlugin {
             .is_some_and(|agent| current.agent.as_ref() != Some(agent));
         if agent_needed {
             let wanted = parsed.requested_agent.clone().expect("agent needed");
-            let installed = session.http.list_agents(deadline).await.map_err(|error| {
-                Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode resume agent read is unresolved ({})",
-                        error.message
-                    ),
-                )
-            })?;
+            let installed = session
+                .server
+                .http()
+                .list_agents(deadline)
+                .await
+                .map_err(|error| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        format!(
+                            "OpenCode resume agent read is unresolved ({})",
+                            error.message
+                        ),
+                    )
+                })?;
             if !installed.iter().any(|agent| agent == &wanted) {
                 return Err(Self::resume_configure_error(
                     Error::new(
@@ -2710,7 +2734,8 @@ impl OpenCodePlugin {
             }
             Self::resume_switch(
                 session
-                    .http
+                    .server
+                    .http()
                     .switch_agent(session_id, &wanted, deadline)
                     .await,
                 "agent",
@@ -2739,7 +2764,8 @@ impl OpenCodePlugin {
             model_ref.variant = target_variant.map(str::to_owned);
             Self::resume_switch(
                 session
-                    .http
+                    .server
+                    .http()
                     .switch_model(session_id, &model_ref, deadline)
                     .await,
                 "model",
@@ -2753,7 +2779,7 @@ impl OpenCodePlugin {
         let effective = match target_ref {
             Some(target) => {
                 Self::readback_session_model(
-                    &session.http,
+                    session.server.http(),
                     session_id,
                     target,
                     target_variant,
@@ -2763,7 +2789,8 @@ impl OpenCodePlugin {
                 .await?
             }
             None => session
-                .http
+                .server
+                .http()
                 .get_session(session_id, deadline)
                 .await
                 .map_err(|error| {
@@ -3096,7 +3123,7 @@ impl OpenCodePlugin {
                 .session_id
                 .as_deref()
                 .filter(|_| !is_proven_no_effect(point))
-                .map(|reference| (session.native_scope.as_str(), reference)),
+                .map(|reference| (session.server.native_scope(), reference)),
             session.server.pid(),
         )
     }
@@ -3130,7 +3157,7 @@ impl OpenCodePlugin {
         if let Err(error) = session
             .events
             .ready(
-                session.native_scope.clone(),
+                session.server.native_scope().to_owned(),
                 created.id.clone(),
                 effective.clone(),
             )
@@ -3154,7 +3181,7 @@ impl OpenCodePlugin {
             "generation": parsed.params.generation,
             "command_id": parsed.params.command_id,
             "state": "ready",
-            "native_scope": session.native_scope.clone(),
+            "native_scope": session.server.native_scope(),
             "native_ref": created.id,
             "requested": {
                 "model": parsed.requested_model,
@@ -3207,7 +3234,7 @@ impl OpenCodePlugin {
         })?;
         let terminal = session.events.begin_compaction(&params.command_id).await?;
         let deadline = Instant::now() + RPC_TIMEOUT;
-        let receipt = match session.http.compact(session_id, deadline).await {
+        let receipt = match session.server.http().compact(session_id, deadline).await {
             Ok(receipt) => receipt,
             Err(HttpOutcome::Rejected { reason, .. } | HttpOutcome::NotDispatched { reason }) => {
                 session.events.refuse_compaction().await?;
@@ -3243,7 +3270,8 @@ impl OpenCodePlugin {
                     session.phase = SessionPhase::Unknown;
                 }
                 let Some(outcome) = session
-                    .http
+                    .server
+                    .http()
                     .compaction_outcome(
                         session_id,
                         &receipt.id,
@@ -3297,7 +3325,8 @@ impl OpenCodePlugin {
             ));
         }
         let catalogue = session
-            .http
+            .server
+            .http()
             .list_native_models(Instant::now() + std::time::Duration::from_secs(5))
             .await?;
         serde_json::to_value(AgentModelCatalogue {
@@ -3347,7 +3376,8 @@ impl OpenCodePlugin {
         let deadline = Instant::now() + RPC_TIMEOUT;
         // The exact catalogue row supplies effort variants when available.
         let catalogue = session
-            .http
+            .server
+            .http()
             .list_native_models(deadline)
             .await
             .map_err(|error| {
@@ -3372,7 +3402,8 @@ impl OpenCodePlugin {
             }));
         }
         let current = session
-            .http
+            .server
+            .http()
             .get_session(&session_id, deadline)
             .await
             .map_err(|error| {
@@ -3439,7 +3470,8 @@ impl OpenCodePlugin {
             let mut model_ref = target_ref.clone();
             model_ref.variant = target_variant.clone();
             match session
-                .http
+                .server
+                .http()
                 .switch_model(&session_id, &model_ref, deadline)
                 .await
             {
@@ -3473,7 +3505,7 @@ impl OpenCodePlugin {
         // The single shared echo verification: only a readback that
         // names the requested model and variant proves the switch.
         Self::readback_session_model(
-            &session.http,
+            session.server.http(),
             &session_id,
             &target_ref,
             target_variant.as_deref(),
@@ -3568,7 +3600,12 @@ impl OpenCodePlugin {
         text: &str,
         deadline: Instant,
     ) -> Result<PromptAdmission> {
-        let inbox = match session.http.prompt(session_id, text, deadline).await {
+        let inbox = match session
+            .server
+            .http()
+            .prompt(session_id, text, deadline)
+            .await
+        {
             Ok(inbox) => inbox,
             Err(HttpOutcome::Rejected { reason, .. })
             | Err(HttpOutcome::NotDispatched { reason }) => {
@@ -3706,7 +3743,8 @@ impl OpenCodePlugin {
             )
         })?;
         let outcome = session
-            .http
+            .server
+            .http()
             .interrupt(&session_id, Instant::now() + RPC_TIMEOUT)
             .await;
         Self::finish_interrupt(session, &command_id, turn_id, outcome).await
@@ -3835,7 +3873,8 @@ impl OpenCodePlugin {
         })?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         let inbox = match session
-            .http
+            .server
+            .http()
             .prompt_with_delivery(&session_id, &text, Some("steer"), deadline)
             .await
         {
@@ -3932,7 +3971,8 @@ impl OpenCodePlugin {
     ) -> Error {
         let deadline = Instant::now() + RPC_TIMEOUT;
         let _ = session
-            .http
+            .server
+            .http()
             .cancel_inbox(session_id, inbox_id, deadline)
             .await;
         let removed = Self::steer_input_removed(session, session_id, inbox_id).await;
@@ -3948,7 +3988,8 @@ impl OpenCodePlugin {
     /// Every other combination (including any failed read) is unproven.
     async fn steer_input_removed(session: &AgentSession, session_id: &str, inbox_id: &str) -> bool {
         let pending = match session
-            .http
+            .server
+            .http()
             .list_inbox(session_id, Instant::now() + RPC_TIMEOUT)
             .await
         {
@@ -4049,7 +4090,8 @@ impl OpenCodePlugin {
         };
         let deadline = Instant::now() + RPC_TIMEOUT;
         if !session
-            .http
+            .server
+            .http()
             .get_session(&request.session_id, deadline)
             .await
             .is_ok_and(|native| native.id == request.session_id)
@@ -4067,7 +4109,7 @@ impl OpenCodePlugin {
                     .as_ref()
                     .is_none_or(|active| active == &input.turn_id)
         }) {
-            events::read_turn_messages(&session.http, &request.session_id, input, deadline)
+            events::read_turn_messages(session.server.http(), &request.session_id, input, deadline)
                 .await
                 .ok()
                 .filter(|readback| {
@@ -4136,7 +4178,7 @@ impl OpenCodePlugin {
             "generation": params.generation,
             "command_id": params.command_id,
             "state": state,
-            "native_scope": session.native_scope,
+            "native_scope": session.server.native_scope(),
             "native_ref": request.session_id,
             "active_turn": active_turn,
             "last_turn": last_turn,
@@ -4167,7 +4209,7 @@ impl OpenCodePlugin {
                 "generation": params.generation,
                 "command_id": params.command_id,
                 "state": "stopped",
-                "native_scope": session.native_scope,
+                "native_scope": session.server.native_scope(),
                 "native_ref": native_ref,
                 "active_turn": null,
                 "last_turn": event_status.last_turn,
@@ -5045,7 +5087,8 @@ async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()
         RetainedStopStep::VerifyRetention => {
             if let Some(id) = session.session_id.as_deref().filter(|id| !id.is_empty())
                 && session
-                    .http
+                    .server
+                    .http()
                     .get_session(id, deadline)
                     .await
                     .is_ok_and(|info| info.id == id)
