@@ -1105,13 +1105,6 @@ impl Session {
                     "Antigravity configure could not verify restoration after cohort readback",
                 ));
             }
-        } else if current_option_value(&model_options, "model").as_deref()
-            != Some(target.base.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Antigravity configure model changed after its native readback",
-            ));
         }
         self.current_base = target.base;
         self.current_level = if target.level.is_some() {
