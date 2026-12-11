@@ -3949,8 +3949,7 @@ mod quota_auth_revision_tests {
         assert_eq!(
             cache
                 .get_quota(&source, 101, previous)
-                .err()
-                .expect("stale reader")
+                .expect_err("stale reader")
                 .code,
             ErrorCode::Unavailable
         );
