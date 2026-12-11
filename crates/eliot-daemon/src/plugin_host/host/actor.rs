@@ -1017,6 +1017,27 @@ fn startup_loss_origin(error: &Error) -> Option<FailureOrigin> {
     }
 }
 
+fn defer_pending_agent_message(deferred: &mut VecDeque<RuntimeMessage>, message: RuntimeMessage) {
+    if deferred.len() >= MAX_PENDING_CALLS {
+        // An abandoned read must not hold a queue slot behind a long command.
+        deferred.retain(|message| {
+            !matches!(message, RuntimeMessage::Snapshot { wait, reply, .. }
+                if wait.expired() || reply.is_closed())
+        });
+    }
+    if deferred.len() < MAX_PENDING_CALLS {
+        deferred.push_back(message);
+    } else {
+        let error = Error::new(ErrorCode::Busy, "Agent plugin command queue is full");
+        match message {
+            RuntimeMessage::Command { reply, .. } | RuntimeMessage::Snapshot { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// Typed process/source/control message handling: supervise the plugin child,
 /// source stream, and queued commands, stops, snapshots, and daemon force
 /// until the loop exits. Every
@@ -1141,17 +1162,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     message => message,
                 };
                 if command_pending && matches!(message, RuntimeMessage::Command { .. } | RuntimeMessage::Snapshot { .. }) {
-                    if deferred.len() < MAX_PENDING_CALLS {
-                        deferred.push_back(message);
-                    } else {
-                        let error = Error::new(ErrorCode::Busy, "Agent plugin command queue is full");
-                        match message {
-                            RuntimeMessage::Command { reply, .. } | RuntimeMessage::Snapshot { reply, .. } => {
-                                let _ = reply.send(Err(error));
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
+                    defer_pending_agent_message(&mut deferred, message);
                     continue;
                 }
                 match message {
@@ -1511,5 +1522,127 @@ async fn settle_agent_actor(
                 client.reader_closed(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod deferred_admission_tests {
+    use super::*;
+
+    fn snapshot(
+        id: &str,
+        wait: SnapshotWait,
+    ) -> (RuntimeMessage, oneshot::Receiver<Result<Value>>) {
+        let (reply, response) = oneshot::channel();
+        (
+            RuntimeMessage::Snapshot {
+                agent_id: "a1".to_owned(),
+                generation: 1,
+                command_id: id.to_owned(),
+                turn_id: None,
+                wait,
+                reply,
+            },
+            response,
+        )
+    }
+
+    fn command(id: &str) -> (RuntimeMessage, oneshot::Receiver<Result<Value>>) {
+        let (reply, response) = oneshot::channel();
+        (
+            RuntimeMessage::Command {
+                command: eliot_core::Command {
+                    id: id.to_owned(),
+                    principal: "owner".to_owned(),
+                    method: "command.submit".to_owned(),
+                    verb: "send".to_owned(),
+                    target: Some("a1".to_owned()),
+                    selector: None,
+                    expected_generation: Some(1),
+                    generation: Some(1),
+                    args: json!({}),
+                    state: CommandState::Accepted,
+                    turn_id: None,
+                    request_id: None,
+                    outcome: None,
+                    created_at: 0,
+                    updated_at: 0,
+                    probe: false,
+                    config_revision: 0,
+                    config: None,
+                },
+                context: Vec::new(),
+                interrupt_deadline: None,
+                reply,
+            },
+            response,
+        )
+    }
+
+    #[tokio::test]
+    async fn full_deferred_queue_reclaims_only_abandoned_snapshot_slots() {
+        let mut queue = VecDeque::new();
+        let (first, closed_command) = command("first");
+        defer_pending_agent_message(&mut queue, first);
+        drop(closed_command);
+
+        let (old, expired_response) = snapshot("expired", SnapshotWait::new());
+        defer_pending_agent_message(&mut queue, old);
+        // Make the admitted read expire deterministically, without sleeping.
+        let Some(RuntimeMessage::Snapshot { wait, .. }) = queue.back_mut() else {
+            panic!("expected admitted snapshot");
+        };
+        wait.deadline = Instant::now();
+        let expired = wait.clone();
+
+        let (second, _second_response) = command("second");
+        defer_pending_agent_message(&mut queue, second);
+        let (cancelled, closed_response) = snapshot("cancelled", SnapshotWait::new());
+        defer_pending_agent_message(&mut queue, cancelled);
+        drop(closed_response);
+
+        let mut live_responses = Vec::new();
+        for index in 4..MAX_PENDING_CALLS {
+            let (message, response) = snapshot(&format!("live-{index}"), SnapshotWait::new());
+            defer_pending_agent_message(&mut queue, message);
+            live_responses.push(response);
+        }
+        assert_eq!(queue.len(), MAX_PENDING_CALLS);
+
+        let (fresh, _fresh_response) = command("fresh");
+        defer_pending_agent_message(&mut queue, fresh);
+        assert_eq!(queue.len(), MAX_PENDING_CALLS - 1);
+        let timeout = expired
+            .receive(expired_response, "unexpected snapshot peer close")
+            .await
+            .unwrap_err();
+        assert_eq!(timeout.code, ErrorCode::Busy);
+
+        let (last, _last_response) = snapshot("last", SnapshotWait::new());
+        defer_pending_agent_message(&mut queue, last);
+        let (excess, excess_response) = command("excess");
+        defer_pending_agent_message(&mut queue, excess);
+        let error = excess_response.await.unwrap().unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+
+        let order: Vec<&str> = queue
+            .iter()
+            .map(|message| match message {
+                RuntimeMessage::Command { command, .. } => command.id.as_str(),
+                RuntimeMessage::Snapshot { command_id, .. } => command_id.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let expected: Vec<String> = ["first".to_owned(), "second".to_owned()]
+            .into_iter()
+            .chain((4..MAX_PENDING_CALLS).map(|index| format!("live-{index}")))
+            .chain(["fresh".to_owned(), "last".to_owned()])
+            .collect();
+        assert_eq!(
+            order,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(queue.len(), MAX_PENDING_CALLS);
+        assert_eq!(live_responses.len(), MAX_PENDING_CALLS - 4);
     }
 }
