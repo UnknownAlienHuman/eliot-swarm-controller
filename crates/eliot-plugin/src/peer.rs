@@ -508,6 +508,22 @@ impl CommitSink {
             .iter()
             .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
             .count() as i64;
+        // Freeze control evidence from the offered batch, before producer
+        // redaction or transport. A control ACK is not just a seq range.
+        let agent_id = batch.agent_id.clone();
+        let generation = batch.generation;
+        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
+            [event] => (
+                (event.kind == "request.opened")
+                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
+                    .flatten(),
+                event.data["turn_id"].as_str().map(str::to_owned),
+                event.kind == "turn.started"
+                    && event.data["native_trigger"].is_string()
+                    && event.data["command_id"].is_null(),
+            ),
+            _ => (None, None, false),
+        };
         let expected_cursor = batch.cursor.clone();
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
@@ -534,7 +550,20 @@ impl CommitSink {
             || actual_count != Some(expected_count - ack.dropped_unclassified)
             || ack.cursor != expected_cursor
         {
-            return Err(self.lost_ack());
+            return Err(self.client.lost_batch_ack());
+        }
+        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != agent_id
+                || refusal.generation != generation
+                || request_id.as_deref() != Some(refusal.request_id.as_str())
+                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
+        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
+            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
+        }) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "native event acknowledgement binding is invalid",
+            ));
         }
         if let Some((journal, frame, digest)) = retained {
             journal.ack(frame, digest, &ack).await?;
@@ -588,9 +617,13 @@ impl CommitSink {
                 .map_err(|_| Error::new(ErrorCode::TransportClosed, "Runtime attachment closed"))?
                 .clone()
                 .expect("matched attached peer");
-            let sink = CommitSink::new(client.clone(), self.credential.clone());
-            match sink
-                .put_prepared_batch(params.clone(), digest, Instant::now() + wire_budget)
+            match client
+                .put_prepared_batch(
+                    &self.credential,
+                    params.clone(),
+                    digest,
+                    Instant::now() + wire_budget,
+                )
                 .await
             {
                 Ok(ack) => return Ok((ack, frame, digest)),
@@ -645,7 +678,8 @@ impl CommitSink {
         let mut deadline = deadline;
         let ack = loop {
             match self
-                .put_prepared_batch(params.clone(), digest, deadline)
+                .client
+                .put_prepared_batch(&self.credential, params.clone(), digest, deadline)
                 .await
             {
                 Err(error) if store_writer_recovering(&error) => {
@@ -660,7 +694,7 @@ impl CommitSink {
             || ack.last_seq < ack.first_seq
             || (ack.first_seq == 0 && ack.last_seq != 0)
         {
-            return Err(self.lost_ack());
+            return Err(self.client.lost_batch_ack());
         }
         journal.ack(frame, digest, &ack).await?;
         Ok(ack)
@@ -703,50 +737,51 @@ impl CommitSink {
     async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
         let params = batch_params(batch)?;
         let digest = journal::digest(&params)?;
-        self.put_prepared_batch(params, digest, deadline).await
+        self.client
+            .put_prepared_batch(&self.credential, params, digest, deadline)
+            .await
     }
+}
 
+impl PeerClient {
     async fn put_prepared_batch(
         &self,
+        credential: &str,
         mut params: Value,
         digest: [u8; 32],
         deadline: Instant,
     ) -> Result<BatchAck> {
-        params["credential"] = Value::String(self.credential.clone());
-        let prepared = self.client.prepare_call("events.put", params)?;
-        let permit = self
-            .client
-            .acquire_pending(deadline)
-            .await
-            .map_err(|error| {
-                if error.code == ErrorCode::Timeout {
-                    Error::new(
-                        ErrorCode::Busy,
-                        "event batch could not enter the request queue",
-                    )
-                } else {
-                    error
-                }
-            })?;
-        let value = match self.client.call_prepared(prepared, deadline, permit).await {
+        params["credential"] = Value::from(credential);
+        let prepared = self.prepare_call("events.put", params)?;
+        let permit = self.acquire_pending(deadline).await.map_err(|error| {
+            if error.code == ErrorCode::Timeout {
+                Error::new(
+                    ErrorCode::Busy,
+                    "event batch could not enter the request queue",
+                )
+            } else {
+                error
+            }
+        })?;
+        let value = match self.call_prepared(prepared, deadline, permit).await {
             Ok(value) => value,
             Err(error) if store_writer_recovering(&error) => return Err(error),
             Err(error) if child_gap_pending(&error) => return Err(error),
             Err(error) if is_definite_batch_rejection(error.code.as_str()) => {
                 return Err(error.with_where("plugin.events.put"));
             }
-            Err(_) => return Err(self.lost_ack()),
+            Err(_) => return Err(self.lost_batch_ack()),
         };
-        let received: [u8; 32] =
-            serde_json::from_value(value["batch_digest"].clone()).map_err(|_| self.lost_ack())?;
+        let received: [u8; 32] = serde_json::from_value(value["batch_digest"].clone())
+            .map_err(|_| self.lost_batch_ack())?;
         if received != digest {
-            return Err(self.lost_ack());
+            return Err(self.lost_batch_ack());
         }
-        serde_json::from_value(value).map_err(|_| self.lost_ack())
+        serde_json::from_value(value).map_err(|_| self.lost_batch_ack())
     }
 
-    fn lost_ack(&self) -> Error {
-        self.client.retire();
+    fn lost_batch_ack(&self) -> Error {
+        self.retire();
         Error::new(
             ErrorCode::Unknown,
             "event batch acknowledgement unavailable",

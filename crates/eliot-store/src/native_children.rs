@@ -636,7 +636,8 @@ impl Store {
     pub fn record_unreplayable_child_gap(
         &mut self,
         producer: (&str, i64),
-        batch: &core::SourceBatch,
+        subject: (&str, i64),
+        source: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
@@ -645,7 +646,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let child = require_retained_grant(&tx, producer, batch)?;
+            let child = require_retained_grant(&tx, producer, subject, source)?;
             let mut events = Vec::new();
             record_child_unavailable_gap_tx(
                 &tx,
@@ -1184,17 +1185,18 @@ fn registration_for_child(
 pub(super) fn require_retained_grant(
     connection: &Connection,
     producer: (&str, i64),
-    batch: &core::SourceBatch,
+    (child_id, generation): (&str, i64),
+    source: &str,
 ) -> Result<Agent> {
-    let child = load_agent_by_num(connection, parse_agent_id(&batch.agent_id)?)?
+    let child = load_agent_by_num(connection, parse_agent_id(child_id)?)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "retained native child was not found"))?;
     let request = registration_for_child(connection, producer, &child)?;
     if child.origin != core::AgentOrigin::Native
         || !child.observe_only
-        || child.generation != batch.generation
+        || child.generation != generation
         || child.native_scope.as_deref() != Some(&request.native_scope)
         || child.native_ref.as_deref() != Some(&request.native_ref)
-        || batch.source != INITIAL_SOURCE
+        || source != INITIAL_SOURCE
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

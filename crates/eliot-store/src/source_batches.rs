@@ -741,7 +741,12 @@ impl Store {
     ) -> Result<Option<BatchAck>> {
         let batch = prepared.as_batch();
         if let Some(producer) = native_producer {
-            native_children::require_retained_grant(&self.connection, producer, batch)?;
+            native_children::require_retained_grant(
+                &self.connection,
+                producer,
+                (&batch.agent_id, batch.generation),
+                &batch.source,
+            )?;
         }
         let agent = parse_agent_id(&batch.agent_id)?;
         if let Some(source) =

@@ -541,8 +541,23 @@ impl StartingPlugin {
                     &bootstrap,
                 )
                 .await?;
-                let stream = runtime_platform::attach(&bootstrap, &identity, true).await?;
-                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let attached = async {
+                    let stream = runtime_platform::attach(&bootstrap, &identity, true).await?;
+                    let owned = OwnedChild::detached_runtime(identity.clone(), bootstrap.job_name)?;
+                    Ok((stream, owned))
+                }
+                .await;
+                let (stream, owned) = match attached {
+                    Ok(attached) => attached,
+                    Err(error) => {
+                        // Activation happened, but no caller owns a plugin connection yet.
+                        // Keep the committed identity and original failure for recovery.
+                        if let Ok(root) = runtime_platform::DetachedProcess::open(identity) {
+                            let _ = root.terminate();
+                        }
+                        return Err(error);
+                    }
+                };
                 let owned = custodies
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
@@ -1098,14 +1113,20 @@ async fn replay_agent_source(
                 ));
             }
         };
-        let batch = if journal.is_producer_source(frame).await? {
-            if !producer_exited {
-                retained = true;
+        let batch = match journal.pending_source_owner(frame, digest).await? {
+            Some(true) => {
+                if !producer_exited {
+                    retained = true;
+                    continue;
+                }
+                prepare_agent_source_frame(host, agent_id, batch).await?
+            }
+            Some(false) => eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?,
+            None => {
+                // A live producer may have appended more since the snapshot.
+                retained |= !producer_exited;
                 continue;
             }
-            prepare_agent_source_frame(host, agent_id, batch).await?
-        } else {
-            eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
         };
         let diagnostic_only = producer_exited
             && batch
@@ -1176,7 +1197,10 @@ async fn replay_exited_child_frame(
     producer: (&str, i64),
     batch: SourceBatch,
 ) -> Result<Option<BatchAck>> {
-    let prepared = prepare_agent_source_frame(host, producer.0, batch.clone()).await;
+    let child_id = batch.agent_id.clone();
+    let child_generation = batch.generation;
+    let source = batch.source.clone();
+    let prepared = prepare_agent_source_frame(host, producer.0, batch).await;
     let mut store = host.store.lock().await;
     store.ensure_committed_reads()?;
     let attempt = match prepared {
@@ -1213,7 +1237,12 @@ async fn replay_exited_child_frame(
                         | ErrorCode::StaleGeneration
                 ) =>
         {
-            let events = store.record_unreplayable_child_gap(producer, &batch, now_ms())?;
+            let events = store.record_unreplayable_child_gap(
+                producer,
+                (&child_id, child_generation),
+                &source,
+                now_ms(),
+            )?;
             host.bus.publish(&events);
             Ok(None)
         }

@@ -28,6 +28,27 @@ use ulid::Ulid;
 
 const REPORT_SUBMISSION_GUIDANCE: &str = "\n\nSubmit the complete report required by the Task criteria in task.done text. Swarm saves that text as the report artifact. Include the findings and evidence themselves. A link, file path, or note that the report was sent elsewhere does not deliver the report.";
 
+/// Bound a reconciliation read without cancelling the plugin's retained facts.
+/// A late reply does not prove absence of the original native effect.
+async fn read_task_reconciliation(
+    client: &PluginEndpoint,
+    method: &str,
+    params: Value,
+    message: &'static str,
+) -> Result<Value> {
+    let until = super::deadline();
+    let timed_out = || Error::new(ErrorCode::Unknown, message);
+    let value = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(until) => return Err(timed_out()),
+        result = client.call(method, params) => result,
+    };
+    if tokio::time::Instant::now() >= until {
+        return Err(timed_out());
+    }
+    value
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
@@ -677,16 +698,17 @@ impl PluginHost {
             return Ok(Some(turn));
         }
         let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call(
-                "task.initial_readback",
-                serde_json::json!({
-                    "scope": scope,
-                    "op_id": op_id,
-                    "previous_turn_id": previous_turn_id,
-                }),
-            )
-            .await?;
+        let value = read_task_reconciliation(
+            &client,
+            "task.initial_readback",
+            serde_json::json!({
+                "scope": scope,
+                "op_id": op_id,
+                "previous_turn_id": previous_turn_id,
+            }),
+            "Task detector steer readback exceeded its deadline",
+        )
+        .await?;
         if value.is_null() {
             return Ok(None);
         }
@@ -715,17 +737,19 @@ impl PluginHost {
             Some(client) => client,
             None => return Ok(None),
         };
-        let value = client
-            .call(
-                "task.start_readback",
-                serde_json::to_value(scope).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task start-readback scope could not be encoded",
-                    )
-                })?,
+        let params = serde_json::to_value(scope).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task start-readback scope could not be encoded",
             )
-            .await?;
+        })?;
+        let value = read_task_reconciliation(
+            &client,
+            "task.start_readback",
+            params,
+            "Task start readback exceeded its deadline",
+        )
+        .await?;
         if value.is_null() {
             return Ok(None);
         }
