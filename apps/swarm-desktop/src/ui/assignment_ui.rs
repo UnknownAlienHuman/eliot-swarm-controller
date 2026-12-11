@@ -125,7 +125,8 @@ pub(super) enum Dialog {
 pub(super) struct AssignState {
     /// `project.assignment.get` by project, as last read.
     read: HashMap<String, Fallible<ProjectAssignment>>,
-    reading: HashSet<String>,
+    // An in-flight read is invalidated by a newer assignment receipt.
+    reading: HashMap<String, bool>,
     pub(super) dialog: Option<Dialog>,
     // Even an unselected row can have a callback in the queue. Retire
     // those callbacks when the visible identities change.
@@ -272,10 +273,13 @@ impl DesktopApp {
     pub(super) fn assign_update(&mut self, msg: AssignMsg, context: &ComponentContext<Self>) {
         let project = self.project.id.clone();
         match msg {
-            AssignMsg::Loaded(id, read) => {
-                self.assignment.reading.remove(&id);
-                self.assignment.read.insert(id, *read);
-            }
+            AssignMsg::Loaded(id, read) => match self.assignment.reading.remove(&id) {
+                Some(false) => {
+                    self.assignment.read.insert(id, *read);
+                }
+                Some(true) if id == project => self.read_assignment(context),
+                _ => {}
+            },
             AssignMsg::Claim(agent, generation) => {
                 let revision = self.assignment_revision(&project).unwrap_or(0);
                 let key = format!("{project}:claim:{agent}:{generation}:{revision}");
@@ -367,9 +371,7 @@ impl DesktopApp {
                 self.assignment.ledger.settle(&key, &result);
                 let outcome = match *result {
                     Ok(reply) => {
-                        self.assignment
-                            .read
-                            .insert(id.clone(), Ok(reply.assignment.clone()));
+                        self.remember_assignment_receipt(&id, reply.assignment.clone());
                         assignment_words(&reply)
                     }
                     Err(error) if crate::state::uncertain(&error) => (
@@ -432,9 +434,7 @@ impl DesktopApp {
                 let outcome = match *result {
                     Ok(reply) => {
                         let words = stage_words(&reply, |agent| self.agent_title(agent));
-                        self.assignment
-                            .read
-                            .insert(id.clone(), Ok(reply.assignment.clone()));
+                        self.remember_assignment_receipt(&id, reply.assignment.clone());
                         self.assignment.transfers.insert(id.clone(), reply);
                         (format!("{}: {words}", step.words()), false)
                     }
@@ -518,9 +518,15 @@ impl DesktopApp {
             return;
         };
         let project = self.project.id.clone();
-        if project.is_empty() || !self.assignment.reading.insert(project.clone()) {
+        if project.is_empty() {
             return;
         }
+        let std::collections::hash_map::Entry::Vacant(pending) =
+            self.assignment.reading.entry(project.clone())
+        else {
+            return;
+        };
+        pending.insert(false);
         let _task = context.spawn_background(move |_| {
             let read = client::block_on(client::assignment_get(&data_dir, &project))
                 .map_err(|error| error.user_message());
@@ -531,10 +537,18 @@ impl DesktopApp {
         });
     }
 
+    fn remember_assignment_receipt(&mut self, project: &str, assignment: ProjectAssignment) {
+        if let Some(invalidated) = self.assignment.reading.get_mut(project) {
+            *invalidated = true;
+        }
+        self.assignment
+            .read
+            .insert(project.to_owned(), Ok(assignment));
+    }
+
     /// After a mutation: the assignment, the project's groups and the
     /// sidebar's organization (its header carries the transfer and team).
     fn reread_assignment(&mut self, context: &ComponentContext<Self>) {
-        self.read_assignment(context);
         self.read_project(context);
         self.load_organization(context);
     }
