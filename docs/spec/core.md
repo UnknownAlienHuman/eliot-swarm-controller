@@ -1104,17 +1104,13 @@ supply it, grouped by native scope (`turn`, `main_loop_turn`, `message`,
 `turns_counted`, `turns_without_usage`, and per-counter `turns_missing`
 gaps, plus the retained non-terminal turns the sums skip
 (`turns_unknown_excluded`, `turns_running_excluded`): an unknown turn may
-have spent tokens the readback cannot see. Session facts contribute per-Agent
-resume-chain deltas: generations of one Agent continue the same native subject, so
-each snapshot adds its signed advance past the previous retained cumulative for
-the same normalized provider namespace (the snapshot source up to any event
-suffix, so Muse `session/tokenUsage` and `session/contextUsage` share one
-baseline; a first observation for a session counts from zero, an advance adds
-its delta, and a lower observation in the same session is a correction that
-retracts the over-count by moving the baseline down, contributing no new usage;
-only a genuinely new native subject starts a fresh baseline; coverage still
-reads back where a snapshot is missing), group cost by verbatim unit without
-converting, and never sum context occupancy.
+have spent tokens the readback cannot see. Session cumulative totals group
+by Agent, the exact native scope/ref from the generation's readiness evidence,
+and the normalized provider namespace (the source before its first '/' suffix).
+A resumed native session contributes the cumulative advance or correction;
+a fresh session counts from zero. Token counters and verbatim cost units keep
+independent baselines. A snapshot without native subject proof still counts
+towards point-in-time context coverage but not cumulative tokens or cost.
 `history_complete` is false with its reason when the retained-event
 watermark (`rule_history_coverage.pruned_through`) shows history was pruned;
 scope expansion stops at the hierarchy fanout bound with `truncated` set and

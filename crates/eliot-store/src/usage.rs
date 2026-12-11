@@ -6,7 +6,7 @@
 //! subtotals with the turns counted and the per-counter gaps. Session facts
 //! read the latest `session_usage` snapshot per Agent generation in scope;
 //! each generation contributes its signed advance past the previously retained
-//! cumulative for the same source (a new session counts from zero, an advance
+//! cumulative for the same proved native subject and source (a new session counts from zero, an advance
 //! adds its delta, and a same-session correction retracts the over-count by
 //! moving the baseline down), and cost sums only within one verbatim unit,
 //! never converted. Role context averages use retained session.usage events
@@ -1488,9 +1488,11 @@ impl Store {
 /// event suffix (`muse:session/tokenUsage` and `muse:session/contextUsage`
 /// share `muse:session`). Different event kinds from one native subject must
 /// not double-count; different provider namespaces must never subtract.
-fn normalize_baseline_source(source: Option<&str>) -> String {
+fn normalize_baseline_source(source: Option<&str>) -> &str {
     let source = source.unwrap_or_default();
-    source.split('/').next().unwrap_or_default().to_owned()
+    source
+        .split_once('/')
+        .map_or(source, |(namespace, _)| namespace)
 }
 
 impl Store {
@@ -1546,21 +1548,41 @@ impl Store {
         let mut sums = [0_i128; 4];
         let mut occupancy = 0_usize;
         let mut capacity = 0_usize;
-        let mut costs: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+        let mut costs: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
         let mut snapshots_without_cost = 0_usize;
-        // Consecutive generations of one Agent continue the same native
-        // subject (resume enforces subject equality at its transaction
-        // boundary), so each snapshot contributes only its advance past the
-        // previously retained cumulative. Collect first, then walk oldest
-        // generation first.
-        let mut chain: Vec<(i64, i64, SessionUsage)> = Vec::new();
+        let mut snapshots_without_subject = 0_usize;
+        let mut chain = Vec::new();
         if !wanted.is_empty() {
             let nums: BTreeSet<i64> = wanted.iter().map(|(num, _)| *num).collect();
             let nums: Vec<i64> = nums.into_iter().collect();
-            let placeholders = nums.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let placeholders = (1..=nums.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            // Read-only diagnostic Stores cannot apply the subject backfill.
+            let (has_subject, has_task_scope): (bool, bool) = self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_usage') WHERE name = 'native_ref'),
+                        EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'task_id')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(sql_error!())?;
+            let (subject_columns, ready_join) = if has_subject {
+                ("s.native_scope, s.native_ref", String::new())
+            } else if has_task_scope {
+                (
+                    "ready.native_scope, ready.native_ref",
+                    format!(
+                        "LEFT JOIN (SELECT * FROM ({}) WHERE agent IN ({placeholders})) AS ready
+                       ON ready.agent = s.agent AND ready.generation = s.generation",
+                        native_events::SESSION_USAGE_READY_SQL
+                    ),
+                )
+            } else {
+                ("NULL, NULL", String::new())
+            };
             let sql = format!(
-                "SELECT s.agent, s.generation, s.snapshot, a.harness
-                     FROM session_usage s JOIN agents a ON a.id = s.agent
+                "SELECT s.agent, s.generation, s.snapshot, a.harness, {subject_columns}
+                     FROM session_usage s JOIN agents a ON a.id = s.agent {ready_join}
                      WHERE s.agent IN ({placeholders})"
             );
             let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
@@ -1571,16 +1593,18 @@ impl Store {
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?
+                            .zip(row.get::<_, Option<String>>(5)?),
                     ))
                 })
                 .map_err(sql_error!())?;
             for row in rows {
-                let (agent, generation, snapshot, harness) = row.map_err(sql_error!())?;
+                let (agent, generation, snapshot, harness, subject) = row.map_err(sql_error!())?;
                 if !wanted.contains(&(agent, generation)) {
                     continue;
                 }
                 let usage = decode_session_usage(&snapshot, &harness)?;
-                chain.push((agent, generation, usage));
+                chain.push((agent, generation, subject, usage));
             }
         }
         chain.sort_by_key(|first| (first.0, first.1));
@@ -1596,9 +1620,9 @@ impl Store {
         // `session/tokenUsage` and `session/contextUsage`, where the latter
         // carries the former's cumulative forward) share one baseline instead
         // of double-counting the same subject.
-        let mut token_baseline: HashMap<(i64, String, usize), i64> = HashMap::new();
-        let mut cost_baseline: HashMap<(i64, String, String), f64> = HashMap::new();
-        for (agent, _generation, usage) in &chain {
+        let mut token_baseline = HashMap::new();
+        let mut cost_baseline = HashMap::new();
+        for (agent, _, subject, usage) in &chain {
             snapshots += 1;
             if usage.context_used_tokens.is_some() {
                 occupancy += 1;
@@ -1606,7 +1630,19 @@ impl Store {
             if usage.context_window_tokens.is_some() {
                 capacity += 1;
             }
+            let cost = usage.cumulative_cost.as_ref().and_then(|cost| {
+                cost.unit
+                    .as_deref()
+                    .filter(|unit| !unit.is_empty())
+                    .zip(cost.amount)
+            });
+            snapshots_without_cost += usize::from(cost.is_none());
+            let Some((scope, reference)) = subject else {
+                snapshots_without_subject += 1;
+                continue;
+            };
             let source = normalize_baseline_source(usage.source.as_deref());
+            let subject_key = (*agent, scope.as_str(), reference.as_str(), source);
             let counters = [
                 usage
                     .cumulative_tokens
@@ -1627,36 +1663,20 @@ impl Store {
             ];
             for (index, value) in counters.into_iter().enumerate() {
                 if let Some(value) = value {
-                    // Signed advance past the retained baseline: a new session
-                    // counts from zero, an advance adds its delta, and a
-                    // same-session correction retracts the over-count by
-                    // moving the baseline down to the corrected cumulative.
                     let baseline = token_baseline
-                        .get(&(*agent, source.clone(), index))
-                        .copied()
+                        .insert((subject_key, index), value)
                         .unwrap_or(0);
-                    token_baseline.insert((*agent, source.clone(), index), value);
-                    sums[index] += i128::from(value - baseline);
+                    sums[index] += i128::from(value) - i128::from(baseline);
                     supplied[index] += 1;
                 }
             }
-            match usage.cumulative_cost.as_ref() {
-                Some(cost)
-                    if cost.unit.as_ref().is_some_and(|unit| !unit.is_empty())
-                        && cost.amount.is_some() =>
-                {
-                    let unit = cost.unit.clone().expect("cost unit present");
-                    let amount = cost.amount.expect("cost amount present");
-                    let baseline = cost_baseline
-                        .get(&(*agent, source.clone(), unit.clone()))
-                        .copied()
-                        .unwrap_or(0.0);
-                    cost_baseline.insert((*agent, source.clone(), unit.clone()), amount);
-                    let entry = costs.entry(unit).or_insert((0.0, 0));
-                    entry.0 += amount - baseline;
-                    entry.1 += 1;
-                }
-                _ => snapshots_without_cost += 1,
+            if let Some((unit, amount)) = cost {
+                let baseline = cost_baseline
+                    .insert((subject_key, unit), amount)
+                    .unwrap_or(0.0);
+                let entry = costs.entry(unit).or_insert((0.0, 0));
+                entry.0 += amount - baseline;
+                entry.1 += 1;
             }
         }
         let subtotal = |index: usize| {
@@ -1684,12 +1704,13 @@ impl Store {
             cost_by_unit: costs
                 .into_iter()
                 .map(|(unit, (total_amount, snapshots))| SessionCostTotal {
-                    unit,
+                    unit: unit.to_owned(),
                     total_amount,
                     snapshots,
                 })
                 .collect(),
             snapshots_without_cost,
+            snapshots_without_subject,
             context_occupancy_supplied: occupancy,
             context_capacity_supplied: capacity,
         })

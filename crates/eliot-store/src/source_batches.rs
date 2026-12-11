@@ -1315,7 +1315,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             let (snapshot, _) = native_events::persist_session_usage_snapshot(
-                &tx, agent_num, generation, now, &usage,
+                &tx, agent_num, generation, now, &usage, &previous,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
             decode_session_usage(&snapshot, &previous.harness)
@@ -2632,6 +2632,22 @@ impl Store {
                     cause: cause.clone(),
                 },
             )?;
+            if !observed
+                && batch.source == "stream"
+                && native_event.kind == "session.ready"
+                && let (Some(scope), Some(reference)) = (
+                    native_event.data["native_scope"].as_str(),
+                    native_event.data["native_ref"].as_str(),
+                )
+            {
+                native_events::bind_session_usage_subject(
+                    tx,
+                    agent_num,
+                    batch.generation,
+                    scope,
+                    reference,
+                )?;
+            }
             if native_event.kind == "turn.completed"
                 && native_event.data["outcome"] == "success"
                 && native_event.data["project_check"] == "required"

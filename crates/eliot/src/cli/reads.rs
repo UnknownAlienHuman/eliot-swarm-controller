@@ -2236,6 +2236,12 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         response.sessions.context_occupancy_supplied,
         response.sessions.context_capacity_supplied,
     );
+    if response.sessions.snapshots_without_subject > 0 {
+        outln!(
+            "    snapshots excluded from cumulative totals (unknown native subject): {}",
+            response.sessions.snapshots_without_subject
+        );
+    }
     for (name, subtotal) in [
         ("input", &response.sessions.cumulative_tokens.input_tokens),
         ("output", &response.sessions.cumulative_tokens.output_tokens),
@@ -2262,7 +2268,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
     }
     if response.sessions.cost_by_unit.is_empty() {
         outln!(
-            "    cost: none (snapshots without cost {})",
+            "    cost: no attributable total (snapshots without observed cost {})",
             response.sessions.snapshots_without_cost
         );
     } else {
@@ -2275,7 +2281,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
             );
         }
         outln!(
-            "    snapshots without cost {}",
+            "    snapshots without observed cost {}",
             response.sessions.snapshots_without_cost
         );
     }
