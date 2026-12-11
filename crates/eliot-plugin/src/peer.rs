@@ -508,6 +508,22 @@ impl CommitSink {
             .iter()
             .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
             .count() as i64;
+        // Freeze control evidence from the offered batch, before producer
+        // redaction or transport. A control ACK is not just a seq range.
+        let agent_id = batch.agent_id.clone();
+        let generation = batch.generation;
+        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
+            [event] => (
+                (event.kind == "request.opened")
+                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
+                    .flatten(),
+                event.data["turn_id"].as_str().map(str::to_owned),
+                event.kind == "turn.started"
+                    && event.data["native_trigger"].is_string()
+                    && event.data["command_id"].is_null(),
+            ),
+            _ => (None, None, false),
+        };
         let expected_cursor = batch.cursor.clone();
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
@@ -535,6 +551,19 @@ impl CommitSink {
             || ack.cursor != expected_cursor
         {
             return Err(self.lost_ack());
+        }
+        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != agent_id
+                || refusal.generation != generation
+                || request_id.as_deref() != Some(refusal.request_id.as_str())
+                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
+        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
+            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
+        }) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "native event acknowledgement binding is invalid",
+            ));
         }
         if let Some((journal, frame, digest)) = retained {
             journal.ack(frame, digest, &ack).await?;
