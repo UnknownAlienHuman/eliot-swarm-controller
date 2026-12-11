@@ -2281,9 +2281,9 @@ impl OpenCodePlugin {
         native_ref: &str,
         deadline: Instant,
     ) -> Result<SessionInfo> {
-        let absent = session
+        let retained = session
             .http
-            .session_absent(native_ref, deadline)
+            .get_retained_session(native_ref, deadline)
             .await
             .map_err(|error| {
                 Error::new(
@@ -2293,24 +2293,11 @@ impl OpenCodePlugin {
                         error.message
                     ),
                 )
-            })?;
-        if absent {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "OpenCode retained session no longer exists",
-            ));
-        }
-        let retained = session
-            .http
-            .get_session(native_ref, deadline)
-            .await
-            .map_err(|error| {
+            })?
+            .ok_or_else(|| {
                 Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "OpenCode retained session read is unresolved ({})",
-                        error.message
-                    ),
+                    ErrorCode::NotFound,
+                    "OpenCode retained session no longer exists",
                 )
             })?;
         if retained.id != native_ref {

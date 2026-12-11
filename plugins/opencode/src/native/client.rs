@@ -340,52 +340,38 @@ impl OpenCodeHttp {
 
     /// `GET /api/session/{id}`: exact session readback.
     pub async fn get_session(&self, session_id: &str, deadline: Instant) -> Result<SessionInfo> {
-        let path = format!(
-            "/api/session/{}",
-            verified_segment(session_id).map_err(|_| {
-                Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
-            })?
-        );
-        let response = self
-            .send(reqwest::Method::GET, &path, &[], None, deadline)
-            .await
-            .map_err(readback_outcome_as_error)?;
-        if response.status == 200 {
-            let envelope: DataEnvelope<SessionInfo> = serde_json::from_slice(&response.body)
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "OpenCode session readback was invalid",
-                    )
-                })?;
-            return Ok(envelope.data);
+        let response = self.session_readback(session_id, deadline).await?;
+        if response.status != 200 {
+            return Err(readback_error("session", &response));
         }
-        Err(readback_error("session", &response))
+        decode_session(&response.body)
     }
 
-    /// Exact absence readback: `Ok(true)` on a 404, `Ok(false)` on
-    /// 200, `Err` on anything ambiguous (a transport failure never proves
-    /// absence). The installed server answers a missing session with an
-    /// EMPTY 404 on every session route; a tagged `SessionNotFoundError`
-    /// body proves the same absence where one is sent.
-    pub async fn session_absent(&self, session_id: &str, deadline: Instant) -> Result<bool> {
+    /// One read establishes whether the exact retained session exists.
+    /// Only a native 404 proves absence; transport and parse errors do not.
+    pub async fn get_retained_session(
+        &self,
+        session_id: &str,
+        deadline: Instant,
+    ) -> Result<Option<SessionInfo>> {
+        let response = self.session_readback(session_id, deadline).await?;
+        match response.status {
+            200 => decode_session(&response.body).map(Some),
+            404 => Ok(None),
+            _ => Err(readback_error("session absence", &response)),
+        }
+    }
+
+    async fn session_readback(&self, session_id: &str, deadline: Instant) -> Result<RawResponse> {
         let path = format!(
             "/api/session/{}",
             verified_segment(session_id).map_err(|_| {
                 Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
             })?
         );
-        let response = self
-            .send(reqwest::Method::GET, &path, &[], None, deadline)
+        self.send(reqwest::Method::GET, &path, &[], None, deadline)
             .await
-            .map_err(readback_outcome_as_error)?;
-        if response.status == 200 {
-            return Ok(false);
-        }
-        if response.status == 404 {
-            return Ok(true);
-        }
-        Err(readback_error("session absence", &response))
+            .map_err(readback_outcome_as_error)
     }
 
     /// One `GET /api/session` (`session.list`) page on this client's owned
@@ -1294,6 +1280,17 @@ fn encode_query(pairs: &[(&str, &str)]) -> String {
         out.push_str(&encode_component(value));
     }
     out
+}
+
+fn decode_session(body: &[u8]) -> Result<SessionInfo> {
+    serde_json::from_slice::<DataEnvelope<SessionInfo>>(body)
+        .map(|envelope| envelope.data)
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "OpenCode session readback was invalid",
+            )
+        })
 }
 
 fn readback_error(what: &str, response: &RawResponse) -> Error {
