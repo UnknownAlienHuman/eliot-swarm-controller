@@ -751,6 +751,7 @@ pub fn copy_rollback_store_for_update_check(
 ) -> Result<PathBuf> {
     let data = DataDir::open_existing(root)?;
     let point = RuntimeRestorePoint::open(data.path(), backup_id.to_owned())?;
+    point.verify_config_backup(data.path())?;
     copy_database(data.path(), check_id, &point.store)?;
     update_backup_path(data.path(), check_id)
 }
@@ -776,11 +777,7 @@ pub(crate) fn copy_store_to_private_root(
 
 pub fn verify_update_backup(root: &Path, id: &str) -> Result<()> {
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    ConfigBackup::read_for_store(
-        &root.join(config_backup_name(id)),
-        &point.manifest.backup_hash,
-    )?;
-    Ok(())
+    point.verify_config_backup(root)
 }
 
 pub fn verify_update_unpublished(
@@ -1061,6 +1058,14 @@ struct RuntimeRestorePoint {
 impl RuntimeRestorePoint {
     fn open(root: &Path, id: String) -> Result<Self> {
         Self::open_with_manifest(root, id, verified_backup_manifest)
+    }
+
+    fn verify_config_backup(&self, root: &Path) -> Result<()> {
+        ConfigBackup::read_for_store(
+            &root.join(config_backup_name(&self.id)),
+            &self.manifest.backup_hash,
+        )?;
+        Ok(())
     }
 
     // Retirement uses this only to reject candidates cheaply. It reopens the
