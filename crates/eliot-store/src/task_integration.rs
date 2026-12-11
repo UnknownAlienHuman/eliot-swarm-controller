@@ -1387,11 +1387,14 @@ impl Store {
                 return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
-            let event = if let Some(detail) = detail {
-                insert_task_event(tx, now, event_kind, json!({"task_id":task,"step_id":id,"detail":detail}),
-                )?
+            let mut data = json!({"task_id": task, "step_id": id});
+            if let Some(detail) = detail {
+                data["detail"] = json!(detail);
+            }
+            let event = if outcome == Published {
+                crate::trigger_checkpoints::insert_task_completion_event(tx, now, event_kind, task, data)?
             } else {
-                integration_event(tx, task, id, event_kind, now)?
+                insert_task_event(tx, now, event_kind, data)?
             };
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             if outcome == AccessUnknown {

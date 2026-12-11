@@ -204,18 +204,104 @@ impl TriggerAdmission<'_> {
     }
 }
 
-fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
-    let evidence: Option<(String, Option<String>)> = tx
+enum DirectTaskBirth {
+    Untracked,
+    Unknown,
+    Proven(Box<core::EventCause>),
+}
+
+fn direct_task_birth(tx: &Transaction<'_>, task: &str) -> Result<DirectTaskBirth> {
+    let receipt: Option<String> = tx
         .query_row(
-            "SELECT source, cause FROM events WHERE seq=?1",
+            "SELECT receipt FROM task_admissions
+               WHERE id=?1 AND task_id=?1 AND principal='trigger' AND method='task.create'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some(raw) = receipt else {
+        // Only direct trigger creation is in scope. This does not claim to
+        // know the origin of any other kind of Task.
+        return Ok(DirectTaskBirth::Untracked);
+    };
+    let cause = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|mut receipt| {
+            if receipt["id"].as_str() != Some(task) || receipt["task_id"].as_str() != Some(task) {
+                return None;
+            }
+            serde_json::from_value::<core::EventCause>(receipt.get_mut("_trigger_origin")?.take())
+                .ok()
+        })
+        .filter(|cause| {
+            cause.command_id == task && !cause.trigger_path.is_empty() && cause.validate().is_ok()
+        });
+    Ok(cause.map_or(DirectTaskBirth::Unknown, |cause| {
+        DirectTaskBirth::Proven(Box::new(cause))
+    }))
+}
+
+pub(super) fn insert_task_completion_event(
+    tx: &Transaction<'_>,
+    now: i64,
+    kind: &str,
+    task: &str,
+    data: Value,
+) -> Result<Event> {
+    let mut event = insert_task_event(tx, now, kind, data)?;
+    if let DirectTaskBirth::Proven(cause) = direct_task_birth(tx, task)? {
+        annotate_new_event_cause_tx(tx, &mut event, *cause)?;
+    }
+    Ok(event)
+}
+
+fn completion_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
+    let task = match kind {
+        "task.done" => match (data.get("task_id"), data.pointer("/scope/task")) {
+            (Some(left), Some(right)) if left == right => left.as_str(),
+            (Some(value), None) | (None, Some(value)) => value.as_str(),
+            _ => None,
+        },
+        "task.step_merged" => data["task_id"].as_str(),
+        _ => None,
+    }?;
+    validate_ulid(task).ok().map(|_| task)
+}
+
+fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
+    let evidence: Option<(String, Option<String>, String, String)> = tx
+        .query_row(
+            "SELECT source,cause,kind,
+                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.step_merged') THEN data ELSE '' END
+             FROM events WHERE seq=?1",
             [seq],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sql_error!())?;
     match evidence {
-        Some((_, None)) => Ok(Vec::new()),
-        Some((source, Some(raw))) => {
+        Some((source, None, kind, data)) => {
+            if source == "daemon" && matches!(kind.as_str(), "task.done" | "task.step_merged") {
+                let data: Value = serde_json::from_str(&data).map_err(|_| {
+                    Error::new(ErrorCode::HistoryGap, "unreadable Task completion history")
+                })?;
+                let task = completion_task(&kind, &data).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::HistoryGap,
+                        "Task completion has no exact identity",
+                    )
+                })?;
+                if !matches!(direct_task_birth(tx, task)?, DirectTaskBirth::Untracked) {
+                    return Err(Error::new(
+                        ErrorCode::HistoryGap,
+                        "trigger-created Task completion has no retained causal proof",
+                    ));
+                }
+            }
+            Ok(Vec::new())
+        }
+        Some((source, Some(raw), _, _)) => {
             let cause = serde_json::from_str::<core::EventCause>(&raw)
                 .ok()
                 .filter(|cause| {
