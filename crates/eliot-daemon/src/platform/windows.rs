@@ -41,9 +41,9 @@ use windows_sys::Wdk::System::SystemInformation::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE, UNICODE_STRING,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, HWND,
+    INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE,
+    UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetSecurityInfo,
@@ -80,6 +80,11 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    WM_CLOSE,
 };
 
 /// A one-shot directory change observation. Waiting with a zero timeout
@@ -1082,6 +1087,90 @@ pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
         ));
     }
     Ok(sample.record.identity.start_time)
+}
+
+/// Request a graceful close of the recorded desktop only. Keep the process
+/// handle through the wait; a later process with the same PID is not authority.
+pub(crate) fn close_desktop(pid: u32, start_time: u64) -> Result<()> {
+    let (process, creation, _, _) = match open_observed_process(pid) {
+        Err(error) if error.code == ErrorCode::ProcessGone => return Ok(()),
+        observed => observed?,
+    };
+    if filetime_ticks(creation) != start_time
+        || observed_process_state(&process)? == ProcessState::Exited
+    {
+        return Ok(());
+    }
+    let busy = || {
+        Error::new(
+            ErrorCode::DesktopBusy,
+            format!("desktop PID {pid} did not close; finish its pending interaction and retry"),
+        )
+    };
+    struct Search {
+        pid: u32,
+        window: HWND,
+    }
+    unsafe extern "system" fn find_main_window(window: HWND, search: isize) -> i32 {
+        // SAFETY: the synchronous EnumWindows invocation lends this Search
+        // exclusively to the callback and does not retain its pointer.
+        let search = unsafe { &mut *(search as *mut Search) };
+        if !is_desktop_main_window(window, search.pid) {
+            return 1;
+        }
+        search.window = window;
+        0
+    }
+    // Match .NET MainWindowFinder: first visible unowned top-level window
+    // of the exact PID. A disabled first match is not permission to pick another.
+    let mut search = Search {
+        pid,
+        window: null_mut(),
+    };
+    // SAFETY: search remains valid until synchronous enumeration returns. The
+    // API visits only the calling desktop. A missing match grants no authority.
+    unsafe {
+        EnumWindows(
+            Some(find_main_window),
+            (&mut search as *mut Search) as isize,
+        )
+    };
+    let window = search.window;
+    if window.is_null() {
+        return Err(busy());
+    }
+
+    if observed_process_state(&process)? == ProcessState::Exited {
+        return Ok(());
+    }
+    // SAFETY: use the non-null HWND only as a Window Manager identifier. Recheck
+    // ownership immediately before the post; Win32 cannot pin an HWND here.
+    if unsafe { IsWindowEnabled(window) } == 0
+        || !is_desktop_main_window(window, pid)
+        || unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0
+    {
+        return Err(busy());
+    }
+    // SAFETY: wait on the same query/synchronize handle, never reopen by PID.
+    match unsafe { WaitForSingleObject(process.raw(), 5_000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(busy()),
+        _ => Err(io_error(
+            "wait for desktop close",
+            std::io::Error::last_os_error(),
+        )),
+    }
+}
+
+fn is_desktop_main_window(window: HWND, pid: u32) -> bool {
+    let mut owner_pid = 0;
+    // SAFETY: these calls only query the selected HWND; owner_pid is writable.
+    unsafe {
+        GetWindow(window, GW_OWNER).is_null()
+            && IsWindowVisible(window) != 0
+            && GetWindowThreadProcessId(window, &mut owner_pid) != 0
+            && owner_pid == pid
+    }
 }
 
 /// Checks the exact process birth from a system snapshot when opening an

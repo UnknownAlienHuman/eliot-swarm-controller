@@ -547,7 +547,9 @@ pub fn stop_desktop(path: &Path) -> Result<()> {
             ErrorCode::ProcessIdentity,
             "previous desktop startup has unresolved process custody",
         )),
-        Some(DesktopRecord::Started(process)) => close_desktop(&process),
+        Some(DesktopRecord::Started(process)) => {
+            crate::platform::windows::close_desktop(process.pid, process.start_time)
+        }
         None => Ok(()),
     }
 }
@@ -569,34 +571,6 @@ pub fn recorded_desktop_sha256(path: &Path) -> Result<Option<String>> {
         )),
         Some(DesktopRecord::Starting) | None => Ok(None),
     }
-}
-
-#[cfg(windows)]
-fn close_desktop(record: &DesktopProcess) -> Result<()> {
-    if !eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
-        return Ok(());
-    }
-    const CLOSE: &str = r#"
-$ErrorActionPreference = 'Stop'
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$process = Get-Process -Id ([int]$request.pid) -ErrorAction SilentlyContinue
-if ($null -eq $process) { exit 0 }
-$null = $process.Handle
-if ($process.StartTime.ToFileTimeUtc() -ne [long]$request.start_time) { exit 0 }
-if ($process.HasExited) { exit 0 }
-if (!$process.CloseMainWindow() -or !$process.WaitForExit(5000)) { exit 1 }
-"#;
-    powershell(CLOSE, record)?;
-    if eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
-        return Err(Error::new(
-            ErrorCode::DesktopBusy,
-            format!(
-                "desktop PID {} did not close; finish its pending interaction and retry",
-                record.pid
-            ),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -625,7 +599,7 @@ pub fn start_desktop_in_directory(
     });
     if let Err(error) = write_desktop_record(path, &record) {
         if let DesktopRecord::Started(process) = record {
-            close_desktop(&process)?;
+            crate::platform::windows::close_desktop(process.pid, process.start_time)?;
         }
         std::fs::remove_file(path.join(DESKTOP_RECORD)).map_err(|error| {
             Error::new(
