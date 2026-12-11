@@ -906,7 +906,8 @@ impl PluginHost {
             .map_err(|_| crate::adhoc::discovery_timeout())??;
         let registration = self.register_metadata_reader_slot(slot)?;
         self.spawn_metadata_reader(registration, move |host, stop_rx| async move {
-            host.read_quota(profile, environment, stop_rx).await
+            host.read_quota(profile, environment, deadline, stop_rx)
+                .await
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
@@ -916,6 +917,7 @@ impl PluginHost {
         &self,
         profile: Value,
         environment: Value,
+        deadline: Instant,
         mut stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<Value> {
         if stop.borrow().is_some() {
@@ -924,6 +926,12 @@ impl PluginHost {
                     ErrorCode::Cancelled,
                     "quota.read was cancelled before spawn",
                 )),
+                cleanup: ReaderCleanup::Confirmed,
+            };
+        }
+        if Instant::now() >= deadline {
+            return MetadataRead {
+                result: Err(crate::adhoc::discovery_timeout()),
                 cleanup: ReaderCleanup::Confirmed,
             };
         }
@@ -939,15 +947,7 @@ impl PluginHost {
             .map_or("quota.read", |readback| readback.method)
             .to_owned();
         let opened = self
-            .open_reader_with_cleanup(
-                &AgentKey {
-                    id: "quota-read".to_owned(),
-                    generation: 0,
-                },
-                &harness,
-                &profile,
-                &environment,
-            )
+            .open_quota_reader(&harness, &profile, &environment, deadline)
             .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
@@ -958,7 +958,13 @@ impl PluginHost {
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets = metadata_secret_snapshot(&profile, &environment, known);
+        let require_time = || {
+            (Instant::now() < deadline)
+                .then_some(())
+                .ok_or_else(crate::adhoc::discovery_timeout)
+        };
         let read = async {
+            require_time()?;
             let manifest = reader.initialize(&harness).await?;
             require_proxy_capability(&profile, &manifest)?;
             let request = serde_json::to_value(eliot_plugin::protocol::QuotaReadParams {
@@ -966,6 +972,7 @@ impl PluginHost {
                 environment,
             })
             .map_err(|_| Error::new(ErrorCode::Internal, "quota.read params encoding failed"))?;
+            require_time()?;
             let value = reader.client.call("quota.read", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "quota.read")?;
             let details = value
@@ -989,9 +996,13 @@ impl PluginHost {
             }
             Ok(value)
         };
+        // Bound the native RPCs, not the opener or close: once a process
+        // exists the reader still owns its cleanup and interactive slot.
         let result = tokio::select! {
-            result = read => result,
+            biased;
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
+            _ = tokio::time::sleep_until(deadline) => Err(crate::adhoc::discovery_timeout()),
+            result = read => require_time().and(result),
         };
         let result = result.map_err(|error| {
             let message = error.message.clone();

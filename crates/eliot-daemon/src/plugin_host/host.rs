@@ -3886,16 +3886,6 @@ impl PluginHost {
         self.state.agent_custodies.authorize_owner(peer).await
     }
 
-    fn spawn_plugin_process(
-        &self,
-        harness: &str,
-        workspace: &Path,
-        scratch: Option<&str>,
-    ) -> Result<OwnedChild> {
-        let command = self.plugin_command(harness, workspace, false, scratch)?;
-        OwnedChild::spawn(command)
-    }
-
     #[expect(
         clippy::disallowed_types,
         reason = "This builds the configured process command for one harness plugin."

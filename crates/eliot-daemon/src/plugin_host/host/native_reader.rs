@@ -51,6 +51,7 @@ pub(super) struct ReaderOpen {
 #[derive(Clone, Copy)]
 enum ReaderPurpose {
     Metadata,
+    AccountQuota { deadline: Instant },
     TaskTurn,
     ExternalDiscovery,
 }
@@ -74,6 +75,27 @@ impl PluginHost {
     ) -> ReaderOpen {
         self.open_reader_with_policy(key, harness, profile, environment, ReaderPurpose::Metadata)
             .await
+    }
+
+    pub(super) async fn open_quota_reader(
+        &self,
+        harness: &str,
+        profile: &Value,
+        environment: &Value,
+        deadline: Instant,
+    ) -> ReaderOpen {
+        let key = AgentKey {
+            id: "quota-read".to_owned(),
+            generation: 0,
+        };
+        self.open_reader_with_policy(
+            &key,
+            harness,
+            profile,
+            environment,
+            ReaderPurpose::AccountQuota { deadline },
+        )
+        .await
     }
 
     pub(super) async fn open_task_turn_reader(
@@ -147,14 +169,34 @@ impl PluginHost {
         }
         let secrets = source_secret_snapshot(profile, environment, known.clone());
         let metadata_secrets = metadata_secret_snapshot(profile, environment, known);
-        // Readers without an agent artifact root keep the inherited
-        // environment; managed scratch applies where it resolves.
-        let scratch = self
-            .ensure_agent_scratch(&key.id, key.generation)
-            .await
-            .ok();
-        let mut child = match self.spawn_plugin_process(harness, &instance_dir, scratch.as_deref())
-        {
+        let quota_deadline = match purpose {
+            ReaderPurpose::AccountQuota { deadline } => Some(deadline),
+            _ => None,
+        };
+        // Account quota has no Agent artifact root. Its synthetic key is
+        // not an Agent ID; no Store lookup can supply managed scratch.
+        let scratch = if quota_deadline.is_some() {
+            None
+        } else {
+            self.ensure_agent_scratch(&key.id, key.generation)
+                .await
+                .ok()
+        };
+        let command = match self.plugin_command(harness, &instance_dir, false, scratch.as_deref()) {
+            Ok(command) => command,
+            Err(error) => {
+                remove_empty_instance_dir(&instance_dir);
+                return ReaderOpen::failed_spawn(error);
+            }
+        };
+        if quota_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            remove_empty_instance_dir(&instance_dir);
+            return ReaderOpen {
+                result: Err(crate::adhoc::discovery_timeout()),
+                cleanup_confirmed: true,
+            };
+        }
+        let mut child = match OwnedChild::spawn(command) {
             Ok(child) => child,
             Err(error) => {
                 remove_empty_instance_dir(&instance_dir);
