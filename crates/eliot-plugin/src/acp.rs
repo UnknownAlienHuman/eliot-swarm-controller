@@ -224,14 +224,9 @@ pub struct InitializeResult {
 }
 
 impl InitializeResult {
-    /// ACP v1 uses `loadSession`; session-capability revisions use `load`.
+    /// ACP v1 requires an explicit `loadSession` before `session/load`.
     pub fn supports_load(&self) -> bool {
         self.agent_capabilities.get("loadSession") == Some(&Value::Bool(true))
-            || self
-                .agent_capabilities
-                .get("sessionCapabilities")
-                .and_then(|capabilities| capabilities.get("load"))
-                .is_some_and(Value::is_object)
     }
 
     /// ACP advertises session resume with an empty capability object.
