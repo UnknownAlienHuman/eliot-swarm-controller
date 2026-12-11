@@ -98,7 +98,10 @@ pub fn declaration() -> HarnessCapabilities {
             route_scope_secret_names: &["CLAUDE_CODE_OAUTH_TOKEN"],
             latest_cmd: true,
             command_refusal: Some(eliot_plugin::capabilities::absolute_native_command_refusal),
-            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+            native_subagents_policy: Some(NativeSubagentsPolicy {
+                default_allowed: true,
+                can_deny: true,
+            }),
             ..ProfileCapabilities::default()
         },
         model_reader: ModelReaderOptions {

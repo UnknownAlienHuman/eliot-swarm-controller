@@ -880,15 +880,16 @@ exposes the catalog per `cwd`. Implementation:
 Verified against installed Codex 0.167.1's generated `ThreadStartParams`
 and `ThreadResumeParams` schemas and upstream tag `rust-v0.167.1`
 (`0a94398fa60c4fac0e7659e4213a0a36e613dd46`), 2026-11-16.
-When the frozen profile carries `native_subagents = "deny"` (the default
-when the setting is omitted, independent of `child_profiles`), every
+When the frozen profile carries `native_subagents = "deny"`, every
 `thread/start` and `thread/resume`
 sends dotted keys `agents.enabled=false`, `features.multi_agent=false`
 and `features.multi_agent_v2=false` in its `config` object. The same three
 overrides precede `app-server` as process `-c` flags, including enumeration
 probes. The thread overlay applies even without an explicit effort; an
 omitted effort still preserves the native default. `allow` adds no native
-subagent overrides and preserves native configuration.
+subagent overrides and preserves native configuration. Newly resolved profiles
+with the setting omitted use `allow`, including ad-hoc launches. Existing
+frozen snapshots, explicit saved denial and restricted provider probes are unchanged.
 
 The feature flags alone do not enforce deny: model metadata can select a
 multi-agent backend before the legacy `multi_agent` feature is consulted.

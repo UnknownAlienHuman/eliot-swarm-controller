@@ -88,15 +88,14 @@ fn ensure_bootstrap_settings(
             let Some(profile) = profiles.get_mut(&manager) else {
                 continue;
             };
-            // Record an explicit denial only when this harness can enforce it.
-            // A Muse or Antigravity fallback keeps the field omitted, whose
-            // capability default accurately preserves its native behavior.
-            let can_deny_native_subagents = profile
+            // Keep the legacy seed only for adapters whose default still
+            // denies. Native-default profiles leave this setting omitted.
+            let seeds_native_subagents_deny = profile
                 .get("harness")
                 .and_then(Value::as_str)
                 .and_then(crate::harness_capabilities::native_subagents_policy)
-                .is_some_and(|policy| policy.can_deny);
-            if can_deny_native_subagents {
+                .is_some_and(|policy| policy.can_deny && !policy.default_allowed);
+            if seeds_native_subagents_deny {
                 profile["native_subagents"] = json!("deny");
             }
             profile["child_profiles"] = json!(workers);
