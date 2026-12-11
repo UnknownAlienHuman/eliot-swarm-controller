@@ -1672,6 +1672,31 @@ impl OpenCodePlugin {
             Some(daemon) => peer.clone().following(daemon),
             None => peer.clone(),
         };
+        let mut swarm_environment = parsed.swarm_mcp_environment.clone();
+        let token_name = "ELIOT_AGENT_TOKEN";
+        // This only changes the generated file. Never inject a credential
+        // into serve: use the reference only for the same canonical token
+        // already passed to its native environment. Keep the resolved values
+        // in ParsedStart for the existing effective transport proof.
+        if parsed.remote_mcp.is_none()
+            && !parsed.goal_audit_read_only
+            && parsed.params.pass_agent_identity_to_shell == Some(true)
+            && parsed.params.mcp_environment.is_some()
+            && let Some(token) =
+                eliot_plugin::native_cli::unique_environment_value(&parsed.environment, token_name)
+            && parsed
+                .environment
+                .iter()
+                .any(|(name, _)| name == token_name)
+            && token.to_str().is_some_and(|token| {
+                !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            })
+            && let Some((_, config_token)) = swarm_environment
+                .iter_mut()
+                .find(|(name, value)| name == token_name && value.as_os_str() == token)
+        {
+            *config_token = OsString::from(RemoteAgentMcp::TOKEN_REFERENCE);
+        }
         let mut native_pid = None;
         let server = match OwnedServer::spawn(
             ServerLaunch {
@@ -1700,7 +1725,7 @@ impl OpenCodePlugin {
                     .cloned(),
                 swarm_executable: parsed.swarm_executable.clone(),
                 swarm_data_dir: parsed.swarm_data_dir.clone(),
-                swarm_environment: parsed.swarm_mcp_environment.clone(),
+                swarm_environment,
                 remote_mcp: parsed.remote_mcp.clone(),
                 native_subagents: parsed.native_subagents.clone(),
                 goal_audit_read_only: parsed.goal_audit_read_only,
