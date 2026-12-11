@@ -1547,12 +1547,7 @@ impl Router {
         // A switch that requests neither a workspace nor a branch keeps its
         // source checkout: reuse was selected before preparation, so no
         // worktree is minted even under the automatic policy.
-        if request
-            .args
-            .as_object_mut()
-            .and_then(|args| args.remove("switch_reuse_source_checkout"))
-            .is_some()
-        {
+        if routing.switch_source.is_some() && routing.switch_reuse_source_checkout {
             self.freeze_project_command_guards(request).await?;
             return Ok(None);
         }
@@ -2963,6 +2958,7 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "frozen_setup",
         "setup",
         "target_generation",
+        "switch_reuse_source_checkout",
         // Switch-only markers the worker sets after preparation; a launch
         // caller can never carry a verified target revision or a retained
         // blank scope past admission.
