@@ -4123,7 +4123,7 @@ async fn read_backward_page(
     session_id: &str,
     cursor: Option<String>,
 ) -> Result<NativeViewPageResult> {
-    read_view_page(client, session_id, "backward", cursor).await
+    read_view_page(client, session_id, "backward", cursor, None).await
 }
 
 async fn read_start_by_command(
@@ -4132,11 +4132,14 @@ async fn read_start_by_command(
     command_id: &str,
     deadline: Instant,
 ) -> Option<String> {
-    let page = tokio::time::timeout_at(deadline, read_backward_page(client, session_id, None))
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let page = read_view_page(client, session_id, "backward", None, Some(deadline))
         .await
-        .ok()?
         .ok()?;
-    page.events
+    let turn = page
+        .events
         .into_iter()
         .filter(|event| event.method == "turn/started")
         .filter_map(|event| {
@@ -4147,7 +4150,14 @@ async fn read_start_by_command(
                 && event.command_id == command_id
                 && !event.turn_id.trim().is_empty()
         })
-        .map(|event| event.turn_id)
+        .map(|event| event.turn_id);
+    // A matching frame observed after the current readback deadline cannot
+    // settle this attempt.
+    if Instant::now() >= deadline {
+        None
+    } else {
+        turn
+    }
 }
 
 async fn read_view_page(
@@ -4155,6 +4165,7 @@ async fn read_view_page(
     session_id: &str,
     direction: &str,
     cursor: Option<String>,
+    deadline: Option<Instant>,
 ) -> Result<NativeViewPageResult> {
     let params = NativeViewPageParams {
         session_id: session_id.to_owned(),
@@ -4162,6 +4173,8 @@ async fn read_view_page(
         direction: Some(direction.to_owned()),
         cursor,
     };
+    let page_deadline = Instant::now() + RPC_TIMEOUT;
+    let deadline = deadline.map_or(page_deadline, |deadline| deadline.min(page_deadline));
     serde_json::from_value(
         client
             .call(
@@ -4172,7 +4185,7 @@ async fn read_view_page(
                         "Muse view/page params could not be encoded",
                     )
                 })?,
-                Instant::now() + RPC_TIMEOUT,
+                deadline,
             )
             .await?,
     )
@@ -4207,8 +4220,14 @@ async fn read_effective_reasoning_effort(
     session_id: &str,
     start_cursor: &str,
 ) -> Result<Option<String>> {
-    let response =
-        read_view_page(client, session_id, "forward", Some(start_cursor.to_owned())).await?;
+    let response = read_view_page(
+        client,
+        session_id,
+        "forward",
+        Some(start_cursor.to_owned()),
+        None,
+    )
+    .await?;
     for event in response.events.iter().rev() {
         if event.method.as_str() != "session/reasoningEffortChanged" {
             continue;
