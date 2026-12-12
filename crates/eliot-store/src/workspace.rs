@@ -1155,6 +1155,14 @@ pub(super) fn workspace_paths_overlap(first: &str, second: &str) -> bool {
 }
 
 pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) -> Result<()> {
+    require_managed_path_ready_for(connection, path, None)
+}
+
+fn require_managed_path_ready_for(
+    connection: &Connection,
+    path: &str,
+    setup_owner: Option<i64>,
+) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(connection, path)?;
     // During unresolved removal an Agent rooted above the worktree can
     // still write into it. Other preparation phases gate only descendants.
@@ -1164,11 +1172,12 @@ pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) ->
                      OR (phase = 'unknown' AND json_extract(outcome, '$.stage') = 'removal')
                      THEN 1 ELSE 0 END
              FROM workspaces
-             WHERE phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1",
+             WHERE (phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1)
+               AND (?1 IS NULL OR agent <> ?1)",
         )
         .map_err(sql_error!())?;
     let roots = statement
-        .query_map([], |row| {
+        .query_map([setup_owner], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
         })
         .map_err(sql_error!())?;
@@ -1549,12 +1558,26 @@ pub(super) fn require_workspace_sources_ready(
     setup: &[core::WorkspaceSetup],
     index: usize,
 ) -> Result<()> {
-    require_managed_path_ready(connection, repo_path)?;
-    for entry in setup.iter().skip(index) {
-        require_managed_path_ready(connection, &entry.program.canonical_path)?;
+    require_workspace_sources_ready_for(
+        connection,
+        repo_path,
+        &setup[index.min(setup.len())..],
+        None,
+    )
+}
+
+fn require_workspace_sources_ready_for(
+    connection: &Connection,
+    repo_path: &str,
+    setup: &[core::WorkspaceSetup],
+    setup_owner: Option<i64>,
+) -> Result<()> {
+    require_managed_path_ready_for(connection, repo_path, setup_owner)?;
+    for entry in setup {
+        require_managed_path_ready_for(connection, &entry.program.canonical_path, setup_owner)?;
         for arg in &entry.args {
             if let WorkspaceSetupArg::File(file) = arg {
-                require_managed_path_ready(connection, &file.canonical_path)?;
+                require_managed_path_ready_for(connection, &file.canonical_path, setup_owner)?;
             }
         }
     }
@@ -3511,9 +3534,46 @@ impl Store {
             .as_ref()
             .and_then(|value| value.get("resume_previous"))
             .cloned();
-        if matches!(&action, WorkspaceAction::Begin(_)) {
-            project_assignment::check_dispatch(&tx, &command)?;
-        }
+        let action = match action {
+            WorkspaceAction::Begin(index) => {
+                project_assignment::check_dispatch(&tx, &command)?;
+                if workspace.phase == WorkspacePhase::SetupRunning {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "setup entry already has a running marker; never spawn it again",
+                    ));
+                }
+                if workspace.phase != WorkspacePhase::SetupReady
+                    || index != workspace.setup_index
+                    || index >= workspace.frozen_setup.len()
+                    || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
+                {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "setup requires the exact next unperformed entry",
+                    ));
+                }
+                // The exact SetupReady owner can read its own checkout;
+                // every other managed ancestor and cache fence still applies.
+                match require_workspace_sources_ready_for(
+                    &tx,
+                    &workspace.repo_path,
+                    std::slice::from_ref(&workspace.frozen_setup[index]),
+                    Some(agent_num),
+                ) {
+                    Ok(()) => WorkspaceAction::Begin(index),
+                    Err(error) if error.code == ErrorCode::BadState => WorkspaceAction::Setup(
+                        index,
+                        WorkspaceSetupOutcome::NotStarted {
+                            code: "setup_source_not_ready".to_owned(),
+                            message: error.message.to_string(),
+                        },
+                    ),
+                    Err(error) => return Err(error),
+                }
+            }
+            other => other,
+        };
         let mut marker = match &action {
             WorkspaceAction::Creation(outcome) => {
                 json!({"stage": "creation", "reuse": reuse, "result": outcome})
@@ -3934,25 +3994,7 @@ impl Store {
                     }
                 }
             }
-            WorkspaceAction::Begin(index) => {
-                if workspace.phase == WorkspacePhase::SetupRunning {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "setup entry already has a running marker; never spawn it again",
-                    ));
-                }
-                if workspace.phase != WorkspacePhase::SetupReady
-                    || index != workspace.setup_index
-                    || index >= workspace.frozen_setup.len()
-                    || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
-                {
-                    return Err(Error::new(
-                        ErrorCode::BadState,
-                        "setup requires the exact next unperformed entry",
-                    ));
-                }
-                workspace.phase = WorkspacePhase::SetupRunning;
-            }
+            WorkspaceAction::Begin(_) => workspace.phase = WorkspacePhase::SetupRunning,
             WorkspaceAction::Setup(index, outcome) => {
                 let not_started = matches!(&outcome, WorkspaceSetupOutcome::NotStarted { .. });
                 if !(workspace.phase == WorkspacePhase::SetupRunning
