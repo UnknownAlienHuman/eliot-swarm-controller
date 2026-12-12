@@ -309,11 +309,10 @@ async fn run_update(
         preflight_store(&startup_path, &previous_binary, None).await?;
     }
     preflight_store(&startup_path, &launch_binary, None).await?;
-    // Refuse before quiesce while the old daemon still serves: it cannot
-    // drain an offline retained backup, so pending journal turns there would
-    // fail the candidate at startup after cutover. Read-only; backup proofs
-    // and append/replay coordinates are untouched.
+    // Before quiescing, check the live Store and any retained backups that
+    // would block a journal conversion. Startup rechecks before rewriting.
     require_update_journal_drain(&startup_path)
+        .await
         .map_err(|error| Failure::new(2, format!("Store update refused: {}", error.message)))?;
     if binary_sha256(&previous_binary).map_err(Failure::for_read)? != previous_hash {
         return Err(Failure::new(2, "previous binary changed during preflight"));

@@ -1032,6 +1032,17 @@ struct JournalRef<'a> {
 
 /// Convert drained Task journals without interpreting report text as turn keys.
 pub(crate) async fn retire_legacy_agent_journals(data_root: &Path) -> Result<usize> {
+    legacy_agent_journal_conversion(data_root, true).await
+}
+
+/// Check retained backups only when the same startup inventory finds a rewrite.
+pub(crate) async fn check_legacy_agent_journal_backups(data_root: &Path) -> Result<()> {
+    legacy_agent_journal_conversion(data_root, false)
+        .await
+        .map(|_| ())
+}
+
+async fn legacy_agent_journal_conversion(data_root: &Path, apply: bool) -> Result<usize> {
     let Some(root) = crate::work_truth_repo::find(data_root).await? else {
         return Ok(0);
     };
@@ -1147,6 +1158,9 @@ pub(crate) async fn retire_legacy_agent_journals(data_root: &Path) -> Result<usi
         }
         if !backups_checked {
             crate::update_backup::require_legacy_journal_backups_drained(data_root)?;
+            if !apply {
+                return Ok(0);
+            }
             backups_checked = true;
         }
         for batch in updates.chunks(512) {

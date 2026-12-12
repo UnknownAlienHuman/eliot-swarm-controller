@@ -33,8 +33,8 @@ pub use crate::update_backup::{
     LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck, RollbackReaders,
     STORE_REPLACEMENT_PROTOCOL, check_rollback_readers, check_update_store_copy,
     copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
-    lock_update_publication, require_update_journal_drain, restore_update_backup,
-    update_backup_path, verify_update_backup, verify_update_unpublished,
+    lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use eliot_client::DaemonInfo;
 #[cfg(target_os = "linux")]
@@ -45,6 +45,15 @@ use eliot_client::process::birth_time;
 pub use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
 pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = Store::RESTART_CONTINUATION_BRIEF_SCHEMA;
+
+/// Before quiescing, check the live Store and any backups needed by journal conversion.
+pub async fn require_update_journal_drain(root: &Path) -> Result<()> {
+    let data = DataDir::open_existing(root)?;
+    Store::open_read_only(&data.path().join("eliot.db"))?
+        .require_legacy_journal_drained()
+        .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
+    crate::work_truth::check_legacy_agent_journal_backups(data.path()).await
+}
 
 pub fn continue_after_restart(path: &Path) -> Result<bool> {
     Ok(crate::config::load_daemon_config(path)?.on_restart == crate::config::OnRestart::Continue)
