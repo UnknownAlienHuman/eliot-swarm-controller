@@ -359,7 +359,7 @@ impl DesktopApp {
         self.chat.decisions = None;
         self.chat.decisions_facts = None;
         self.chat.decisions_error = None;
-        self.chat.holds = None;
+        self.chat.hold_scope = None;
         self.chat.decision_at = 0;
         self.chat.decide_reason.clear();
         self.alert = None;

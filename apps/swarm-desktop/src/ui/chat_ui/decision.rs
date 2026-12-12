@@ -79,6 +79,18 @@ fn choice_words(choice: &str) -> String {
     }
 }
 
+impl HoldTarget {
+    fn unique_scope(&self, holds: Vec<eliot_core::ProviderHold>) -> Option<String> {
+        let mut matching = holds.into_iter().filter(|hold| {
+            hold.kind == self.kind
+                && hold.held_since == self.held_since
+                && hold.updated_at == self.updated_at
+        });
+        let scope = matching.next()?.scope;
+        matching.next().is_none().then_some(scope)
+    }
+}
+
 impl DesktopApp {
     /// The decision panel's items: the open Agent's pending requests, then
     /// its unconfirmed outcomes from `owner.inbox`.
@@ -254,24 +266,49 @@ impl DesktopApp {
     /// the hold's scope while it is held (`provider.holds`, owner-only),
     /// which the strip's corrective choices clear.
     pub(super) fn read_conversation_extras(&mut self, context: &ComponentContext<Self>) {
-        let (Some(agent), Some(detail), Ok(data_dir)) = (
-            self.selected_agent_id(),
-            self.chat.detail.clone(),
-            self.data_dir.clone(),
-        ) else {
+        let (Ok(_), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
             return;
         };
         self.read_goal(context);
         self.read_decisions(context);
-        if detail.provider_hold.is_some() {
+        if let Some(target) = self.hold_target() {
+            self.chat.hold_read_seq += 1;
+            let seq = self.chat.hold_read_seq;
             let _task = context.spawn_background(move |_| {
-                let read = client::block_on(crate::config_client::provider_holds(&data_dir))
-                    .map(|reply| reply.holds)
-                    .map_err(|error| error.user_message());
-                Message::Chat(ChatMsg::HoldsRead(agent, read))
+                let scope = client::block_on(crate::config_client::provider_holds(&data_dir))
+                    .ok()
+                    .and_then(|reply| target.unique_scope(reply.holds));
+                Message::Chat(ChatMsg::HoldsRead(target, seq, scope))
             });
         } else {
-            self.chat.holds = None;
+            self.chat.hold_scope = None;
+        }
+    }
+
+    fn hold_target(&self) -> Option<HoldTarget> {
+        let detail = self.bound_detail().ok()?;
+        let hold = detail.provider_hold.as_ref()?;
+        Some(HoldTarget {
+            conversation: ConversationTarget {
+                agent: detail.agent.clone(),
+                generation: detail.generation,
+                epoch: self.chat.epoch,
+            },
+            kind: hold.kind,
+            held_since: hold.held_since,
+            updated_at: hold.updated_at,
+        })
+    }
+
+    pub(super) fn take_hold_scope(&mut self, target: HoldTarget, seq: u64, scope: Option<String>) {
+        if self.hold_target().as_ref() == Some(&target)
+            && self
+                .chat
+                .hold_scope
+                .as_ref()
+                .is_none_or(|(_, applied, _)| seq > *applied)
+        {
+            self.chat.hold_scope = Some((target, seq, scope));
         }
     }
 
@@ -399,19 +436,11 @@ impl DesktopApp {
     /// with the same kind, start and update (the Agent row carries no
     /// scope); `None` unless exactly one matches.
     fn hold_scope(&self) -> Option<String> {
-        let agent = self.selected_agent_id()?;
-        let hold = self.bound_detail().ok()?.provider_hold.as_ref()?;
-        let (read, holds) = self.chat.holds.as_ref()?;
-        if *read != agent {
+        let (target, _, scope) = self.chat.hold_scope.as_ref()?;
+        if self.hold_target().as_ref() != Some(target) {
             return None;
         }
-        let mut matching = holds.as_ref().ok()?.iter().filter(|candidate| {
-            candidate.kind == hold.kind
-                && candidate.held_since == hold.held_since
-                && candidate.updated_at == hold.updated_at
-        });
-        let scope = matching.next()?.scope.clone();
-        matching.next().is_none().then_some(scope)
+        scope.clone()
     }
 
     /// The decision panel (`DecisionPanel`) in the composer's place: the
