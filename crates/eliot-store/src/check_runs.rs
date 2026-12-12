@@ -1264,28 +1264,40 @@ impl Store {
             if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(None);
             }
+            // A changed key or a cached pass cannot close this Attempt's scanner.
+            let running: Option<String> = db!(tx.query_row(
+                "SELECT id FROM check_runs
+                 WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
+                   AND status='running'
+                 ORDER BY started_at,id LIMIT 1",
+                params![scope.task,scope.rev,scope.r#gen,scope.attempt_id],
+                |row| row.get(0),
+            ).optional());
+            if let Some(id) = running {
+                return Ok(Some(SecretScanWork::Interrupted(id)));
+            }
             if clean_secret_scan_receipt_on(tx, key)?.is_some() {
                 return Ok(Some(SecretScanWork::Settled(SecretScanOutcome::Passed)));
             }
             let subject_key = secret_scan_subject_key(key)?;
-            let previous: Option<(String, String)> = db!(tx.query_row(
-                "SELECT id,status FROM check_runs
+            let previous: Option<String> = db!(tx.query_row(
+                "SELECT status FROM check_runs
                  WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
-                   AND subject_key=?5 AND status IN ('running','failed','error')
+                   AND subject_key=?5 AND status IN ('failed','error')
                  ORDER BY attempt_n DESC LIMIT 1",
                 params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key],
-                |row| Ok((row.get(0)?,row.get(1)?)),
+                |row| row.get(0),
             ).optional());
-            if let Some((id, status)) = previous {
+            if let Some(status) = previous {
                 let cloud_retry = status == "error"
                     && state.status == TaskStatus::Held
                     && state.held_reason.as_deref() == Some("infra:cloud_import");
                 if !cloud_retry {
-                    return Ok(Some(match status.as_str() {
-                        "running" => SecretScanWork::Interrupted(id),
-                        "failed" => SecretScanWork::Settled(SecretScanOutcome::Finding),
-                        _ => SecretScanWork::Settled(SecretScanOutcome::Unavailable),
-                    }));
+                    return Ok(Some(SecretScanWork::Settled(if status == "failed" {
+                        SecretScanOutcome::Finding
+                    } else {
+                        SecretScanOutcome::Unavailable
+                    })));
                 }
             }
             let id = format!("secret-scan-{id}");
