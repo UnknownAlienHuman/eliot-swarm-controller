@@ -78,12 +78,63 @@ struct PublicationSlot {
     allow_unprompted_fifo: bool,
 }
 
+struct SaturatedWake {
+    event: eliot_core::Event,
+    // Only the exact dispatched Step identity can consume a retained approval.
+    merge_step: Option<String>,
+}
+
 fn take_saturated_wake(
-    pending: &mut Option<eliot_core::Event>,
+    pending: &mut Option<SaturatedWake>,
     running: usize,
     periodic_due: bool,
-) -> Option<eliot_core::Event> {
+) -> Option<SaturatedWake> {
     pending.take_if(|_| running < MAX_REPOSITORIES && !periodic_due)
+}
+
+fn consume_dispatched_merge_wake(pending: &mut Option<SaturatedWake>, work: &TaskPublicationWork) {
+    if let TaskPublicationWork::Step { id, .. } | TaskPublicationWork::ApprovedMerge { id, .. } =
+        work
+    {
+        let _ = pending.take_if(|wake| wake.merge_step.as_ref() == Some(id));
+    }
+}
+
+// The caller has just re-read the exact Store Gate; this only chooses its slot.
+fn place_approved_merge_wake(
+    running: &mut HashMap<String, PublicationSlot>,
+    pending: &mut Option<SaturatedWake>,
+    work: TaskPublicationWork,
+    fresh: bool,
+) -> Option<TaskPublicationWork> {
+    let TaskPublicationWork::ApprovedMerge {
+        id,
+        common_dir,
+        event,
+    } = work
+    else {
+        return None;
+    };
+    if let Some(slot) = running.get_mut(&common_dir) {
+        if fresh {
+            slot.approved_merge_wake = Some(event);
+        }
+        return None;
+    }
+    if running.len() >= MAX_REPOSITORIES {
+        *pending = Some(SaturatedWake {
+            event: *event,
+            merge_step: Some(id),
+        });
+        return None;
+    }
+    let work = TaskPublicationWork::ApprovedMerge {
+        id,
+        common_dir,
+        event,
+    };
+    consume_dispatched_merge_wake(pending, &work);
+    Some(work)
 }
 
 fn candidate_wake_slot(
@@ -128,13 +179,14 @@ impl Router {
         while !*shutdown.borrow() {
             // Don't let a steady stream of deferred candidates steal every
             // vacancy from the periodic scan (including origin recovery).
-            if let Some(event) = take_saturated_wake(
+            if let Some(wake) = take_saturated_wake(
                 &mut saturated_wake,
                 running.len(),
                 Instant::now() >= next_check,
             ) {
                 self.admit_publication_wake(
-                    event,
+                    wake.event,
+                    false,
                     &mut saturated_wake,
                     &shutdown,
                     &mut workers,
@@ -163,6 +215,7 @@ impl Router {
                         && work.repository_and_recovery().0 == repository
                         && !publication_stopping(&shutdown)
                     {
+                        consume_dispatched_merge_wake(&mut saturated_wake, &work);
                         self.spawn_publication_work(work, None, true, &shutdown, &mut workers, &mut running);
                         continue;
                     }
@@ -202,30 +255,13 @@ impl Router {
                     }
                 }
                 received = events.recv(), if events_open => match received {
-                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green" | "task.owner_resumed")
-                        && event.source == "daemon"
-                        && !publication_stopping(&shutdown) =>
-                    {
+                    Ok(event) if matches!(
+                        event.kind.as_str(),
+                        "task.review_accepted" | "task.checks_green" | "task.owner_resumed" | "task.gate_approved"
+                    ) && event.source == "daemon" && !publication_stopping(&shutdown) => {
                         self.admit_publication_wake(
-                            event, &mut saturated_wake, &shutdown, &mut workers, &mut running,
+                            event, true, &mut saturated_wake, &shutdown, &mut workers, &mut running,
                         ).await;
-                    }
-                    Ok(event) if event.kind == "task.gate_approved" && event.source == "daemon"
-                        && !publication_stopping(&shutdown) =>
-                    {
-                        if let Ok(Some(work)) = self.approved_merge_work(Box::new(event)).await
-                            && !publication_stopping(&shutdown)
-                        {
-                            let (repository, _) = work.repository_and_recovery();
-                            if let Some(slot) = running.get_mut(repository) {
-                                if let TaskPublicationWork::ApprovedMerge { event, .. } = work {
-                                    slot.approved_merge_wake = Some(event);
-                                }
-                            } else if running.len() < MAX_REPOSITORIES {
-                                self.spawn_publication_work(work, None, true,
-                                    &shutdown, &mut workers, &mut running);
-                            }
-                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                     _ => {}
@@ -233,7 +269,7 @@ impl Router {
                 () = tokio::time::sleep_until(next_check) => {
                     self.schedule_publication(
                         &shutdown, &mut workers, &mut running, &mut last_repository,
-                        &mut last_recovery_repository,
+                        &mut last_recovery_repository, &mut saturated_wake,
                     ).await?;
                     next_check = Instant::now() + RECHECK_INTERVAL;
                 }
@@ -250,12 +286,25 @@ impl Router {
     async fn admit_publication_wake(
         &self,
         event: eliot_core::Event,
-        saturated_wake: &mut Option<eliot_core::Event>,
+        fresh: bool,
+        saturated_wake: &mut Option<SaturatedWake>,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
     ) {
         if publication_stopping(shutdown) {
+            return;
+        }
+        if event.kind == "task.gate_approved" {
+            let Ok(Some(work)) = self.approved_merge_work(Box::new(event)).await else {
+                return;
+            };
+            if publication_stopping(shutdown) {
+                return;
+            }
+            if let Some(work) = place_approved_merge_wake(running, saturated_wake, work, fresh) {
+                self.spawn_publication_work(work, None, true, shutdown, workers, running);
+            }
             return;
         }
         let mut deferred = false;
@@ -270,7 +319,10 @@ impl Router {
         if deferred {
             // The existing FIFO proof is re-read on release. Distinct older
             // hints still have the ordinary scheduled reconciliation.
-            *saturated_wake = Some(event);
+            *saturated_wake = Some(SaturatedWake {
+                event,
+                merge_step: None,
+            });
         }
         if let Ok(Some((work, candidate, ticket))) = work
             && !publication_stopping(shutdown)
@@ -309,6 +361,7 @@ impl Router {
         running: &mut HashMap<String, PublicationSlot>,
         last_repository: &mut Option<String>,
         last_recovery_repository: &mut Option<String>,
+        saturated_wake: &mut Option<SaturatedWake>,
     ) -> Result<()> {
         let (recovery, work) = {
             let mut store = self.inner.store.lock().await;
@@ -328,7 +381,7 @@ impl Router {
             )
         };
         for work in recovery.into_iter().chain(work) {
-            if running.len() >= MAX_REPOSITORIES {
+            if publication_stopping(shutdown) || running.len() >= MAX_REPOSITORIES {
                 break;
             }
             let (repository, recovering) = work.repository_and_recovery();
@@ -345,6 +398,8 @@ impl Router {
             if !recovering {
                 *last_repository = Some(repository.to_owned());
             }
+            // This worker now owns the exact Step, even if it makes no progress.
+            consume_dispatched_merge_wake(saturated_wake, &work);
             self.spawn_publication_work(work, None, true, shutdown, workers, running);
         }
         Ok(())
