@@ -1741,6 +1741,15 @@ impl Monitor {
         self.read_at_ms = Some(read_at_ms);
     }
 
+    /// The cached generation for this exact selection unless a new read was requested.
+    pub fn cached_detail_generation(&self, selected: Option<&str>, force: bool) -> Option<i64> {
+        self.detail
+            .as_ref()
+            .map(|detail| &detail.read.agent.agent)
+            .filter(|agent| !force && selected == Some(agent.id.as_str()))
+            .map(|agent| agent.generation)
+    }
+
     fn take_detail(&mut self, result: Result<DetailRead, String>, read_at_ms: i64) {
         self.detail_errors.clear();
         let mut read = match result {
@@ -1824,6 +1833,26 @@ enum Read {
     Tree(String, Result<AgentListResponse, String>),
     Loss((String, i64), Result<DiagnoseResponse, String>),
     Cancelled,
+}
+
+async fn detail_after_agent_read<F>(
+    read: AgentGetResponse,
+    cached_generation: Option<i64>,
+    read_auxiliary: impl FnOnce(AgentGetResponse) -> F,
+) -> Read
+where
+    F: Future<Output = Read>,
+{
+    if cached_generation == Some(read.agent.generation) {
+        return Read::Detail(Box::new(Ok(DetailRead {
+            agent: read,
+            usage: Err(String::new()),
+            diagnosis: Err(String::new()),
+            mail: Err(String::new()),
+            fresh: false,
+        })));
+    }
+    read_auxiliary(read).await
 }
 
 /// The attention reports after `cursor` (or, on the first read, from
@@ -1968,9 +1997,9 @@ pub struct RefreshPlan {
     /// (now and then) the stopped rows.
     pub fleet: bool,
     pub selected: Option<String>,
-    /// Read the selected Agent's usage and diagnosis too (its selection or
-    /// generation changed); else only `agent.get`.
-    pub detail_full: bool,
+    /// Generation whose auxiliary detail is cached for `selected`;
+    /// `None` forces a full read.
+    pub cached_detail_generation: Option<i64>,
     pub stopped: bool,
     pub attention_cursor: Option<i64>,
     /// Lost or failed generations whose loss origin to read.
@@ -1989,7 +2018,7 @@ pub async fn refresh(
     let RefreshPlan {
         fleet,
         selected,
-        detail_full,
+        cached_detail_generation,
         stopped,
         attention_cursor,
         losses,
@@ -2036,40 +2065,34 @@ pub async fn refresh(
                 Ok(read) => read,
                 Err(error) => return Read::Detail(Box::new(Err(error.to_string()))),
             };
-            if !detail_full {
-                return Read::Detail(Box::new(Ok(DetailRead {
+            detail_after_agent_read(read, cached_detail_generation, |read| async move {
+                if cancelled() {
+                    return Read::Cancelled;
+                }
+                let usage = client::usage_summary(data_dir, &agent)
+                    .await
+                    .map_err(|error| error.to_string());
+                if cancelled() {
+                    return Read::Cancelled;
+                }
+                let diagnosis = client::diagnose(data_dir, &agent)
+                    .await
+                    .map_err(|error| error.to_string());
+                if cancelled() {
+                    return Read::Cancelled;
+                }
+                let mail = client::mail_inbox(data_dir, &agent, MAIL_ROWS)
+                    .await
+                    .map_err(|error| error.to_string());
+                Read::Detail(Box::new(Ok(DetailRead {
                     agent: read,
-                    usage: Err(String::new()),
-                    diagnosis: Err(String::new()),
-                    mail: Err(String::new()),
-                    fresh: false,
-                })));
-            }
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let usage = client::usage_summary(data_dir, &agent)
-                .await
-                .map_err(|error| error.to_string());
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let diagnosis = client::diagnose(data_dir, &agent)
-                .await
-                .map_err(|error| error.to_string());
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let mail = client::mail_inbox(data_dir, &agent, MAIL_ROWS)
-                .await
-                .map_err(|error| error.to_string());
-            Read::Detail(Box::new(Ok(DetailRead {
-                agent: read,
-                usage,
-                diagnosis,
-                mail,
-                fresh: true,
-            })))
+                    usage,
+                    diagnosis,
+                    mail,
+                    fresh: true,
+                })))
+            })
+            .await
         }));
     }
     if let Some(root) = tree {
@@ -2204,5 +2227,83 @@ pub fn read_status(read_at_ms: Option<i64>, now_ms: i64) -> Option<String> {
         last_read_label(read)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod monitor_detail_refresh_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn agent_read(generation: i64) -> AgentGetResponse {
+        let mut agent = eliot_core::Agent::new("fixture-agent", "project", "harness", "profile", 0);
+        agent.generation = generation;
+        let mut response = serde_json::to_value(agent).unwrap();
+        response["observation"] =
+            serde_json::to_value(ObservationView::unavailable("not_observed")).unwrap();
+        response["source_states"] = json!([]);
+        serde_json::from_value(response).unwrap()
+    }
+
+    fn auxiliary(read: AgentGetResponse) -> Read {
+        Read::Detail(Box::new(Ok(DetailRead {
+            agent: read,
+            usage: Err("not needed in fixture".to_owned()),
+            diagnosis: Err("not needed in fixture".to_owned()),
+            mail: Ok(eliot_core::api::MailInboxResponse {
+                deliveries: vec![],
+                next: None,
+            }),
+            fresh: true,
+        })))
+    }
+
+    fn apply_detail(monitor: &mut Monitor, reply: Read, at: i64) {
+        let Read::Detail(detail) = reply else {
+            panic!("expected agent detail fixture");
+        };
+        monitor.take_detail(*detail, at);
+    }
+
+    #[tokio::test]
+    async fn selected_detail_reloads_after_generation_change_without_fleet_rows() {
+        let mut monitor = Monitor::default();
+        let selected = Some("fixture-agent");
+        apply_detail(&mut monitor, auxiliary(agent_read(7)), 10);
+        assert!(monitor.rows.is_empty());
+        assert_eq!(monitor.cached_detail_generation(selected, false), Some(7));
+        assert_eq!(monitor.cached_detail_generation(Some("other"), false), None);
+        assert_eq!(monitor.cached_detail_generation(selected, true), None);
+
+        let mut calls = 0;
+        let generation_eight = detail_after_agent_read(
+            agent_read(8),
+            monitor.cached_detail_generation(selected, false),
+            |read| {
+                calls += 1;
+                std::future::ready(auxiliary(read))
+            },
+        )
+        .await;
+        assert_eq!(calls, 1);
+        apply_detail(&mut monitor, generation_eight, 20);
+        let detail = monitor.detail.as_ref().unwrap();
+        assert_eq!(detail.read.agent.agent.generation, 8);
+        assert!(detail.read.mail.is_ok());
+        assert_eq!(detail.usage_ms, 20);
+
+        let same_generation = detail_after_agent_read(
+            agent_read(8),
+            monitor.cached_detail_generation(selected, false),
+            |_| async {
+                panic!("same-generation detail must not read auxiliary data");
+            },
+        )
+        .await;
+        apply_detail(&mut monitor, same_generation, 30);
+        let detail = monitor.detail.as_ref().unwrap();
+        assert!(detail.read.mail.is_ok());
+        assert_eq!(detail.identity_ms, 30);
+        assert_eq!(detail.usage_ms, 20);
     }
 }
