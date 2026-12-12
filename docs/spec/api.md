@@ -340,10 +340,11 @@ Local stdio authenticated as Owner additionally exposes `swarm_task_edit` with
 `scope`, `constraint`). This convenience adapter reads the definition and builds
 the existing complete `task.edit` request. It is absent from Agent, Task Attempt and remote HTTP
 tool lists. Its Owner receipt lookup uses `task.edit.get` before rebuilding a
-request. Keep the original ID and field arguments together: this lookup currently
-checks the bound method and Task, but does not compare changed field arguments
-against the original edit. For automation that needs payload-conflict validation,
-retain a complete `task.edit` request and call it through `swarm_run`.
+request. Keep the original ID, optional revision and field arguments together.
+The receipt must match the original field intent and its control journal
+acknowledgment. A different patch under the same ID is a conflict. An older
+receipt without the original intent can be read without that intent, but cannot
+prove the patch is a repeat and must not cause another edit.
 
 Clients configure the stdio server using their native project-scoped configuration, such as
 an Antigravity workspace plugin (`.agents/plugins/eliot-swarm/plugin.json` + `mcp_config.json`).

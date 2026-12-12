@@ -36,8 +36,9 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// version 4 retains the bound launch's check policy on replay. Version 5
 /// finishes restart-clean Workspace release, version 6 verifies detached
 /// Workspace custody, and version 7 supports both capabilities. The two
-/// single-capability readers are deliberately not interchangeable.
-pub const CONTROL_READER_VERSION: u8 = 6;
+/// single-capability readers are deliberately not interchangeable. Reader 8
+/// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
+pub const CONTROL_READER_VERSION: u8 = 8;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1887,7 +1888,7 @@ struct FrozenControlSubmission {
 /// its frozen shape and replays its method. A reader without a frozen shape
 /// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
-    match reader {
+    let reads_v1 = match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && record
@@ -1896,7 +1897,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     .is_none_or(serde_json::Value::is_null)
                 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1..=7 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=8 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (reader >= 4
                     || record
@@ -1909,7 +1910,25 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     || READER_ZERO_METHODS.contains(&record.method.as_str()))
         }),
         _ => false,
+    };
+    reads_v1 || (reader == 8 && field_edit_control_v2(raw))
+}
+
+fn field_edit_control_v2(raw: &str) -> bool {
+    // Freeze the v2 delta: the same top-level shape plus exactly one
+    // fingerprint on task.edit. Store checks its validity after this gate.
+    let Ok(serde_json::Value::Object(mut frame)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    if frame.get("version").and_then(serde_json::Value::as_u64) != Some(2)
+        || frame.get("method").and_then(serde_json::Value::as_str) != Some("task.edit")
+        || !frame
+            .remove("field_intent_v1")
+            .is_some_and(|value| value.is_string())
+    {
+        return false;
     }
+    serde_json::from_value::<ReaderOneControlRecord>(serde_json::Value::Object(frame)).is_ok()
 }
 
 fn unreadable_control(reader: u8, raw: &str) -> Error {
@@ -2128,6 +2147,7 @@ impl RollbackReaderCheck {
 }
 
 fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    let reader = if reader == 8 { 6 } else { reader };
     if reader != 6
         && reader < 7
         && let Some(agent) = store.detached_workspace_agent()?

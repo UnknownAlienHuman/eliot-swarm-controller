@@ -8139,7 +8139,7 @@ impl Store {
         &mut self,
         principal: &str,
         request: &TaskEditRequest,
-        (scope_admission, replay_gate): (Result<()>, Option<bool>),
+        (scope_admission, replay): (Result<()>, Option<(bool, Option<&str>)>),
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -8157,9 +8157,12 @@ impl Store {
         let fingerprint = intent
             .map(core::api::TaskFieldEditIntent::fingerprint)
             .transpose()?;
-        // The released rollback reader only decodes the old full-definition
-        // payload. Keep journal bytes and digest unchanged; receipt-only field
-        // evidence is unverified if the Store must be rebuilt from that journal.
+        // A replay uses the original canonical full definition. Its separately
+        // witnessed fingerprint restores the receipt, not an executable patch.
+        let replay_gate = replay.map(|(gate, _)| gate);
+        let receipt_fingerprint = fingerprint
+            .as_deref()
+            .or_else(|| replay.and_then(|(_, value)| value));
         let canonical_request = intent.map(|_| {
             let mut full = request.clone();
             full.field_intent = None;
@@ -8295,7 +8298,7 @@ impl Store {
                         let receipt = json!(response);
                         (response, receipt, "task.edited")
                     };
-                if let Some(fingerprint) = &fingerprint {
+                if let Some(fingerprint) = receipt_fingerprint {
                     if receipt.get("response").is_none() {
                         receipt = json!({"response":receipt});
                     }
@@ -9143,6 +9146,7 @@ impl Store {
                     std::slice::from_ref(&event),
                     now,
                     None,
+                    None,
                 )?;
                 let events = std::iter::once(event)
                     .chain(audit(&value, true)?)
@@ -9200,6 +9204,7 @@ impl Store {
                 &value,
                 &events,
                 now,
+                None,
                 None,
             )?;
             events.extend(audit(&value, false)?);
