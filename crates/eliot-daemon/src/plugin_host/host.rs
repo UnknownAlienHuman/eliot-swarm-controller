@@ -731,6 +731,47 @@ enum RuntimeMessage {
     },
 }
 
+/// One budget to reserve capacity and receive the actor reply. Neither a
+/// mailbox timeout nor completion of this wait is proof of native exit.
+async fn await_daemon_force_reply(
+    sender: &mpsc::Sender<RuntimeMessage>,
+    restart: bool,
+    until: Instant,
+) -> Result<()> {
+    let permit = match timeout_at(until, sender.reserve()).await {
+        Ok(Ok(permit)) if Instant::now() < until => permit,
+        Ok(Err(_)) => {
+            return Err(Error::new(
+                ErrorCode::TransportClosed,
+                "daemon force mailbox was closed before queue admission",
+            ));
+        }
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "daemon force was not queued before its deadline",
+            ));
+        }
+    };
+    let (reply, response) = oneshot::channel();
+    permit.send(RuntimeMessage::DaemonForce { restart, reply });
+    match timeout_at(until, response).await {
+        Ok(Ok(Ok(()))) if Instant::now() < until => Ok(()),
+        Ok(Ok(Err(_))) if Instant::now() < until => Err(Error::new(
+            ErrorCode::Unknown,
+            "daemon force actor could not confirm its custody result",
+        )),
+        Ok(Err(_)) => Err(Error::new(
+            ErrorCode::Unknown,
+            "daemon force reply channel closed after queue admission",
+        )),
+        _ => Err(Error::new(
+            ErrorCode::Unknown,
+            "daemon force was queued without a timely custody reply",
+        )),
+    }
+}
+
 /// One budget from admission through the exact read, with a single claim
 /// shared by the caller deadline and the actor's first RPC poll.
 #[derive(Clone)]
@@ -3115,20 +3156,24 @@ impl PluginHost {
             );
         }
         for (key, sender) in entries {
-            let (reply, response) = oneshot::channel();
-            if sender
-                .send(RuntimeMessage::DaemonForce { restart, reply })
-                .await
-                .is_ok()
-            {
-                let _ = timeout_at(
-                    Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE,
-                    response,
-                )
-                .await;
-            } else {
-                self.mark_reader_unavailable(&key).await;
-            }
+            let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;
+            let error = match await_daemon_force_reply(&sender, restart, until).await {
+                Ok(()) => continue,
+                Err(error) if error.code == ErrorCode::TransportClosed => {
+                    self.mark_reader_unavailable(&key).await;
+                    continue;
+                }
+                Err(error) => error,
+            };
+            crate::logging::record(
+                &SecretPolicy::default(),
+                "daemon.force_mailbox_unsettled",
+                &[
+                    ("agent", &key.id),
+                    ("generation", &key.generation.to_string()),
+                ],
+                Some(&error),
+            );
         }
     }
 
@@ -6549,4 +6594,96 @@ pub(crate) fn forget_revoked_agent_token(
         return;
     };
     secrets.lock_recover().remove(&token);
+}
+
+#[cfg(test)]
+mod daemon_force_mailbox_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_mailbox_reports_no_admission_and_closed_mailbox_is_distinct() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (reply, _response) = oneshot::channel();
+        assert!(
+            sender
+                .try_send(RuntimeMessage::DaemonForce {
+                    restart: false,
+                    reply
+                })
+                .is_ok()
+        );
+        let limit = Instant::now() + Duration::from_millis(25);
+        assert_eq!(
+            await_daemon_force_reply(&sender, true, limit)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Busy
+        );
+        let original = receiver.try_recv().unwrap();
+        assert!(matches!(
+            original,
+            RuntimeMessage::DaemonForce { restart: false, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(receiver);
+        let limit = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            await_daemon_force_reply(&sender, true, limit)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::TransportClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_force_distinguishes_missing_reply_and_actor_result() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let limit = Instant::now() + Duration::from_millis(25);
+        let timed_out = await_daemon_force_reply(&sender, true, limit).await;
+        assert_eq!(timed_out.unwrap_err().code, ErrorCode::Unknown);
+        let Ok(RuntimeMessage::DaemonForce { restart, reply }) = receiver.try_recv() else {
+            panic!("the first force must have been queued");
+        };
+        assert!(restart);
+        assert!(reply.send(Ok(())).is_err(), "late receipt has no waiter");
+
+        let limit = Instant::now() + Duration::from_secs(2);
+        let (missing, ()) = tokio::join!(await_daemon_force_reply(&sender, false, limit), async {
+            let queued = timeout_at(limit, receiver.recv()).await.unwrap().unwrap();
+            drop(queued);
+        });
+        assert_eq!(missing.unwrap_err().code, ErrorCode::Unknown);
+
+        for actor_refuses in [false, true] {
+            let limit = Instant::now() + Duration::from_secs(2);
+            let (result, ()) =
+                tokio::join!(await_daemon_force_reply(&sender, false, limit), async {
+                    let Some(RuntimeMessage::DaemonForce { restart, reply }) =
+                        timeout_at(limit, receiver.recv()).await.unwrap()
+                    else {
+                        panic!("expected new force request");
+                    };
+                    assert!(!restart);
+                    let actor_result = if actor_refuses {
+                        Err(Error::new(
+                            ErrorCode::TransportClosed,
+                            "actor fixture failure",
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    assert!(reply.send(actor_result).is_ok());
+                });
+            if actor_refuses {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Unknown);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
