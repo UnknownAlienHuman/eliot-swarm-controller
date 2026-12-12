@@ -378,7 +378,7 @@ impl Store {
             }
             replace_task_check_result_tx(tx, &scope.task, &result)?;
             let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-            events.push(insert_daemon_event(tx, now, "task.result_change", "task", None, None, json!({
+            events.push(super::trigger_checkpoints::insert_task_lineage_event(tx, now, "task.result_change", &scope.task, json!({
                 "scope":scope,"source":vendor,"vendor":vendor,"repository_id":repository_id,
                 "provider_task_id":task_id,"provider_session_id":session_id,"terminal_id":terminal_id,
                 "branch":branch,"base":base,"tree":tree,"oid":oid,
@@ -905,9 +905,14 @@ impl Store {
                 park_op_id: format!("result-park-{}", scope.op_id),
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
-            let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
+            let data = json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,"false_done":transition.state.false_done,
-            }))?;
+            });
+            let event = if matches!(event_kind, "task.result_change" | "task.result_no_change" | "task.result_report") {
+                super::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, &scope.task, data)?
+            } else {
+                insert_daemon_event(tx, now, event_kind, "task", None, None, data)?
+            };
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
