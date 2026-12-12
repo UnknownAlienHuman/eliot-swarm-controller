@@ -473,10 +473,15 @@ symbolic `HEAD`. A changed branch requires attribution to the preceding
 generation and a clean tracked state. Git-ignored `target/` can remain during
 this readback. Untracked and other ignored files still block it.
 With Git 2.54 or newer, the managed Agent's process environment registers a
-reference-transaction hook. It captures the committed HEAD target and matching
-reflog entry in the exact worktree's Git metadata. When Resume prepares the
-checkout after custody closes, the Store binds the observed branch to the
-applied start of that generation and retains it in the workspace outcome.
+reference-transaction hook. The same Rust handler on Unix and Windows captures
+the committed HEAD target and matching reflog entry in the exact worktree's
+Git metadata. It receives Git's phase and stdin; input beyond 64 KiB or
+invalid UTF-8 is not checkout evidence. The hook is advisory. It invokes the
+bound executable directly when Git permits it; on Unix Git can invoke a
+quoted UTF-8 executable path without an embedded Swarm shell program.
+Windows still requires direct execution. When Resume prepares the checkout
+after custody closes, the Store binds the observed branch to the applied
+start of that generation and retains it in the workspace outcome.
 The Store also accepts retained structured `git switch` facts from Codex and can
 read a literal Git command from a retained Codex shell receipt with an absolute
 working directory and a zero exit code. On Windows this includes a top-level
