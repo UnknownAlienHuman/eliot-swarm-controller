@@ -138,17 +138,12 @@ fn place_approved_merge_wake(
     Some(work)
 }
 
-fn candidate_wake_slot(
-    running: &mut HashMap<String, PublicationSlot>,
-    repository: &str,
-    deferred: &mut bool,
-) -> bool {
+fn candidate_wake_slot(running: &mut HashMap<String, PublicationSlot>, repository: &str) -> bool {
     if let Some(slot) = running.get_mut(repository) {
         slot.fifo_wake = true;
         return false;
     }
-    *deferred = running.len() >= MAX_REPOSITORIES;
-    !*deferred
+    true
 }
 
 type PublicationHint = (TaskPublicationCandidate, i64);
@@ -308,26 +303,26 @@ impl Router {
             }
             return;
         }
-        let mut deferred = false;
         let work = self
             .inner
             .store
             .lock()
             .await
             .publication_wake_work(&event, |repository| {
-                candidate_wake_slot(running, repository, &mut deferred)
+                candidate_wake_slot(running, repository)
             });
-        if deferred {
-            // The existing FIFO proof is re-read on release. Distinct older
-            // hints still have the ordinary scheduled reconciliation.
-            *saturated_wake = Some(SaturatedWake {
-                event,
-                merge_step: None,
-            });
-        }
         if let Ok(Some((work, candidate, ticket))) = work
             && !publication_stopping(shutdown)
         {
+            if running.len() >= MAX_REPOSITORIES {
+                // Only an eligible FIFO head can replace a retained hint.
+                // Re-read its proof on release; do not cache the work.
+                *saturated_wake = Some(SaturatedWake {
+                    event,
+                    merge_step: None,
+                });
+                return;
+            }
             self.spawn_publication_work(
                 work,
                 Some((candidate, ticket)),
