@@ -975,7 +975,7 @@ impl Component for DesktopApp {
                 agents: Vec::new(),
                 branches: HashMap::new(),
                 expanded: HashSet::new(),
-                tree_epoch: 0,
+                branch_revision: 0,
                 agents_next: None,
                 agents_total: 0,
                 archived: nav::Archived::default(),

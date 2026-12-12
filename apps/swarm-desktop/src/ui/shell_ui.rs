@@ -270,7 +270,7 @@ pub(super) enum ShellMsg {
     FieldsPrimed(u64),
     /// Expand (true) or collapse an Agent's children.
     ExpandToggled(String, bool),
-    /// Tree epoch, manager id and its direct-children page.
+    /// Read revision, manager id and its direct-children page.
     BranchLoaded(u64, String, Fallible<AgentPage>),
     /// The preferences written to `[desktop]` (or not).
     PreferencesSaved(
@@ -375,8 +375,8 @@ pub(super) struct ShellState {
     /// Direct-children reads of expanded managers.
     pub(super) branches: HashMap<String, Branch>,
     pub(super) expanded: HashSet<String>,
-    /// Tags branch reads; a reply from before a refresh is dropped.
-    pub(super) tree_epoch: u64,
+    /// Assigns a unique revision to each read; the branch owns the pending one.
+    pub(super) branch_revision: u64,
     pub(super) agents_next: Option<String>,
     pub(super) agents_total: usize,
     /// Archived Agents the list leaves out (the fleet line counts the
@@ -932,18 +932,17 @@ impl DesktopApp {
                     self.nav.expanded.remove(&id);
                 }
             }
-            ShellMsg::BranchLoaded(epoch, id, page) => {
-                if epoch != self.nav.tree_epoch {
-                    return;
+            ShellMsg::BranchLoaded(revision, id, page) => {
+                if let Some(branch) = self.nav.branches.get_mut(&id) {
+                    branch.complete_read(revision, || match page {
+                        Ok(page) => Branch::Loaded {
+                            more: page.next.is_some() && page.rows.len() < page.total,
+                            children: page.rows,
+                            reading: None,
+                        },
+                        Err(error) => Branch::Failed(error),
+                    });
                 }
-                let branch = match page {
-                    Ok(page) => Branch::Loaded {
-                        more: page.next.is_some() && page.rows.len() < page.total,
-                        children: page.rows,
-                    },
-                    Err(error) => Branch::Failed(error),
-                };
-                self.nav.branches.insert(id, branch);
             }
             ShellMsg::RefreshRequested => {
                 self.load_projects(context);
@@ -2128,19 +2127,23 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        if !matches!(self.nav.branches.get(id), Some(Branch::Loaded { .. })) {
-            self.nav.branches.insert(id.to_owned(), Branch::Loading);
-        }
+        self.nav.branch_revision = self.nav.branch_revision.wrapping_add(1);
+        let revision = self.nav.branch_revision;
+        self.nav
+            .branches
+            .entry(id.to_owned())
+            .and_modify(|branch| branch.start_read(revision))
+            .or_insert(Branch::Loading(revision));
         let request = AgentListRequest {
             limit: AGENT_PAGE,
             parent: Some(id.to_owned()),
             order: AgentListOrder::Recent,
             ..Default::default()
         };
-        let (epoch, id) = (self.nav.tree_epoch, id.to_owned());
+        let id = id.to_owned();
         let _task = context.spawn_background(move |_| {
             let page = load_agents_blocking(&data_dir, &request, None);
-            Message::Shell(ShellMsg::BranchLoaded(epoch, id, page))
+            Message::Shell(ShellMsg::BranchLoaded(revision, id, page))
         });
     }
 

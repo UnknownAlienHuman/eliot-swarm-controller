@@ -224,9 +224,34 @@ impl UiAgent {
 /// The direct-children read of one expanded manager.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Branch {
-    Loading,
-    Loaded { children: Vec<UiAgent>, more: bool },
+    Loading(u64),
+    Loaded {
+        children: Vec<UiAgent>,
+        more: bool,
+        reading: Option<u64>,
+    },
     Failed(String),
+}
+
+impl Branch {
+    pub fn start_read(&mut self, revision: u64) {
+        if let Self::Loaded { reading, .. } = self {
+            *reading = Some(revision);
+        } else {
+            *self = Self::Loading(revision);
+        }
+    }
+
+    pub fn complete_read(&mut self, revision: u64, next: impl FnOnce() -> Self) {
+        let reading = match self {
+            Self::Loading(revision) => Some(*revision),
+            Self::Loaded { reading, .. } => *reading,
+            Self::Failed(_) => None,
+        };
+        if reading == Some(revision) {
+            *self = next();
+        }
+    }
 }
 
 /// One visible row of the navigation list.
@@ -1543,7 +1568,7 @@ fn push(
     let is_expanded = tree && shown.expanded.contains(&agent.id);
     let note = if is_expanded {
         match shown.branches.get(&agent.id) {
-            Some(Branch::Loading) => Some("loading children…".to_owned()),
+            Some(Branch::Loading(_)) => Some("loading children…".to_owned()),
             Some(Branch::Failed(error)) => Some(format!("children not read: {error}")),
             Some(Branch::Loaded { more: true, .. }) => Some("more children exist".to_owned()),
             _ => None,
@@ -1583,5 +1608,29 @@ mod detail_state_tests {
         }
         row.apply_detail_state("agent", 7, AgentState::Idle);
         assert_eq!(row.state, AgentState::Idle);
+    }
+}
+
+#[cfg(test)]
+mod branch_read_tests {
+    use super::*;
+
+    #[test]
+    fn latest_branch_read_wins_without_hiding_the_page_while_it_is_pending() {
+        let mut branch = Branch::Loading(1);
+        branch.start_read(2);
+        branch.complete_read(1, || panic!("superseded first read"));
+        branch.complete_read(2, || Branch::Loaded {
+            children: vec![],
+            more: true,
+            reading: None,
+        });
+        branch.start_read(3);
+        branch.start_read(4);
+        assert!(matches!(branch, Branch::Loaded { more: true, .. }));
+        branch.complete_read(3, || panic!("superseded refresh"));
+        branch.complete_read(4, || Branch::Failed("latest read failed".into()));
+        branch.complete_read(4, || panic!("duplicate completed read"));
+        assert_eq!(branch, Branch::Failed("latest read failed".into()));
     }
 }
