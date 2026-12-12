@@ -924,12 +924,11 @@ impl DesktopApp {
             }
             ShellMsg::ExpandToggled(id, expand) => {
                 if expand {
-                    self.nav.expanded.insert(id.clone());
-                    if !matches!(self.nav.branches.get(&id), Some(Branch::Loaded { .. })) {
+                    if self.nav.expanded.insert(id.clone()) {
                         self.load_branch(&id, context);
                     }
-                } else {
-                    self.nav.expanded.remove(&id);
+                } else if self.nav.expanded.remove(&id) {
+                    nav::collapse_branch(&mut self.nav.branches, &id);
                 }
             }
             ShellMsg::BranchLoaded(revision, id, page) => {
@@ -939,6 +938,7 @@ impl DesktopApp {
                             more: page.next.is_some() && page.rows.len() < page.total,
                             children: page.rows,
                             reading: None,
+                            refresh_error: None,
                         },
                         Err(error) => Branch::Failed(error),
                     });
