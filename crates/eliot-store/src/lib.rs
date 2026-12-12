@@ -1637,6 +1637,8 @@ impl<T> Change<T> {
 pub enum WorkspaceGitReservation {
     Reserved,
     Deferred,
+    /// A fresh ordinary removal was vetoed before recording a native effect.
+    OverlappingAgent,
     MayHaveBegun,
 }
 
