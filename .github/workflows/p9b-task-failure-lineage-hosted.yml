@@ -1,0 +1,51 @@
+name: P9b hosted Task failure event ancestry
+on:
+  push:
+    branches: [validation/p9b-task-failure-lineage-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p9b-task-failure-lineage-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact source and hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '745d47000e7657b9b43c6355008020accf6e0914'
+          test "$(git show -s --format=%T HEAD^)" = '5f20e708100fe56cd6cf36d4f6671243a06605c5'
+          test "$(git rev-parse HEAD^^)" = 'eb2a306730b4f1ef5608e96938aacedee8211522'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p9b-task-failure-lineage-hosted.yml,.validation/p9b/failure_lineage.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exercise migrated Store trigger guards before and after
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p9b-failure.XXXXXX")"
+          cp '.validation/p9b/failure_lineage.rs' "$tmp/fixture.rs"
+          product='crates/eliot-store/src/trigger_checkpoints.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$tmp"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          git checkout --detach 'eb2a306730b4f1ef5608e96938aacedee8211522'
+          cat "$tmp/fixture.rs" >> "$product"
+          if cargo test --locked -p eliot-store --lib task_failure_trigger_lineage_fixture:: -- --nocapture > "$tmp/old" 2>&1; then
+            cat "$tmp/old"; exit 1
+          fi
+          cat "$tmp/old"
+          grep -F 'untagged trigger-origin failure must not reserve another firing: task.false_done' "$tmp/old"
+          grep -F 'untagged trigger-origin failure must not reserve another firing: task.result_unavailable' "$tmp/old"
+          grep -F '0 passed; 2 failed' "$tmp/old"
+          git restore -- "$product"
+          git checkout --detach '745d47000e7657b9b43c6355008020accf6e0914'
+          cat "$tmp/fixture.rs" >> "$product"
+          cargo test --locked -p eliot-store --lib task_failure_trigger_lineage_fixture:: -- --nocapture | tee "$tmp/new"
+          grep -F '2 passed; 0 failed' "$tmp/new"
