@@ -1109,7 +1109,7 @@ edits = [
   { stage = 2, what = "Carry the adapter's declared Task minimum and required runtime capabilities.", symbols = ["HarnessCapabilities"] },
   { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" },
   { stage = 12, what = "Preserve configuration map traversal for the harness projection during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-core/src/api/harness.rs:250"], symbols = ["serde_json::Map::entry"] },
-  { stage = 12, what = "P8g: remove denial-based manager_preference metadata with its bootstrap caller; keep capability declaration and explicit native-subagent policy.", refs = ["crates/eliot-core/src/api/harness.rs:643-645"], symbols = ["manager_preference"] },
+  { stage = 12, what = "P8g: remove denial-based manager_preference metadata with its bootstrap caller; keep capability declaration and explicit native-subagent policy.", refs = ["crates/eliot-core/src/api/harness.rs:463"], symbols = ["HarnessCapabilities"] },
 ]
 
 [[entry]]
@@ -1663,7 +1663,7 @@ why = "First-use seeding preserves existing settings and delegates discovery to 
 src = "checked"
 edits = [
   { stage = 9, what = "Read committed settings before seeding profiles and routes through the settings writer.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:16"], symbols = ["ensure_hot_start"] },
-  { stage = 12, what = "P8g: remove injected manager deny and the separate denial-based manager ranking; seed using the ordinary available-profile order without replacing existing settings.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:84-103", "crates/eliot-daemon/src/config/settings/first_run.rs:154-169"], symbols = ["ensure_hot_start", "bootstrap_managers"] },
+  { stage = 12, what = "P8g: remove injected manager deny and the separate denial-based manager ranking; seed using the ordinary available-profile order without replacing existing settings.", refs = ["crates/eliot-daemon/src/config/settings/first_run.rs:83", "crates/eliot-daemon/src/config/settings/first_run.rs:150"], symbols = ["bootstrap_sections", "bootstrap_worker_profiles"] },
 ]
 
 [[entry]]
@@ -5535,7 +5535,7 @@ src = "checked"
 edits = [
   { stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] },
   { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
-  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/claude/src/capabilities.rs:101", "plugins/claude/src/capabilities.rs:140"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/claude/src/capabilities.rs:101"], symbols = ["NativeSubagentsPolicy"] },
 ]
 
 [[entry]]
@@ -5648,7 +5648,7 @@ edits = [
   { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
   { stage = 2, what = "Use the registered Codex declaration and nonsecret route identity for selected-route preflight at minimum 0.172.0. Qualify the resolved executable and required capabilities without invoking credential extraction.", refs = ["plugins/codex/src/capabilities.rs:89", "plugins/codex/src/capabilities.rs:50", "plugins/codex/src/capabilities.rs:232"], symbols = ["declaration", "response_route_identity", "auth_command"] },
   { stage = 2, what = "Declare Codex 0.172.0 and the four capabilities required by the stage 2 Task launch path.", symbols = ["declaration"] },
-  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/codex/src/capabilities.rs:145", "plugins/codex/src/capabilities.rs:173"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/codex/src/capabilities.rs:145"], symbols = ["NativeSubagentsPolicy"] },
 ]
 
 [[entry]]
@@ -6281,7 +6281,7 @@ edits = [
   { stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the transfer module. Preserve the Console login and nonsecret auth-list metadata.", refs = ["plugins/opencode/src/capabilities.rs:31-53", "plugins/opencode/src/capabilities.rs:148-181", "plugins/opencode/src/native/auth.rs:152-155"], symbols = ["LIST_ARGUMENTS", "list_argv"] },
   { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] },
   { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
-  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/opencode/src/capabilities.rs:84", "plugins/opencode/src/capabilities.rs:113"], symbols = ["NativeSubagentsPolicy", "manager_preference"] },
+  { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/opencode/src/capabilities.rs:84"], symbols = ["NativeSubagentsPolicy"] },
 ]
 
 [[entry]]

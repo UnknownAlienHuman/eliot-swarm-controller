@@ -140,7 +140,6 @@ pub fn declaration() -> HarnessCapabilities {
         ),
         native_access_bounds: Some(native_access_bounds),
         effort: true,
-        manager_preference: Some(1),
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::AppendSystemPromptFile,
         project_instruction_read: crate::instructions::PROJECT_READ,
         user_instruction_files: crate::instructions::USER_FILES,

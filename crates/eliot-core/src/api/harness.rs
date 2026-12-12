@@ -642,9 +642,6 @@ pub struct HarnessCapabilities {
     pub guard_refusal_choice_error: Option<&'static str>,
     /// Manifest verbs this adapter may declare without implementing.
     pub manifest_extra_verbs: &'static [&'static str],
-    /// Hot-start manager order among harnesses that can deny native subagents;
-    /// lower is preferred.
-    pub manager_preference: Option<u8>,
     /// Documentation section describing this adapter's native sources.
     pub documentation_section: Option<&'static str>,
     /// Exact configure refusal when reasoning effort cannot change mid-session.

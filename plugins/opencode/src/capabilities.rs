@@ -81,7 +81,10 @@ pub fn declaration() -> HarnessCapabilities {
             },
             route_scope_secret_names: &["OPENCODE_CONFIG_CONTENT"],
             local_provider: Some(crate::local_provider::PROFILE),
-            native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+            native_subagents_policy: Some(NativeSubagentsPolicy {
+                default_allowed: true,
+                can_deny: true,
+            }),
             ..ProfileCapabilities::default()
         },
         model_reader: ModelReaderOptions {
@@ -111,7 +114,6 @@ pub fn declaration() -> HarnessCapabilities {
         // No frozen permission knob or OS sandbox constrains this range.
         native_access_bounds: Some(|_| Some((1, 3))),
         effort: true,
-        manager_preference: Some(2),
         owner_rules_delivery: eliot_core::api::OwnerRulesDeliveryMethod::SessionInstructionsFile,
         project_instruction_read: crate::instructions::PROJECT_READ,
         user_instruction_files: crate::instructions::USER_FILES,
