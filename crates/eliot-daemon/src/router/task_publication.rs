@@ -880,8 +880,17 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<PublicationProgress> {
         if let Some(rebuild) = &step.rebuild {
+            let work = self
+                .inner
+                .store
+                .lock()
+                .await
+                .integration_check_work(&step.id)?;
             return Ok(
-                if self.drive_rebuild_checks(step, rebuild, shutdown).await? {
+                if self
+                    .drive_rebuild_checks(step, rebuild, work, shutdown)
+                    .await?
+                {
                     PublicationProgress::RebuiltReady
                 } else {
                     PublicationProgress::Idle
@@ -954,12 +963,44 @@ impl Router {
                 .await?;
             return Ok(PublicationProgress::Idle);
         }
-        let events = self.inner.store.lock().await.record_integration_rebuild(
-            &step.id,
-            rebuild,
-            now_ms(),
-        )?;
-        self.publish_locked(&events);
+        let (prepared, work) = {
+            let mut store = self.inner.store.lock().await;
+            let events = store.record_integration_rebuild(&step.id, rebuild, now_ms())?;
+            self.publish_locked(&events);
+            if publication_stopping(&shutdown)
+                || !events.iter().any(|event| {
+                    event.kind == "task.integration_rebuild_prepared"
+                        && event.source == "daemon"
+                        && event.data["task_id"].as_str()
+                            == Some(step.candidate.author.task.as_str())
+                        && event.data["step_id"].as_str() == Some(step.id.as_str())
+                })
+            {
+                return Ok(PublicationProgress::Idle);
+            }
+            let prepared = store.integration_step(&step.id)?;
+            if prepared.id != step.id
+                || prepared.phase != IntegrationPhase::MergeTestSending
+                || prepared.candidate != step.candidate
+                || prepared.transport != step.transport
+                || prepared.origin_wait_expired
+                || prepared.access_unknown
+                || prepared.rebuild.is_none()
+            {
+                return Ok(PublicationProgress::Idle);
+            }
+            let work = store.integration_check_work(&prepared.id)?;
+            (prepared, work)
+        };
+        // Only the first queued local check can continue here. Finishing a
+        // rebuild stays on the scheduler path that retains its FIFO ticket.
+        if matches!(&work, TaskCheckStep::Run(run) if !run.running)
+            && !publication_stopping(&shutdown)
+            && let Some(rebuild) = &prepared.rebuild
+        {
+            self.drive_rebuild_checks(&prepared, rebuild, work, shutdown)
+                .await?;
+        }
         Ok(PublicationProgress::Idle)
     }
 
@@ -967,14 +1008,9 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         rebuild: &IntegrationRebuildInput,
+        work: TaskCheckStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
-        let work = self
-            .inner
-            .store
-            .lock()
-            .await
-            .integration_check_work(&step.id)?;
         if let TaskCheckStep::Run(run) = &work
             && run.running
         {
