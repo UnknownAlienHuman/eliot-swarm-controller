@@ -241,13 +241,6 @@ impl InitializeResult {
             .and_then(|capabilities| capabilities.get("resume"))
             .is_some_and(Value::is_object)
     }
-
-    /// Antigravity's ACP extension advertises its append field as a boolean.
-    pub fn supports_antigravity_system_prompt_append(&self) -> bool {
-        self.agent_capabilities
-            .pointer("/_meta/antigravity/systemPrompt/append")
-            == Some(&Value::Bool(true))
-    }
 }
 
 #[derive(Debug, serde::Deserialize)]

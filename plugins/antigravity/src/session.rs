@@ -123,7 +123,11 @@ fn owner_rules_session_meta(
     let Some(owner_rules) = owner_rules else {
         return Ok(None);
     };
-    if !init.supports_antigravity_system_prompt_append() {
+    if init
+        .agent_capabilities
+        .pointer("/_meta/antigravity/systemPrompt/append")
+        != Some(&Value::Bool(true))
+    {
         return Err(Error::new(
             ErrorCode::OwnerRulesUnavailable,
             "Antigravity did not advertise its system prompt append extension",
@@ -1105,13 +1109,6 @@ impl Session {
                     "Antigravity configure could not verify restoration after cohort readback",
                 ));
             }
-        } else if current_option_value(&model_options, "model").as_deref()
-            != Some(target.base.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Antigravity configure model changed after its native readback",
-            ));
         }
         self.current_base = target.base;
         self.current_level = if target.level.is_some() {
@@ -2207,5 +2204,40 @@ fn remove_hook_config(config: &OwnedHookConfig) {
     // non-empty root is left in place rather than deleted.
     if config.remove_root {
         let _ = fs::remove_dir(&config.root);
+    }
+}
+
+#[cfg(test)]
+mod owner_rules_extension_tests {
+    use super::*;
+
+    #[test]
+    fn append_requires_the_native_boolean_opt_in() {
+        let mut init = InitializeResult {
+            protocol_version: 1,
+            agent_capabilities: json!({}),
+        };
+        assert_eq!(owner_rules_session_meta(&init, None).unwrap(), None);
+        assert_eq!(
+            owner_rules_session_meta(&init, Some("fixture rules"))
+                .unwrap_err()
+                .code,
+            ErrorCode::OwnerRulesUnavailable,
+        );
+        for invalid in [json!(false), json!("true")] {
+            init.agent_capabilities =
+                json!({"_meta":{"antigravity":{"systemPrompt":{"append":invalid}}}});
+            assert_eq!(
+                owner_rules_session_meta(&init, Some("fixture rules"))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::OwnerRulesUnavailable,
+            );
+        }
+        init.agent_capabilities = json!({"_meta":{"antigravity":{"systemPrompt":{"append":true}}}});
+        assert_eq!(
+            owner_rules_session_meta(&init, Some("fixture rules")).unwrap(),
+            Some(json!({"antigravity":{"systemPrompt":{"append":"fixture rules"}}})),
+        );
     }
 }
