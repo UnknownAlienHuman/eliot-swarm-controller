@@ -613,14 +613,17 @@ impl OpenCodePlugin {
             Error::new(ErrorCode::ProfileError, "OpenCode Task profile is missing")
         })?;
         if profile.get("harness").and_then(Value::as_str) != Some("opencode")
-            || profile.get("native_subagents").and_then(Value::as_str) == Some("allow")
             || profile.get("goal_audit_read_only").and_then(Value::as_bool) == Some(true)
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "OpenCode Task requires OpenCode with native subagents denied",
+                "OpenCode Task requires OpenCode without the read-only Goal audit profile",
             ));
         }
+        // Match ordinary launch: only frozen allow omits the denial;
+        // legacy snapshots without this field retain the deny behavior.
+        let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
+        let deny_native_subagents = native_subagents != Some("allow");
         let workspace = PathBuf::from(&params.workspace);
         let program = frozen_start_program(profile, "OpenCode")?;
         let data_root = PathBuf::from(&params.task_data_root);
@@ -707,7 +710,7 @@ impl OpenCodePlugin {
                 swarm_data_dir: data_root,
                 swarm_environment: Vec::new(),
                 remote_mcp: None,
-                native_subagents: Some("deny".to_owned()),
+                native_subagents: native_subagents.map(str::to_owned),
                 goal_audit_read_only: false,
                 task_scope: true,
             },
@@ -764,13 +767,13 @@ impl OpenCodePlugin {
                 (retained.native_ref, true)
             }
             None => {
-                let permissions = Self::subagent_deny_permissions();
+                let permissions = deny_native_subagents.then(Self::subagent_deny_permissions);
                 let created = http
                     .create_session(
                         &format!("eliot-task-{}", params.scope.attempt_id),
                         Some(&model_ref),
                         &workspace.to_string_lossy(),
-                        Some(&permissions),
+                        permissions.as_deref(),
                         phase_deadline(until, RPC_TIMEOUT),
                         &mut None,
                     )
@@ -782,37 +785,19 @@ impl OpenCodePlugin {
         let session = http
             .get_session(&native_ref, phase_deadline(until, RPC_TIMEOUT))
             .await?;
-        let (model_matches, _) = launch_model_readback(
-            Some(&format!("{}/{}", model_ref.provider_id, model_ref.id)),
-            session.model.as_ref(),
-        );
-        let verified = if session.id != native_ref || session.parent_id.is_some() {
-            Err("session identity")
-        } else if !model_matches
-            || model_ref.variant.as_ref().is_some_and(|variant| {
-                session
-                    .model
-                    .as_ref()
-                    .and_then(|model| model.variant.as_ref())
-                    != Some(variant)
-            })
-        {
-            Err("model and effort")
-        } else if !session.location.as_ref().is_some_and(|loc| {
-            !loc.directory.trim().is_empty() && paths_equal(Path::new(&loc.directory), &workspace)
-        }) {
-            Err("workspace")
-        } else if !OpenCodeHttp::session_subagent_deny_verified(&session) {
-            Err("native subagent denial")
-        } else {
-            Ok(())
-        };
-        if let Err(field) = verified {
-            return Err(Error::new(
+        verify_task_session(
+            &session,
+            &native_ref,
+            &model_ref,
+            &workspace,
+            deny_native_subagents,
+        )
+        .map_err(|field| {
+            Error::new(
                 ErrorCode::NativeReadback,
                 format!("OpenCode Task session did not prove its {field}"),
-            ));
-        }
+            )
+        })?;
         let native = TaskNativeSession {
             native_scope,
             native_ref,
@@ -918,5 +903,84 @@ fn native_effect_error(outcome: HttpOutcome) -> Error {
         HttpOutcome::NotDispatched { reason } => Error::new(ErrorCode::NativeNotDispatched, reason),
         HttpOutcome::Rejected { reason, .. } => Error::new(ErrorCode::NativeRejected, reason),
         HttpOutcome::Unknown { reason } => Error::new(ErrorCode::Unknown, reason),
+    }
+}
+
+fn verify_task_session(
+    session: &SessionInfo,
+    native_ref: &str,
+    model_ref: &ModelRef,
+    workspace: &Path,
+    deny_native_subagents: bool,
+) -> std::result::Result<(), &'static str> {
+    let (model_matches, _) = launch_model_readback(
+        Some(&format!("{}/{}", model_ref.provider_id, model_ref.id)),
+        session.model.as_ref(),
+    );
+    if session.id != native_ref || session.parent_id.is_some() {
+        Err("session identity")
+    } else if !model_matches
+        || model_ref.variant.as_ref().is_some_and(|variant| {
+            session
+                .model
+                .as_ref()
+                .and_then(|model| model.variant.as_ref())
+                != Some(variant)
+        })
+    {
+        Err("model and effort")
+    } else if !session.location.as_ref().is_some_and(|loc| {
+        !loc.directory.trim().is_empty() && paths_equal(Path::new(&loc.directory), workspace)
+    }) {
+        Err("workspace")
+    } else if deny_native_subagents && !OpenCodeHttp::session_subagent_deny_verified(session) {
+        Err("native subagent denial")
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod task_session_readback_tests {
+    use super::*;
+
+    #[test]
+    fn allowing_native_delegation_relaxes_only_the_deny_readback() {
+        let workspace = std::env::current_dir().unwrap();
+        let model = ModelRef {
+            id: "model".into(),
+            provider_id: "provider".into(),
+            variant: Some("high".into()),
+        };
+        let mut session: SessionInfo = serde_json::from_value(json!({
+            "id": "exact-session",
+            "model": model,
+            "location": {"directory": workspace.to_string_lossy()}
+        }))
+        .unwrap();
+        let verify = |session: &SessionInfo, deny| {
+            verify_task_session(session, "exact-session", &model, &workspace, deny)
+        };
+        assert_eq!(verify(&session, false), Ok(()));
+        assert_eq!(verify(&session, true), Err("native subagent denial"));
+        session.permissions = Some(OpenCodePlugin::subagent_deny_permissions());
+        assert_eq!(verify(&session, true), Ok(()));
+        assert_eq!(verify(&session, false), Ok(()));
+
+        let mut different = session.clone();
+        different.id = "another-session".into();
+        assert_eq!(verify(&different, false), Err("session identity"));
+        different = session.clone();
+        different.parent_id = Some("native-parent".into());
+        assert_eq!(verify(&different, false), Err("session identity"));
+        different = session.clone();
+        different.model.as_mut().unwrap().provider_id = "elsewhere".into();
+        assert_eq!(verify(&different, false), Err("model and effort"));
+        different = session.clone();
+        different.model.as_mut().unwrap().variant = Some("low".into());
+        assert_eq!(verify(&different, false), Err("model and effort"));
+        different = session;
+        different.location = None;
+        assert_eq!(verify(&different, false), Err("workspace"));
     }
 }
