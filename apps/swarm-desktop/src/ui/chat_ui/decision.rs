@@ -248,16 +248,63 @@ impl DesktopApp {
             self.chat.goal_again = true;
             return;
         }
-        let (Some(agent), Ok(data_dir)) = (self.selected_agent_id(), self.data_dir.clone()) else {
+        let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
             return;
+        };
+        let target = ConversationTarget {
+            agent: detail.agent.clone(),
+            generation: detail.generation,
+            epoch: self.chat.epoch,
         };
         self.chat.goal_reading = true;
         let _task = context.spawn_background(move |_| {
-            let read = client::block_on(client::goal_get(&data_dir, &agent))
+            let read = client::block_on(client::goal_get(&data_dir, &target.agent))
                 .map(|goal| goal.map(Box::new))
                 .map_err(|error| error.user_message());
-            Message::Chat(ChatMsg::GoalRead(agent, read))
+            Message::Chat(ChatMsg::GoalRead(target, read))
         });
+    }
+
+    pub(super) fn finish_goal_read(
+        &mut self,
+        target: ConversationTarget,
+        read: Fallible<Option<Box<eliot_core::api::GoalView>>>,
+    ) -> bool {
+        self.chat.goal_reading = false;
+        if std::mem::take(&mut self.chat.goal_again) {
+            // It may predate a goal action, count change or conversation switch.
+            return true;
+        }
+        if self.decision_target_is_current(&target) {
+            match read {
+                Ok(goal) => {
+                    self.chat.goal = Some((target, goal.map(|goal| *goal)));
+                    self.chat.goal_error = None;
+                }
+                // The value last read stays, with the error beside it.
+                Err(error) => self.chat.goal_error = Some((target, error)),
+            }
+        }
+        false
+    }
+
+    pub(in crate::ui) fn shown_goal(
+        &self,
+        agent: &str,
+    ) -> Option<Option<&eliot_core::api::GoalView>> {
+        self.chat
+            .goal
+            .as_ref()
+            .filter(|(target, _)| target.agent == agent && self.decision_target_is_current(target))
+            .map(|(_, goal)| goal.as_ref())
+    }
+
+    pub(in crate::ui) fn shown_goal_error(&self, agent: &str) -> Option<&str> {
+        self.chat
+            .goal_error
+            .as_ref()
+            .filter(|(target, _)| target.agent == agent && self.decision_target_is_current(target))
+            .map(|(_, error)| error.as_str())
     }
 
     /// Read what the decision panel and the hold strip need for the open
@@ -857,12 +904,7 @@ impl DesktopApp {
                     revision: item.revision.clone(),
                 };
                 let agent = self.selected_agent_id().unwrap_or_default();
-                let goal = self
-                    .chat
-                    .goal
-                    .as_ref()
-                    .filter(|(read, _)| *read == agent)
-                    .and_then(|(_, goal)| goal.as_ref());
+                let goal = self.shown_goal(&agent).flatten();
                 let recommended = item
                     .recommended
                     .as_ref()

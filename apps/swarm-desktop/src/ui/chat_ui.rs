@@ -73,8 +73,11 @@ pub(super) enum ChatMsg {
     /// Approve or deny the request, with the offered choice when it has
     /// choices.
     ApprovalRequested(UiPending, bool, Option<String>),
-    /// The open Agent's goal (`goal.get`), for the Agent it was read for.
-    GoalRead(String, Fallible<Option<Box<eliot_core::api::GoalView>>>),
+    /// The open Agent's goal (`goal.get`), bound to the originating conversation.
+    GoalRead(
+        ConversationTarget,
+        Fallible<Option<Box<eliot_core::api::GoalView>>>,
+    ),
     /// The open Agent's inbox items (`owner.inbox`), for the decision panel.
     DecisionsRead(
         ConversationTarget,
@@ -475,9 +478,8 @@ pub(super) struct ChatState {
     /// The open lost Agent's loss in words, read once per generation from
     /// `diagnose` (`None` inside: nothing to say beyond Lost).
     pub(super) loss: Option<(String, i64, Option<String>)>,
-    /// The open Agent's Eliot Goal as last read (`goal.get`): the Agent
-    /// it was read for and the goal, `None` inside when it has none.
-    pub(super) goal: Option<(String, Option<eliot_core::api::GoalView>)>,
+    /// The Eliot Goal last read for this conversation, `None` inside when absent.
+    pub(super) goal: Option<(ConversationTarget, Option<eliot_core::api::GoalView>)>,
     /// A `goal.get` is in flight: another request waits for its reply.
     pub(super) goal_reading: bool,
     /// The goal may have changed after that read began (a goal action
@@ -486,7 +488,7 @@ pub(super) struct ChatState {
     pub(super) goal_again: bool,
     /// The open Agent's last `goal.get` failed: the Agent and the error.
     /// `goal` keeps the value last read (an error is not "no goal").
-    pub(super) goal_error: Option<(String, String)>,
+    pub(super) goal_error: Option<(ConversationTarget, String)>,
     /// The open Agent's `owner.inbox` items (requests, unconfirmed
     /// outcomes), for the decision panel.
     pub(super) decisions: Option<(
@@ -1114,20 +1116,9 @@ impl DesktopApp {
                     None => self.alert("No turn is running now; nothing was stopped."),
                 }
             }
-            ChatMsg::GoalRead(agent, read) => {
-                self.chat.goal_reading = false;
-                if std::mem::take(&mut self.chat.goal_again) {
-                    // It may predate a goal action or a count change.
+            ChatMsg::GoalRead(target, read) => {
+                if self.finish_goal_read(target, read) {
                     self.read_goal(context);
-                } else if self.selected_agent_id().as_deref() == Some(agent.as_str()) {
-                    match read {
-                        Ok(goal) => {
-                            self.chat.goal = Some((agent, goal.map(|goal| *goal)));
-                            self.chat.goal_error = None;
-                        }
-                        // The value last read stays, with the error beside it.
-                        Err(error) => self.chat.goal_error = Some((agent, error)),
-                    }
                 }
             }
             ChatMsg::DecisionsRead(target, read) => {

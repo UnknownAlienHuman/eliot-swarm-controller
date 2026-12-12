@@ -1439,12 +1439,12 @@ impl DesktopApp {
         // record's coverage, then the related data the readback holds
         // (profile, Goal and check).
         let run = generation.map(|generation| (id.clone(), generation));
-        let goal = self
-            .chat
-            .goal
-            .as_ref()
-            .filter(|(agent, _)| *agent == id)
-            .map(|(_, goal)| goal.as_ref());
+        let goal = generation
+            .filter(|generation| {
+                self.bound_detail()
+                    .is_ok_and(|detail| detail.generation == *generation)
+            })
+            .and_then(|_| self.shown_goal(&id));
         let mut task: Vec<KeyedView> = Vec::new();
         let record = run
             .as_ref()
