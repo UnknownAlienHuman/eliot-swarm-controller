@@ -1,0 +1,43 @@
+name: P1a hosted single journal publisher checks
+on:
+  push:
+    branches: [validation/p1a-single-agent-fifo-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p1a-single-agent-fifo-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = 'e93cda0b30afeda96ca9c34a9ec9558c395b3ffb'
+          test "$(git show -s --format=%T HEAD^)" = '6cd1229c92f02001c7d16ba763374513312817f2'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p1a-single-fifo-hosted.yml,.validation/p1a/single_fifo.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build Codex adapter and exercise real journal FIFO
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p1a-single.XXXXXX")"
+          cp '.validation/p1a/single_fifo.rs' "$tmp/fixture.rs"
+          git checkout --detach 'e93cda0b30afeda96ca9c34a9ec9558c395b3ffb'
+          product='crates/eliot-plugin/src/peer.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$tmp"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cargo check --locked -p 'eliot-plugin-codex'
+          cat "$tmp/fixture.rs" >> "$product"
+          cargo test --locked -p eliot-plugin --lib runtime_receipt_tests:: -- --nocapture | tee "$tmp/old"
+          grep -F '3 passed; 0 failed' "$tmp/old"
+          cargo test --locked -p eliot-plugin --lib sole_agent_fifo_fixture:: -- --nocapture | tee "$tmp/new"
+          grep -F '2 passed; 0 failed' "$tmp/new"
