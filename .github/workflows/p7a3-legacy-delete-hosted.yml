@@ -1,0 +1,52 @@
+name: P7a3 hosted legacy checkout deletion fixture
+on:
+  push:
+    branches: [validation/p7a3-legacy-delete-v2-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p7a3-legacy-delete-v2-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact product and baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = 'aa99dbfc18c57693e554d7f592c96a4b9fde24f2'
+          test "$(git show -s --format=%T HEAD^)" = '2623231ef35b930e873ecfefa983f2a0263d9f25'
+          test "$(git rev-parse HEAD^^)" = 'a270452441bbe8635d2870d7569cf93e7fc0602c'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p7a3-legacy-delete-hosted.yml,.validation/p7a3/legacy_delete_fixture.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Check real Store deletion before and after
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d "$RUNNER_TEMP/p7a3-legacy-delete.XXXXXX")"
+          cp '.validation/p7a3/legacy_delete_fixture.rs' "$probe/overlay.rs"
+          product='crates/eliot-store/src/switch.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$probe"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          git checkout --detach 'a270452441bbe8635d2870d7569cf93e7fc0602c'
+          printf '\n' >> "$product"
+          cat "$probe/overlay.rs" >> "$product"
+          if cargo test --locked -p eliot-store --lib legacy_checkout_test:: -- --nocapture > "$probe/before" 2>&1; then
+            cat "$probe/before"; exit 1
+          fi
+          cat "$probe/before"
+          grep -F 'legacy fence result: drained=true matching_cwd=true' "$probe/before"
+          grep -F '0 passed; 1 failed' "$probe/before"
+          git restore -- "$product"
+          git checkout --detach 'aa99dbfc18c57693e554d7f592c96a4b9fde24f2'
+          printf '\n' >> "$product"
+          cat "$probe/overlay.rs" >> "$product"
+          cargo test --locked -p eliot-store --lib legacy_checkout_test:: -- --nocapture | tee "$probe/after"
+          grep -F '1 passed; 0 failed' "$probe/after"
