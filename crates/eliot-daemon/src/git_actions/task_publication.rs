@@ -19,7 +19,7 @@ use crate::platform::script_file::{
 };
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
-    run_integration_process, run_owned_process,
+    run_integration_process, run_integration_process_with_input, run_owned_process,
 };
 use eliot_core::{
     SecretPolicy,
@@ -2033,6 +2033,7 @@ pub(crate) async fn send_task_pr(
     workspace: &str,
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
+    lease: IntegrationLease,
 ) -> Result<()> {
     gh.validate()?;
     validate_github_paths(gh)?;
@@ -2073,17 +2074,17 @@ pub(crate) async fn send_task_pr(
         "-",
         path.as_str(),
     ];
-    let outcome = task_gh_process(
-        gh,
-        &args,
+    let command = build_task_gh_command(gh, &args, workspace)?;
+    let outcome = run_integration_process_with_input(
+        command,
         serde_json::to_vec(&payload)
             .map_err(|_| Error::new(ErrorCode::Invalid, "PR payload cannot be encoded"))?,
-        workspace,
-        policy,
         TASK_PR_TIMEOUT,
+        Arc::clone(policy),
         cancellation,
+        lease,
     )
-    .await?;
+    .await;
     match outcome {
         ProcessOutcome::Completed(capture)
             if capture.status.success() && capture.stdout_complete =>
@@ -2273,6 +2274,19 @@ async fn task_gh_process(
     timeout: Duration,
     cancellation: watch::Receiver<bool>,
 ) -> Result<ProcessOutcome> {
+    let command = build_task_gh_command(gh, args, workspace)?;
+    Ok(run_owned_process(command, stdin, timeout, Arc::clone(policy), cancellation).await)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "The Task Forge runner freezes the same noninteractive credential environment for reads and leased sends."
+)]
+fn build_task_gh_command(
+    gh: &ProjectGitHubCliView,
+    args: &[&str],
+    workspace: &str,
+) -> Result<Command> {
     let mut command = build_gh_command(gh, args, workspace)?;
     for variable in [
         "GH_TOKEN",
@@ -2282,5 +2296,5 @@ async fn task_gh_process(
     ] {
         command.env_remove(variable);
     }
-    Ok(run_owned_process(command, stdin, timeout, Arc::clone(policy), cancellation).await)
+    Ok(command)
 }

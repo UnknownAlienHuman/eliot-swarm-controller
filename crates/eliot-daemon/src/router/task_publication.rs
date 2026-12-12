@@ -511,9 +511,10 @@ impl Router {
         mut step: TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(bool, Option<String>)> {
-        // These are the only two immediate handoffs: merge test -> squash
-        // -> planned push. The same repository keeps its running slot.
-        for handoffs in 0..=2 {
+        // At most merge test -> squash -> branch -> PR -> main push.
+        // Each handoff stays within the same repository worker and frozen Candidate.
+        const MAX_IMMEDIATE_HANDOFFS: usize = 4;
+        for handoffs in 0..=MAX_IMMEDIATE_HANDOFFS {
             if handoffs != 0 && publication_stopping(&shutdown) {
                 break;
             }
@@ -536,7 +537,7 @@ impl Router {
                     ));
                 }
             };
-            if handoffs == 2 || publication_stopping(&shutdown) {
+            if handoffs == MAX_IMMEDIATE_HANDOFFS || publication_stopping(&shutdown) {
                 break;
             }
             let next = match self.inner.store.lock().await.integration_step(&id) {
@@ -559,6 +560,16 @@ impl Router {
                     ) | (
                         IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending,
                         IntegrationPhase::PushPlanned | IntegrationPhase::BranchPlanned
+                    ) | (
+                        IntegrationPhase::BranchPlanned
+                            | IntegrationPhase::BranchSending
+                            | IntegrationPhase::BranchUnknown,
+                        IntegrationPhase::PrPlanned | IntegrationPhase::PushPlanned
+                    ) | (
+                        IntegrationPhase::PrPlanned
+                            | IntegrationPhase::PrSending
+                            | IntegrationPhase::PrUnknown,
+                        IntegrationPhase::PushPlanned
                     )
                 )
             {
@@ -679,9 +690,11 @@ impl Router {
             PushPlanned => self.send_publication(step, shutdown, None).await?,
             PushSending | PushUnknown => self.reconcile_publication(step, shutdown).await?,
             BranchPlanned | BranchSending | BranchUnknown => {
-                self.drive_branch_publication(step, shutdown).await?
+                return self.drive_branch_publication(step, shutdown).await;
             }
-            PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(step, shutdown).await?,
+            PrPlanned | PrSending | PrUnknown => {
+                return self.drive_pr_publication(step, shutdown).await;
+            }
         }
         Ok(PublicationProgress::Idle)
     }
@@ -1184,7 +1197,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::BranchPlanned) {
             let TaskForgeIntent::Branch { head_ref, .. } =
                 step.forge.as_ref().ok_or_else(|| {
@@ -1214,14 +1227,27 @@ impl Router {
             .await
         {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         if observed_main != step.candidate.base {
-            return self.requalify_moved_publication(step).await;
+            return self
+                .requalify_moved_publication(step)
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
         let text = match git.frozen_publication_text(step).await {
             Ok(text) => text,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let scan = match self
             .scan_integration_range(
@@ -1235,18 +1261,32 @@ impl Router {
             .await
         {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let Some(scan) = scan else {
-            return self.finish_unsent_forge_scan(step, &shutdown).await;
+            return self
+                .finish_unsent_forge_scan(step, &shutdown)
+                .await
+                .map(|()| PublicationProgress::Idle);
         };
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         } {
             return self
                 .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                .await;
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
         let plan = self
             .inner
@@ -1256,7 +1296,12 @@ impl Router {
             .integration_branch_plan(&step.id);
         let (head_ref, expected_old) = match plan {
             Ok(plan) => plan,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let observed_branch = match git.branch_tip(&head_ref).await {
             Ok(tip) => tip,
@@ -1279,7 +1324,10 @@ impl Router {
             now_ms(),
         );
         if let Err(error) = committed {
-            return self.defer_unsent_publication(step, error, &shutdown).await;
+            return self
+                .defer_unsent_publication(step, error, &shutdown)
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let result = git
@@ -1309,7 +1357,7 @@ impl Router {
         head_ref: &str,
         new_oid: &str,
         lease_rejected: bool,
-    ) -> Result<()> {
+    ) -> Result<PublicationProgress> {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         let sender_gone = sender_closed(
             &current.id,
@@ -1354,7 +1402,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<PublicationProgress> {
         if !matches!(step.phase, IntegrationPhase::PrPlanned) {
             let TaskForgeIntent::PullRequest { github, intent } =
                 step.forge.as_ref().ok_or_else(|| {
@@ -1379,14 +1427,27 @@ impl Router {
             .await
         {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         if observed_main != step.candidate.base {
-            return self.requalify_moved_publication(step).await;
+            return self
+                .requalify_moved_publication(step)
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
         let text = match git.frozen_publication_text(step).await {
             Ok(text) => text,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let scan = match self
             .scan_integration_range(
@@ -1400,18 +1461,32 @@ impl Router {
             .await
         {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let Some(scan) = scan else {
-            return self.finish_unsent_forge_scan(step, &shutdown).await;
+            return self
+                .finish_unsent_forge_scan(step, &shutdown)
+                .await
+                .map(|()| PublicationProgress::Idle);
         };
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         } {
             return self
                 .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                .await;
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
         let config = self
             .inner
@@ -1421,7 +1496,12 @@ impl Router {
             .integration_pr_config(&step.id);
         let gh = match config {
             Ok(config) => config,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let policy = self.secret_policy_snapshot();
         let repository_id = match task_publication::task_pr_repository(
@@ -1444,7 +1524,12 @@ impl Router {
             .integration_pr_plan(&step.id, repository_id, text);
         let intent = match plan {
             Ok(plan) => plan,
-            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+            Err(error) => {
+                return self
+                    .defer_unsent_publication(step, error, &shutdown)
+                    .await
+                    .map(|()| PublicationProgress::Idle);
+            }
         };
         let full_ref = format!("refs/heads/{}", intent.head_ref);
         match git.branch_tip(&full_ref).await {
@@ -1488,27 +1573,21 @@ impl Router {
             now_ms(),
         );
         if let Err(error) = committed {
-            return self.defer_unsent_publication(step, error, &shutdown).await;
+            return self
+                .defer_unsent_publication(step, error, &shutdown)
+                .await
+                .map(|()| PublicationProgress::Idle);
         }
-        self.inner
-            .store
-            .lock()
-            .await
-            .arm_task_integration_sender(&step.id)?;
+        let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let _ = task_publication::send_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
             &policy,
             shutdown.clone(),
+            lease,
         )
         .await;
-        let _ = self
-            .inner
-            .store
-            .lock()
-            .await
-            .close_task_integration_sender(&step.id);
         self.reconcile_pr_forge(step, &gh, &intent, shutdown).await
     }
 
@@ -1518,7 +1597,7 @@ impl Router {
         gh: &eliot_core::api::ProjectGitHubCliView,
         intent: &eliot_store::TaskPrIntent,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<PublicationProgress> {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         let policy = self.secret_policy_snapshot();
         let read = task_publication::read_task_pr(
@@ -1531,7 +1610,11 @@ impl Router {
         .await;
         let outcome = match read {
             Ok(task_publication::TaskPrRead::Match(receipt)) => {
-                TaskForgeOutcome::PrPublished(receipt)
+                if self.confirm_pr_sender_closed(&current).await? {
+                    TaskForgeOutcome::PrPublished(receipt)
+                } else {
+                    TaskForgeOutcome::Unknown
+                }
             }
             Ok(task_publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
             Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent)
@@ -1545,6 +1628,28 @@ impl Router {
             Err(_) => TaskForgeOutcome::Unreadable,
         };
         self.settle_forge(&current, outcome).await
+    }
+
+    async fn confirm_pr_sender_closed(&self, step: &TaskIntegrationStep) -> Result<bool> {
+        if !step.pr_sender_leased {
+            // A legacy generic GitHub process never used this Step's named
+            // Job, and a cleared marker does not prove its earlier exit.
+            return Ok(!step.sender_started && !step.sender_armed && step.sender_process.is_none());
+        }
+        if !step.sender_armed {
+            return Ok(step.sender_process.is_none());
+        }
+        let Some(boot) = step.sender_boot.as_deref() else {
+            return Ok(false);
+        };
+        if !sender_closed(&step.id, boot, true, step.sender_process.as_ref()).unwrap_or(false) {
+            return Ok(false);
+        }
+        self.inner.store.lock().await.close_observed_pr_sender(
+            &step.id,
+            boot,
+            step.sender_process.as_ref(),
+        )
     }
 
     async fn requalify_moved_publication(&self, step: &TaskIntegrationStep) -> Result<()> {
@@ -1575,12 +1680,12 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         outcome: TaskForgeOutcome,
-    ) -> Result<()> {
+    ) -> Result<PublicationProgress> {
         let retain_view = matches!(
             &outcome,
             TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable | TaskForgeOutcome::Conflict
         );
-        let events =
+        let (events, successor) =
             self.inner
                 .store
                 .lock()
@@ -1591,7 +1696,7 @@ impl Router {
         if settled && !retain_view {
             self.cleanup_publication_view(&step.id);
         }
-        Ok(())
+        Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep))
     }
 
     async fn qualify_publication_send(
