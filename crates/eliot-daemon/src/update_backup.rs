@@ -1154,6 +1154,9 @@ pub(crate) fn recover_runtime_restore(
             ));
         }
     };
+    // Fence retries already inside the restored image before clearing
+    // the startup guard. Journal replay only sees admissions after its cut.
+    store.quarantine_restored_local_scan_retries()?;
     store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
     fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
     sync_directory(root)?;

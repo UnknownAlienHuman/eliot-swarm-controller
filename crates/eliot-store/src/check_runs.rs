@@ -391,6 +391,20 @@ impl Store {
         Ok(pending || read_local_secret_scan_retry_on(&self.connection, task)?.is_some())
     }
 
+    /// A queued scanner in the restored SQLite image may have started
+    /// after the backup cut. It needs the same quarantine as a replayed
+    /// Owner admission, not another scanner launch.
+    pub fn quarantine_restored_local_scan_retries(&mut self) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE check_runs SET status='running',reason='restore_custody_unknown'
+                 WHERE check_id='secret_scan' AND id GLOB 'secret-scan-retry-*' AND status='queued'",
+                [],
+            ));
+            Ok(())
+        })
+    }
+
     pub fn local_secret_scan_retry(&self, task: &str) -> Result<Option<LocalSecretScanRetry>> {
         self.ensure_task_control_durable()?;
         read_local_secret_scan_retry_on(&self.connection, task)
