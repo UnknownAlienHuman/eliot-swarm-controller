@@ -162,7 +162,11 @@ struct RunResult {
 enum WorkspaceRun<'a> {
     Ordinary,
     Retirement(&'a str),
-    Removal(&'a WorkspacePreparation, &'a str),
+    Removal {
+        preparation: &'a WorkspacePreparation,
+        launch_tip: &'a str,
+        present: bool,
+    },
 }
 
 struct State {
@@ -1480,6 +1484,12 @@ impl WorkspaceManager {
                 Ok(guard) => guard,
                 Err(error) => return removal_preflight_error(&error, "write_guard"),
             };
+        #[cfg(windows)]
+        if let Some(expected) = retained_worktree_identity(preparation)
+            && let Err(error) = write_guard.require_creation_identity(expected)
+        {
+            return removal_preflight_error(&error, "creation_identity");
+        }
         let write_limit = crate::update_backup::worktree_acl_write_limit(&self.inner.data_root);
         let journal = match write_guard.journal(write_limit) {
             Ok(journal) => journal,
@@ -1687,7 +1697,7 @@ impl WorkspaceManager {
         }
         let present = missing_mutator.is_none();
         let (mutator, launch_tip) = if let Some(mutator) = missing_mutator {
-            (mutator, expected_tip.to_owned())
+            (Some(mutator), expected_tip.to_owned())
         } else if cleanup_plan_tip(command).is_some() {
             let prepared = match git
                 .prepare_terminal_cleanup(preparation, expected_tip, deadline)
@@ -1702,19 +1712,9 @@ impl WorkspaceManager {
             {
                 return removal_preflight_error(&error, "tagged_caches");
             }
-            (prepared.command, prepared.launch_tip)
+            (Some(prepared.command), prepared.launch_tip)
         } else {
-            // Git still performs ordinary non-force removal under the gate.
-            match timeout_at(
-                deadline,
-                git.prepare_remove(preparation, expected_tip, deadline),
-            )
-            .await
-            {
-                Ok(Ok(mutator)) => (mutator, expected_tip.to_owned()),
-                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
-                Err(_) => return removal_unknown("workspace_remove_deadline"),
-            }
+            (None, expected_tip.to_owned())
         };
         // Dispatch already reserves the repository. Only starting native
         // removal needs the crash marker. Ref transactions are additive and
@@ -1833,6 +1833,25 @@ impl WorkspaceManager {
                 return removal_preflight_error(&error, "retirement_refs");
             }
         }
+        let mutator = if let Some(mutator) = mutator {
+            mutator
+        } else {
+            // Recheck tracked, untracked and ignored contents under the
+            // existing fence, after the additive retirement ref writes.
+            match timeout_at(
+                deadline,
+                git.prepare_remove(preparation, &launch_tip, deadline),
+            )
+            .await
+            {
+                Ok(Ok(mutator)) => mutator,
+                Ok(Err(_)) if slot.removal_may_have_begun(&command.id, preparation) => {
+                    return removal_unknown("workspace_removal_may_have_begun");
+                }
+                Ok(Err(error)) => return removal_preflight_error(&error, "git_prepare"),
+                Err(_) => return removal_unknown("workspace_remove_deadline"),
+            }
+        };
         let result = self
             .run_owned(
                 slot,
@@ -1840,7 +1859,11 @@ impl WorkspaceManager {
                 deadline,
                 gate,
                 WorkspaceProcessContext::new(preparation, &command.id, "workspace_remove", None),
-                WorkspaceRun::Removal(preparation, &launch_tip),
+                WorkspaceRun::Removal {
+                    preparation,
+                    launch_tip: &launch_tip,
+                    present,
+                },
             )
             .await;
         if result.code == "workspace_process_not_started" {
@@ -1866,6 +1889,26 @@ impl WorkspaceManager {
                 "overlapping_agent",
                 "an Agent with an overlapping Workspace may still write there",
                 "git_reservation",
+            );
+        }
+        let creation_error = match result.code {
+            "workspace_remove_creation_identity_changed" => Some((
+                ErrorCode::IdentityChanged,
+                "directory is not the originally created worktree",
+            )),
+            "workspace_remove_creation_identity_unconfirmed" => Some((
+                ErrorCode::Unavailable,
+                "the original worktree directory could not be verified before native removal",
+            )),
+            _ => None,
+        };
+        if let Some((code, message)) = creation_error {
+            return slot.refuse_removal(
+                &command.id,
+                preparation,
+                code.as_str(),
+                message,
+                "creation_identity",
             );
         }
         if result.code == "workspace_removal_marker_changed" {
@@ -2984,21 +3027,43 @@ impl WorkspaceManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let WorkspaceRun::Removal(preparation, launch_tip) = run {
-            let reservation = self.inner.store.lock().await.begin_workspace_git_effect(
-                &context.command_id,
-                preparation,
-                Some(launch_tip),
-                now_ms(),
-            );
-            let code = match reservation {
-                Ok(WorkspaceGitReservation::Reserved) => None,
-                Ok(WorkspaceGitReservation::Deferred) => Some("workspace_remove_repository_busy"),
-                Ok(WorkspaceGitReservation::OverlappingAgent) => {
-                    Some("workspace_remove_overlapping_agent")
-                }
-                Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
-                    Some("workspace_removal_marker_changed")
+        if let WorkspaceRun::Removal {
+            preparation,
+            launch_tip,
+            present,
+        } = run
+        {
+            let code = {
+                let mut store = self.inner.store.lock().await;
+                let identity = if present {
+                    require_present_worktree_identity(preparation)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = identity {
+                    Some(if error.code == ErrorCode::IdentityChanged {
+                        "workspace_remove_creation_identity_changed"
+                    } else {
+                        "workspace_remove_creation_identity_unconfirmed"
+                    })
+                } else {
+                    match store.begin_workspace_git_effect(
+                        &context.command_id,
+                        preparation,
+                        Some(launch_tip),
+                        now_ms(),
+                    ) {
+                        Ok(WorkspaceGitReservation::Reserved) => None,
+                        Ok(WorkspaceGitReservation::Deferred) => {
+                            Some("workspace_remove_repository_busy")
+                        }
+                        Ok(WorkspaceGitReservation::OverlappingAgent) => {
+                            Some("workspace_remove_overlapping_agent")
+                        }
+                        Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
+                            Some("workspace_removal_marker_changed")
+                        }
+                    }
                 }
             };
             if let Some(code) = code {
@@ -3394,6 +3459,32 @@ fn removal_refused(code: &str, message: &str, location: &str) -> WorkspaceRemova
         message: message.to_owned(),
         failure_where: Some(format!("daemon.workspace.remove.{location}")),
     }
+}
+
+#[cfg(windows)]
+fn retained_worktree_identity(preparation: &WorkspacePreparation) -> Option<&str> {
+    preparation
+        .outcome
+        .as_ref()?
+        .get("worktree_identity")?
+        .as_str()
+}
+
+fn require_present_worktree_identity(preparation: &WorkspacePreparation) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = preparation;
+    #[cfg(windows)]
+    if let Some(expected) = retained_worktree_identity(preparation) {
+        let path =
+            crate::platform::script_file::CleanupPath::open(Path::new(&preparation.worktree_path))?;
+        if path.creation_identity()? != expected {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "directory is not the originally created worktree",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn native_removal_may_have_begun(preparation: &WorkspacePreparation) -> bool {
