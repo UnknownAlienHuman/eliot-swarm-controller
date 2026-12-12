@@ -1,0 +1,65 @@
+name: P5b hosted Windows WMI parity
+on:
+  push:
+    branches: [validation/p5b-wmi-parity-20261212-r2]
+permissions:
+  contents: read
+jobs:
+  parity:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p5b-wmi-parity-20261212-r2'
+    runs-on: windows-2025
+    timeout-minutes: 29
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify stock runner and exact production revision
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not an ephemeral GitHub-hosted Windows runner.' }
+          if ((Get-Service -Name Winmgmt).Status -ne 'Running') { throw 'WMI service not already running.' }
+          $expected = '07b6899dc348c0c73018f1fbb531a051ee1f2a6f'
+          $tree = '4e16cb4730ce5068b64ae3e1bb441a77882a1b91'
+          if ((git rev-parse HEAD^) -cne $expected) { throw 'Unexpected validation parent.' }
+          if ((git show -s --format=%T $expected) -cne $tree) { throw 'Unexpected production tree.' }
+          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          $expectedChanges = @('.github/workflows/p5b-wmi-hosted-parity.yml','.validation/p5b/driver_overlay.rs','.validation/p5b/inert_child.rs','.validation/p5b/wmi_parity_legacy.rs')
+          if (($changed -join ',') -cne ($expectedChanges -join ',')) { throw 'Unexpected validation files.' }
+          Write-Host "WMI parity tests production $expected tree $tree"
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build and run inert legacy/native process parity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $probe = Join-Path $env:RUNNER_TEMP ('p5b-source-' + [guid]::NewGuid().ToString('N'))
+          New-Item -Path $probe -ItemType Directory | Out-Null
+          foreach ($file in @('driver_overlay.rs','inert_child.rs','wmi_parity_legacy.rs')) { Copy-Item -LiteralPath ".validation/p5b/$file" -Destination $probe }
+          git checkout --detach '07b6899dc348c0c73018f1fbb531a051ee1f2a6f'
+          if ((git rev-parse HEAD) -cne '07b6899dc348c0c73018f1fbb531a051ee1f2a6f' -or (git show -s --format=%T HEAD) -cne '4e16cb4730ce5068b64ae3e1bb441a77882a1b91') { throw 'Unexpected checked out production source.' }
+          $platform = 'crates/eliot-daemon/src/platform/windows.rs'
+          $legacy = 'crates/eliot-daemon/src/platform/wmi_parity_legacy.rs'
+          $binDir = 'crates/eliot-daemon/src/bin'
+          $child = "$binDir/swarm-wmi-inert-child.rs"
+          if ((Test-Path -LiteralPath $legacy) -or (Test-Path -LiteralPath $child)) { throw 'Fixture paths already exist.' }
+          try {
+            if (-not (Test-Path -LiteralPath $binDir)) { New-Item -Path $binDir -ItemType Directory | Out-Null }
+            Copy-Item -LiteralPath (Join-Path $probe 'wmi_parity_legacy.rs') -Destination $legacy
+            Copy-Item -LiteralPath (Join-Path $probe 'inert_child.rs') -Destination $child
+            $overlay = [IO.File]::ReadAllText((Join-Path $probe 'driver_overlay.rs'))
+            [IO.File]::AppendAllText((Resolve-Path -LiteralPath $platform), ([Environment]::NewLine + $overlay), [Text.UTF8Encoding]::new($false))
+            $env:CARGO_INCREMENTAL = '0'
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'p5b-parity-target'
+            cargo build --locked -p eliot-daemon --bin swarm-wmi-inert-child
+            $env:SWARM_PARITY_CHILD = (Resolve-Path -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'debug/swarm-wmi-inert-child.exe')).Path
+            cargo test --locked -p eliot-daemon --lib platform::windows::wmi_parity_fixture::parent -- --exact --ignored --nocapture
+          } finally {
+            git restore -- $platform
+            if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy }
+            if (Test-Path -LiteralPath $child) { Remove-Item -LiteralPath $child }
+            foreach ($file in @('driver_overlay.rs','inert_child.rs','wmi_parity_legacy.rs')) { Remove-Item -LiteralPath (Join-Path $probe $file) }
+            Remove-Item -LiteralPath $probe
+          }
