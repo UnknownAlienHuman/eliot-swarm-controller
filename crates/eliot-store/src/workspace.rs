@@ -1306,6 +1306,22 @@ pub(super) fn workspace_has_writers(
     Ok(false)
 }
 
+fn require_no_unsettled_workspace_writer(connection: &Connection, owner: &Agent) -> Result<()> {
+    // A terminal Agent row does not settle retained process or publisher
+    // evidence. The existing Git observer drains separately before cleanup.
+    if let Some(blocker) = super::agent_custody::custody_blocker_tx(
+        connection,
+        parse_agent_id(&owner.id)?,
+        false,
+        None,
+    )? && !blocker.unknown_artifact
+    {
+        // The shared query puts process/source blockers ahead of artifacts.
+        return Err(Error::new(ErrorCode::CustodyUnproven, blocker.detail));
+    }
+    Ok(())
+}
+
 pub(super) fn require_workspace_removable(
     connection: &Connection,
     agent: &Agent,
@@ -1346,6 +1362,7 @@ pub(super) fn require_workspace_removable(
             "cancel the pending start before removing its workspace",
         ));
     }
+    require_no_unsettled_workspace_writer(connection, agent)?;
     if workspace_has_borrowers(connection, Some(&agent.id), &workspace.worktree_path)? {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -3081,6 +3098,7 @@ impl Store {
                     "worktree removal no longer targets its terminal workspace generation",
                 ));
             }
+            require_no_unsettled_workspace_writer(&tx, &agent)?;
             let cleanup_mode = command.command.args["cleanup_mode"].as_str();
             if cleanup_mode == Some("automatic_early") && agent.state != AgentState::Stopped {
                 return Err(Error::new(
