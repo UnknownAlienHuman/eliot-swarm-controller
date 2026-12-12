@@ -503,6 +503,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "ulid",
+ "windows",
  "windows-sys 0.101.0",
 ]
 

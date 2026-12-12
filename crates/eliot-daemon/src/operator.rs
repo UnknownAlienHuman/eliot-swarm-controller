@@ -382,11 +382,6 @@ pub fn running_binary(info: &DaemonInfo) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn candidate_birth(pid: u32) -> Result<u64> {
-    crate::platform::windows::process_start_time(pid)
-}
-
-#[cfg(windows)]
 pub fn stop_candidate(pid: u32, birth: u64) -> Result<()> {
     crate::platform::windows::terminate_recorded_process(pid, birth)
 }
@@ -574,7 +569,7 @@ pub fn recorded_desktop_sha256(path: &Path) -> Result<Option<String>> {
 }
 
 #[cfg(windows)]
-pub fn start_desktop_in_directory(
+pub async fn start_desktop_in_directory(
     path: &Path,
     executable: &Path,
     directory: &Path,
@@ -590,25 +585,23 @@ pub fn start_desktop_in_directory(
     // If launch or the later write is interrupted, teardown must retain the
     // directory until the companion's exit can be established.
     write_desktop_record(path, &DesktopRecord::Starting)?;
-    let pid = start_detached_in_directory(executable, directory, &[], false, Some(path))?;
-    let start_time = crate::platform::windows::process_start_time(pid)?;
+    let process =
+        start_detached_in_directory(executable, directory, &[], false, Some(path)).await?;
+    let pid = process.pid;
+    let start_time = process.birth;
     let record = DesktopRecord::Started(DesktopProcess {
         pid,
         start_time,
         sha256,
     });
-    if let Err(error) = write_desktop_record(path, &record) {
-        if let DesktopRecord::Started(process) = record {
-            crate::platform::windows::close_desktop(process.pid, process.start_time)?;
-        }
-        std::fs::remove_file(path.join(DESKTOP_RECORD)).map_err(|error| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                format!("clear desktop startup marker: {error}"),
-            )
-        })?;
-        return Err(error);
-    }
+    // Keep the observed process handle pinned through ownership recording.
+    // Record replacement can fail after rename; neither outcome authorizes closing a PID.
+    write_desktop_record(path, &record).map_err(|error| {
+        Error::new(
+            ErrorCode::Unknown,
+            format!("could not save the desktop ownership record after launch: {error}"),
+        )
+    })?;
     Ok(pid)
 }
 
@@ -624,40 +617,76 @@ fn write_desktop_record(path: &Path, record: &DesktopRecord) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn start_detached_in_directory(
+mod wmi_launch;
+
+#[cfg(windows)]
+pub struct ObservedDetachedProcess {
+    pub pid: u32,
+    pub birth: u64,
+    _process: eliot_client::platform::windows::ProcessHandle,
+}
+
+#[cfg(windows)]
+fn windows_launch_filetime() -> u64 {
+    let mut now = windows_sys::Win32::Foundation::FILETIME::default();
+    // SAFETY: the OS writes one FILETIME to this initialized stack slot.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    eliot_client::platform::windows::filetime_ticks(now)
+}
+
+#[cfg(windows)]
+fn observe_detached_process(
+    pid: u32,
+    executable: &str,
+    not_before: u64,
+) -> Result<ObservedDetachedProcess> {
+    use eliot_client::platform::windows::{
+        filetime_ticks, observed_process_state, open_observed_process,
+    };
+
+    let uncertain = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "WMI returned a PID but the launch image and birth could not be confirmed",
+        )
+    };
+    let (process, created, _, _) = open_observed_process(pid).map_err(|_| uncertain())?;
+    let birth = filetime_ticks(created);
+    let image =
+        crate::platform::windows::process_image_path(process.raw()).ok_or_else(uncertain)?;
+    let image = eliot_core::display_path(&image);
+    if birth < not_before
+        || birth > windows_launch_filetime()
+        || !eliot_client::identity_data_dirs_equal(Path::new(&image), Path::new(executable))
+        || !matches!(
+            observed_process_state(&process),
+            Ok(eliot_core::ProcessState::Running)
+        )
+    {
+        return Err(uncertain());
+    }
+    Ok(ObservedDetachedProcess {
+        pid,
+        birth,
+        _process: process,
+    })
+}
+
+#[cfg(windows)]
+pub async fn start_detached_in_directory(
     executable: &Path,
     directory: &Path,
     args: &[&std::ffi::OsStr],
     hidden: bool,
     home: Option<&Path>,
-) -> Result<u32> {
-    const WMI_START: &str = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
-$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
-    ShowWindow = [uint16]$request.show_window
-    EnvironmentVariables = [string[]]$request.environment
-}
-$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -OperationTimeoutSec 15 -Arguments @{
-    CommandLine = [string]$request.command_line
-    CurrentDirectory = [string]$request.directory
-    ProcessStartupInformation = $startup
-}
-if ($created.ReturnValue -ne 0) {
-    [Console]::Error.WriteLine([string]$created.ReturnValue)
-    exit 1
-}
-[Console]::Out.WriteLine([string]$created.ProcessId)
-"#;
+) -> Result<ObservedDetachedProcess> {
     let executable = eliot_core::display_path(executable.to_str().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
             "release binary path contains invalid Unicode",
         )
     })?);
-    let executable = Path::new(&executable);
-    let mut argv = vec![executable.as_os_str()];
+    let mut argv = vec![Path::new(&executable).as_os_str()];
     argv.extend_from_slice(args);
     let mut line = eliot_client::platform::windows::windows_command_line(&argv)?;
     line.pop();
@@ -678,90 +707,23 @@ if ($created.ReturnValue -ne 0) {
     if let Some(home) = home {
         environment.push(format!("ELIOT_HOME={}", home.display()));
     }
-    let request = serde_json::json!({
-        "command_line": line,
-        "directory": directory,
-        "show_window": if hidden { 0 } else { 7 },
-        "environment": environment,
-    });
-    let output = powershell(WMI_START, &request)?;
-    if !output.status.success() {
-        let code = String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .parse::<u32>();
-        let detail = code.map_or_else(|_| String::new(), |code| format!(" (WMI result {code})"));
-        return Err(Error::new(
-            ErrorCode::PlatformIo,
-            format!("WMI could not start the release process{detail}"),
-        ));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|pid| *pid != 0)
+    let directory = directory
+        .to_str()
         .ok_or_else(|| {
             Error::new(
-                ErrorCode::ProcessIdentity,
-                "WMI did not return a process ID",
+                ErrorCode::Invalid,
+                "working directory contains invalid Unicode",
             )
-        })
-}
-
-#[cfg(windows)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "This Windows operator helper owns the PowerShell child command."
-)]
-fn powershell(script: &str, request: &impl serde::Serialize) -> Result<std::process::Output> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let request = serde_json::to_vec(request).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "operator process request could not be encoded",
-        )
-    })?;
-    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            "Windows system directory is unavailable",
-        )
-    })?;
-    let powershell =
-        Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs a process owned by this module."
-    )]
-    let mut helper = Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::new(ErrorCode::PlatformIo, format!("start WMI helper: {error}")))?;
-    let sent = helper
-        .stdin
-        .take()
-        .expect("WMI helper has piped stdin")
-        .write_all(&request);
-    let output = helper.wait_with_output().map_err(|error| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            format!("wait for WMI launch: {error}"),
-        )
-    })?;
-    sent.map_err(|error| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            format!("write WMI launch request: {error}"),
-        )
-    })?;
-    Ok(output)
+        })?
+        .to_owned();
+    wmi_launch::start(
+        executable,
+        line,
+        directory,
+        if hidden { 0 } else { 7 },
+        environment,
+    )
+    .await
 }
 
 fn update_health_decision_name(restart_id: &str) -> Result<String> {

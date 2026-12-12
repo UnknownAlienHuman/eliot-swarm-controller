@@ -520,17 +520,23 @@ async fn start_owned_inner(
         .ok_or_else(|| Failure::new(2, "invalid release path"))?;
     let working_directory = working_directory.unwrap_or(default_working_directory);
     #[cfg(windows)]
-    let (pid, birth, mut child) = if use_stand_owner {
-        let pid = eliot_daemon::operator::start_detached_in_directory(
+    let (pid, birth, mut child, _observed) = if use_stand_owner {
+        let observed = eliot_daemon::operator::start_detached_in_directory(
             binary,
             working_directory,
             &args,
             true,
             None,
         )
-        .map_err(Failure::for_read)?;
-        let birth = eliot_daemon::operator::candidate_birth(pid).map_err(Failure::for_read)?;
-        (pid, birth, None)
+        .await
+        .map_err(|error| {
+            if error.code == eliot_core::ErrorCode::Unknown {
+                Failure::for_mutation(error)
+            } else {
+                Failure::for_read(error)
+            }
+        })?;
+        (observed.pid, observed.birth, None, Some(observed))
     } else {
         let child = eliot_client::platform::windows::start_update_daemon_executable(
             binary,
@@ -538,7 +544,7 @@ async fn start_owned_inner(
             &args,
         )
         .map_err(Failure::for_read)?;
-        (child.pid(), child.birth(), Some(child))
+        (child.pid(), child.birth(), Some(child), None)
     };
     #[cfg(unix)]
     let (pid, mut child) = {
@@ -619,6 +625,16 @@ async fn start_owned_inner(
             "replacement process birth did not match the spawned process",
         )),
         Err(mut failure) => {
+            #[cfg(windows)]
+            if use_stand_owner {
+                failure = Failure::invalid_response(eliot_core::Error::new(
+                    eliot_core::ErrorCode::Unknown,
+                    format!(
+                        "{}; detached launch ownership is not confirmed",
+                        failure.message
+                    ),
+                ));
+            }
             let _publication = if let Some(attempt) = attempt {
                 match eliot_daemon::operator::lock_update_publication(data_dir, attempt) {
                     Ok(guard) if daemon_info(data_dir).is_ok_and(|info| info == previous) => {
@@ -640,6 +656,12 @@ async fn start_owned_inner(
             } else {
                 None
             };
+            // WMI reports a PID, not a spawn handle. An observed image and
+            // birth are not authority to terminate before authenticated readiness.
+            #[cfg(windows)]
+            if use_stand_owner {
+                return Err(failure);
+            }
             #[cfg(windows)]
             let cleanup =
                 eliot_daemon::operator::stop_candidate(pid, birth).map_err(Failure::for_read);
