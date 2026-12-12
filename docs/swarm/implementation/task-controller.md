@@ -165,6 +165,20 @@ targets below version 5 while such a cleanup is unsettled. Once it completes,
 this condition no longer blocks rollback. This rollback boundary is checked
 against the same Store snapshot as the control journal.
 
+A local secret scan retry arms its existing CheckRun receipt before starting
+the result-producing scanner. Stop or a changed Task scope revokes that
+run; Swarm waits for the same process family to exit before releasing its
+Workspace. On restart, confirmed exit without a result leaves the Task held
+and permits only a new explicit retry. Restoring a backup does not turn its
+queued or formerly unarmed scan into proof of absence. The separate scanner
+version and configuration probes do not carry a result receipt.
+
+Compatibility level 10 understands these retained scanner process receipts.
+Control journal framing is unchanged from level 9. This scanner check
+refuses an older rollback target while the selected Store contains an
+unresolved scanner process receipt. Older snapshots without that receipt
+column can still pass this check.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.

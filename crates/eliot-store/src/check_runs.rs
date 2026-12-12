@@ -84,8 +84,13 @@ const STALE_CHECK: &str = "
         )))))";
 
 const SUPERSEDED_CHECK_WRITER: &str = "FROM check_runs r WHERE r.status='superseded'
+    AND r.id NOT GLOB 'secret-scan-retry-*'
     AND r.local_receipt IS NOT NULL AND (json_type(r.local_receipt,'$.completed')='null'
         OR json_extract(r.local_receipt,'$.cleanup_pending')=1)";
+
+const LOCAL_SCAN_WRITER: &str = "FROM check_runs r WHERE r.check_id='secret_scan'
+    AND r.id GLOB 'secret-scan-retry-*' AND r.status IN ('running','superseded')
+    AND r.local_receipt IS NOT NULL";
 
 pub struct TaskDoneSubmission {
     pub scope: CommandScope,
@@ -154,6 +159,17 @@ pub struct LocalSecretScanRetry {
     reason: String,
 }
 
+/// Identity-only view of an interrupted local scanner. Its exit proves
+/// nothing about the scan result, so recovery can only record Unavailable.
+#[derive(Clone)]
+pub struct LocalScanWriter {
+    pub id: String,
+    pub task: String,
+    pub subject_key: String,
+    pub receipt: TaskCheckReceipt,
+    pub restored_unknown: bool,
+}
+
 pub struct TaskCheckWork {
     pub result: TaskResult,
     pub step: TaskCheckStep,
@@ -201,6 +217,33 @@ pub enum SecretScanWork {
     Settled(SecretScanOutcome),
     Run(String),
     Interrupted(String),
+}
+
+impl super::tasks::TaskControlReader<'_> {
+    /// Older binaries decode local writer receipts as policy checks, not scanners.
+    pub fn pending_local_scanner_task(&self) -> Result<Option<String>> {
+        // Pre-upgrade rollback snapshots are read without migrations. Before
+        // this column existed, the image could not retain a scanner receipt.
+        let has_receipts = db!(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('check_runs') WHERE name='local_receipt')",
+            [],
+            |row| row.get::<_, bool>(0),
+        ));
+        if !has_receipts {
+            return Ok(None);
+        }
+        self.0
+            .query_row(
+                &format!(
+                    "SELECT r.task_id {} ORDER BY r.task_id LIMIT 1",
+                    LOCAL_SCAN_WRITER
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())
+    }
 }
 
 impl Store {
@@ -362,6 +405,7 @@ impl Store {
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
+             UNION SELECT r.task_id {LOCAL_SCAN_WRITER}
              UNION SELECT t.id {remote_import_work}
              UNION SELECT r.task_id {LOCAL_SCAN_RETRY} AND r.status='queued'"
         );
@@ -383,6 +427,7 @@ impl Store {
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
+             UNION ALL SELECT 1 {LOCAL_SCAN_WRITER} AND r.task_id=?1
              UNION ALL SELECT 1 {remote_import_work} AND t.id=?1)"
         );
         let pending: bool = db!(self
@@ -398,7 +443,9 @@ impl Store {
         self.task_write(|tx| {
             db!(tx.execute(
                 "UPDATE check_runs SET status='running',reason='restore_custody_unknown'
-                 WHERE check_id='secret_scan' AND id GLOB 'secret-scan-retry-*' AND status='queued'",
+                 WHERE check_id='secret_scan' AND id GLOB 'secret-scan-retry-*'
+                   AND (status='queued' OR (status='running' AND local_receipt IS NOT NULL
+                        AND json_extract(local_receipt,'$.armed')=0))",
                 [],
             ));
             Ok(())
@@ -414,6 +461,7 @@ impl Store {
         &mut self,
         retry: &LocalSecretScanRetry,
         key: &SecretScanKey,
+        receipt: &TaskCheckReceipt,
         now: i64,
     ) -> Result<bool> {
         self.ensure_task_control_durable()?;
@@ -433,12 +481,12 @@ impl Store {
             }
             let subject = secret_scan_subject_key(key)?;
             let changed = db!(tx.execute(
-                "UPDATE check_runs SET status='running',started_at=?2,subject_key=?3,command=?4,
+                "UPDATE check_runs SET status='running',started_at=?2,subject_key=?3,command=?4,local_receipt=?5,
                  attempt_n=(SELECT COALESCE(MAX(old.attempt_n),0)+1 FROM check_runs old WHERE
                      old.task_id=check_runs.task_id AND old.rev=check_runs.rev AND old.gen=check_runs.gen
                      AND old.subject_key=?3 AND old.check_id='secret_scan' AND old.id<>?1)
                  WHERE id=?1 AND status='queued' AND check_id='secret_scan'",
-                params![retry.id,now,subject,encode_json(key)?],
+                params![retry.id,now,subject,encode_json(key)?,encode_json(receipt)?],
             ));
             Ok(changed == 1)
         })
@@ -452,21 +500,93 @@ impl Store {
         // This is a revocation probe, not dispatch. An unrelated Owner
         // record awaiting its journal ACK cannot revoke this exact scan.
         self.ensure_committed_reads()?;
-        let (scope, _, _, _) = local_retry_range(retry)?;
-        let conn = &self.connection;
-        let state = load_task_execution_state_on(conn, &scope.task)?;
-        if !local_secret_scan_hold_on(conn, &state, &retry.reason)?
-            .is_some_and(|(result, input)| result == retry.result && input == retry.input)
-            || !local_scan_retry_ack_current_on(conn, retry, scope)?
-        {
-            return Ok(false);
-        }
-        Ok(db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2
-                AND status='running' AND check_id='secret_scan' AND command=?3)",
-            params![retry.id, scope.task, encode_json(key)?],
-            |row| row.get(0),
-        )))
+        local_scan_retry_is_current_on(&self.connection, retry, key)
+    }
+
+    pub fn arm_local_secret_scan(
+        &mut self,
+        retry: &LocalSecretScanRetry,
+        key: &SecretScanKey,
+    ) -> Result<()> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            if !local_scan_retry_is_current_on(tx, retry, key)? {
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Scanner authority changed before spawn",
+                ));
+            }
+            write_check_receipt_tx(
+                tx,
+                &retry.id,
+                &secret_scan_subject_key(key)?,
+                arm_check_receipt,
+            )
+        })
+    }
+
+    pub fn record_local_secret_scan_process(
+        &mut self,
+        retry: &LocalSecretScanRetry,
+        key: &SecretScanKey,
+        process: &ProcessIdentity,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            write_check_receipt_tx(tx, &retry.id, &secret_scan_subject_key(key)?, |receipt| {
+                record_check_process(receipt, process)
+            })
+        })
+    }
+
+    pub fn retained_local_scan_writer(&self, task: &str) -> Result<Option<LocalScanWriter>> {
+        self.ensure_task_control_durable()?;
+        let row: Option<(String, String, String, bool)> = db!(self
+            .connection
+            .query_row(
+                &format!(
+                    "SELECT r.id,r.subject_key,r.local_receipt,
+                       COALESCE(r.reason='restore_custody_unknown',0) {LOCAL_SCAN_WRITER}
+                       AND r.task_id=?1 ORDER BY r.started_at,r.id LIMIT 1"
+                ),
+                [task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional());
+        row.map(|(id, subject_key, receipt, restored_unknown)| {
+            Ok(LocalScanWriter {
+                id,
+                task: task.to_owned(),
+                subject_key,
+                receipt: decode(&receipt)?,
+                restored_unknown,
+            })
+        })
+        .transpose()
+    }
+
+    /// Only after exact process custody is closed. No recovery here ever
+    /// interprets a process exit as a successful scan or replays a launch.
+    pub fn settle_interrupted_local_scan(
+        &mut self,
+        writer: &LocalScanWriter,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let changed = db!(tx.execute(
+                "UPDATE check_runs SET status=CASE WHEN status='running' THEN 'error' ELSE status END,
+                 reason=CASE WHEN status='running' THEN 'scanner_exit_without_result' ELSE NULL END,
+                 local_receipt=NULL,finished_at=COALESCE(finished_at,?5)
+                 WHERE id=?1 AND task_id=?2 AND subject_key=?3 AND local_receipt=?4
+                   AND check_id='secret_scan' AND status IN ('running','superseded')",
+                params![writer.id,writer.task,writer.subject_key,encode_json(&writer.receipt)?,now],
+            ));
+            if changed == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(vec![insert_daemon_event(tx,now,"task.secret_scan_retry_interrupted","task",None,None,
+                json!({"task_id":writer.task,"check_run_id":writer.id}))?])
+        })
     }
 
     pub fn settle_local_secret_scan_retry(
@@ -491,9 +611,7 @@ impl Store {
         }
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            let qualified = local_secret_scan_hold_on(tx, &state, &retry.reason)?
-                .is_some_and(|(result, input)| result == retry.result && input == retry.input)
-                && local_scan_retry_ack_current_on(tx, retry, scope)?;
+            let qualified = local_scan_retry_authorized_on(tx, &state, retry, scope)?;
             let (expected_status, command) = match key {
                 Some(key) => ("running", encode_json(key)?),
                 None => ("queued", encode_json(&retry.result)?),
@@ -514,7 +632,7 @@ impl Store {
                 ),
             };
             let changed = db!(tx.execute(
-                "UPDATE check_runs SET status=?8,exit_code=?9,reason=?10,finished_at=?11
+                "UPDATE check_runs SET status=?8,exit_code=?9,reason=?10,finished_at=?11,local_receipt=NULL
                  WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND status=?6
                    AND command=?7 AND check_id='secret_scan'",
                 params![
@@ -874,16 +992,7 @@ impl Store {
                 "CheckRun authority changed before spawn",
             ));
         }
-        self.write_local_check_receipt(run, |receipt| {
-            if receipt.armed || receipt.completed.is_some() {
-                return Err(Error::new(
-                    ErrorCode::CustodyUnproven,
-                    "CheckRun is already armed or complete",
-                ));
-            }
-            receipt.armed = true;
-            Ok(())
-        })
+        self.write_local_check_receipt(run, arm_check_receipt)
     }
 
     pub fn record_task_check_process(
@@ -891,19 +1000,7 @@ impl Store {
         run: &TaskCheckRun,
         process: &ProcessIdentity,
     ) -> Result<()> {
-        self.write_local_check_receipt(run, |receipt| {
-            if !receipt.armed
-                || receipt.process.is_some()
-                || (!cfg!(windows) && receipt.boot_id != process.host_boot_id)
-            {
-                return Err(Error::new(
-                    ErrorCode::CustodyUnproven,
-                    "CheckRun process identity changed",
-                ));
-            }
-            receipt.process = Some(process.clone());
-            Ok(())
-        })
+        self.write_local_check_receipt(run, |receipt| record_check_process(receipt, process))
     }
 
     pub fn record_local_check_outcome(
@@ -1005,21 +1102,7 @@ impl Store {
         run: &TaskCheckRun,
         update: impl FnOnce(&mut TaskCheckReceipt) -> Result<()>,
     ) -> Result<()> {
-        self.task_write(|tx| {
-            let raw: String = db!(tx.query_row(
-                "SELECT local_receipt FROM check_runs WHERE id=?1 AND subject_key=?2
-                 AND status IN ('running','superseded')",
-                params![run.id, run.subject_key],
-                |row| row.get(0),
-            ));
-            let mut receipt = decode(&raw)?;
-            update(&mut receipt)?;
-            db!(tx.execute(
-                "UPDATE check_runs SET local_receipt=?3 WHERE id=?1 AND subject_key=?2",
-                params![run.id, run.subject_key, encode_json(&receipt)?],
-            ));
-            Ok(())
-        })
+        self.task_write(|tx| write_check_receipt_tx(tx, &run.id, &run.subject_key, update))
     }
 
     pub fn settle_task_check(
@@ -1418,7 +1501,7 @@ fn settle_superseded_scanner_exit_tx(
     now: i64,
 ) -> Result<()> {
     db!(tx.execute(
-        "UPDATE check_runs SET reason=NULL,finished_at=?6
+        "UPDATE check_runs SET reason=NULL,finished_at=?6,local_receipt=NULL
          WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
            AND command=?7 AND check_id='secret_scan'
            AND status='superseded' AND started_at IS NOT NULL
@@ -1447,7 +1530,7 @@ pub(super) fn local_scan_retry_custody_open_on(
            WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
              AND check_id='secret_scan' AND id GLOB 'secret-scan-retry-*'
              AND (status='running' OR (status='superseded' AND (
-                  reason='restore_custody_unknown'
+                  local_receipt IS NOT NULL OR reason='restore_custody_unknown'
                   OR (started_at IS NOT NULL AND reason IN ('blocked:secret_scan','infra:secret_scan'))
              ))))",
         params![scope.task, scope.r#gen, scope.attempt_id],
@@ -2461,6 +2544,35 @@ fn read_local_secret_scan_retry_on(
     )
 }
 
+fn local_scan_retry_is_current_on(
+    conn: &Connection,
+    retry: &LocalSecretScanRetry,
+    key: &SecretScanKey,
+) -> Result<bool> {
+    let (scope, _, _, _) = local_retry_range(retry)?;
+    let state = load_task_execution_state_on(conn, &scope.task)?;
+    if !local_scan_retry_authorized_on(conn, &state, retry, scope)? {
+        return Ok(false);
+    }
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2
+            AND status='running' AND check_id='secret_scan' AND command=?3)",
+        params![retry.id, scope.task, encode_json(key)?],
+        |row| row.get(0),
+    )))
+}
+
+fn local_scan_retry_authorized_on(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    retry: &LocalSecretScanRetry,
+    scope: &CommandScope,
+) -> Result<bool> {
+    Ok(local_secret_scan_hold_on(conn, state, &retry.reason)?
+        .is_some_and(|(result, input)| result == retry.result && input == retry.input)
+        && local_scan_retry_ack_current_on(conn, retry, scope)?)
+}
+
 fn local_scan_retry_ack_current_on(
     conn: &Connection,
     retry: &LocalSecretScanRetry,
@@ -2559,6 +2671,52 @@ pub(crate) fn reserve_local_secret_scan_retry_tx(
          SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,?9,?7,?8
          FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='secret_scan'",
         params![run,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject,frozen,recorded_reason,status],
+    ));
+    Ok(())
+}
+
+fn arm_check_receipt(receipt: &mut TaskCheckReceipt) -> Result<()> {
+    if receipt.armed || receipt.completed.is_some() {
+        return Err(Error::new(
+            ErrorCode::CustodyUnproven,
+            "CheckRun is already armed or complete",
+        ));
+    }
+    receipt.armed = true;
+    Ok(())
+}
+
+fn record_check_process(receipt: &mut TaskCheckReceipt, process: &ProcessIdentity) -> Result<()> {
+    if !receipt.armed
+        || receipt.process.is_some()
+        || (!cfg!(windows) && receipt.boot_id != process.host_boot_id)
+    {
+        return Err(Error::new(
+            ErrorCode::CustodyUnproven,
+            "CheckRun process identity changed",
+        ));
+    }
+    receipt.process = Some(process.clone());
+    Ok(())
+}
+
+fn write_check_receipt_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    subject: &str,
+    update: impl FnOnce(&mut TaskCheckReceipt) -> Result<()>,
+) -> Result<()> {
+    let raw: String = db!(tx.query_row(
+        "SELECT local_receipt FROM check_runs WHERE id=?1 AND subject_key=?2
+             AND status IN ('running','superseded')",
+        params![id, subject],
+        |row| row.get(0),
+    ));
+    let mut receipt = decode(&raw)?;
+    update(&mut receipt)?;
+    db!(tx.execute(
+        "UPDATE check_runs SET local_receipt=?3 WHERE id=?1 AND subject_key=?2",
+        params![id, subject, encode_json(&receipt)?]
     ));
     Ok(())
 }

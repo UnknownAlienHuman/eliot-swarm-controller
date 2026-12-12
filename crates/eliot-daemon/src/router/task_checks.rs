@@ -4,8 +4,8 @@ use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
 use crate::git_integration::{boot_id, sender_closed};
 use crate::scripts::process::{
-    CheckProcessLease, ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, TASK_BASE_ENV,
-    run_check_process,
+    CheckProcessLease, CheckProcessOwner, ProcessCapture, ProcessFailure, ProcessLease,
+    ProcessOutcome, TASK_BASE_ENV, run_check_process,
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
@@ -183,7 +183,7 @@ impl Router {
                 cancellation,
                 Some(ProcessLease::Check(CheckProcessLease {
                     store: self.inner.store.clone(),
-                    run: Arc::new(run.clone()),
+                    owner: CheckProcessOwner::Policy(Arc::new(run.clone())),
                 })),
             );
             let monitor = self
@@ -484,7 +484,7 @@ impl Router {
     }
 }
 
-fn check_writer_stopped(receipt: &TaskCheckReceipt) -> Result<bool> {
+pub(super) fn check_writer_stopped(receipt: &TaskCheckReceipt) -> Result<bool> {
     let observed = || {
         sender_closed(
             &receipt.job_id,

@@ -40,7 +40,7 @@ use tokio::{sync::watch, time::Instant};
 
 const REF_READ_BUDGET: Duration = Duration::from_secs(10);
 const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
-const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const SECRET_SCANNER: &str = "betterleaks";
 const MAX_SECRET_SCAN_CONFIG_BYTES: usize = 16 * 1024;
 const PUBLICATION_SCAN_ARGS: [&str; 9] = [
@@ -83,7 +83,7 @@ impl PreparedSecretScan {
         policy: Arc<SecretPolicy>,
         shutdown: watch::Receiver<bool>,
     ) -> eliot_store::SecretScanOutcome {
-        self.run_with_custody(policy, shutdown)
+        self.run_with_custody(policy, shutdown, None)
             .await
             .unwrap_or(eliot_store::SecretScanOutcome::Unavailable)
     }
@@ -93,21 +93,25 @@ impl PreparedSecretScan {
         &self,
         policy: Arc<SecretPolicy>,
         shutdown: watch::Receiver<bool>,
+        lease: Option<crate::scripts::process::ProcessLease>,
     ) -> Option<eliot_store::SecretScanOutcome> {
         use eliot_store::SecretScanOutcome;
-        if ensure_no_scan_ignore(Path::new(&self.source)).is_err() {
+        if (lease.is_some() && self.publication_text.is_some())
+            || ensure_no_scan_ignore(Path::new(&self.source)).is_err()
+        {
             return Some(SecretScanOutcome::Unavailable);
         }
         let mut command = self.environment.command(&self.scanner);
         command
             .current_dir(&self.source)
             .args(secret_scan_args(&self.revision));
-        let output = run_owned_process(
+        let output = crate::scripts::process::run_check_process(
             command,
             Vec::new(),
             SECRET_SCAN_TIMEOUT,
             policy.clone(),
             shutdown.clone(),
+            lease,
         )
         .await;
         let mut outcome = settled_secret_scan_outcome(output)?;

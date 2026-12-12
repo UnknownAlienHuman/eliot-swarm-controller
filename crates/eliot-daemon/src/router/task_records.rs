@@ -1225,11 +1225,12 @@ impl Router {
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let (remote, superseded, submission, work, retry) = {
+        let (scan_writer, remote, superseded, submission, work, retry) = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.supersede_stale_task_checks(task_id, now_ms())?;
             (
+                store.retained_local_scan_writer(task_id)?,
                 store.pending_remote_task_import(task_id, now_ms())?,
                 store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id)?,
@@ -1237,7 +1238,25 @@ impl Router {
                 store.local_secret_scan_retry(task_id)?,
             )
         };
-        if let Some(binding) = remote {
+        if let Some(writer) = scan_writer {
+            // A restored image can predate the arming write. In that
+            // case the old unarmed bit is not absence proof.
+            let mut receipt = writer.receipt.clone();
+            receipt.armed |= writer.restored_unknown;
+            if !super::task_checks::check_writer_stopped(&receipt)? {
+                return Err(Error::new(
+                    ErrorCode::CustodyUnproven,
+                    "Scanner process custody is unresolved",
+                ));
+            }
+            let events = self
+                .inner
+                .store
+                .lock()
+                .await
+                .settle_interrupted_local_scan(&writer, now_ms())?;
+            self.publish_locked(&events);
+        } else if let Some(binding) = remote {
             let outcome = self.import_remote_task_result(&binding, shutdown).await;
             let error = match outcome {
                 Ok(Some(SecretScanOutcome::Finding)) => None,
@@ -1334,18 +1353,44 @@ impl Router {
                 return Ok(());
             }
         };
+        let now = now_ms();
+        let receipt = std::sync::Arc::new(eliot_store::TaskCheckReceipt {
+            job_id: ulid::Ulid::generate().to_string(),
+            boot_id: crate::git_integration::boot_id()?,
+            deadline_at: now.saturating_add(
+                i64::try_from(crate::git_integration::SECRET_SCAN_TIMEOUT.as_millis())
+                    .unwrap_or(i64::MAX),
+            ),
+            cargo_cache_key: None,
+            cleanup_pending: false,
+            armed: false,
+            process: None,
+            completed: None,
+        });
         if *shutdown.borrow()
             || !self
                 .inner
                 .store
                 .lock()
                 .await
-                .begin_local_secret_scan_retry(&retry, &prepared.key, now_ms())?
+                .begin_local_secret_scan_retry(&retry, &prepared.key, &receipt, now)?
         {
             return Ok(());
         }
+        let lease = crate::scripts::process::ProcessLease::Check(
+            crate::scripts::process::CheckProcessLease {
+                store: self.inner.store.clone(),
+                owner: crate::scripts::process::CheckProcessOwner::LocalScan {
+                    retry: std::sync::Arc::new(retry.clone()),
+                    key: std::sync::Arc::new(prepared.key.clone()),
+                    #[cfg(windows)]
+                    job_id: receipt.job_id.clone(),
+                },
+            },
+        );
         let (cancel, cancellation) = tokio::sync::watch::channel(*shutdown.borrow());
-        let execution = prepared.run_with_custody(self.secret_policy_snapshot(), cancellation);
+        let execution =
+            prepared.run_with_custody(self.secret_policy_snapshot(), cancellation, Some(lease));
         tokio::pin!(execution);
         let outcome = tokio::select! {
             outcome = &mut execution => outcome,

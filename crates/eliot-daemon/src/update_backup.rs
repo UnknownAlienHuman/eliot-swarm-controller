@@ -38,7 +38,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Workspace custody, and version 7 supports both capabilities. The two
 /// single-capability readers are deliberately not interchangeable. Reader 8
 /// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
-pub const CONTROL_READER_VERSION: u8 = 9;
+pub const CONTROL_READER_VERSION: u8 = 10;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1891,6 +1891,8 @@ struct FrozenControlSubmission {
 /// its frozen shape and replays its method. A reader without a frozen shape
 /// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
+    // Scanner receipts change the Store reader, not the journal frame grammar.
+    let reader = if reader == 10 { 9 } else { reader };
     let reads_v1 = match reader {
         0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
@@ -2104,7 +2106,7 @@ impl RollbackReaderCheck {
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
         let watermark = read_task_control_store(store, |store| {
-            verify_rollback_workspace_reader(&store, readers.control)?;
+            verify_rollback_store_reader(&store, readers.control)?;
             store.watermark()
         })?;
         let mut cursor = ControlCursor::default();
@@ -2142,7 +2144,7 @@ impl RollbackReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
-            verify_rollback_workspace_reader(&store, self.readers.control)?;
+            verify_rollback_store_reader(&store, self.readers.control)?;
             validate_control_journal(
                 file.as_mut(),
                 &head,
@@ -2155,7 +2157,17 @@ impl RollbackReaderCheck {
     }
 }
 
-fn verify_rollback_workspace_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
+    if reader < 10
+        && let Some(task) = store.pending_local_scanner_task()?
+    {
+        return Err(Error::new(
+            ErrorCode::RollbackHeld,
+            format!(
+                "Task {task} has a retained local scanner process receipt; rollback target control reader {reader} cannot finish it (requires compatibility version 10)"
+            ),
+        ));
+    }
     let reader = if reader == 8 { 6 } else { reader };
     if reader != 6
         && reader < 7
