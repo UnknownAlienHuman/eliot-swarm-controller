@@ -1,0 +1,31 @@
+name: P10a hosted WinUI hold compile
+on:
+  push:
+    branches: [validation/p10a-hold-winui-20261212]
+permissions:
+  contents: read
+jobs:
+  winui:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p10a-hold-winui-20261212'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact product source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not a hosted Windows runner.' }
+          if ((git rev-parse HEAD^) -cne 'b2655b0ce56f5209bea873a89af3149861a3fc27' -or (git show -s --format=%T 'b2655b0ce56f5209bea873a89af3149861a3fc27') -cne '1067f582298a57d8b9710bce863545984026799c') { throw 'Unexpected production parent or tree.' }
+          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if (($changed -join ',') -cne '.github/workflows/p10a-hold-winui-probe.yml') { throw 'Unexpected overlay files.' }
+          git checkout --detach 'b2655b0ce56f5209bea873a89af3149861a3fc27'
+          if ((git rev-parse HEAD) -cne 'b2655b0ce56f5209bea873a89af3149861a3fc27' -or (git show -s --format=%T HEAD) -cne '1067f582298a57d8b9710bce863545984026799c') { throw 'Product checkout identity changed.' }
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal -c clippy
+      - name: WinUI strict type check on the exact product tree
+        run: cargo clippy --locked -p swarm-desktop -- -D warnings
