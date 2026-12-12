@@ -1068,12 +1068,93 @@ impl Store {
                 &admission.receipt,
                 now,
             )?);
+            if admission.receipt.status == TaskPlanStatus::AppliedRevision {
+                retain_applied_plan_child_trigger_births_tx(
+                    tx,
+                    request,
+                    &admission.receipt,
+                    &mut events,
+                    now,
+                )?;
+            }
             if let Some(split) = &admission.analysis {
                 analysis::finish_split_plan_tx(tx, request, split, &admission.receipt, now)?;
             }
             Ok(events)
         })
     }
+}
+
+fn retain_applied_plan_child_trigger_births_tx(
+    tx: &Transaction<'_>,
+    request: &TaskPlanRequest,
+    reply: &TaskPlanResponse,
+    events: &mut [Event],
+    now: i64,
+) -> Result<()> {
+    use crate::trigger_checkpoints::{
+        PLAN_CHILD_TRIGGER_METHOD, PLAN_CHILD_TRIGGER_PRINCIPAL, PlanChildTriggerBirth,
+        TaskTriggerBirth, plan_child_trigger_birth_id, task_trigger_birth,
+    };
+    if !request
+        .full_next_child_set
+        .0
+        .iter()
+        .any(|slot| matches!(slot, core::api::TaskPlanChild::New { .. }))
+    {
+        return Ok(());
+    }
+    let origin = match task_trigger_birth(tx, &request.task_id)? {
+        TaskTriggerBirth::Untracked => return Ok(()),
+        TaskTriggerBirth::Unknown => None,
+        TaskTriggerBirth::Proven(origin) => Some(*origin),
+    };
+    request.validate_response(reply)?;
+    for (slot, (entry, child)) in request
+        .full_next_child_set
+        .0
+        .iter()
+        .zip(&reply.child_ids)
+        .enumerate()
+    {
+        if !matches!(entry, core::api::TaskPlanChild::New { .. }) {
+            continue;
+        }
+        let event = events
+            .iter_mut()
+            .find(|event| {
+                event.kind == "task.created"
+                    && event.data["task_id"].as_str() == Some(child)
+                    && event.data["parent_id"].as_str() == Some(request.task_id.as_str())
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    String::from("Applied plan child birth event is missing"),
+                )
+            })?;
+        let proof = PlanChildTriggerBirth {
+            child: child.clone(),
+            parent: request.task_id.clone(),
+            plan: request.id.clone(),
+            slot,
+            origin: origin.clone(),
+        };
+        crate::tasks::insert_task_admission_tx(
+            tx,
+            &plan_child_trigger_birth_id(child),
+            PLAN_CHILD_TRIGGER_PRINCIPAL,
+            PLAN_CHILD_TRIGGER_METHOD,
+            &canonical::digest_serializable(&proof)?,
+            child,
+            &proof,
+            now,
+        )?;
+        if let Some(cause) = &origin {
+            crate::annotate_new_event_cause_tx(tx, event, cause.clone())?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn pending_task_plan_on(
