@@ -1,0 +1,40 @@
+name: P1a hosted detached Codex actor ACK fault and Stop
+on:
+  push:
+    branches: [validation/p1a-codex-actor-ack-fault-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p1a-codex-actor-ack-fault-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact integrated candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = 'eb825c7d69d810519e6c8341c5349454a0c6a49f'
+          test "$(git show -s --format=%T HEAD^)" = '061bba84be6fe874b36bb2c4c9a223bb3aec59d0'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p1a-codex-actor-ack-fault-hosted.yml,.validation/p1a/codex_actor_ack_fault.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run actual typed event actor with valid and malformed acknowledgements
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p1a-actor-fault.XXXXXX")"
+          cp '.validation/p1a/codex_actor_ack_fault.rs' "$tmp/fixture.rs"
+          product='plugins/codex/src/events/mod.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$tmp"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          git checkout --detach 'eb825c7d69d810519e6c8341c5349454a0c6a49f'
+          cat "$tmp/fixture.rs" >> "$product"
+          cargo test --locked -p eliot-plugin-codex detached_agent_actor_fifo_fixture:: -- --nocapture | tee "$tmp/result"
+          grep -F '2 passed; 0 failed' "$tmp/result"
