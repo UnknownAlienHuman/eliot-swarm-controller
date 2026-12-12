@@ -1073,7 +1073,37 @@ impl Router {
 }
 
 pub(super) fn check_model_rank(snapshot: &Value) -> Option<(u8, usize)> {
-    eliot_core::cheapest_model_rank(check_model(snapshot)?)
+    let harness = snapshot.get("harness").and_then(Value::as_str)?;
+    check_model_rank_for_route(
+        snapshot,
+        harness,
+        HarnessCapabilities::of(harness).native_route,
+    )
+}
+
+fn check_model_rank_for_route(
+    snapshot: &Value,
+    harness: &str,
+    route: eliot_core::api::harness::NativeRoute,
+) -> Option<(u8, usize)> {
+    let model = check_model(snapshot)?;
+    if matches!(
+        route,
+        eliot_core::api::harness::NativeRoute::ResponsesProxy { .. }
+    ) {
+        if let Some(binding) = snapshot.get("route_binding") {
+            let binding =
+                serde_json::from_value::<eliot_core::RouteBinding>(binding.clone()).ok()?;
+            binding.validate_for(harness).ok()?;
+            if route.reserves_proxy_provider(&binding.name) {
+                return None;
+            }
+        } else if model.contains('/') {
+            // A proxy-qualified model name does not establish a proxy route.
+            return None;
+        }
+    }
+    eliot_core::cheapest_model_rank(model)
 }
 
 fn check_model(snapshot: &Value) -> Option<&str> {
@@ -1207,4 +1237,63 @@ fn check_error_text(error: &Error) -> String {
         end -= 1;
     }
     error.message[..end].to_owned()
+}
+
+#[cfg(test)]
+mod check_route_tests {
+    use super::*;
+    use eliot_core::api::harness::NativeRoute;
+
+    #[test]
+    fn automatic_check_cannot_trust_a_qualified_alias_without_a_bound_route() {
+        let routes = NativeRoute::ResponsesProxy {
+            reserved_providers: &["built-in"],
+            endpoint_keys: &[],
+        };
+        let rank = |snapshot: &Value| check_model_rank_for_route(snapshot, "fixture", routes);
+        let mut snapshot = json!({"model":"vendor/example:free"});
+        assert_eq!(rank(&snapshot), None);
+        snapshot["route_binding"] = Value::Null;
+        assert_eq!(rank(&snapshot), None);
+        snapshot["route_binding"] = json!({
+            "name": "built-in",
+            "endpoint": "http://127.0.0.1:1234",
+            "readiness_path": "/health",
+            "provider_base_url": "http://127.0.0.1:1234/v1",
+        });
+        assert_eq!(rank(&snapshot), None);
+        snapshot["route_binding"]["name"] = json!("approved-proxy");
+        assert_eq!(
+            rank(&snapshot),
+            eliot_core::cheapest_model_rank("vendor/example:free")
+        );
+        snapshot["route_binding"]["endpoint"] = json!("bad-url");
+        assert_eq!(rank(&snapshot), None);
+        snapshot.as_object_mut().unwrap().remove("route_binding");
+        assert_eq!(
+            rank(&snapshot),
+            None,
+            "a fresh check must not reuse old eligibility"
+        );
+    }
+
+    #[test]
+    fn automatic_check_keeps_bare_cheap_models_and_other_adapter_rules() {
+        let routes = NativeRoute::ResponsesProxy {
+            reserved_providers: &[],
+            endpoint_keys: &[],
+        };
+        assert!(
+            check_model_rank_for_route(&json!({"model":"small-mini"}), "fixture", routes).is_some()
+        );
+        assert!(
+            check_model_rank_for_route(
+                &json!({"model":"vendor/example:free"}),
+                "fixture",
+                NativeRoute::Unspecified,
+            )
+            .is_some()
+        );
+        assert!(check_model_rank_for_route(&json!({"model":"large"}), "fixture", routes).is_none());
+    }
 }
