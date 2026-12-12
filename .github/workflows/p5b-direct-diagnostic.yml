@@ -1,0 +1,38 @@
+name: P5b direct inert child diagnostic (no WMI dispatch)
+on:
+  push:
+    branches: [validation/p5b-direct-diagnostic-20261212]
+permissions:
+  contents: read
+jobs:
+  direct:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p5b-direct-diagnostic-20261212'
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Compare the exact child in a standalone direct-process test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not an ephemeral GitHub-hosted Windows runner.' }
+          if ((git rev-parse 'HEAD^') -cne '4eb66d7e22447772aaf71a72ec95595add555b0c' -or (git show -s --format=%T '4eb66d7e22447772aaf71a72ec95595add555b0c') -cne 'bef6e048453eb159f70baac64c6eab3418b8cdc3') { throw 'Unexpected fixture base.' }
+          $expected = @('.github/workflows/p5b-direct-diagnostic.yml','.validation/p5b-direct/Cargo.lock','.validation/p5b-direct/Cargo.toml','.validation/p5b-direct/driver.rs','.validation/p5b-direct/inert_child.rs')
+          if ((@(git diff-tree --no-commit-id --name-only -r HEAD) -join ',') -cne ($expected -join ',')) { throw 'Unexpected fixture files.' }
+          rustup toolchain install 1.100.1 --profile minimal
+          $env:SWARM_DIAG_TOKEN = [guid]::NewGuid().ToString('N')
+          $root = Join-Path $env:RUNNER_TEMP ('p5b-direct-' + $env:SWARM_DIAG_TOKEN)
+          New-Item -Path $root -ItemType Directory | Out-Null
+          foreach ($file in @('Cargo.toml','Cargo.lock','driver.rs','inert_child.rs')) { Copy-Item -LiteralPath ".validation/p5b-direct/$file" -Destination $root }
+          $env:RUSTFLAGS = '-D unsafe-code'
+          $env:CARGO_INCREMENTAL = '0'
+          $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+          Push-Location $root
+          try {
+            cargo +1.100.1 build --locked --bins
+            & (Join-Path $env:CARGO_TARGET_DIR 'debug/direct-diagnostic.exe')
+          } finally { Pop-Location }
