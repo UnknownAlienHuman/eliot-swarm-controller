@@ -881,7 +881,7 @@ fn expired_interrupt_ack_predicate() -> String {
 }
 
 fn released_interrupt_ack_end(db: &Connection, pruned_through: i64) -> Result<i64> {
-    let trigger: Option<i64> = if has_trigger_checkpoints(db)? {
+    let trigger: Option<i64> = if has_retention_table(db, "trigger_checkpoints")? {
         db!(db.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)))
     } else {
         None
@@ -949,7 +949,7 @@ fn event_prune_end(
         end = pin;
         blocker = Some("source");
     }
-    if has_trigger_checkpoints(tx)? {
+    if has_retention_table(tx, "trigger_checkpoints")? {
         let trigger_pin: Option<i64> = db!(tx.query_row(TRIGGER_EVENT_PIN, [], |row| row.get(0)));
         if let Some(pin) = trigger_pin.filter(|pin| *pin < end) {
             end = pin;
@@ -1279,19 +1279,30 @@ fn prune_writes_tx(tx: &Transaction<'_>, cutoff: i64) -> Result<i64> {
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
 const WRITE_INCLUDED: &str = "method NOT LIKE 'inference.%'";
 
-fn has_trigger_checkpoints(connection: &Connection) -> Result<bool> {
+fn has_retention_table(connection: &Connection, table: &str) -> Result<bool> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='trigger_checkpoints' AND type='table')",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
+            [table],
             |row| row.get(0),
         )
         .map_err(sql_error!())
 }
 
-pub(super) fn prune_write_select(plans: &str, has_triggers: bool) -> String {
+pub(super) fn prune_write_select(
+    plans: &str,
+    has_triggers: bool,
+    has_legacy_restores: bool,
+) -> String {
     let trigger_pin = if has_triggers {
         "AND NOT EXISTS (SELECT 1 FROM trigger_checkpoints t WHERE t.pending_id = writes.id)"
+    } else {
+        ""
+    };
+    // A retained restore intent still owns its original receipt, even though
+    // fresh checkpoint restore requests are no longer admitted.
+    let restore_pin = if has_legacy_restores {
+        "AND NOT EXISTS (SELECT 1 FROM checkpoint_restore_intents r WHERE r.id = writes.id)"
     } else {
         ""
     };
@@ -1300,6 +1311,7 @@ pub(super) fn prune_write_select(plans: &str, has_triggers: bool) -> String {
                AND {WRITE_INCLUDED}
                AND NOT EXISTS (SELECT 1 FROM launch_intents q WHERE q.id = writes.id)
                {trigger_pin}
+               {restore_pin}
                AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.id = writes.id
                                AND c.state IN ('accepted','queued','dispatched','unknown'))
                AND NOT (method = 'mail.send' AND EXISTS (
@@ -1316,4 +1328,92 @@ pub(super) fn prune_write_select(plans: &str, has_triggers: bool) -> String {
                ))
              ORDER BY created_at, id LIMIT :write_limit"
     )
+}
+
+#[cfg(test)]
+mod legacy_restore_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn prune_keeps_inherited_restore_receipts_and_deletes_only_unpinned_writes() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE writes(
+                 id TEXT PRIMARY KEY NOT NULL,
+                 method TEXT NOT NULL,
+                 result TEXT,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE launch_intents(id TEXT);
+             CREATE TABLE trigger_checkpoints(pending_id TEXT);
+             CREATE TABLE commands(id TEXT, state TEXT);
+             CREATE TABLE messages(delivery_id TEXT, read_at INTEGER);
+             CREATE TABLE cleanup_plans(apply_id TEXT);
+             CREATE TABLE checkpoint_restore_intents(
+                 id TEXT PRIMARY KEY NOT NULL REFERENCES writes(id),
+                 workspace TEXT NOT NULL UNIQUE,
+                 common_dir TEXT NOT NULL,
+                 writer_boot TEXT,
+                 applying INTEGER NOT NULL DEFAULT 0,
+                 writer_identity TEXT
+             );
+             INSERT INTO writes VALUES
+                ('restore-pending','checkpoint.restore',NULL,0),
+                ('restore-finished','checkpoint.restore','{}',0),
+                ('ordinary','example','{}',0);
+             INSERT INTO checkpoint_restore_intents(id,workspace,common_dir,applying)
+             VALUES ('restore-pending','workspace-a','git-a',0),
+                    ('restore-finished','workspace-b','git-b',1);",
+        )
+        .unwrap();
+
+        let preview = |db: &Connection| {
+            let sql = prune_write_select(
+                "cleanup_plans",
+                has_retention_table(db, "trigger_checkpoints").unwrap(),
+                has_retention_table(db, "checkpoint_restore_intents").unwrap(),
+            );
+            db.prepare(&sql)
+                .unwrap()
+                .query_map(
+                    rusqlite::named_params! {":write_cutoff": 1, ":write_limit": 10,
+                    ":running_goal": goals::goal_round_running_outcome_json().unwrap()},
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(preview(&db), ["ordinary"]);
+        let tx = db.transaction().unwrap();
+        assert_eq!(
+            delete_expired_writes(
+                &tx,
+                WriteRetentionBatch {
+                    cutoff: 1,
+                    limit: 10,
+                },
+            )
+            .unwrap(),
+            1
+        );
+        tx.commit().unwrap();
+        assert!(preview(&db).is_empty());
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM checkpoint_restore_intents r
+                 JOIN writes w ON r.id=w.id",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            2
+        );
+
+        // Old read-only snapshots lack the legacy table.
+        db.execute_batch("DROP TABLE checkpoint_restore_intents;")
+            .unwrap();
+        assert_eq!(preview(&db), ["restore-finished", "restore-pending"]);
+    }
 }
