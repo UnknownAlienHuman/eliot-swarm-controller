@@ -62,14 +62,14 @@ If the version shows another commit, you are reading a stale target directory. C
 
 1. **Store dry run.** Make a consistent copy of `<data-dir>/eliot.db` (SQLite backup while the daemon runs). Run `<candidate> --operator-check-store <copy>`. Exit 0 means the copy migrated and read back.
 2. **Rehearsal.** Once runtime qualification is enabled, a release touching startup, update or rollback, migration, Runtime adoption or process custody needs the corresponding stand scenario: update from the current production binary to the candidate. A successful copy probe alone does not exercise live journal or retained-backup checks.
-3. **Update.** Start it outside any Swarm Job, hidden, with output captured to a file:
-   `swarm --data-dir <data-dir> daemon update <candidate> --wait-seconds 300 --interrupt-on-deadline --json`
+3. **Update (drain-first).** Start it outside any Swarm Job, hidden, with output captured to a file:
+   `swarm --data-dir <data-dir> daemon update <candidate> --wait-seconds 300 --json`
+   At the deadline the default is to cancel the update. Add `--interrupt-on-deadline` only if the Owner explicitly approves stopping active turns at that deadline.
 4. **Read `state`.**
-   - `ready`: done.
-   - `partial`: the new daemon serves, but readiness is uncertain. It is acceptable when `startup_health` lists only refusals for old ended Agents.
-   - Anything else: follow the runbook in `docs/swarm/implementation/operations.md` ("Update and rollback runbook").
+   - `ready`: continue with verification.
+   - Any other state, including `partial`: follow the [Update and rollback runbook](../../../docs/swarm/implementation/operations.md#update-and-rollback-runbook). Do not clean up retained rollback files before settling the outcome.
 5. **Verify.**
    - `swarm status`: the new version and PID.
    - The Agent MCP port is unchanged.
    - Idle Agents still answer.
-6. **Release files.** Keep the deployed binary and one previous binary for rollback. Delete older ones.
+6. **Release files (after successful verification).** Keep the deployed binary and one previous binary for rollback. Keep any other files required by the runbook for pending recovery.
