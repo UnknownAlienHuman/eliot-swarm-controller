@@ -213,6 +213,8 @@ pub struct NativeQuotaReadback {
     pub usage_windows: QuotaUsageWindows,
     pub method: &'static str,
     pub adhoc_integration: Option<&'static str>,
+    /// True when this profile's quota route starts its selected command.
+    pub runs_profile_command: Option<fn(&serde_json::Value) -> bool>,
     pub description: fn(&serde_json::Value) -> &'static str,
     pub unsupported_note: Option<&'static str>,
 }

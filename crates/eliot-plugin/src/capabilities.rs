@@ -22,6 +22,7 @@ pub const fn quota_readback(
         usage_windows,
         method: "quota.read",
         adhoc_integration: None,
+        runs_profile_command: None,
         description,
         unsupported_note: None,
     }

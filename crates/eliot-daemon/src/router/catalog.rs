@@ -1710,28 +1710,40 @@ impl Router {
             )
         };
         let route_verified = cache_scope.is_some();
-        let cache_key = match cache_scope {
-            Some(scope) if capabilities.reader_executable_discovery => {
-                let program = profile["cmd"].as_str().map(str::to_owned);
-                let executable = crate::adhoc::blocking_discovery(deadline, move || {
-                    let program = program.as_deref()?;
-                    if !std::path::Path::new(program).is_absolute() {
-                        return None;
+        let cache_key = if let Some(scope) = cache_scope {
+            let discovered = capabilities.reader_executable_discovery;
+            let selected = capabilities
+                .quota_readback
+                .and_then(|quota| quota.runs_profile_command)
+                .is_some_and(|uses_command| uses_command(&profile));
+            let program = profile["cmd"]
+                .as_str()
+                .filter(|program| {
+                    if discovered {
+                        std::path::Path::new(program).is_absolute()
+                    } else {
+                        selected && quota_profile_command_candidate(program)
                     }
-                    crate::adhoc::VersionKey::read(program, None)
+                })
+                .map(str::to_owned);
+            let executable = if let Some(program) = program {
+                crate::adhoc::blocking_discovery(deadline, move || {
+                    if discovered {
+                        crate::adhoc::VersionKey::read(&program, None)
+                    } else {
+                        fingerprint_quota_profile_command(&program)
+                    }
                 })
                 .await?
-                .ok_or_else(quota_source_changed)?;
-                Some(QuotaCacheKey {
-                    scope,
-                    executable: Some(executable),
-                })
+            } else {
+                None
+            };
+            if discovered && executable.is_none() {
+                return Err(quota_source_changed());
             }
-            Some(scope) => Some(QuotaCacheKey {
-                scope,
-                executable: None,
-            }),
-            None => None,
+            Some(QuotaCacheKey { scope, executable })
+        } else {
+            None
         };
         if let Some(key) = &cache_key
             && key.executable.is_none()
@@ -2635,6 +2647,17 @@ fn catalog_source_changed() -> Error {
         ErrorCode::Unavailable,
         "model catalogue source changed during refresh",
     )
+}
+
+fn quota_profile_command_candidate(program: &str) -> bool {
+    eliot_plugin::capabilities::absolute_native_command_refusal(program).is_none()
+        && !eliot_plugin::install::is_script_wrapper(program)
+}
+
+fn fingerprint_quota_profile_command(program: &str) -> Option<crate::adhoc::VersionKey> {
+    let key = crate::adhoc::VersionKey::read(program, None)?;
+    (eliot_plugin::install::is_native_executable(std::path::Path::new(program)) && key.is_current())
+        .then_some(key)
 }
 
 fn quota_source_changed() -> Error {
@@ -4130,6 +4153,26 @@ mod live_catalogue_deadline_tests {
 #[cfg(test)]
 mod quota_auth_revision_tests {
     use super::*;
+
+    #[test]
+    fn quota_profile_command_uses_native_file_metadata_without_probing() {
+        assert!(!quota_profile_command_candidate("fixture-reader"));
+        assert!(!quota_profile_command_candidate("./fixture-reader"));
+        let current = std::env::current_exe().unwrap();
+        let wrapper = current.with_file_name("fixture-reader.cmd");
+        assert!(!quota_profile_command_candidate(wrapper.to_str().unwrap()));
+        let explicit = current.to_str().unwrap();
+        assert!(quota_profile_command_candidate(explicit));
+        assert!(
+            fingerprint_quota_profile_command(explicit)
+                .unwrap()
+                .is_current()
+        );
+        let missing =
+            current.with_file_name(format!("not-installed-{}.exe", ulid::Ulid::generate()));
+        assert!(quota_profile_command_candidate(missing.to_str().unwrap()));
+        assert!(fingerprint_quota_profile_command(missing.to_str().unwrap()).is_none());
+    }
 
     fn shared_test_key(scope: &str) -> QuotaCacheKey {
         QuotaCacheKey {

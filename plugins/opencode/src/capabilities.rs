@@ -89,6 +89,7 @@ pub fn declaration() -> HarnessCapabilities {
             ..ModelReaderOptions::default()
         },
         quota_readback: Some(NativeQuotaReadback {
+            runs_profile_command: Some(crate::quota::runs_profile_command),
             adhoc_integration: Some("opencode"),
             ..quota_readback(
                 crate::quota::quota_evidence,

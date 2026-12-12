@@ -27,17 +27,25 @@ use eliot_core::Result;
 use eliot_core::api::harness::{QuotaEvidence, QuotaMapping};
 use eliot_plugin::quota as q;
 use serde_json::{Value, json};
+fn has_provider_fragment(profile: &Value) -> bool {
+    // A retired provider fragment also has no native quota route.
+    profile.get("local_provider").is_some() || profile.get("provider").is_some()
+}
+
+pub(crate) fn runs_profile_command(profile: &Value) -> bool {
+    profile.get("auth_integration").and_then(Value::as_str) == Some("opencode")
+        && !has_provider_fragment(profile)
+}
+
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
     let params = q::decode(raw)?;
     let profile = &params.profile;
-    let selector = profile.get("auth_integration").and_then(Value::as_str);
-    // A retired provider fragment also has no native quota route.
-    if profile.get("local_provider").is_some() || profile.get("provider").is_some() {
+    if has_provider_fragment(profile) {
         return Ok(
             json!({"status":"unsupported","note":"The local OpenCode provider has no verified quota reader","details":{}}),
         );
     }
-    if selector == Some("opencode") {
+    if runs_profile_command(profile) {
         return read_console(profile, &params.environment).await;
     }
     Ok(
@@ -137,5 +145,29 @@ pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<Quo
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod quota_profile_command_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_console_quota_uses_the_selected_command() {
+        assert!(runs_profile_command(
+            &json!({"auth_integration":"opencode", "cmd":"fixture"})
+        ));
+        for profile in [
+            json!({}),
+            json!({"auth_integration":"other"}),
+            json!({"auth_integration":"opencode","local_provider":null}),
+            json!({"auth_integration":"opencode","provider":null}),
+        ] {
+            assert!(!runs_profile_command(&profile));
+            let reply = read(&json!({"profile":profile,"environment":{}}))
+                .await
+                .unwrap();
+            assert_eq!(reply["status"], "unsupported");
+        }
     }
 }

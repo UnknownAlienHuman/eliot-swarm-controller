@@ -149,6 +149,7 @@ pub fn declaration() -> HarnessCapabilities {
             ..ProfileCapabilities::default()
         },
         quota_readback: Some(NativeQuotaReadback {
+            runs_profile_command: Some(|_| true),
             method: "account/rateLimits/read",
             unsupported_note: Some(
                 "Installed Codex app-server does not support account/rateLimits/read",
