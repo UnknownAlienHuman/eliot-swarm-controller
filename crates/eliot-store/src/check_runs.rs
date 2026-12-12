@@ -506,7 +506,13 @@ impl Store {
                     now
                 ],
             ));
-            if changed != 1 || !qualified {
+            if changed != 1 {
+                if key.is_some() {
+                    settle_superseded_scanner_exit_tx(tx, scope, &retry.id, &command, now)?;
+                }
+                return Ok(Vec::new());
+            }
+            if !qualified {
                 return Ok(Vec::new());
             }
             let mut events = Vec::new();
@@ -1374,6 +1380,54 @@ pub(crate) fn clean_secret_scan_receipt_on(
             |row| row.get(0),
         )
         .optional()))
+}
+
+/// The live runner only settles after exact process quiescence. If an
+/// intervening cancel superseded this row, record that closure without
+/// admitting its scan outcome or altering any newer Task state.
+fn settle_superseded_scanner_exit_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    id: &str,
+    command: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE check_runs SET reason=NULL,finished_at=?6
+         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+           AND command=?7 AND check_id='secret_scan'
+           AND status='superseded' AND started_at IS NOT NULL
+           AND reason IN ('blocked:secret_scan','infra:secret_scan')",
+        params![
+            id,
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            now,
+            command
+        ],
+    ));
+    Ok(())
+}
+
+/// A local scan runs in the retained Workspace, independently of the
+/// executor's native stop proof. Superseding the CheckRun is not process exit.
+pub(super) fn local_scan_retry_custody_open_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM check_runs
+           WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+             AND check_id='secret_scan' AND id GLOB 'secret-scan-retry-*'
+             AND (status='running' OR (status='superseded' AND (
+                  reason='restore_custody_unknown'
+                  OR (started_at IS NOT NULL AND reason IN ('blocked:secret_scan','infra:secret_scan'))
+             ))))",
+        params![scope.task, scope.r#gen, scope.attempt_id],
+        |row| row.get(0),
+    )))
 }
 
 pub(super) fn supersede_stale_task_checks_tx(
