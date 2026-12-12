@@ -1980,10 +1980,19 @@ impl Router {
             &attempt_id,
             now_ms(),
         )?;
+        let unfinished = || {
+            Error::new(
+                ErrorCode::CustodyUnproven,
+                "The previous secret scanner has no confirmed process exit",
+            )
+        };
         let passed = match work {
             Some(SecretScanWork::Settled(outcome)) => outcome == SecretScanOutcome::Passed,
             Some(SecretScanWork::Run(id)) => {
-                let outcome = scan.run(policy, shutdown).await;
+                let outcome = scan
+                    .run_with_custody(policy, shutdown, None)
+                    .await
+                    .ok_or_else(unfinished)?;
                 let saved = self.inner.store.lock().await.settle_secret_scan(
                     &scope,
                     &scan.key,
@@ -1993,16 +2002,7 @@ impl Router {
                 )?;
                 saved && outcome == SecretScanOutcome::Passed
             }
-            Some(SecretScanWork::Interrupted(id)) => {
-                self.inner.store.lock().await.settle_secret_scan(
-                    &scope,
-                    &scan.key,
-                    &id,
-                    SecretScanOutcome::Unavailable,
-                    now_ms(),
-                )?;
-                false
-            }
+            Some(SecretScanWork::Interrupted(_)) => return Err(unfinished()),
             None => false,
         };
         Ok(passed.then_some(scan.key))

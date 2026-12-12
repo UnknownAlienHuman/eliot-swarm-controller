@@ -1851,12 +1851,16 @@ impl Router {
     ) -> Result<Option<SecretScanKey>> {
         let outcome = match self
             .read_task_secret_scan(scope, input, tree, tip, shutdown)
-            .await?
+            .await
         {
-            Some(TaskSecretScan::Passed(key)) => return Ok(Some(key)),
-            Some(TaskSecretScan::Unavailable) => SecretScanOutcome::Unavailable,
-            Some(TaskSecretScan::Finding) => SecretScanOutcome::Finding,
-            None => return Ok(None),
+            Ok(Some(TaskSecretScan::Passed(key))) => return Ok(Some(key)),
+            Ok(Some(TaskSecretScan::Unavailable)) => SecretScanOutcome::Unavailable,
+            Ok(Some(TaskSecretScan::Finding)) => SecretScanOutcome::Finding,
+            Ok(None) => return Ok(None),
+            Err(error) if error.code == ErrorCode::CustodyUnproven => {
+                SecretScanOutcome::Unavailable
+            }
+            Err(error) => return Err(error),
         };
         let mut store = self.inner.store.lock().await;
         let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
@@ -1893,12 +1897,21 @@ impl Router {
             &ulid::Ulid::generate().to_string(),
             now_ms(),
         )?;
+        let unfinished = || {
+            Error::new(
+                ErrorCode::CustodyUnproven,
+                "The previous secret scanner has no confirmed process exit",
+            )
+        };
         let (outcome, receipt) = match work {
             None => return Ok(None),
             Some(SecretScanWork::Settled(outcome)) => (outcome, None),
-            Some(SecretScanWork::Interrupted(id)) => (SecretScanOutcome::Unavailable, Some(id)),
+            Some(SecretScanWork::Interrupted(_)) => return Err(unfinished()),
             Some(SecretScanWork::Run(id)) => (
-                prepared.run(self.secret_policy_snapshot(), shutdown).await,
+                prepared
+                    .run_with_custody(self.secret_policy_snapshot(), shutdown, None)
+                    .await
+                    .ok_or_else(unfinished)?,
                 Some(id),
             ),
         };
