@@ -20,7 +20,7 @@
 
 **Статус.** Целевые переходы обновлены 02.12.2026. `swarm-dev automata` проверяет структуру и явно поддержанные разбиения условий; совпадение строк не доказывает смысл остальных условий или корректность будущего reducer.
 
-**Неподключённый переход, сверка 09.12.2026.** Строки unblocked ниже остаются целевыми: действующего wire-метода task.unblock и соответствующего входа reducer нет. Owner pause, infra и Gate уже имеют свои способы продолжения. Для достижимых blocked:secret_scan и infra:secret_scan штатного возврата/повторной проверки пока нет; [P9g](../backlog.md#p9-точный-вход-и-восстановление) подключает исправление причины и повторную проверку к существующим Task control и CheckRun. До этого изменения таблица не является свидетельством работающего восстановления.
+**Неподключённый переход, сверка 09.12.2026.** Строки unblocked ниже остаются целевыми: действующего wire-метода task.unblock и соответствующего входа reducer нет. Owner pause, infra и Gate уже имеют свои способы продолжения. Для подтверждённого локального результата blocked:secret_scan и infra:secret_scan повторная проверка идёт через существующие Task control и CheckRun. Она не открывает текущий результат до подтверждённой чистой квитанции. Analyst, cloud import, publication Gate и потерянная custody не переходят на этот путь; [P9g](../backlog.md#p9-точный-вход-и-восстановление) остаётся открытым.
 
 ---
 
@@ -159,6 +159,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `cloud_terminal_failed` | readback подтвердил отказ или отмену исходной удалённой сессии | running |
 | `checks_red` | project check runner or Task result scope verification | checking |
 | `secret_scan_finding` | Betterleaks reports a finding for the frozen Git range | checking, held |
+| `secret_scan_recovered` | A durable Owner-requested scan passed for that exact local result | held |
 | `secret_scan_unavailable` | Betterleaks cannot provide a settled result for the frozen Git range | checking, held |
 | `checks_green` | task controller: все configured required checks passed либо набор явно пуст в текущем workflow | checking |
 | `check_infra` | раннер упал или вышел check\_ttl | checking |
@@ -264,6 +265,7 @@ P7a1 убирает нынешний glob admission между независи�
 | checking | `check_outcome_unknown` | Execution cannot be proven, including loss of a running CheckRun at restart <!-- reducer: result_unknown --> | held(infra) | — | Settle the same CheckRun as error and notify the Owner. |
 | checking, held | `secret_scan_finding` | Exact frozen scan records a finding <!-- reducer: secret_found --> | held(blocked:secret_scan) | — | Block result or analyst admission and notify the Owner without recording scanner output. |
 | checking, held | `secret_scan_unavailable` | Scanner is unavailable or its exact CheckRun lacks a proven outcome <!-- reducer: scanner_unavailable --> | held(infra:secret_scan) | — | Hold admission and send one Owner Envelope with the Betterleaks installation or repair step. |
+| held | `secret_scan_recovered` | Current held local result and matching passed retry receipt <!-- reducer: qualified_scan_receipt --> | checking | — | Continue ordinary frozen checks. |
 | review | `review_reject` | Task.children пуст; review\_rejects < 3 после этого; executor Attempt = parked с подтверждённой resumable session; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | running | — | Verdict записан; очистить queue\_ticket/reservation; reviewer Attempt → stopping; scoped resume executor проверяет route и capacity; замечания executor после ACK |
 | review | `review_reject` | Task.children пуст; review\_rejects < 3 после этого; нет подтверждённой resumable session; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | ready | — | Verdict записан; очистить queue\_ticket/reservation; reviewer Attempt → stopping; следующий executor запускается новым bounded Attempt/gen с передачей замечаний |
 | review | `review_reject` | Task.children непуст; review\_rejects < 3 после этого; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | held(children) | — | Verdict записан; plan_ready=false; reviewer Attempt → stopping; parent не возобновляет executor; уведомить владельца; замечания — контекст назначения manager по правилу плана |

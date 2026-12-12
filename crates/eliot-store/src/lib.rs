@@ -1211,9 +1211,9 @@ pub use switch::{
 mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
-    ExternalCiObservation, ExternalCiState, SecretScanOutcome, SecretScanWork, TaskCheckOutcome,
-    TaskCheckReceipt, TaskCheckRun, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
-    TaskDoneSubmission,
+    ExternalCiObservation, ExternalCiState, LocalSecretScanRetry, SecretScanOutcome,
+    SecretScanWork, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun, TaskCheckStep, TaskCheckWork,
+    TaskDoneObservation, TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
 mod task_integration;

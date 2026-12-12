@@ -38,7 +38,7 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Workspace custody, and version 7 supports both capabilities. The two
 /// single-capability readers are deliberately not interchangeable. Reader 8
 /// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
-pub const CONTROL_READER_VERSION: u8 = 8;
+pub const CONTROL_READER_VERSION: u8 = 9;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 const WORKTREE_ACL_WRITER: &str = "update-worktree-acl-writer.json";
@@ -1897,7 +1897,7 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
                     .is_none_or(serde_json::Value::is_null)
                 && READER_ZERO_METHODS.contains(&record.method.as_str())
         }),
-        1..=8 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+        1..=9 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
             record.version == 1
                 && (reader >= 4
                     || record
@@ -1911,7 +1911,13 @@ fn control_reader_reads(reader: u8, raw: &str) -> bool {
         }),
         _ => false,
     };
-    reads_v1 || (reader == 8 && field_edit_control_v2(raw))
+    reads_v1
+        || (matches!(reader, 8 | 9) && field_edit_control_v2(raw))
+        || (reader == 9
+            && serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
+                record.version == 3
+                    && matches!(record.method.as_str(), "task.resume" | "task.infra_fixed")
+            }))
 }
 
 fn field_edit_control_v2(raw: &str) -> bool {

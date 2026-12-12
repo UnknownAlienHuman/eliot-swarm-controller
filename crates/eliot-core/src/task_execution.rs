@@ -607,6 +607,9 @@ pub enum TaskExecutionEvent {
         outcome: TaskCheckTransition,
         continuation: Option<TaskCheckContinuation>,
     },
+    SecretScanRecovered {
+        scope: CommandScope,
+    },
     ContinueFalseDone {
         scope: CommandScope,
         continuation: Option<TaskCheckContinuation>,
@@ -1041,6 +1044,7 @@ lifecycle_rules! {
         INFRA_INTEGRATION: [Held] "infra_fixed" ["infra_integration"] => None;
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
+        CHECK_SECRET_RECOVERED: [Held] "secret_scan_recovered" ["qualified_scan_receipt"] => Some(TaskStatus::Checking);
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
@@ -1510,6 +1514,25 @@ pub fn reduce_task_execution(
             {
                 intents.push(check_continuation(&mut state, scope, continuation)?);
             }
+        }
+        TaskExecutionEvent::SecretScanRecovered { scope } => {
+            validate_current_attempt(&state, scope)?;
+            if !matches!(
+                state.held_reason.as_deref(),
+                Some("blocked:secret_scan" | "infra:secret_scan")
+            ) || !state.current_attempt.as_ref().is_some_and(|attempt| {
+                attempt.role == AttemptRole::Executor
+                    && matches!(
+                        attempt.status,
+                        AttemptStatus::Parked | AttemptStatus::Stopped
+                    )
+            }) {
+                return Err(invalid_transition(
+                    "A recovered secret scan requires the exact held and drained result Attempt",
+                ));
+            }
+            CHECK_SECRET_RECOVERED.apply_task(&mut state)?;
+            state.held_reason = None;
         }
         TaskExecutionEvent::ContinueFalseDone {
             scope,

@@ -527,7 +527,7 @@ pub struct TaskControlResponse {
     pub rev: i64,
     pub status: TaskStatus,
     pub held_reason: Option<String>,
-    /// True while an admitted control waits for the current integration to settle.
+    /// True while an admitted control awaits integration or secret scan settlement.
     pub pending: bool,
 }
 

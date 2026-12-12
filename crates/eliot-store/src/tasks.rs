@@ -2477,6 +2477,13 @@ impl Store {
                         record.at,
                     )
                     .map(|_| ()),
+                "task.resume" if record.version == 3 => self
+                    .replay_secret_scan_resume(
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
                 "task.resume" => self
                     .resume_task(
                         "owner",
@@ -2506,6 +2513,13 @@ impl Store {
                     secrets,
                     record.at,
                 ),
+                TASK_INFRA_FIXED_METHOD if record.version == 3 => self
+                    .replay_secret_scan_infra_fixed(
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
                 TASK_INFRA_FIXED_METHOD => self
                     .mark_task_infra_fixed(
                         "owner",
@@ -2917,6 +2931,10 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }
+        (3, None) => matches!(
+            record.method.as_str(),
+            "task.resume" | TASK_INFRA_FIXED_METHOD
+        ),
         _ => false,
     };
     if !field_shape_valid
@@ -3232,8 +3250,19 @@ pub(super) fn record_task_control_tx(
             return Err(control_error(CONTROL_REPLAY_MISMATCH));
         }
     }
+    let scan_retry = matches!(method, "task.resume" | TASK_INFRA_FIXED_METHOD)
+        && events.iter().any(|event| {
+            event.kind == "task.secret_scan_retry_requested"
+                && event.data.get("id").and_then(Value::as_str) == Some(id.as_str())
+        });
     let record = ControlRecord {
-        version: if field_intent_v1.is_some() { 2 } else { 1 },
+        version: if scan_retry {
+            3
+        } else if field_intent_v1.is_some() {
+            2
+        } else {
+            1
+        },
         seq: previous_seq
             .checked_add(1)
             .ok_or_else(|| control_error("owner control sequence exhausted"))?,
@@ -3827,6 +3856,54 @@ pub(super) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if matches!(reason, "blocked:secret_scan" | "infra:secret_scan") {
+        let method = if reason == "blocked:secret_scan" {
+            "task.resume"
+        } else {
+            TASK_INFRA_FIXED_METHOD
+        };
+        let retry: Option<(String, Option<String>)> = db!(conn.query_row(
+            "SELECT r.status,r.reason FROM tasks t JOIN check_runs r
+               ON r.task_id=t.id AND r.rev=t.rev AND r.gen=t.gen AND r.attempt_id=t.current_attempt_id
+             JOIN task_admissions a ON a.task_id=t.id AND r.id='secret-scan-retry-'||a.id
+             WHERE t.id=?1 AND r.check_id='secret_scan' AND a.method=?2 AND a.principal='owner'
+               AND a.control_seq>0 AND a.control_record IS NULL
+               AND NOT EXISTS (SELECT 1 FROM task_admissions later WHERE later.task_id=t.id
+                   AND later.control_seq>a.control_seq AND later.method IN ('task.stop','task.cancel','task.edit'))
+             ORDER BY a.control_seq DESC LIMIT 1",
+            params![task,method], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional());
+        match retry
+            .as_ref()
+            .map(|(status, detail)| (status.as_str(), detail.as_deref()))
+        {
+            Some(("queued", _)) => {
+                wait.next_step =
+                    "An Owner-requested scan of the exact result is queued.".to_owned();
+                wait.owner_action = None;
+            }
+            Some(("running", Some("restore_custody_unknown"))) => {
+                wait.next_step = "The restored record cannot prove whether its scanner exited. Swarm will not resend it.".to_owned();
+                wait.owner_action = None;
+            }
+            Some(("running", _)) => {
+                wait.next_step = "Swarm is waiting for the retry receipt or proof the scanner exited. It will not resend an unresolved scan.".to_owned();
+                wait.owner_action = None;
+            }
+            Some(("error", Some(detail))) => {
+                wait.next_step = format!(
+                    "The scan retry could not complete: {detail}. {}",
+                    wait.next_step
+                );
+                wait.owner_action =
+                    Some("After repairing the scanner, request another retry.".to_owned());
+            }
+            Some(("failed", _)) => {
+                wait.next_step = "The retry still finds a problem in the frozen Git range. The result remains held.".to_owned();
+            }
+            _ => {}
+        }
+    }
     if let Some(route_wait) = core::TaskRouteWait::from_reason(reason) {
         let route: String = db!(conn.query_row(
             "SELECT json_extract(a.route_binding_json,'$.route_id')
