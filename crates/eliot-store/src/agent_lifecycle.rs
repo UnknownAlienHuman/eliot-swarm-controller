@@ -586,8 +586,7 @@ impl Store {
         let root = parse_agent_id(agent)?;
         let (members, current) = current_agent_tree_tx(&tx, root, None, false)?;
         verify_agent_delete_snapshot(expected, &current)?;
-        delete_tree_tx(&tx, &members, now)?;
-        switch::release_deleted_checkout_owners_tx(&tx, &current)?;
+        delete_tree_tx(&tx, &members, &current, now)?;
         let result = AgentTreeResponse {
             agent: agent.to_owned(),
             affected: members.len(),
@@ -1002,8 +1001,14 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     Ok(ids)
 }
 
-fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<()> {
+fn delete_tree_tx(
+    tx: &Transaction<'_>,
+    members: &[i64],
+    current: &[Agent],
+    now: i64,
+) -> Result<()> {
     let ids = prepare_delete_tree_tx(tx, members)?;
+    switch::release_deleted_checkout_owners_tx(tx, current)?;
     for agent in members {
         // Delete prunes the tree's history in this transaction.
         withdraw_swarm_notes_tx(tx, *agent, "agent_deleted", now, None)?;
