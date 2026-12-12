@@ -1,0 +1,54 @@
+name: P5b hosted native launch contract only
+on:
+  push:
+    branches: [validation/p5b-native-contract-20261212-r2]
+permissions:
+  contents: read
+jobs:
+  native-launch:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p5b-native-contract-20261212-r2'
+    runs-on: windows-2025
+    timeout-minutes: 29
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify and build the native-only fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not an ephemeral GitHub-hosted Windows runner.' }
+          $expected = '4eb66d7e22447772aaf71a72ec95595add555b0c'
+          $tree = 'bef6e048453eb159f70baac64c6eab3418b8cdc3'
+          if ((git rev-parse 'HEAD^') -cne $expected -or (git show -s --format=%T $expected) -cne $tree) { throw 'Unexpected production source.' }
+          $actual = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if (($actual -join ',') -cne '.github/workflows/p5b-native-contract.yml,.validation/p5b-native/driver.rs,.validation/p5b-native/inert_child.rs') { throw 'Unexpected fixture files.' }
+          Write-Host "Native-only WMI contract tests production $expected tree $tree"
+          rustup toolchain install 1.100.1 --profile minimal
+          $probe = Join-Path $env:RUNNER_TEMP ('p5b-native-source-' + [guid]::NewGuid().ToString('N'))
+          New-Item -Path $probe -ItemType Directory | Out-Null
+          foreach ($name in @('inert_child.rs','driver.rs')) { Copy-Item -LiteralPath ".validation/p5b-native/$name" -Destination $probe }
+          git checkout --detach $expected
+          if ((git rev-parse HEAD) -cne $expected -or (git show -s --format=%T HEAD) -cne $tree) { throw 'Unexpected checked-out production source.' }
+          $platform = 'crates/eliot-daemon/src/platform/windows.rs'
+          $bin = 'crates/eliot-daemon/src/bin'
+          $child = "$bin/swarm-wmi-inert-child.rs"
+          if (Test-Path -LiteralPath $child) { throw 'Fixture source already exists.' }
+          try {
+            if (-not (Test-Path -LiteralPath $bin)) { New-Item -Path $bin -ItemType Directory | Out-Null }
+            Copy-Item -LiteralPath (Join-Path $probe 'inert_child.rs') -Destination $child
+            $overlay = [IO.File]::ReadAllText((Join-Path $probe 'driver.rs'))
+            [IO.File]::AppendAllText((Resolve-Path -LiteralPath $platform), ([Environment]::NewLine + $overlay), [Text.UTF8Encoding]::new($false))
+            $env:CARGO_INCREMENTAL = '0'
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'p5b-native-target'
+            cargo build --locked -p eliot-daemon --bin swarm-wmi-inert-child
+            $env:SWARM_PARITY_CHILD = (Resolve-Path -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'debug/swarm-wmi-inert-child.exe')).Path
+            cargo test --locked -p eliot-daemon --lib platform::windows::wmi_parity_fixture::parent -- --exact --ignored --nocapture
+          } finally {
+            git restore -- $platform
+            if (Test-Path -LiteralPath $child) { Remove-Item -LiteralPath $child }
+            foreach ($name in @('inert_child.rs','driver.rs')) { Remove-Item -LiteralPath (Join-Path $probe $name) }
+            Remove-Item -LiteralPath $probe
+          }
