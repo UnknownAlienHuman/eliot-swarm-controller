@@ -54,9 +54,9 @@ pub(super) fn delete_agent_tree_successors_tx(tx: &Transaction<'_>) -> rusqlite:
     )
 }
 
-/// Release only the settled owner of the deleted Agent's exact retained
-/// checkout. A differently keyed checkout or an in-flight switch is not
-/// evidence of ownership released by this delete.
+/// Release settled checkout ownership before pruning deletion evidence.
+/// A root-keyed legacy fence needs the unique, positively stopped switch
+/// proof for the same Agent, generation and working directory.
 pub(super) fn release_deleted_checkout_owners_tx(
     tx: &Transaction<'_>,
     agents: &[Agent],
@@ -73,16 +73,97 @@ pub(super) fn release_deleted_checkout_owners_tx(
         }
         if let Some(workspace) = agent.workspace.as_deref() {
             let key = core::workspace_path_key(workspace);
-            release
-                .execute(params![
-                    key.as_ref(),
-                    parse_agent_id(&agent.id)?,
-                    agent.generation
-                ])
+            let owner = parse_agent_id(&agent.id)?;
+            let exact = release
+                .execute(params![key.as_ref(), owner, agent.generation])
                 .map_err(sql_error!())?;
+            if exact == 0
+                && let Some(alternate) =
+                    proven_legacy_checkout_key_tx(tx, agent, owner, workspace, &key)?
+            {
+                release
+                    .execute(params![alternate, owner, agent.generation])
+                    .map_err(sql_error!())?;
+            }
         }
     }
     Ok(())
+}
+
+fn proven_legacy_checkout_key_tx(
+    tx: &Transaction<'_>,
+    agent: &Agent,
+    owner: i64,
+    cwd: &str,
+    exact_key: &str,
+) -> Result<Option<String>> {
+    let candidates = tx
+        .prepare_cached(
+            "SELECT fence.checkout_key, fence.checkout_root, parent.id, stop.id
+             FROM switch_checkout_owners fence
+             JOIN commands stop ON stop.target=fence.agent AND stop.generation=fence.generation
+             JOIN deleted_commands selected_stop ON selected_stop.id=stop.id
+             JOIN commands parent ON parent.id=stop.parent_command
+             JOIN deleted_commands selected_parent ON selected_parent.id=parent.id
+             WHERE fence.agent=?1 AND fence.generation=?2 AND fence.switch_command IS NULL
+               AND fence.checkout_key<>?3
+               AND stop.verb='stop' AND stop.link_kind='switch' AND stop.ordinal=3 AND stop.state='applied'
+               AND parent.method='swarm.switch' AND parent.verb='switch' AND parent.target IS NULL
+               AND parent.principal='owner' AND parent.state='rejected'
+               AND json_extract(parent.args,'$.from')=?4
+               AND json_extract(parent.args,'$.from_generation')=?2
+               AND json_extract(parent.args,'$.switch_source_stop_command')=stop.id
+               AND json_extract(parent.args,'$.switch_source_checkout')=?5
+               AND json_extract(parent.args,'$.switch_source_checkout_root')=fence.checkout_root
+               AND json_extract(parent.args,'$.switch_source_checkout_key')=fence.checkout_key
+               AND NOT EXISTS (SELECT 1 FROM switch_checkout_owners current
+                               WHERE current.checkout_key=?3 OR
+                                     (current.agent=?1 AND current.switch_command IS NOT NULL))
+               AND NOT EXISTS (SELECT 1 FROM agent_successors successor
+                               WHERE successor.agent=?1 AND successor.generation=?2)
+             LIMIT 2",
+        )
+        .map_err(sql_error!())?
+        .query_map(params![owner, agent.generation, exact_key, agent.id, cwd], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(sql_error!())?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error!())?;
+    let [(key, root, parent, stop)] = candidates.as_slice() else {
+        return Ok(None);
+    };
+    if !std::path::Path::new(root).is_absolute()
+        || !std::path::Path::new(cwd).is_absolute()
+        || core::workspace_path_key(root) != key.as_str()
+        || !workspace::managed_path_contains(root, cwd)
+        || !capacity::has_owned_exit_and_reader_drain_tx(tx, owner, agent.generation)?
+    {
+        return Ok(None);
+    }
+    let retained = match decode_switch(switch_parent(tx, parent)?.args) {
+        Ok(retained) => retained,
+        Err(_) => return Ok(None),
+    };
+    match require_switch_source_exit(tx, parent, stop, &retained.request) {
+        Ok(()) => Ok(Some(key.clone())),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::SourceIntegrity
+                    | ErrorCode::ProcessCustodyUnproven
+                    | ErrorCode::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub type SwitchLiveCheckout = (String, i64, String, String);
@@ -844,7 +925,13 @@ fn retire_deleted_root_checkout_fence_tx(
                 AND json_type(result, '$.deleted')='true'
                 AND json_type(result, '$.affected')='integer'
                 AND json_extract(result, '$.affected') >= 1)",
-        params![checkout_key, owner, generation, format_agent_id(owner), checkout_root],
+        params![
+            checkout_key,
+            owner,
+            generation,
+            format_agent_id(owner),
+            checkout_root
+        ],
     )
     .map_err(sql_error!())?;
     Ok(())
