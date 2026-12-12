@@ -1,0 +1,43 @@
+name: P7a3 hosted orphan checkout fence fixture
+on:
+  push:
+    branches: [validation/p7a3-orphan-owner-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p7a3-orphan-owner-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact product parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = 'a270452441bbe8635d2870d7569cf93e7fc0602c'
+          test "$(git show -s --format=%T 'a270452441bbe8635d2870d7569cf93e7fc0602c')" = 'dc92bb4a8d941a0103931454771636184905d7c3'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p7a3-orphan-hosted.yml,.validation/p7a3/orphan_fixture.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exercise the exact Store transaction without launching any process
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d "$RUNNER_TEMP/p7a3-orphan.XXXXXX")"
+          overlay="$probe/overlay.rs"
+          cp '.validation/p7a3/orphan_fixture.rs' "$overlay"
+          git checkout --detach 'a270452441bbe8635d2870d7569cf93e7fc0602c'
+          test "$(git show -s --format=%T HEAD)" = 'dc92bb4a8d941a0103931454771636184905d7c3'
+          product='crates/eliot-store/src/switch.rs'
+          trap 'git restore -- "$product"; rm -f -- "$overlay" "$probe/output"; rmdir "$probe"' EXIT
+          cat "$overlay" >> "$product"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cargo test --locked -p eliot-store --lib p7a3_orphan_fixture:: -- --nocapture | tee "$probe/output"
+          grep -F '3 passed; 0 failed' "$probe/output"
