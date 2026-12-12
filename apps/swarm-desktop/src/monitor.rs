@@ -3,14 +3,13 @@
 //!
 //! One refresh reads one bounded multi-state `agent.list` page with joined
 //! observations and scoped state totals (and, every `STOPPED_EVERY`
-//! refreshes, the stopped rows for Recently stopped), the
-//! new `x.user.agent.attention` reports after the last cursor (the first
-//! read starts `ATTENTION_WINDOW_MS` back), for the selected Agent only,
-//! `agent.get`, `usage.summary`, `diagnose` and its unread mail, and, while
+//! refreshes, the stopped rows for Recently stopped), for the selected
+//! Agent only, `agent.get`, `usage.summary`, `diagnose` and unread mail, and, while
 //! the pane's Agents tab shows, its task's tree (one `agent.list` by
 //! hierarchy root). No per-Agent timers,
 //! no `agent.stats` per row, at most `MAX_CONCURRENT_READS` reads at once,
-//! and only while the monitor is open.
+//! and only while the monitor is open. The app's sidebar cadence owns the
+//! one bounded attention read for both surfaces; it has its own cursor.
 //!
 //! The panel shows what matters: Needs attention (waiting for the owner,
 //! failed, lost, a controlled Agent whose state is not confirmed, or an open
@@ -1140,7 +1139,6 @@ pub struct MonitorSnapshot {
     pub counts: Vec<(AgentState, Result<usize, String>)>,
     /// The stopped rows, when this refresh read them.
     pub stopped: Option<Result<AgentListResponse, String>>,
-    pub attention: Option<Result<AttentionRead, String>>,
     pub detail: Option<Result<DetailRead, String>>,
     /// The Agents tab's tree, when this refresh read it.
     pub tree: Option<(String, Result<AgentListResponse, String>)>,
@@ -1158,14 +1156,13 @@ pub struct MonitorSnapshot {
 
 impl MonitorSnapshot {
     /// Whether any read of this refresh failed: the fleet and its counts,
-    /// the stopped rows, the attention reports, the task's tree, the
+    /// the stopped rows, the task's tree, the
     /// Details (and their usage, diagnosis and mail when read this time)
     /// or a loss diagnosis.
     pub fn failed(&self) -> bool {
         self.groups.iter().any(|(_, page)| page.is_err())
             || self.counts.iter().any(|(_, count)| count.is_err())
             || matches!(self.stopped, Some(Err(_)))
-            || matches!(self.attention, Some(Err(_)))
             || matches!(self.tree, Some((_, Err(_))))
             || self.losses.iter().any(|(_, summary)| summary.is_err())
             || match &self.detail {
@@ -1401,7 +1398,10 @@ pub struct Monitor {
     /// once, since the end of a generation does not change.
     pub losses: HashMap<(String, i64), DiagnoseResponse>,
     /// The attention read's cursor (`None` until the first read).
-    pub attention_cursor: Option<i64>,
+    attention_cursor: Option<i64>,
+    attention_request: u64,
+    attention_reading: bool,
+    attention_error: Option<String>,
     /// A live row left the live states: read the stopped rows next, so a
     /// just-stopped Agent does not vanish until the periodic read.
     pub stopped_due: bool,
@@ -1475,10 +1475,56 @@ impl Monitor {
         self.incidents.get(&(agent.to_owned(), generation))
     }
 
-    /// Apply attention reports read outside a refresh: the sidebar reads
-    /// them on its own cadence while the panel (and its refresh) is closed.
-    pub fn apply_attention(&mut self, read: AttentionRead) {
-        self.take_attention(read);
+    /// One attention read for all surfaces, independent of any selected Agent.
+    pub fn begin_attention_read(&mut self) -> Option<(u64, Option<i64>)> {
+        if self.attention_reading {
+            return None;
+        }
+        self.attention_request += 1;
+        self.attention_reading = true;
+        Some((self.attention_request, self.attention_cursor))
+    }
+
+    pub fn stop_attention_read(&mut self) {
+        self.attention_reading = false;
+    }
+
+    /// A different data directory has a different event sequence and Agent IDs.
+    pub fn reset_attention_store(&mut self) {
+        self.stop_attention_read();
+        self.attention_cursor = None;
+        self.incidents.clear();
+        self.attention_error = None;
+        // Detail supplies the generation floor for incoming reports.
+        self.detail = None;
+    }
+
+    /// A cancelled/superseded read cannot advance the cursor or clear a newer read.
+    pub fn finish_attention_read(
+        &mut self,
+        request: u64,
+        read: Option<Result<AttentionRead, String>>,
+    ) -> bool {
+        if !self.attention_reading || request != self.attention_request {
+            return false;
+        }
+        self.stop_attention_read();
+        match read {
+            Some(Ok(read)) => {
+                self.take_attention(read);
+                self.attention_error = None;
+            }
+            Some(Err(error)) => self.attention_error = Some(format!("attention reports: {error}")),
+            None => {}
+        }
+        true
+    }
+
+    pub fn read_errors(&self) -> impl Iterator<Item = &str> {
+        self.errors
+            .iter()
+            .chain(self.attention_error.iter())
+            .map(String::as_str)
     }
 
     /// A controlled row that needs the owner itself (its own section would
@@ -1630,8 +1676,7 @@ impl Monitor {
             }
         }
         if !snapshot.fleet {
-            // Only Details were read: the fleet, its reports and the
-            // stopped rows stay as last read.
+            // Only Details were read: the fleet and stopped rows stay as last read.
             if let Some(detail) = snapshot.detail {
                 self.take_detail(detail, snapshot.read_at_ms);
             }
@@ -1646,11 +1691,6 @@ impl Monitor {
                 self.stopped_read = true;
             }
             Some(Err(error)) => self.errors.push(format!("stopped: {error}")),
-            None => {}
-        }
-        match snapshot.attention {
-            Some(Ok(read)) => self.take_attention(read),
-            Some(Err(error)) => self.errors.push(format!("attention reports: {error}")),
             None => {}
         }
         self.take_fleet(&snapshot.groups, &snapshot.counts, snapshot.read_at_ms);
@@ -1844,7 +1884,6 @@ type ReadFuture<'a> = Pin<Box<dyn Future<Output = Read> + 'a>>;
 enum Read {
     Fleet(Result<(AgentListResponse, Vec<client::RowNote>), String>),
     Stopped(Result<AgentListResponse, String>),
-    Attention(Result<AttentionRead, String>),
     Detail(Box<Result<DetailRead, String>>),
     Tree(String, Result<AgentListResponse, String>),
     Loss((String, i64), Result<DiagnoseResponse, String>),
@@ -2009,15 +2048,13 @@ fn take_fleet(
 /// What one refresh reads besides the fixed live set.
 #[derive(Clone, Debug, Default)]
 pub struct RefreshPlan {
-    /// The Agents page shows: read the fleet, its attention reports and
-    /// (now and then) the stopped rows.
+    /// The Agents page shows: read the fleet and (now and then) the stopped rows.
     pub fleet: bool,
     pub selected: Option<String>,
     /// Generation whose auxiliary detail is cached for `selected`;
     /// `None` forces a full read.
     pub cached_detail_generation: Option<i64>,
     pub stopped: bool,
-    pub attention_cursor: Option<i64>,
     /// Lost or failed generations whose loss origin to read.
     pub losses: Vec<(String, i64)>,
     /// The hierarchy root whose tree the pane's Agents tab shows.
@@ -2036,7 +2073,6 @@ pub async fn refresh(
         selected,
         cached_detail_generation,
         stopped,
-        attention_cursor,
         losses,
         tree,
     } = plan;
@@ -2055,12 +2091,6 @@ pub async fn refresh(
         }));
     }
     if fleet {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            Read::Attention(read_attention(data_dir, attention_cursor, read_at_ms, cancelled).await)
-        }));
         reads.push(Box::pin(async move {
             if cancelled() {
                 return Read::Cancelled;
@@ -2150,7 +2180,6 @@ pub async fn refresh(
         groups: Vec::new(),
         counts: Vec::new(),
         stopped: None,
-        attention: None,
         detail: None,
         tree: None,
         losses: Vec::new(),
@@ -2166,7 +2195,6 @@ pub async fn refresh(
         match result {
             Read::Fleet(page) => take_fleet(&mut snapshot, page),
             Read::Stopped(page) => snapshot.stopped = Some(page),
-            Read::Attention(read) => snapshot.attention = Some(read),
             Read::Detail(detail) => snapshot.detail = Some(*detail),
             Read::Tree(root, page) => snapshot.tree = Some((root, page)),
             Read::Loss(key, summary) => snapshot.losses.push((key, summary)),

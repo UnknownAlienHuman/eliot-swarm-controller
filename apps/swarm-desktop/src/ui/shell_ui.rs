@@ -182,7 +182,7 @@ pub(super) enum ShellMsg {
     ArchivedLoaded(u64, Fallible<nav::Archived>),
     /// The Monitor's attention reports, read on the sidebar's cadence
     /// while the panel is closed (the cursor the read started from).
-    AttentionReports(Option<i64>, Fallible<monitor::AttentionRead>),
+    AttentionReports(u64, Option<Fallible<monitor::AttentionRead>>),
     /// The replies of one sidebar refresh, together: one window render.
     Refreshed(Vec<ShellMsg>),
     /// An inbox read that replied with the sidebar's refresh.
@@ -294,7 +294,6 @@ impl ShellMsg {
             | Self::AttentionLoaded(_, page)
             | Self::SearchLoaded(_, _, _, page) => page.is_err(),
             Self::ArchivedLoaded(_, read) => read.is_err(),
-            Self::AttentionReports(_, read) => read.is_err(),
             Self::OrganizationLoaded(read) => read.stale,
             Self::QueueLoaded(read) => !read.errors.is_empty(),
             Self::ProjectsPolled(read) => read.is_err(),
@@ -508,6 +507,7 @@ impl DesktopApp {
                         self.launch.workspace = checkout;
                     }
                     self.preferences_loaded = true;
+                    self.load_attention_reports(context);
                     self.load_agents(context, None);
                     self.load_organization(context);
                     self.load_profile_list(context);
@@ -799,14 +799,16 @@ impl DesktopApp {
             }
             ShellMsg::Inbox(msg) => self.inbox_update(msg, context),
             ShellMsg::Task(msg) => self.task_update(msg, context),
-            ShellMsg::AttentionReports(cursor, read) => {
-                self.monitor.sidebar_reading = false;
-                // An open panel's refresh owns the cursor meanwhile.
-                if !self.monitor_panel()
-                    && self.monitor.data.attention_cursor == cursor
-                    && let Ok(read) = read
-                {
-                    self.monitor.data.apply_attention(read);
+            ShellMsg::AttentionReports(request, read) => {
+                let read = if self.daemon_down() { None } else { read };
+                let status = read.as_ref().map(Result::is_ok);
+                if self.monitor.data.finish_attention_read(request, read) {
+                    self.monitor.attention_task = None;
+                    match status {
+                        Some(true) => self.link_answered(),
+                        Some(false) => self.link_suspect(context),
+                        None => {}
+                    }
                 }
             }
             ShellMsg::SearchLoaded(epoch, query, append, page) => {
@@ -1290,6 +1292,7 @@ impl DesktopApp {
                 if self.main == Main::Task && !self.task.reading {
                     self.read_task_detail(context);
                 }
+                self.load_attention_reports(context);
                 self.nav.batch = Some(Vec::new());
                 // While the Agents page shows, its fleet read (the Monitor's
                 // chain) feeds the sidebar's rows instead (`take_fleet_rows`),
@@ -2257,7 +2260,6 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        self.load_attention_reports(context);
         if std::mem::take(&mut self.nav.attention_due) {
             self.nav.list_epoch += 1;
             self.nav.agents_loading = true;
@@ -2370,28 +2372,33 @@ impl DesktopApp {
         }
     }
 
-    /// The Monitor's attention reports for the sidebar's rows: while the
-    /// panel is open its refresh reads them; while it is closed the
-    /// sidebar's refresh runs the same read into the same state, so one
-    /// read is ever in flight.
-    fn load_attention_reports(&mut self, context: &ComponentContext<Self>) {
+    /// The sidebar tick also serves the Monitor's reports. The read is not
+    /// batched with navigation: catching up a busy journal cannot delay it.
+    pub(super) fn load_attention_reports(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        if self.monitor_panel() || self.monitor.sidebar_reading {
+        if self.daemon_down() || !self.preferences_loaded || crate::window_place::hidden() {
             return;
         }
-        self.monitor.sidebar_reading = true;
-        let cursor = self.monitor.data.attention_cursor;
-        self.spawn_read(context, move || {
-            let read = client::block_on(monitor::read_attention(
-                &data_dir,
-                cursor,
-                crate::handoff::now_ms(),
-                &|| false,
+        let Some((request, cursor)) = self.monitor.data.begin_attention_read() else {
+            return;
+        };
+        self.monitor.attention_task = Some(context.spawn_background(move |cancel| {
+            let cancelled = || cancel.is_cancelled();
+            let read = client::block_on(feed::cancellable(
+                monitor::read_attention(&data_dir, cursor, crate::handoff::now_ms(), &cancelled),
+                &cancelled,
             ));
-            ShellMsg::AttentionReports(cursor, read)
-        });
+            Message::Shell(ShellMsg::AttentionReports(request, read))
+        }));
+    }
+
+    pub(super) fn stop_attention_reports(&mut self) {
+        self.monitor.data.stop_attention_read();
+        if let Some(task) = self.monitor.attention_task.take() {
+            task.cancel();
+        }
     }
 
     /// Read the projects again while a row's Git metadata refreshes (until

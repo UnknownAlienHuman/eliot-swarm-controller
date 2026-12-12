@@ -232,6 +232,7 @@ impl DesktopApp {
     /// No daemon serves the open conversation for now: its feed stops, and
     /// the main area shows the link (from Settings too).
     fn park_reads(&mut self, live_reason: &str, context: &ComponentContext<Self>) {
+        self.stop_attention_reports();
         if let Some(task) = self.chat.live_task.take() {
             task.cancel();
         }
@@ -261,6 +262,7 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
+        self.stop_attention_reports();
         // The open conversation's feed waits for the daemon; the reply that
         // reconnects starts it again (`DaemonReady`).
         if let Some(task) = self.chat.live_task.take() {
@@ -350,6 +352,7 @@ impl DesktopApp {
         if let Some(task) = self.link.task.take() {
             task.cancel();
         }
+        self.stop_attention_reports();
         self.startup_error = None;
         self.link = LinkState {
             starting: true,
@@ -367,6 +370,10 @@ impl DesktopApp {
         // An open conversation belongs to the directory left behind.
         if self.chat.convo.is_some() {
             self.new_task(context);
+        }
+        if self.data_dir.as_ref().ok() != Some(&candidate) {
+            self.stop_monitor_refresh();
+            self.monitor.data.reset_attention_store();
         }
         self.data_dir = Ok(candidate.clone());
         self.note_data_dir();
