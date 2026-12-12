@@ -13,8 +13,9 @@ use eliot_core::{
     },
 };
 use eliot_plugin::protocol::{
-    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteParams,
-    NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult, RetiredNativeStore,
+    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteEvidence,
+    NativeDeleteParams, NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult,
+    RetiredNativeStore,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -490,22 +491,22 @@ impl PluginHost {
 
     /// Permanently delete one retained native session of a terminal
     /// Swarm-created Agent through the harness's own supported mechanism
-    /// (Codex `codex delete`, Antigravity `agy conversations clean`,
+    /// (Codex `thread/delete`, Antigravity `agy conversations clean`,
     /// OpenCode `DELETE /api/session/{id}`, Claude's retained transcript
     /// file). A dedicated metadata reader calls `native.delete` with no
     /// turn and no inference. Harnesses without a delete surface stay
     /// `unsupported` without spawning a reader, and the caller keeps the
-    /// session. Never deletes raw native store files.
+    /// session. Never deletes raw native store files. The returned references
+    /// prove effects only in the separately verified native scope.
     pub(crate) async fn delete_native_session(
         &self,
         profile: Value,
         native_scope: &str,
         native_ref: &str,
         agent: &eliot_core::Agent,
-    ) -> Result<()> {
+    ) -> Result<NativeDeleteEvidence> {
         self.run_native_delete(profile, native_scope, native_ref, agent)
             .await
-            .map(|_| ())
     }
 
     async fn run_native_delete(
@@ -514,7 +515,7 @@ impl PluginHost {
         native_scope: &str,
         native_ref: &str,
         agent: &eliot_core::Agent,
-    ) -> Result<()> {
+    ) -> Result<NativeDeleteEvidence> {
         if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default()).native_delete {
             return Err(Error::new(
                 ErrorCode::NoNativeDelete,
@@ -530,8 +531,18 @@ impl PluginHost {
                 "native session reference is invalid",
             ));
         }
-        let environment = Value::Object(build_process_environment(&profile)?);
-        let registration = self.register_metadata_reader()?;
+        let binding =
+            HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default()).native_archive;
+        let not_dispatched = |error: Error| {
+            if binding == Some(NativeArchiveBinding::FrozenStore) {
+                Error::new(ErrorCode::NativeDeleteRefused, *error.message)
+            } else {
+                error
+            }
+        };
+        let environment =
+            Value::Object(build_process_environment(&profile).map_err(not_dispatched)?);
+        let registration = self.register_metadata_reader().map_err(not_dispatched)?;
         let native_scope = native_scope.to_owned();
         let native_ref = native_ref.to_owned();
         let agent = agent.clone();
@@ -1163,7 +1174,7 @@ impl PluginHost {
         native_ref: String,
         agent: &eliot_core::Agent,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<()> {
+    ) -> MetadataRead<NativeDeleteEvidence> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -1200,8 +1211,8 @@ impl PluginHost {
         let mut known: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         known.extend([self.state.owner_token.clone(), reader.credential.clone()]);
         let metadata_secrets = metadata_secret_snapshot(&profile, &environment, known);
-        let workspace_bound = HarnessCapabilities::of(&harness).native_archive
-            == Some(NativeArchiveBinding::Workspace);
+        let native_binding = HarnessCapabilities::of(&harness).native_archive;
+        let workspace_bound = native_binding == Some(NativeArchiveBinding::Workspace);
         let mut delete_dispatched = false;
         let read = async {
             let manifest = reader.initialize(&harness).await?;
@@ -1218,7 +1229,7 @@ impl PluginHost {
                     history_environment(&profile)
                 }),
                 profile,
-                native_ref,
+                native_ref: native_ref.clone(),
                 agent_id: Some(agent.id.clone()),
                 native_scope: Some(native_scope),
                 workspace: agent.workspace.clone(),
@@ -1229,22 +1240,7 @@ impl PluginHost {
             delete_dispatched = true;
             let value = reader.client.call("native.delete", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "native.delete")?;
-            let deleted = value
-                .get("deleted")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "native.delete result is malformed",
-                    )
-                })?;
-            if !deleted {
-                return Err(Error::new(
-                    ErrorCode::NativeDeleteFailed,
-                    "native delete did not confirm the session",
-                ));
-            }
-            Ok(())
+            confirmed_deleted_references(native_binding, &native_ref, &value)
         };
         let result = tokio::select! {
             result = read => result,
@@ -1270,8 +1266,17 @@ impl PluginHost {
                 error.with_message(format!("native.delete: {message}"))
             }
         });
-        self.close_metadata_reader(reader, &stop, result, "native.delete")
-            .await
+        self.close_metadata_reader_with(reader, &stop, result, "native.delete", |result, closed| {
+            if !closed
+                && native_binding == Some(NativeArchiveBinding::FrozenStore)
+                && let Ok(mut evidence) = result
+            {
+                evidence.deleted = false;
+                return Ok(evidence);
+            }
+            require_reader_cleanup(result, closed, "native.delete")
+        })
+        .await
     }
 
     async fn read_model_catalogue(
@@ -1386,10 +1391,24 @@ impl PluginHost {
         result: Result<T>,
         operation: &str,
     ) -> MetadataRead<T> {
+        self.close_metadata_reader_with(reader, stop, result, operation, |result, closed| {
+            require_reader_cleanup(result, closed, operation)
+        })
+        .await
+    }
+
+    async fn close_metadata_reader_with<T>(
+        &self,
+        reader: ReaderTransport,
+        stop: &watch::Receiver<Option<Instant>>,
+        result: Result<T>,
+        operation: &str,
+        finish: impl FnOnce(Result<T>, bool) -> Result<T>,
+    ) -> MetadataRead<T> {
         let secrets = reader.secrets.clone();
         let close_until = metadata_reader_close_deadline(stop);
         let closure = reader.close_until(self, close_until).await;
-        let result = require_reader_cleanup(result, closure.closed, operation);
+        let result = finish(result, closure.closed);
         let result = result.map_err(|error| {
             let error = redact_native_error(
                 error.with_stderr(StderrSource::Plugin, closure.stderr),
@@ -1774,6 +1793,46 @@ fn overlay_model_metadata(catalogue: &mut ModelCatalogue, metadata: &ModelCatalo
             }
         }
     }
+}
+
+/// Frozen-store operations can affect multiple references. A boolean-only
+/// reply is not evidence for those effects. Existing non-frozen bindings
+/// retain their single-target acknowledgement.
+fn confirmed_deleted_references(
+    binding: Option<NativeArchiveBinding>,
+    requested: &str,
+    value: &Value,
+) -> Result<NativeDeleteEvidence> {
+    let invalid = || {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "native.delete result is malformed",
+        )
+    };
+    if binding != Some(NativeArchiveBinding::FrozenStore) {
+        if value.get("deleted").and_then(Value::as_bool) != Some(true) {
+            return Err(invalid());
+        }
+        return Ok(NativeDeleteEvidence {
+            deleted: true,
+            deleted_native_refs: vec![requested.to_owned()],
+        });
+    }
+    let evidence: NativeDeleteEvidence =
+        serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    let ids = &evidence.deleted_native_refs;
+    let seen: HashSet<_> = ids.iter().map(String::as_str).collect();
+    if ids.is_empty()
+        || ids.len() > 512
+        || seen.len() != ids.len()
+        || (evidence.deleted && !seen.contains(requested))
+        || seen
+            .iter()
+            .any(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
+    {
+        return Err(invalid());
+    }
+    Ok(evidence)
 }
 
 /// Refuse a metadata reply that echoes a reserved credential. Discovery

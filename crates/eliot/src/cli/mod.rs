@@ -238,6 +238,7 @@ pub(crate) fn dispatch(
         CliCommand::Archive(args) => Box::pin(agents::run_tree_change(
             args.agent,
             Some(true),
+            None,
             data_dir,
             json_output,
             id,
@@ -245,13 +246,15 @@ pub(crate) fn dispatch(
         CliCommand::Unarchive(args) => Box::pin(agents::run_tree_change(
             args.agent,
             Some(false),
+            None,
             data_dir,
             json_output,
             id,
         )),
         CliCommand::Delete(args) => Box::pin(agents::run_tree_change(
-            args.agent,
+            args.target.agent,
             None,
+            args.native_subtree,
             data_dir,
             json_output,
             id,

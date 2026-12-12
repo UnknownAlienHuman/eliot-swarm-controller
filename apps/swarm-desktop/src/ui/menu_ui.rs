@@ -388,6 +388,11 @@ pub(super) enum MenuMsg {
     RenameCancelled,
     /// The confirmation's answer (true: go ahead).
     Confirmed(bool),
+    ConfirmNativeSubtree {
+        agent: String,
+        generation: i64,
+        checked: bool,
+    },
     /// Show archived Agents in the sidebar, or not.
     ArchivedToggled,
     /// An Agent lifecycle call settled (what, the Agent whose open
@@ -472,6 +477,7 @@ pub(super) struct MenuState {
     /// [`Target::Tags`]): an existing tag round-trips unchanged.
     pub(super) tag_fields: Vec<String>,
     pub(super) confirm: Option<(Target, Action)>,
+    confirm_native_subtree: bool,
     pub(super) rename_ref: ElementRef<TextBox>,
     /// "Move under another task…" is open.
     pub(super) moving: Option<super::move_ui::MoveDialog>,
@@ -695,8 +701,22 @@ impl DesktopApp {
                 let Some((target, action)) = self.menu.confirm.take() else {
                     return;
                 };
+                let native_subtree = std::mem::take(&mut self.menu.confirm_native_subtree);
                 if yes {
-                    self.confirmed_action(target, action, context);
+                    self.confirmed_action(target, action, native_subtree, context);
+                }
+            }
+            MenuMsg::ConfirmNativeSubtree {
+                agent,
+                generation,
+                checked,
+            } => {
+                if matches!(
+                    &self.menu.confirm,
+                    Some((Target::Agent(current), Action::Delete))
+                        if current.id == agent && current.generation == generation
+                ) {
+                    self.menu.confirm_native_subtree = checked;
                 }
             }
             MenuMsg::ArchivedToggled => {
@@ -949,6 +969,7 @@ impl DesktopApp {
                 self.focus_rename(5, context);
             }
             (Action::Delete, Target::Agent(agent)) if !agent.native_child && agent.deletable() => {
+                self.menu.confirm_native_subtree = false;
                 self.menu.confirm = Some((target, action));
             }
             (Action::Delete, Target::Agent(_)) => {
@@ -1068,6 +1089,7 @@ impl DesktopApp {
         &mut self,
         target: Target,
         action: Action,
+        native_subtree: bool,
         context: &ComponentContext<Self>,
     ) {
         if let (Action::Stop, Target::Agent(agent)) = (action, &target) {
@@ -1075,16 +1097,19 @@ impl DesktopApp {
             return;
         }
         if let (Action::Delete, Target::Agent(agent)) = (action, target) {
+            let generation = native_subtree.then_some(agent.generation);
             let id = agent.id;
             let key = format!("delete:{id}");
             let leave = Some(id.clone());
             self.submit_lifecycle("Delete", key, leave, context, move |data_dir, mutation| {
-                client::block_on(client::delete_agent(data_dir, mutation, &id)).map(|count| {
-                    format!(
-                        "{} removed",
-                        eliot_core::count_words(count as u64, "task", "tasks")
-                    )
-                })
+                client::block_on(client::delete_agent(data_dir, mutation, &id, generation)).map(
+                    |count| {
+                        format!(
+                            "{} removed",
+                            eliot_core::count_words(count as u64, "task", "tasks")
+                        )
+                    },
+                )
             });
         }
     }
@@ -1449,35 +1474,50 @@ impl DesktopApp {
                 ),
                 "Stop Agent",
             ),
-            Target::Agent(agent) if action == Action::Delete => {
-                let history = match agent.harness.as_str() {
-                    "claude" => "Claude Code keeps its own chat history.",
-                    "muse" => "Muse keeps its own chat history.",
-                    "antigravity" => "Antigravity keeps its own chat history.",
-                    _ => "Claude Code, Muse and Antigravity keep their own chat history.",
-                };
-                let body = format!(
-                    "Removes the task tree, its records and the clean, merged worktrees Swarm made. Checkouts and branches stay. Swarm archives its Codex chats and deletes its OpenCode chats; attached chats stay. {history}"
-                );
-                (
-                    format!("Delete “{}” and its task tree?", target.title()),
-                    body,
-                    "Delete",
-                )
-            }
+            Target::Agent(_) if action == Action::Delete => (
+                format!("Delete “{}” and its task tree?", target.title()),
+                "Removes the records and eligible clean worktrees Swarm made. Project checkouts and Git branches stay. Swarm may also remove native chats it created. Attached chats are not selected.".to_owned(),
+                "Delete",
+            ),
             _ => (
                 format!("Remove “{}” from Swarm?", target.title()),
                 "Swarm removes this project registration. The checkout stays on disk.".to_owned(),
                 "Remove from Swarm",
             ),
         };
+        let description = controls::secondary(body).text_wrapping(TextWrapping::Wrap);
+        let content: View = if let (Target::Agent(agent), Action::Delete) = (target, action) {
+            let id = agent.id.clone();
+            let generation = agent.generation;
+            const LABEL: &str =
+                "Also permanently delete spawned native chats, including chats not shown in Swarm";
+            StackPanel::new()
+                .spacing(tokens::spacing::SM)
+                .children((
+                    description,
+                    CheckBox::new()
+                        .is_checked(self.menu.confirm_native_subtree)
+                        .automation_name(LABEL)
+                        .on_is_checked_changed(crate::views::check_changes(context.callback(
+                            move |checked| {
+                                Message::Menu(MenuMsg::ConfirmNativeSubtree {
+                                    agent: id.clone(),
+                                    generation,
+                                    checked,
+                                })
+                            },
+                        )))
+                        .content(controls::label(LABEL).text_wrapping(TextWrapping::Wrap)),
+                ))
+                .into()
+        } else {
+            description.into()
+        };
         super::dialog_ui::surface(
             context,
             self.dialog.epoch,
             title,
-            controls::secondary(body)
-                .text_wrapping(TextWrapping::Wrap)
-                .into(),
+            content,
             super::dialog_ui::actions(
                 controls::text_button()
                     .element_ref(&self.dialog.close)

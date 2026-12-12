@@ -841,7 +841,7 @@ impl DesktopApp {
                 BulkOp::ArchiveFinished => {
                     client::block_on(client::archive_agent(&data_dir, mutation, &agent, true))
                 }
-                _ => client::block_on(client::delete_agent(&data_dir, mutation, &agent)),
+                _ => client::block_on(client::delete_agent(&data_dir, mutation, &agent, None)),
             };
             Message::Bulk(BulkMsg::Stepped(seq, index, outcome))
         });
@@ -960,7 +960,7 @@ impl DesktopApp {
                             "Archived tasks leave the list; Show archived brings them back, and Unarchive restores one."
                         }
                         BulkOp::DeleteStopped => {
-                            "Swarm removes each listed task tree, its records and clean, merged worktrees Swarm created. Project checkouts and Git branches stay on disk. Swarm archives eligible Codex chats and deletes eligible OpenCode chats it created. Claude Code, Muse and Antigravity keep their own history. Attached and observed chats stay with their app."
+                            "Swarm removes each listed task tree, its records and clean, merged worktrees Swarm created. Project checkouts and Git branches stay on disk. Where allowed, Swarm removes native chats it created. A tree that needs approval to permanently delete spawned native chats stays until you delete it individually. Attached chats are not selected."
                         }
                     })
                     .text_wrapping(TextWrapping::Wrap)

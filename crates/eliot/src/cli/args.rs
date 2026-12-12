@@ -210,7 +210,7 @@ pub(crate) enum CliCommand {
     /// Restore an archived Agent tree.
     Unarchive(ShowArgs),
     /// Delete stopped or failed Agent tree records after custody drains, preserving files.
-    Delete(ShowArgs),
+    Delete(DeleteAgentArgs),
     /// Set a live Agent's model or effort, or a Task Attempt's effort, for its next turn.
     Configure(ConfigureArgs),
     /// Manage an Agent's retained worktree.
@@ -929,6 +929,15 @@ pub(crate) struct TopArgs {
 #[derive(Args)]
 pub(crate) struct ShowArgs {
     pub(crate) agent: String,
+}
+
+#[derive(Args)]
+pub(crate) struct DeleteAgentArgs {
+    #[command(flatten)]
+    pub(crate) target: ShowArgs,
+    /// Also permit permanent native deletion of this Agent generation's spawned subtree.
+    #[arg(long, value_name = "GENERATION")]
+    pub(crate) native_subtree: Option<i64>,
 }
 
 #[derive(Args)]

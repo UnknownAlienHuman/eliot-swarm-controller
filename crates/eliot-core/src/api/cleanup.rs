@@ -521,11 +521,32 @@ pub struct CleanupCandidate {
     /// ordinary planned tip and cannot dispatch removal from this candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_retirement: Option<StoppedWorktreeRetirement>,
+    /// Existing child artifact custody reserved with an explicit Owner root
+    /// deletion. None is no verified delegation to perform a cascade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_cascade: Option<Vec<CleanupNativeChild>>,
     pub bytes: Option<u64>,
     pub verdict: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupNativeChild {
+    pub agent: String,
+    pub generation: i64,
+    pub native_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactView>,
+}
+
+impl CleanupNativeChild {
+    pub fn already_removed(&self) -> bool {
+        self.artifact
+            .as_ref()
+            .is_some_and(|artifact| artifact.state == "removed")
+    }
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
@@ -634,6 +655,10 @@ pub struct CleanupItemOutcome {
     pub artifact_id: String,
     pub outcome: String,
     pub reason: Option<String>,
+    /// Exact retained child native references proved by this operation;
+    /// missing IDs are not successful (they stay unknown on a partial effect).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_effects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub bytes_reclaimed: u64,

@@ -2440,7 +2440,14 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
-        if plan.items.len() > MAX_CLEANUP_ITEMS {
+        if plan.items.len()
+            + plan
+                .items
+                .iter()
+                .filter_map(|item| item.native_cascade.as_ref().map(Vec::len))
+                .sum::<usize>()
+            > MAX_CLEANUP_ITEMS
+        {
             return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
         }
         let tx = self
@@ -2608,6 +2615,7 @@ impl Store {
                     continue;
                 }
                 let settled = CleanupItemOutcome {
+                    native_effects: Vec::new(),
                     artifact_id: artifact.id.clone(),
                     outcome: "removed".to_owned(),
                     reason: None,
@@ -2644,6 +2652,7 @@ impl Store {
                 .items
                 .iter()
                 .map(|item| CleanupItemOutcome {
+                    native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: None,
                     outcome: if attempted(item) {
@@ -2793,6 +2802,39 @@ impl Store {
                     response.items[index].outcome = "skipped".to_owned();
                     response.items[index].reason = Some("registered_descendants".to_owned());
                     continue;
+                }
+                if let Some(cascade) = &item.native_cascade {
+                    if principal != "owner" || item.artifact.kind != ArtifactKind::NativeSession {
+                        return Err(native_cascade_custody_changed());
+                    }
+                    for child in cascade {
+                        if child.agent == item.artifact.agent
+                            || child.generation <= 0
+                            || child.native_ref.is_empty()
+                        {
+                            return Err(native_cascade_custody_changed());
+                        }
+                        let Some(artifact) = &child.artifact else {
+                            continue;
+                        };
+                        if artifact.kind != ArtifactKind::NativeSession
+                            || !matches!(artifact.state.as_str(), "registered" | "removed")
+                            || artifact.agent != child.agent
+                            || artifact.generation != child.generation
+                            || artifact.identity != item.artifact.identity
+                            || artifact.purpose != item.artifact.purpose
+                            || artifact.path
+                                != format!("native:{}:{}", item.artifact.identity, child.native_ref)
+                        {
+                            return Err(native_cascade_custody_changed());
+                        }
+                        let after = if child.already_removed() {
+                            "removed"
+                        } else {
+                            "unknown"
+                        };
+                        transition_native_cascade_artifact(&tx, artifact, &artifact.state, after)?;
+                    }
                 }
                 if item.artifact.kind != ArtifactKind::Worktree {
                     let mut artifact = item.artifact.clone();
@@ -3111,6 +3153,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         update_cleanup_receipt(&tx, principal, request, response)?;
+        if artifact.kind == ArtifactKind::NativeSession {
+            settle_native_cascade(&tx, principal, request, artifact, outcome)?;
+        }
         if artifact.kind != ArtifactKind::Worktree || outcome.outcome == "removed" {
             let mut updated = artifact.clone();
             updated.state = match outcome.outcome.as_str() {
@@ -3177,6 +3222,120 @@ impl Store {
         }
         commit_transaction(tx, &self.write_faulted)
     }
+}
+
+fn native_cascade_custody_changed() -> Error {
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "retained native cleanup custody differs",
+    )
+}
+
+fn transition_native_cascade_artifact(
+    tx: &Transaction<'_>,
+    expected: &ArtifactView,
+    before: &str,
+    after: &str,
+) -> Result<()> {
+    let current: String = tx
+        .query_row(
+            "SELECT body FROM artifacts WHERE id=?1 AND agent=?2 AND generation=?3 AND path=?4",
+            params![
+                expected.id,
+                parse_agent_id(&expected.agent)?,
+                expected.generation,
+                expected.path
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .ok_or_else(native_cascade_custody_changed)?;
+    let mut bound = expected.clone();
+    bound.state = before.to_owned();
+    if decode_typed_json::<ArtifactView>(&current)? != bound {
+        return Err(native_cascade_custody_changed());
+    }
+    bound.state = after.to_owned();
+    if tx
+        .execute(
+            "UPDATE artifacts SET body=?1 WHERE id=?2 AND body=?3",
+            params![encode_json(&bound)?, expected.id, current],
+        )
+        .map_err(sql_error!())?
+        != 1
+    {
+        return Err(native_cascade_custody_changed());
+    }
+    Ok(())
+}
+
+fn settle_native_cascade(
+    tx: &Transaction<'_>,
+    principal: &str,
+    request: &CleanupApplyRequest,
+    root: &ArtifactView,
+    outcome: &CleanupItemOutcome,
+) -> Result<()> {
+    // One existing apply plan and receipt own every sibling effect.
+    let raw: String = tx
+        .query_row(
+            "SELECT body FROM cleanup_plans WHERE id=?1 AND principal=?2 AND apply_id=?3",
+            params![request.plan_id, principal, request.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?
+        .ok_or_else(native_cascade_custody_changed)?;
+    let plan: CleanupPlan = decode_typed_json(&raw)?;
+    let Some(cascade) = plan
+        .items
+        .iter()
+        .find(|item| item.artifact.id == root.id)
+        .and_then(|item| item.native_cascade.as_ref())
+    else {
+        return if outcome.native_effects.is_empty() {
+            Ok(())
+        } else {
+            Err(native_cascade_custody_changed())
+        };
+    };
+    if principal != "owner" {
+        return Err(native_cascade_custody_changed());
+    }
+    transition_native_cascade_artifact(tx, root, "unknown", "unknown")?;
+    let confirmed: HashSet<_> = outcome.native_effects.iter().map(String::as_str).collect();
+    if confirmed.len() != outcome.native_effects.len()
+        || confirmed
+            .iter()
+            .any(|id| !cascade.iter().any(|child| child.native_ref == *id))
+        || (outcome.outcome == "removed"
+            && cascade.iter().any(|child| {
+                !child.already_removed() && !confirmed.contains(child.native_ref.as_str())
+            }))
+        || (matches!(outcome.outcome.as_str(), "skipped" | "failed") && !confirmed.is_empty())
+    {
+        return Err(native_cascade_custody_changed());
+    }
+    // A transport or partial failure must never restore a possible effect.
+    let refused = outcome.reason.as_deref() == Some(ErrorCode::NativeDeleteRefused.as_str());
+    for child in cascade {
+        let Some(artifact) = &child.artifact else {
+            continue;
+        };
+        if child.already_removed() {
+            continue;
+        }
+        let state = if confirmed.contains(child.native_ref.as_str()) {
+            "removed"
+        } else if refused {
+            "registered"
+        } else {
+            "unknown"
+        };
+        transition_native_cascade_artifact(tx, artifact, "unknown", state)?;
+    }
+    Ok(())
 }
 
 fn cleanup_root_has_descendants(connection: &Connection, root: &ArtifactView) -> Result<bool> {

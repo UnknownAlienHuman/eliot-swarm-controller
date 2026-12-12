@@ -280,8 +280,15 @@ pub async fn archive_agent(
 
 /// `agent.delete` cleans up eligible task worktrees and native chats before
 /// removing the stopped or failed tree's records.
-pub async fn delete_agent(data_dir: &Path, mutation_id: String, agent: &str) -> Result<usize> {
+pub async fn delete_agent(
+    data_dir: &Path,
+    mutation_id: String,
+    agent: &str,
+    native_subtree_generation: Option<i64>,
+) -> Result<usize> {
     let request = AgentDeleteRequest {
+        native_subtree: native_subtree_generation.is_some(),
+        native_subtree_generation,
         id: mutation_id,
         agent: agent.to_owned(),
     };

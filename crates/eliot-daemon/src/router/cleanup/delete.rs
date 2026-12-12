@@ -15,14 +15,23 @@ impl Router {
         let (replay, agents) = self.inner.store.lock().await.inspect_agent_delete(
             &request.id,
             &request.agent,
+            request.native_subtree_generation,
             now_ms(),
         )?;
         if let Some(replay) = replay {
             return cleanup_reply(replay);
         }
-        let plan = self.plan_agent_deletion(&agents).await?;
+        let plan = self
+            .plan_agent_deletion(&agents, request.native_subtree)
+            .await?;
         let mut store = self.inner.store.lock().await;
-        store.reserve_agent_delete(&request.id, &request.agent, &agents, now_ms())?;
+        store.reserve_agent_delete(
+            &request.id,
+            &request.agent,
+            request.native_subtree_generation,
+            &agents,
+            now_ms(),
+        )?;
         let apply = CleanupApplyRequest {
             id: ulid::Ulid::generate().to_string(),
             plan_id: plan.plan_id.clone(),
@@ -59,6 +68,7 @@ impl Router {
                 router.inner.store.lock().await.finish_agent_delete(
                     &request.id,
                     &request.agent,
+                    request.native_subtree_generation,
                     &agents,
                     now_ms(),
                 )
@@ -70,7 +80,12 @@ impl Router {
                     .store
                     .lock()
                     .await
-                    .fail_agent_delete(&request.id, &request.agent, error)
+                    .fail_agent_delete(
+                        &request.id,
+                        &request.agent,
+                        request.native_subtree_generation,
+                        error,
+                    )
                     .is_err()
             {
                 return Err(Error::new(
@@ -90,12 +105,38 @@ impl Router {
         cleanup_reply(outcome)
     }
 
-    async fn plan_agent_deletion(&self, agents: &[Agent]) -> Result<CleanupPlan> {
+    async fn plan_agent_deletion(
+        &self,
+        agents: &[Agent],
+        native_subtree: bool,
+    ) -> Result<CleanupPlan> {
         let mut items = Vec::new();
         for agent in agents {
             if let Some(artifact) = self.agent_delete_session(agent).await? {
                 let delete = agent.state.is_terminal() && native_delete_supported(&agent.harness);
+                let native_cascade = if needs_owner_native_subtree(agent) {
+                    if !native_subtree {
+                        return Err(Error::new(
+                            ErrorCode::NativeDeleteRefused,
+                            "this native delete can affect the spawned subtree; use --native-subtree <GENERATION> to authorize it",
+                        ));
+                    }
+                    let store = self.inner.store.lock().await;
+                    let root = native_session_reference(&artifact)?;
+                    if store.agent_native_sessions(&agent.id)?.as_slice()
+                        != [(artifact.identity.clone(), root)]
+                    {
+                        return Err(Error::new(
+                            ErrorCode::NativeDeleteRefused,
+                            "retained native session history is not bound to one exact root",
+                        ));
+                    }
+                    Some(store.frozen_native_delete_artifacts(agent, false)?)
+                } else {
+                    None
+                };
                 items.push(CleanupCandidate {
+                    native_cascade,
                     stopped_retirement: None,
                     artifact,
                     bytes: None,
@@ -122,6 +163,7 @@ impl Router {
                     git.planned_tip = tip;
                 }
                 items.push(CleanupCandidate {
+                    native_cascade: None,
                     stopped_retirement: None,
                     artifact,
                     bytes: None,
@@ -136,6 +178,7 @@ impl Router {
                     .cleanup_preflight(&artifact, CLEANUP_PLAN_MAX_PREFLIGHT)
                     .await?;
                 items.push(CleanupCandidate {
+                    native_cascade: None,
                     stopped_retirement: None,
                     artifact,
                     bytes: Some(bytes),
@@ -233,6 +276,19 @@ impl Router {
             .known_native_session_artifact(&agent.id, &path)?
             .is_some_and(|artifact| matches!(artifact.state.as_str(), "removed" | "released"))
         {
+            if agent.state.is_terminal()
+                && eliot_core::api::HarnessCapabilities::of(&agent.harness).native_archive
+                    == Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore)
+                && store
+                    .frozen_native_delete_artifacts(agent, false)?
+                    .iter()
+                    .any(|child| !child.already_removed())
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeDeleteRefused,
+                    "prior root cleanup does not prove the retained native child effects",
+                ));
+            }
             return Ok(None);
         }
         // A copied Store can still record an earlier generation for this session.

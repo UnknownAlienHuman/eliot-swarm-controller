@@ -58,11 +58,28 @@ impl AgentArchiveRequest {
 pub struct AgentDeleteRequest {
     pub id: String,
     pub agent: String,
+    /// Explicitly include permanent native effects on the frozen spawned
+    /// subtree, which may be broader than the observed Swarm registrations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_subtree: bool,
+    /// The producer generation reviewed by the Owner when approving that scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_subtree_generation: Option<i64>,
 }
 impl AgentDeleteRequest {
     pub fn validate(&self) -> Result<()> {
         validate_ulid(&self.id)?;
         parse_agent_id(&self.agent)?;
+        if self.native_subtree != self.native_subtree_generation.is_some()
+            || self
+                .native_subtree_generation
+                .is_some_and(|generation| generation <= 0)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "native subtree authorization requires the reviewed Agent generation",
+            ));
+        }
         Ok(())
     }
 }
