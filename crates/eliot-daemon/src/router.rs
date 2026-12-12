@@ -4159,6 +4159,20 @@ impl Router {
                 return Err(error);
             }
         };
+        // A retained preparation receipt proves only the original mutation.
+        // Do not report a live fence after expiry, cancellation, or restart.
+        if action == ShutdownMode::PrepareRestart
+            && !admission.is_new
+            && (mode != MODE_QUIESCE
+                || lease.as_ref().is_none_or(|lease| {
+                    lease.id != request.id || tokio::time::Instant::now() >= lease.expires
+                }))
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "the retained restart preparation no longer holds the admission fence; use a new preparation ID",
+            ));
+        }
         self.publish_locked(&restart_events);
         if admission.is_new {
             match action {
