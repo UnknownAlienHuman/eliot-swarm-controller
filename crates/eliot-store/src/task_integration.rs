@@ -444,6 +444,17 @@ impl Store {
         publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
     }
 
+    /// One confirmed publication can free the next committed FIFO head in
+    /// this repository. Unknown, failed and foreign steps never wake it.
+    pub fn publication_after_confirmed_push(
+        &self,
+        repository: &str,
+        step: &str,
+    ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
+        self.ensure_committed_reads()?;
+        publication_after_confirmed_push_on(&self.connection, repository, step)
+    }
+
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
         self.ensure_committed_reads()?;
         current_candidate(&self.connection, task)
@@ -2620,6 +2631,42 @@ fn publication_after_rebuild_on(
         && candidate.tree == receipt.rebuild.tree
         && candidate.check_runs == receipt.check_runs)
         .then_some((project, candidate)))
+}
+
+fn publication_after_confirmed_push_on(
+    conn: &Connection,
+    repository: &str,
+    step: &str,
+) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
+    let tx = conn.unchecked_transaction().map_err(sql_error!())?;
+    let mut statement = db!(tx.prepare_cached(&format!(
+            "{} SELECT q.task_id,q.project_id,q.queue_ticket FROM queued_publications q
+               JOIN tasks t ON t.id=q.task_id
+               WHERE q.common_dir=?1 AND t.pending_edit_id IS NULL
+                 AND t.held_reason IS NULL AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
+                 AND EXISTS (
+                   SELECT 1 FROM integration_steps WHERE id=?2 AND common_dir=?1
+                   AND kind='push_main' AND state='done' AND outcome='published'
+                   AND sender_armed=0 AND sender_process IS NULL)",
+            publication_queue_heads!("AND p.repo_common_dir=?1")
+        )));
+    let next = db!(statement
+        .query_row(params![repository, step], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        )))
+        .optional());
+    match next {
+        Some((task, project, ticket)) => match current_candidate(&tx, &task) {
+            Ok(candidate) => Ok(Some((project, candidate, ticket))),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        },
+        None => Ok(None),
+    }
 }
 
 fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCandidate> {
