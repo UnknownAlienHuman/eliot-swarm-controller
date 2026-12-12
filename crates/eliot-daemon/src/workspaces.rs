@@ -815,6 +815,12 @@ impl WorkspaceManager {
                             now_ms(),
                         )?;
                         self.publish(&change.events);
+                        if change.value.phase != WorkspacePhase::SetupRunning {
+                            return Err(problem(
+                                ErrorCode::Failed,
+                                "frozen setup source is no longer ready; setup was not started",
+                            ));
+                        }
                     }
                     // No Store lock is held while reading/verifying frozen files.
                     let binding = eliot_plugin::peer::journal::Binding {
