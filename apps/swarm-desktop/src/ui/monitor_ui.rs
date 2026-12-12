@@ -1251,8 +1251,11 @@ impl DesktopApp {
                 .to_owned(),
             ),
         }
-        if !self.configure.status.is_empty() && detail.is_some() {
-            technical.push(format!("Last configure: {}", self.configure.status));
+        if let Some(status) = detail.and_then(|detail| {
+            self.configure
+                .status_for(&id, detail.generation, self.chat.epoch)
+        }) {
+            technical.push(format!("Last configure: {status}"));
         }
         let mut agent_spoken = agent_lines.clone();
         if let Some((at, words)) = spoken {

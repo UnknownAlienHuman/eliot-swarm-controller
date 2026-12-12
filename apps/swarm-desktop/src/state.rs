@@ -34,6 +34,22 @@ impl Selection {
     }
 }
 
+/// Identity of the conversation displaying a click-time control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationTarget {
+    pub agent: String,
+    pub generation: i64,
+    pub epoch: u64,
+}
+
+impl ConversationTarget {
+    pub fn is_current(&self, agent: Option<&str>, generation: Option<i64>, epoch: u64) -> bool {
+        agent == Some(self.agent.as_str())
+            && generation == Some(self.generation)
+            && epoch == self.epoch
+    }
+}
+
 /// One composer draft per Agent plus a revision counter. The UI submits the
 /// revision alongside the text; the submit acknowledgement clears the draft
 /// only when the revision still matches.
@@ -201,6 +217,11 @@ impl MutationLedger {
         self.ids.remove(key);
     }
 
+    /// A completion may settle only the id that actually owns the key.
+    pub fn owns(&self, key: &str, id: &str) -> bool {
+        self.ids.get(key).is_some_and(|known| known == id)
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.ids.contains_key(key)
     }
@@ -223,6 +244,17 @@ pub fn uncertain(error: &eliot_core::Error) -> bool {
         error.code.as_str(),
         "unknown" | "unavailable" | crate::live::INVALID_REPLY
     )
+}
+
+/// A command may release its mutation id only on a confirmed terminal
+/// readback or a definite refusal of submission.
+pub fn command_mutation_settled(
+    readback: Result<Option<eliot_core::CommandState>, &eliot_core::Error>,
+) -> bool {
+    match readback {
+        Ok(state) => state.is_some_and(|state| state.is_terminal()),
+        Err(error) => !uncertain(error),
+    }
 }
 
 /// A read's `code: message` error in plain words: a busy daemon says so,
