@@ -4123,7 +4123,7 @@ async fn read_backward_page(
     session_id: &str,
     cursor: Option<String>,
 ) -> Result<NativeViewPageResult> {
-    read_view_page(client, session_id, "backward", cursor).await
+    read_view_page(client, session_id, "backward", cursor, None).await
 }
 
 async fn read_start_by_command(
@@ -4132,11 +4132,14 @@ async fn read_start_by_command(
     command_id: &str,
     deadline: Instant,
 ) -> Option<String> {
-    let page = tokio::time::timeout_at(deadline, read_backward_page(client, session_id, None))
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let page = read_view_page(client, session_id, "backward", None, Some(deadline))
         .await
-        .ok()?
         .ok()?;
-    page.events
+    let turn = page
+        .events
         .into_iter()
         .filter(|event| event.method == "turn/started")
         .filter_map(|event| {
@@ -4147,7 +4150,14 @@ async fn read_start_by_command(
                 && event.command_id == command_id
                 && !event.turn_id.trim().is_empty()
         })
-        .map(|event| event.turn_id)
+        .map(|event| event.turn_id);
+    // A matching frame observed after the current readback deadline cannot
+    // settle this attempt.
+    if Instant::now() >= deadline {
+        None
+    } else {
+        turn
+    }
 }
 
 async fn read_view_page(
@@ -4155,6 +4165,7 @@ async fn read_view_page(
     session_id: &str,
     direction: &str,
     cursor: Option<String>,
+    deadline: Option<Instant>,
 ) -> Result<NativeViewPageResult> {
     let params = NativeViewPageParams {
         session_id: session_id.to_owned(),
@@ -4162,6 +4173,8 @@ async fn read_view_page(
         direction: Some(direction.to_owned()),
         cursor,
     };
+    let page_deadline = Instant::now() + RPC_TIMEOUT;
+    let deadline = deadline.map_or(page_deadline, |deadline| deadline.min(page_deadline));
     serde_json::from_value(
         client
             .call(
@@ -4172,7 +4185,7 @@ async fn read_view_page(
                         "Muse view/page params could not be encoded",
                     )
                 })?,
-                Instant::now() + RPC_TIMEOUT,
+                deadline,
             )
             .await?,
     )
@@ -4207,8 +4220,14 @@ async fn read_effective_reasoning_effort(
     session_id: &str,
     start_cursor: &str,
 ) -> Result<Option<String>> {
-    let response =
-        read_view_page(client, session_id, "forward", Some(start_cursor.to_owned())).await?;
+    let response = read_view_page(
+        client,
+        session_id,
+        "forward",
+        Some(start_cursor.to_owned()),
+        None,
+    )
+    .await?;
     for event in response.events.iter().rev() {
         if event.method.as_str() != "session/reasoningEffortChanged" {
             continue;
@@ -4976,4 +4995,71 @@ async fn check_model_mode(session: &AgentSession, model: &str, deadline: Instant
         ErrorCode::Unsupported,
         "Muse Contributor mode is unconfirmed for this host. Enable it in Muse or start a new Agent with a Contributor profile.",
     ))
+}
+
+// Unix fixture: the existing NDJSON client talks to an inert local process,
+// not to Muse or an account.
+#[cfg(all(test, unix))]
+mod deadline_readback_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn start_readback_ignores_an_expired_or_late_reply_and_correlates_next_read() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in *'"method":"view/page"'*) ;; *) exit 22;; esac
+  case "$line" in
+    *'"sessionId":"expired"'*) exit 23;;
+    *'"sessionId":"late"'*) /bin/sleep 0.3; session=late; turn=too-late;;
+    *'"sessionId":"next"'*) session=next; turn=accepted;;
+    *) exit 24;;
+  esac
+  id=${line#*'"id":"'}
+  id=${id%%'"'*}
+  printf '{"jsonrpc":"2.0","id":"%s","result":{"events":[{"method":"turn/started","params":{"sessionId":"wrong","commandId":"command","turnId":"wrong","viewCursor":"1"}},{"method":"turn/started","params":{"sessionId":"%s","commandId":"wrong","turnId":"wrong-command","viewCursor":"2"}},{"method":"turn/started","params":{"sessionId":"%s","commandId":"command","turnId":"%s","viewCursor":"3"}}]}}\n' "$id" "$session" "$session" "$turn"
+done
+"#;
+        let launch = NativeLaunch {
+            program: OsString::from("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            cwd: std::env::temp_dir(),
+            environment: vec![],
+        };
+        let mut process = NativeProcess::spawn(launch, SecretPolicy::new([] as [&str; 0]))
+            .await
+            .unwrap();
+        let client = process.client();
+        assert_eq!(
+            read_start_by_command(&client, "expired", "command", Instant::now()).await,
+            None
+        );
+        assert_eq!(
+            read_start_by_command(
+                &client,
+                "late",
+                "command",
+                Instant::now() + std::time::Duration::from_millis(100)
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            read_start_by_command(
+                &client,
+                "next",
+                "command",
+                Instant::now() + std::time::Duration::from_secs(3)
+            )
+            .await
+            .as_deref(),
+            Some("accepted")
+        );
+        assert!(
+            process
+                .terminate(false, Instant::now() + std::time::Duration::from_secs(3))
+                .await
+                .unwrap()
+                .success()
+        );
+    }
 }
