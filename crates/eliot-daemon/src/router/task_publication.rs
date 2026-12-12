@@ -55,6 +55,7 @@ fn committed_rebuild_for(
 
 enum PublicationProgress {
     Idle,
+    Released,
     NextStep(String),
     RebuiltReady,
 }
@@ -62,12 +63,12 @@ enum PublicationProgress {
 enum PublicationExit {
     NoProof,
     Unadmitted,
-    Push(String),
+    Released(String),
 }
 
 impl PublicationExit {
-    fn after_step(push: Option<String>) -> Self {
-        push.map_or(Self::NoProof, Self::Push)
+    fn after_step(step: Option<String>) -> Self {
+        step.map_or(Self::NoProof, Self::Released)
     }
 }
 
@@ -222,15 +223,15 @@ impl Router {
                     if slot.recovering {
                         continue;
                     }
-                    let push = match exit {
-                        PublicationExit::Push(step) if slot.allow_unprompted_fifo || slot.fifo_wake => Some(step),
+                    let released = match exit {
+                        PublicationExit::Released(step) if slot.allow_unprompted_fifo || slot.fifo_wake => Some(step),
                         PublicationExit::Unadmitted if slot.fifo_wake => None,
                         _ => continue,
                     };
                     let next = {
                         let store = self.inner.store.lock().await;
-                        match push {
-                            Some(step) => store.publication_after_confirmed_push(&repository, &step),
+                        match released {
+                            Some(step) => store.publication_after_released_step(&repository, &step),
                             None => store.publication_after_unadmitted_wake(&repository),
                         }
                     };
@@ -538,7 +539,7 @@ impl Router {
         } else {
             None
         };
-        let (rebuilt_ready, possibly_settled_push) =
+        let (rebuilt_ready, possibly_released_step) =
             self.advance_publication(step, shutdown.clone()).await?;
         if let Some((id, ticket)) = ticket
             && rebuilt_ready
@@ -569,7 +570,7 @@ impl Router {
                     .await;
             }
         }
-        Ok(PublicationExit::after_step(possibly_settled_push))
+        Ok(PublicationExit::after_step(possibly_released_step))
     }
 
     async fn start_publication(
@@ -684,6 +685,7 @@ impl Router {
             {
                 PublicationProgress::NextStep(id) => id,
                 PublicationProgress::RebuiltReady => return Ok((true, None)),
+                PublicationProgress::Released => return Ok((false, Some(step.id))),
                 PublicationProgress::Idle => {
                     return Ok((
                         false,
@@ -753,10 +755,14 @@ impl Router {
                 .lock()
                 .await
                 .cancel_unpublished_integration(&step.id, now_ms())?;
-            if let Some(events) = events {
+            if let Some((events, released_initial)) = events {
                 self.publish_locked(&events);
                 self.cleanup_publication_view(&step.id);
-                return Ok(PublicationProgress::Idle);
+                return Ok(if released_initial {
+                    PublicationProgress::Released
+                } else {
+                    PublicationProgress::Idle
+                });
             }
         }
         if step.origin_wait_expired {
