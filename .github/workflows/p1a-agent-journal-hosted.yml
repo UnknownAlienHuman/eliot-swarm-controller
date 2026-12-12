@@ -1,0 +1,42 @@
+name: P1a hosted Agent journal seam fixture
+on:
+  push:
+    branches: [validation/p1a-retain-publish-split-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p1a-retain-publish-split-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '55916c286ca1801f25940b8a07795451cd5d4604'
+          test "$(git show -s --format=%T HEAD^)" = '4cc7a34ab27db9019e38b16edb9d25a23f473871'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p1a-agent-journal-hosted.yml,.validation/p1a/agent_journal.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Test real journal and in-memory peer replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p1a-journal.XXXXXX")"
+          cp '.validation/p1a/agent_journal.rs' "$tmp/fixture.rs"
+          git checkout --detach '55916c286ca1801f25940b8a07795451cd5d4604'
+          source='crates/eliot-plugin/src/peer.rs'
+          trap 'git restore -- "$source"; rm -f -- "$tmp/fixture.rs" "$tmp/new" "$tmp/current"; rmdir "$tmp"' EXIT
+          cat "$tmp/fixture.rs" >> "$source"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cargo test --locked -p eliot-plugin --lib runtime_receipt_tests:: -- --nocapture | tee "$tmp/current"
+          grep -F '3 passed; 0 failed' "$tmp/current"
+          cargo test --locked -p eliot-plugin --lib retained_agent_split_fixture:: -- --nocapture | tee "$tmp/new"
+          grep -F '1 passed; 0 failed' "$tmp/new"
