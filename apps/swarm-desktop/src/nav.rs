@@ -229,14 +229,21 @@ pub enum Branch {
         children: Vec<UiAgent>,
         more: bool,
         reading: Option<u64>,
+        refresh_error: Option<String>,
     },
     Failed(String),
 }
 
 impl Branch {
     pub fn start_read(&mut self, revision: u64) {
-        if let Self::Loaded { reading, .. } = self {
+        if let Self::Loaded {
+            reading,
+            refresh_error,
+            ..
+        } = self
+        {
             *reading = Some(revision);
+            *refresh_error = None;
         } else {
             *self = Self::Loading(revision);
         }
@@ -248,9 +255,42 @@ impl Branch {
             Self::Loaded { reading, .. } => *reading,
             Self::Failed(_) => None,
         };
-        if reading == Some(revision) {
-            *self = next();
+        if reading != Some(revision) {
+            return;
         }
+        match (self, next()) {
+            (
+                Self::Loaded {
+                    reading,
+                    refresh_error,
+                    ..
+                },
+                Self::Failed(error),
+            ) => {
+                *reading = None;
+                *refresh_error = Some(error);
+            }
+            (current, next) => *current = next,
+        }
+    }
+}
+
+/// Expire the queued reply when the owner closes this branch. Keep its last
+/// page: a child may still be open or be the only known handoff candidate.
+pub fn collapse_branch(branches: &mut HashMap<String, Branch>, id: &str) {
+    match branches.get_mut(id) {
+        Some(Branch::Loaded {
+            reading,
+            refresh_error,
+            ..
+        }) => {
+            *reading = None;
+            *refresh_error = None;
+        }
+        Some(_) => {
+            branches.remove(id);
+        }
+        None => {}
     }
 }
 
@@ -1570,6 +1610,10 @@ fn push(
         match shown.branches.get(&agent.id) {
             Some(Branch::Loading(_)) => Some("loading children…".to_owned()),
             Some(Branch::Failed(error)) => Some(format!("children not read: {error}")),
+            Some(Branch::Loaded {
+                refresh_error: Some(error),
+                ..
+            }) => Some(format!("children not refreshed: {error}")),
             Some(Branch::Loaded { more: true, .. }) => Some("more children exist".to_owned()),
             _ => None,
         }
@@ -1624,6 +1668,7 @@ mod branch_read_tests {
             children: vec![],
             more: true,
             reading: None,
+            refresh_error: None,
         });
         branch.start_read(3);
         branch.start_read(4);
@@ -1631,6 +1676,44 @@ mod branch_read_tests {
         branch.complete_read(3, || panic!("superseded refresh"));
         branch.complete_read(4, || Branch::Failed("latest read failed".into()));
         branch.complete_read(4, || panic!("duplicate completed read"));
-        assert_eq!(branch, Branch::Failed("latest read failed".into()));
+        assert!(matches!(
+            branch,
+            Branch::Loaded { more: true, reading: None, refresh_error: Some(error), .. }
+                if error == "latest read failed"
+        ));
+    }
+
+    #[test]
+    fn collapsed_branch_ignores_closed_reads_and_keeps_its_only_child() {
+        let mut branches = HashMap::from([("parent".into(), Branch::Loading(1))]);
+        collapse_branch(&mut branches, "parent");
+        assert!(!branches.contains_key("parent"));
+
+        let child = UiAgent::from_read(
+            &eliot_core::Agent::new("child", "project", "harness", "profile", 0),
+            None,
+        );
+        let branch = branches
+            .entry("parent".into())
+            .or_insert(Branch::Loading(2));
+        branch.complete_read(1, || panic!("reply to the initial closed page"));
+        branch.complete_read(2, || Branch::Loaded {
+            children: vec![child.clone()],
+            more: false,
+            reading: None,
+            refresh_error: None,
+        });
+        branch.start_read(3);
+        collapse_branch(&mut branches, "parent");
+        let branch = branches.get_mut("parent").unwrap();
+        branch.complete_read(3, || panic!("reply after collapse"));
+        branch.start_read(4);
+        branch.complete_read(3, || panic!("reply before the new read finishes"));
+        assert_eq!(children_of("parent", &[], &branches), vec![&child]);
+        branches
+            .get_mut("parent")
+            .unwrap()
+            .complete_read(4, || Branch::Failed("read unavailable".into()));
+        assert_eq!(children_of("parent", &[], &branches), vec![&child]);
     }
 }
