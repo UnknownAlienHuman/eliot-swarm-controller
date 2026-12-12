@@ -373,7 +373,8 @@ impl DesktopApp {
         }
         if self.data_dir.as_ref().ok() != Some(&candidate) {
             self.stop_monitor_refresh();
-            self.monitor.data.reset_attention_store();
+            self.monitor.data.reset_store();
+            self.monitor.event_cursor = None;
         }
         self.data_dir = Ok(candidate.clone());
         self.note_data_dir();

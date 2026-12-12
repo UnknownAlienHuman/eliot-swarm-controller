@@ -1489,14 +1489,12 @@ impl Monitor {
         self.attention_reading = false;
     }
 
-    /// A different data directory has a different event sequence and Agent IDs.
-    pub fn reset_attention_store(&mut self) {
-        self.stop_attention_read();
-        self.attention_cursor = None;
-        self.incidents.clear();
-        self.attention_error = None;
-        // Detail supplies the generation floor for incoming reports.
-        self.detail = None;
+    /// A different data directory has different rows, Agent IDs and event sequences.
+    pub fn reset_store(&mut self) {
+        *self = Self {
+            attention_request: self.attention_request,
+            ..Self::default()
+        };
     }
 
     /// A cancelled/superseded read cannot advance the cursor or clear a newer read.
@@ -1562,15 +1560,55 @@ impl Monitor {
             .collect()
     }
 
+    fn visible_generations<'a>(
+        rows: impl Iterator<Item = &'a MonitorRow>,
+        detail: Option<&'a CachedDetail>,
+    ) -> HashMap<&'a str, i64> {
+        let mut generations = HashMap::new();
+        for (id, generation) in rows
+            .map(|row| (row.id.as_str(), row.generation))
+            .chain(detail.map(|cached| {
+                let agent = &cached.read.agent.agent;
+                (agent.id.as_str(), agent.generation)
+            }))
+        {
+            let known = generations.entry(id).or_insert(generation);
+            *known = (*known).max(generation);
+        }
+        generations
+    }
+
+    fn retire_older_incidents(&mut self) {
+        if !self.incidents.is_empty() {
+            let generations = Self::visible_generations(
+                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
+                self.detail.as_ref(),
+            );
+            self.incidents.retain(|(id, generation), _| {
+                generations
+                    .get(id.as_str())
+                    .is_none_or(|known| known <= generation)
+            });
+        }
+    }
+
     fn take_attention(&mut self, read: AttentionRead) {
+        let generations = if read.reports.is_empty() {
+            HashMap::new()
+        } else {
+            Self::visible_generations(
+                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
+                self.detail.as_ref(),
+            )
+        };
         for report in read.reports {
             let key = (report.agent.clone(), report.generation);
             match report.phase.as_str() {
                 "incident" => {
-                    if self.detail.as_ref().is_some_and(|cached| {
-                        let agent = &cached.read.agent.agent;
-                        agent.id == report.agent && agent.generation > report.generation
-                    }) {
+                    if generations
+                        .get(report.agent.as_str())
+                        .is_some_and(|known| *known > report.generation)
+                    {
                         continue;
                     }
                     self.incidents.insert(
@@ -1680,6 +1718,7 @@ impl Monitor {
             if let Some(detail) = snapshot.detail {
                 self.take_detail(detail, snapshot.read_at_ms);
             }
+            self.retire_older_incidents();
             return;
         }
         self.refreshes += 1;
@@ -1700,6 +1739,7 @@ impl Monitor {
         if let Some(detail) = snapshot.detail {
             self.take_detail(detail, snapshot.read_at_ms);
         }
+        self.retire_older_incidents();
         // A failed loss read is retried by a later refresh.
         for (key, summary) in snapshot.losses {
             if let Ok(summary) = summary {
@@ -1806,16 +1846,6 @@ impl Monitor {
             }
         };
         let identity = &read.agent.agent;
-        // Positive Agent readback is enough to retire older incident entries;
-        // a missing row, failed read or absent recovery event is not.
-        if self.detail.as_ref().is_none_or(|cached| {
-            let previous = &cached.read.agent.agent;
-            previous.id != identity.id || previous.generation < identity.generation
-        }) {
-            self.incidents.retain(|(id, generation), _| {
-                id != &identity.id || *generation >= identity.generation
-            });
-        }
         // Its samples feed the same history as a fleet row's, so Details ›
         // Activity & resources has them without the Agents page.
         if let ObservationView::Data(data) = &read.agent.observation {
@@ -2307,6 +2337,7 @@ mod monitor_detail_refresh_tests {
             panic!("expected agent detail fixture");
         };
         monitor.take_detail(*detail, at);
+        monitor.retire_older_incidents();
     }
 
     #[test]
