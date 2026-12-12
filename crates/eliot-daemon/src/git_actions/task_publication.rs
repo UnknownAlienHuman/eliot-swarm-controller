@@ -536,15 +536,16 @@ pub(crate) async fn fetch_cloud_result_branch(
     let readback = format!("refs/eliot/cloud-readback/{}", Ulid::generate());
     frozen.validate()?;
     let deadline = operation_deadline(frozen.timeout_ms)?;
-    let git = match PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown).await {
-        Ok(git) => git,
-        Err(error) => {
-            if error.code != ErrorCode::Unknown {
-                cleanup(root, &id);
+    let git =
+        match PublicationGit::open_transport(root, &id, &frozen, deadline, shutdown, false).await {
+            Ok(git) => git,
+            Err(error) => {
+                if error.code != ErrorCode::Unknown {
+                    cleanup(root, &id);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let (tip, quiescent) = git
         .fetch_ref_tip_until(&full_ref, &readback, deadline)
         .await;
@@ -637,7 +638,8 @@ pub(crate) async fn fetch_workspace_base(
     let transport = freeze_origin(registration, local_oid).await?;
     let deadline = operation_deadline(transport.timeout_ms)?;
     let id = Ulid::generate().to_string();
-    let git = match PublicationGit::open_transport(root, &id, &transport, deadline, shutdown).await
+    let git = match PublicationGit::open_transport(root, &id, &transport, deadline, shutdown, false)
+        .await
     {
         Ok(git) => git,
         Err(error) => {
@@ -675,6 +677,24 @@ impl PublicationGit {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
+        Self::open_step(root, step, shutdown, false).await
+    }
+
+    /// Inspect the frozen private transport without creating or repairing it.
+    pub(crate) async fn open_existing(
+        root: &Path,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        Self::open_step(root, step, shutdown, true).await
+    }
+
+    async fn open_step(
+        root: &Path,
+        step: &TaskIntegrationStep,
+        shutdown: watch::Receiver<bool>,
+        existing_only: bool,
+    ) -> Result<Self> {
         let frozen = &step.transport;
         if frozen.source_ref != MAIN || frozen.advertised_oid != step.candidate.base {
             return Err(not_allowed(
@@ -682,7 +702,7 @@ impl PublicationGit {
             ));
         }
         let deadline = operation_deadline(frozen.timeout_ms)?;
-        Self::open_transport(root, &step.id, frozen, deadline, shutdown).await
+        Self::open_transport(root, &step.id, frozen, deadline, shutdown, existing_only).await
     }
 
     async fn open_transport(
@@ -691,6 +711,7 @@ impl PublicationGit {
         frozen: &FrozenGitFetch,
         deadline: Instant,
         shutdown: watch::Receiver<bool>,
+        existing_only: bool,
     ) -> Result<Self> {
         frozen.validate()?;
         validate_approved_endpoint(&frozen.endpoint)?;
@@ -699,7 +720,10 @@ impl PublicationGit {
         verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
             .await
             .map_err(|error| error.with_where("publication.target.helper"))?;
-        if verify_transport_view(root, id, frozen).is_err() {
+        if let Err(error) = verify_transport_view(root, id, frozen) {
+            if existing_only {
+                return Err(error);
+            }
             ensure_transport_view(root, id, &git, &repo, frozen, deadline, shutdown.clone())
                 .await?;
         }

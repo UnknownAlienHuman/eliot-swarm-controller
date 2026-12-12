@@ -22,6 +22,57 @@ pub(super) struct MergeGate {
 }
 
 impl Store {
+    /// Resolve only an acknowledged current Owner merge decision to an
+    /// existing planned push. This read cannot dispatch or settle the Step.
+    pub fn approved_merge_gate_wake_step(
+        &self,
+        event: &Event,
+    ) -> Result<Option<(String, SecretScanKey)>> {
+        if event.kind != "task.gate_approved" || event.source != "daemon" {
+            return Ok(None);
+        }
+        self.ensure_committed_reads()?;
+        let tx = self
+            .connection
+            .unchecked_transaction()
+            .map_err(sql_error!())?;
+        let data: Option<String> = db!(tx
+            .query_row(
+                "SELECT data FROM events WHERE seq=?1 AND ts=?2
+             AND kind='task.gate_approved' AND family='task' AND source='daemon'",
+                params![event.seq, event.ts],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(raw) = data else { return Ok(None) };
+        let stored: Value = decode_step(&raw)?;
+        if event.data != stored {
+            return Ok(None);
+        }
+        let (Some(task), Some(gate_id), Some(decision_id), Some(rev)) = (
+            stored["task_id"].as_str(),
+            stored["gate_id"].as_str(),
+            stored["id"].as_str(),
+            stored["rev"].as_i64(),
+        ) else {
+            return Ok(None);
+        };
+        if stored["status"] != "integrating" || !stored["held_reason"].is_null() {
+            return Ok(None);
+        }
+        let acknowledged = db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_admissions
+             WHERE id=?1 AND task_id=?2 AND principal='owner' AND method='task.gate.decide'
+             AND control_seq IS NOT NULL AND control_record IS NULL)",
+            params![decision_id, task],
+            |row| row.get::<_, bool>(0),
+        ));
+        if !acknowledged {
+            return Ok(None);
+        }
+        approved_merge_decision_step_on(&tx, task, gate_id, decision_id, rev)
+    }
+
     pub fn publication_owner_tree_required(&self) -> Result<bool> {
         self.ensure_committed_reads()?;
         workflow_asks_owner(&self.connection).map(|(_, owner)| owner)
@@ -153,7 +204,39 @@ pub(in crate::task_integration) fn workflow_asks_owner(conn: &Connection) -> Res
     }
 }
 
+fn approved_merge_decision_step_on(
+    conn: &Connection,
+    task: &str,
+    gate_id: &str,
+    decision_id: &str,
+    revision: i64,
+) -> Result<Option<(String, SecretScanKey)>> {
+    let Some(gate) = current_merge_gate(conn, task)? else {
+        return Ok(None);
+    };
+    let TaskGateSubject::Merge { step_id, .. } = &gate.view.subject else {
+        return Ok(None);
+    };
+    let state = task_summary(conn, task)?;
+    if gate.view.task_id != task
+        || gate.view.id != gate_id
+        || gate.view.rev != revision
+        || gate.view.state != TaskGateState::Approved
+        || gate.decision_id.as_deref() != Some(decision_id)
+        || state.status != TaskStatus::Integrating
+        || state.held_reason.is_some()
+        || !gate_scope_matches(conn, &gate, true)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((step_id.clone(), gate.scan)))
+}
+
 fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
+    gate_scope_matches(conn, gate, false)
+}
+
+fn gate_scope_matches(conn: &Connection, gate: &MergeGate, wake_only: bool) -> Result<bool> {
     let (workflow, owner) = workflow_asks_owner(conn)?;
     let task = &gate.view.task_id;
     let proposal = &gate.view;
@@ -177,6 +260,15 @@ fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
     if step.phase != IntegrationPhase::PushPlanned {
         return Ok(false);
     }
+    if wake_only
+        && (step.origin_wait_expired
+            || step.transport.hardened.is_some()
+            || step.sender_armed
+            || step.sender_process.is_some()
+            || external_ci_policy_on(conn, &step)?.is_some())
+    {
+        return Ok(false);
+    }
     match push_evidence(conn, &step, &gate.scan, CiReadback::Retained, true) {
         Ok(evidence) => Ok(gate.basis
             == gate_basis(
@@ -190,7 +282,8 @@ fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
         // worker keeps probing and neither a decision nor sending can pass
         // the evidence guards until a positive readback is available.
         Err(error)
-            if error.failure_where.as_deref() == Some("publication.admission.external_ci") =>
+            if !wake_only
+                && error.failure_where.as_deref() == Some("publication.admission.external_ci") =>
         {
             Ok(true)
         }
@@ -275,13 +368,27 @@ pub(super) fn admit_owner_gate_tx(
     step: &TaskIntegrationStep,
     evidence: &Value,
     scan: &SecretScanKey,
-    origin_tree: &str,
-    hardened_receipt: Option<&str>,
+    qualified: &TaskPushTarget<'_>,
     now: i64,
 ) -> Result<OwnerGateAdmission> {
     let task = &step.candidate.author.task;
+    let origin_tree = qualified
+        .origin_tree
+        .ok_or_else(|| stale("Merge Gate has no origin tree"))?;
+    let hardened_receipt = qualified.hardened_receipt;
     let basis = gate_basis(tx, step, evidence, origin_tree, hardened_receipt)?;
-    if let Some(gate) = current_merge_gate(tx, task)?.filter(|gate| gate.basis == basis) {
+    let gate = current_merge_gate(tx, task)?.filter(|gate| gate.basis == basis);
+    if let Some(expected) = qualified.expected_merge_decision
+        && gate.as_ref().is_none_or(|gate| {
+            gate.view.state != TaskGateState::Approved
+                || gate.decision_id.as_deref() != Some(expected)
+        })
+    {
+        return Err(stale(
+            "Triggered merge approval no longer authorizes this Step",
+        ));
+    }
+    if let Some(gate) = gate {
         if gate.view.state == TaskGateState::Approved {
             let current = load_task_execution_state_on(tx, task)?;
             if current.status != TaskStatus::Integrating {
