@@ -403,11 +403,24 @@ impl Router {
                     .release_check_resources(run, &receipt, outcome, cargo)
                     .await;
             }
-            if matches!(check_writer_stopped(&receipt), Ok(true)) {
-                let outcome = TaskCheckOutcome::interrupted_without_receipt();
-                return self
-                    .finish_frozen_check(run, &receipt, outcome, cargo)
-                    .await;
+            let permit = cargo.map(|target| target.permit.clone());
+            if matches!(self.check_writer_stopped(&receipt, permit).await, Ok(true)) {
+                let mut store = self.inner.store.lock().await;
+                if let Some(current) = store.local_check_receipt(run)?
+                    && same_check_writer(&receipt, &current)
+                {
+                    let outcome = if let Some(outcome) = current.completed.clone() {
+                        outcome
+                    } else {
+                        let outcome = TaskCheckOutcome::interrupted_without_receipt();
+                        store.record_local_check_outcome(run, outcome.clone(), now_ms())?;
+                        outcome
+                    };
+                    drop(store);
+                    return self
+                        .release_check_resources(run, &current, outcome, cargo)
+                        .await;
+                }
             }
         }
         self.inner
@@ -482,9 +495,61 @@ impl Router {
         store.set_check_custody_wait(run, false, now_ms())?;
         Ok(Some(outcome))
     }
+
+    pub(super) async fn check_writer_stopped(
+        &self,
+        receipt: &TaskCheckReceipt,
+        cargo_permit: Option<Arc<OwnedMutexGuard<()>>>,
+    ) -> Result<bool> {
+        ulid::Ulid::from_string(&receipt.job_id)
+            .map_err(|_| Error::new(ErrorCode::CustodyUnproven, "Invalid check writer job"))?;
+        // This is a logical key in the existing lock inventory, not a
+        // directory opened or created on disk.
+        let key = self
+            .inner
+            .data_root
+            .join(".check-writer-custody")
+            .join(&receipt.job_id);
+        let key = key.to_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::CustodyUnproven,
+                "Check writer job key is not UTF-8",
+            )
+        })?;
+        let lane = self.inner.workspaces.check_lock(key);
+        let Ok(job_permit) = lane.try_lock_owned() else {
+            return Ok(false);
+        };
+        blocking_check_writer_stopped(receipt.clone(), job_permit, cargo_permit).await
+    }
 }
 
-pub(super) fn check_writer_stopped(receipt: &TaskCheckReceipt) -> Result<bool> {
+fn same_check_writer(left: &TaskCheckReceipt, right: &TaskCheckReceipt) -> bool {
+    left.job_id == right.job_id
+        && left.boot_id == right.boot_id
+        && left.armed == right.armed
+        && left.process == right.process
+        && left.cargo_cache_key == right.cargo_cache_key
+        && left.deadline_at == right.deadline_at
+}
+
+async fn blocking_check_writer_stopped(
+    receipt: TaskCheckReceipt,
+    job_permit: OwnedMutexGuard<()>,
+    cargo_permit: Option<Arc<OwnedMutexGuard<()>>>,
+) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        // Keep both permits through readback even if the async recovery
+        // worker is stopped while the OS call is in flight.
+        let _job_permit = job_permit;
+        let _cargo_permit = cargo_permit;
+        check_writer_stopped_now(&receipt)
+    })
+    .await
+    .map_err(|_| Error::new(ErrorCode::Unknown, "Check writer custody worker stopped"))?
+}
+
+fn check_writer_stopped_now(receipt: &TaskCheckReceipt) -> Result<bool> {
     let observed = || {
         sender_closed(
             &receipt.job_id,

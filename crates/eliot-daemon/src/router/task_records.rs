@@ -1243,7 +1243,7 @@ impl Router {
             // case the old unarmed bit is not absence proof.
             let mut receipt = writer.receipt.clone();
             receipt.armed |= writer.restored_unknown;
-            if !super::task_checks::check_writer_stopped(&receipt)? {
+            if !self.check_writer_stopped(&receipt, None).await? {
                 return Err(Error::new(
                     ErrorCode::CustodyUnproven,
                     "Scanner process custody is unresolved",
