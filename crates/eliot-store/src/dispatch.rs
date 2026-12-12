@@ -655,6 +655,7 @@ fn dispatch_worktree_remove_tx(
     let mut marker = json!({"stage": "removal", "command_id": id, "previous_phase": old.phase,
         "native_git_write_dispatched": false});
     workspace::preserve_workspace_stop_id(old.outcome.as_ref(), &mut marker);
+    workspace::preserve_worktree_creation_identity(old.outcome.as_ref(), &mut marker);
     workspace.outcome = Some(marker);
     workspace.updated_at = now;
     workspace::persist_workspace(tx, &old, &workspace)?;
