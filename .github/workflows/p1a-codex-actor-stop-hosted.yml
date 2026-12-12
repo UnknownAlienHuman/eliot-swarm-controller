@@ -1,0 +1,50 @@
+name: P1a hosted detached Codex event actor Stop
+on:
+  push:
+    branches: [validation/p1a-codex-event-actor-stop-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p1a-codex-event-actor-stop-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify stock runner and exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '3ee4a34ebab060e1d48724bc24d026b079791f15'
+          test "$(git show -s --format=%T HEAD^)" = '662c743a813ed4c8364584c90a549aeb484e1991'
+          test "$(git rev-parse HEAD^^^)" = '09f208c174645bfc02cb526e7683f3c012f44c3d'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p1a-codex-actor-stop-hosted.yml,.validation/p1a/codex_actor_stop.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Replay exact native notifications through actor and Stop
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p1a-actor.XXXXXX")"
+          cp '.validation/p1a/codex_actor_stop.rs' "$tmp/fixture.rs"
+          product='plugins/codex/src/events/mod.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$tmp"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          git checkout --detach '09f208c174645bfc02cb526e7683f3c012f44c3d'
+          cat "$tmp/fixture.rs" >> "$product"
+          if cargo test --locked -p eliot-plugin-codex detached_agent_actor_fifo_fixture:: -- --nocapture > "$tmp/old" 2>&1; then
+            cat "$tmp/old"; exit 1
+          fi
+          cat "$tmp/old"
+          grep -F 'Codex actor must retain two commentary facts without an attached Store' "$tmp/old"
+          grep -F '0 passed; 1 failed' "$tmp/old"
+          git restore -- "$product"
+          git checkout --detach '3ee4a34ebab060e1d48724bc24d026b079791f15'
+          cat "$tmp/fixture.rs" >> "$product"
+          cargo test --locked -p eliot-plugin-codex detached_agent_actor_fifo_fixture:: -- --nocapture | tee "$tmp/new"
+          grep -F '1 passed; 0 failed' "$tmp/new"
