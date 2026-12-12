@@ -17,9 +17,9 @@ pub(super) enum TaskMsg {
     Loaded(u64, Box<Fallible<TaskGetResponse>>),
     Refresh,
     Choose(OwnerInboxItemRef, OwnerAction),
-    Input(String),
-    Apply,
-    CloseDecision,
+    Input(u64, String),
+    Apply(u64),
+    CloseDecision(u64),
     TurnText(String, String),
     ControlTurn(TurnTarget, TaskTurnAction),
     RetryTurnControl(String, String),
@@ -163,7 +163,8 @@ impl DesktopApp {
                 }
             }
             TaskMsg::Choose(item, action) => {
-                if !self.task_has_choice(&item, &action)
+                if self.task.decision_open
+                    || !self.task_has_choice(&item, &action)
                     || self.decision_waiting(&item, &action.choice)
                 {
                     return;
@@ -204,12 +205,18 @@ impl DesktopApp {
                     self.submit_task_choice(item, action.choice, None, context);
                 }
             }
-            TaskMsg::Input(text) => {
+            TaskMsg::Input(epoch, text) => {
+                if !self.task_decision_is_current(epoch) {
+                    return;
+                }
                 if let Some(draft) = &mut self.task.draft {
                     draft.text = text;
                 }
             }
-            TaskMsg::Apply => {
+            TaskMsg::Apply(epoch) => {
+                if !self.task_decision_is_current(epoch) {
+                    return;
+                }
                 let Some(draft) = self
                     .task
                     .draft
@@ -224,7 +231,11 @@ impl DesktopApp {
                 self.task.decision_open = false;
                 self.submit_task_choice(item, choice, args, context);
             }
-            TaskMsg::CloseDecision => self.task.decision_open = false,
+            TaskMsg::CloseDecision(epoch) => {
+                if self.task_decision_is_current(epoch) {
+                    self.task.decision_open = false;
+                }
+            }
             TaskMsg::TurnText(id, text) => {
                 if id == self.task.id {
                     self.task.turn_text = text;
@@ -444,6 +455,10 @@ impl DesktopApp {
         });
     }
 
+    fn task_decision_is_current(&self, epoch: u64) -> bool {
+        self.task.decision_open && self.dialog.epoch == epoch
+    }
+
     fn task_has_choice(&self, item: &OwnerInboxItemRef, action: &OwnerAction) -> bool {
         !self.task.reading
             && self.task.error.is_none()
@@ -516,6 +531,7 @@ impl DesktopApp {
         } else {
             "Enter the reason for this decision."
         };
+        let epoch = self.dialog.epoch;
         let input = (!draft.field.is_empty()).then(|| {
             controls::field()
                 .element_ref(&self.dialog.field)
@@ -526,9 +542,9 @@ impl DesktopApp {
                 .min_height(tokens::layout::GOAL_TEXT_MIN_HEIGHT)
                 .max_height(tokens::layout::GOAL_TEXT_MAX_HEIGHT)
                 .text(draft.text.clone())
-                .on_text_changed(crate::views::text_edits(
-                    context.callback(|text| Message::Shell(ShellMsg::Task(TaskMsg::Input(text)))),
-                ))
+                .on_text_changed(crate::views::text_edits(context.callback(move |text| {
+                    Message::Shell(ShellMsg::Task(TaskMsg::Input(epoch, text)))
+                })))
                 .into()
         });
         let body = StackPanel::new()
@@ -536,12 +552,16 @@ impl DesktopApp {
             .keyed_children(crate::views::slots([Some(wrapped(note)), input]));
         let close = controls::outlined()
             .element_ref(&self.dialog.close)
-            .on_click(context.message(Message::Shell(ShellMsg::Task(TaskMsg::CloseDecision))))
+            .on_click(
+                context.message(Message::Shell(ShellMsg::Task(TaskMsg::CloseDecision(
+                    epoch,
+                )))),
+            )
             .content(controls::label("Close"));
         let apply = controls::filled()
             .element_ref(&self.dialog.primary)
             .is_enabled(self.valid_task_draft(draft))
-            .on_click(context.message(Message::Shell(ShellMsg::Task(TaskMsg::Apply))))
+            .on_click(context.message(Message::Shell(ShellMsg::Task(TaskMsg::Apply(epoch)))))
             .content(controls::label(if draft.field == "goal" {
                 "Save goal"
             } else {
@@ -549,7 +569,7 @@ impl DesktopApp {
             }));
         Some(dialog_ui::surface(
             context,
-            self.dialog.epoch,
+            epoch,
             title,
             body.into(),
             dialog_ui::actions(close.into(), Some(apply.into())),
