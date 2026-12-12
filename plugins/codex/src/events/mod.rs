@@ -694,17 +694,14 @@ impl EventHandle {
 impl EventProcessor {
     fn new(native: NativeClient, mut host: PeerClient, config: EventConfig) -> Self {
         let mut sink = CommitSink::new(host.clone(), config.credential.clone());
-        let publication = if let Some((journal, attachment)) = config.runtime_source {
+        if let Some((journal, attachment)) = config.runtime_source {
             sink.bind_agent_journal(
                 journal,
                 attachment.clone(),
                 SecretPolicy::new(config.secrets.iter()),
             );
             host = host.following(attachment);
-            Some(sink.start_agent_publication(EVENT_DEADLINE))
-        } else {
-            None
-        };
+        }
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),
@@ -716,7 +713,7 @@ impl EventProcessor {
             host,
             preview,
             sink,
-            publication,
+            publication: None,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -3479,6 +3476,10 @@ async fn run(
     mut controls: mpsc::Receiver<Control>,
     status_tx: watch::Sender<EventStatus>,
 ) {
+    processor.publication = processor
+        .sink
+        .start_agent_publication_if_empty(EVENT_DEADLINE)
+        .await;
     let mut input_failure_reported = false;
     let mut restart = None::<(RestartReadback, oneshot::Sender<Result<()>>)>;
     loop {

@@ -506,15 +506,22 @@ impl CommitSink {
         });
     }
 
-    /// Enable independent publication for the existing detached Agent source.
-    pub fn start_agent_publication(
+    /// Select publication once, before this Agent starts reading source events.
+    /// Older pending frames stay under the original synchronous path.
+    pub async fn start_agent_publication_if_empty(
         &mut self,
         wire_budget: std::time::Duration,
-    ) -> watch::Receiver<AgentPublicationState> {
+    ) -> Option<watch::Receiver<AgentPublicationState>> {
         if let Some(publication) = &self.agent_publication {
-            return publication.state.clone();
+            return Some(publication.state.clone());
         }
-        let source = self.agent_journal.clone().expect("bound Agent journal");
+        let source = self.agent_journal.as_ref()?.clone();
+        if !matches!(
+            tokio::time::timeout(wire_budget, source.journal.is_settled()).await,
+            Ok(Ok(true))
+        ) {
+            return None;
+        }
         let sink = Self::new(self.client.clone(), self.credential.clone());
         let (offer, offers) = watch::channel(AgentOffer::default());
         let (state, report) = watch::channel(AgentPublicationState::default());
@@ -531,7 +538,7 @@ impl CommitSink {
             state: report.clone(),
             worker,
         });
-        report
+        Some(report)
     }
 
     /// A well-formed commentary message may be acknowledged later. Other
