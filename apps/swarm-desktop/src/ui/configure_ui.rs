@@ -4,6 +4,7 @@
 //! panel.
 
 use super::*;
+use crate::state::ConversationTarget;
 
 /// Reads after which a failed catalogue stops re-reading on every
 /// open: further tries need an explicit retry or a refresh (#681).
@@ -45,7 +46,12 @@ pub(super) enum ConfigureMsg {
     },
     /// The configured Agent; outer error: the submission itself; inner: the
     /// settled command read.
-    ConfigureSettled(String, Box<Result<Fallible<Command>, eliot_core::Error>>),
+    ConfigureSettled {
+        target: ConversationTarget,
+        key: String,
+        mutation_id: String,
+        result: Box<Result<Fallible<Command>, eliot_core::Error>>,
+    },
 }
 
 /// The catalogue of the exact Agent generation and the last `configure`
@@ -64,10 +70,17 @@ pub(super) struct ConfigureState {
     /// generation. Leaving and reopening the Agent starts a new read
     /// with a new id; the older reply then matches nothing (#681).
     pub(super) loading: Option<(u64, String, i64)>,
-    pub(super) status: String,
+    status: Option<(ConversationTarget, String)>,
 }
 
 impl ConfigureState {
+    pub(super) fn status_for(&self, agent: &str, generation: i64, epoch: u64) -> Option<&str> {
+        let (target, status) = self.status.as_ref()?;
+        target
+            .is_current(Some(agent), Some(generation), epoch)
+            .then_some(status.as_str())
+    }
+
     /// Whether a catalogue reply answers the read in flight: its request
     /// id, Agent and generation must all match (#681). A reply for an
     /// earlier read (same Agent and generation, older id) changes nothing.
@@ -167,62 +180,93 @@ impl DesktopApp {
                 // ULID per action, reused only when the reply was uncertain.
                 let key = format!("configure:{agent}:{generation}:{model:?}:{effort:?}");
                 let mutation_id = self.ledger.id_for(&key);
-                self.in_flight_key = Some(key);
+                let target = ConversationTarget {
+                    agent,
+                    generation,
+                    epoch: self.chat.epoch,
+                };
+                self.in_flight_key = Some(key.clone());
                 self.alert = None;
-                self.configure.status = "Changing the model or effort…".to_owned();
+                self.configure.status =
+                    Some((target.clone(), "Changing the model or effort…".to_owned()));
                 let _task = context.spawn_background(move |cancel| {
                     let cancelled = || cancel.is_cancelled();
                     let submitted = client::block_on(client::submit_configure(
                         &data_dir,
-                        mutation_id,
-                        &agent,
-                        generation,
+                        mutation_id.clone(),
+                        &target.agent,
+                        target.generation,
                         model,
                         effort,
                     ));
-                    Message::Configure(ConfigureMsg::ConfigureSettled(
-                        agent.clone(),
-                        Box::new(submitted.map(|reply| {
+                    Message::Configure(ConfigureMsg::ConfigureSettled {
+                        target,
+                        key,
+                        mutation_id,
+                        result: Box::new(submitted.map(|reply| {
                             settle_command(&data_dir, &reply.command_id, 90, &cancelled)
                         })),
-                    ))
+                    })
                 });
             }
-            ConfigureMsg::ConfigureSettled(agent, result) => {
+            ConfigureMsg::ConfigureSettled {
+                target,
+                key,
+                mutation_id,
+                result,
+            } => {
                 let result = *result;
                 let uncertain = result.as_ref().err().is_some_and(crate::state::uncertain);
-                self.settle_mutation(!uncertain);
-                // A reply for an Agent no longer shown changes nothing on screen.
-                if self.selected_agent_id().as_deref() != Some(agent.as_str()) {
+                if !self.ledger.owns(&key, &mutation_id)
+                    || self.in_flight_key.as_deref() != Some(key.as_str())
+                {
                     return;
                 }
-                match result {
+                let readback = result
+                    .as_ref()
+                    .map(|observed| observed.as_ref().ok().map(|command| command.state));
+                // Release only the completed mutation; a readback failure
+                // preserves its old id for an identical retry.
+                self.settle_mutation(crate::state::command_mutation_settled(readback));
+                if !target.is_current(
+                    self.nav.selection.agent.as_deref(),
+                    self.chat.detail.as_ref().map(|detail| detail.generation),
+                    self.chat.epoch,
+                ) {
+                    return;
+                }
+                let message = match result {
                     Ok(Ok(command)) => {
-                        self.configure.status = configure::outcome_words(&command);
+                        let message = configure::outcome_words(&command);
                         if command.state != eliot_core::CommandState::Applied {
-                            self.alert(configure::failure_alert(&command, &self.configure.status));
+                            self.alert(configure::failure_alert(&command, &message));
                         }
+                        message
                     }
                     Ok(Err(error)) => {
-                        self.configure.status = format!(
-                            "The change was accepted, but its outcome could not be read: {}",
+                        let message = format!(
+                            "The change was accepted, but its outcome could not be read. Choosing the same change checks the original request: {}",
                             crate::state::plain_error(&error)
                         );
-                        self.alert(self.configure.status.clone());
+                        self.alert(message.clone());
+                        message
                     }
                     Err(error) if uncertain => {
-                        self.configure.status = format!(
+                        let message = format!(
                             "The change may not have reached Swarm; choosing it again repeats the same request. {}",
                             error.user_message()
                         );
-                        self.alert(self.configure.status.clone());
+                        self.alert(message.clone());
+                        message
                     }
                     Err(error) => {
-                        self.configure.status =
+                        let message =
                             format!("Model or effort not changed: {}", error.user_message());
-                        self.alert(self.configure.status.clone());
+                        self.alert(message.clone());
+                        message
                     }
-                }
+                };
+                self.configure.status = Some((target, message));
                 self.queue_reread(
                     Invalidation {
                         detail: true,
