@@ -26,6 +26,14 @@ use crate::state::ConversationTarget;
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HoldTarget {
+    conversation: ConversationTarget,
+    kind: eliot_core::ProviderRestrictionKind,
+    held_since: i64,
+    updated_at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ChatMsg {
     ComposerChanged(String),
@@ -72,8 +80,8 @@ pub(super) enum ChatMsg {
         ConversationTarget,
         Fallible<Vec<eliot_core::api::OwnerInboxItem>>,
     ),
-    /// The provider holds with their scopes, for the hold strip.
-    HoldsRead(String, Fallible<Vec<eliot_core::ProviderHold>>),
+    /// The unique owner scope for this exact hold, if the read proved one.
+    HoldsRead(HoldTarget, u64, Option<String>),
     /// Decide an inbox item from the decision panel: its reference, the
     /// choice and its words.
     OwnerDecide(eliot_core::api::OwnerInboxItemRef, String, String),
@@ -497,9 +505,9 @@ pub(super) struct ChatState {
     /// The last `owner.inbox` read for the panel failed: what it shows is
     /// as of `decisions`' time, and it says so.
     pub(super) decisions_error: Option<String>,
-    /// The provider holds with their scopes, read while the open Agent is
-    /// held.
-    pub(super) holds: Option<(String, Fallible<Vec<eliot_core::ProviderHold>>)>,
+    /// Last applied scope read and the next request sequence for this window.
+    pub(super) hold_scope: Option<(HoldTarget, u64, Option<String>)>,
+    pub(super) hold_read_seq: u64,
     /// Sign-in feedback belongs to its conversation, not a command submit.
     pub(super) sign_in_status: Option<(u64, String)>,
     /// The hold the owner chose to wait out (Agent, hold start).
@@ -1145,10 +1153,8 @@ impl DesktopApp {
                     self.read_decisions(context);
                 }
             }
-            ChatMsg::HoldsRead(agent, read) => {
-                if self.selected_agent_id().as_deref() == Some(agent.as_str()) {
-                    self.chat.holds = Some((agent, read));
-                }
+            ChatMsg::HoldsRead(target, seq, scope) => {
+                self.take_hold_scope(target, seq, scope);
             }
             ChatMsg::OwnerDecide(item, choice, words) => {
                 self.owner_decide(item, choice, words, context);
