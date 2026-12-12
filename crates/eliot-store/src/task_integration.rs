@@ -457,9 +457,9 @@ impl Store {
         publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
     }
 
-    /// A confirmed main publication or a proven no-op on that same base can
-    /// free the next FIFO head. Unknown, failed and foreign Steps cannot wake it.
-    pub fn publication_after_confirmed_push(
+    /// A confirmed main publication, same-base no-op, or cancelled initial
+    /// preparation without a sender can free the next exact repository head.
+    pub fn publication_after_released_step(
         &self,
         repository: &str,
         step: &str,
@@ -724,9 +724,17 @@ impl Store {
         &mut self,
         id: &str,
         now: i64,
-    ) -> Result<Option<Vec<Event>>> {
+    ) -> Result<Option<(Vec<Event>, bool)>> {
         self.ensure_task_control_durable()?;
-        self.task_write(|tx| cancel_preparation_tx(tx, &read_step(tx, id)?, now))
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let initial = step.phase == IntegrationPhase::MergeTestPlanned
+                && !step.origin_wait_expired
+                && !step.sender_armed
+                && !step.sender_started
+                && step.sender_process.is_none();
+            Ok(cancel_preparation_tx(tx, &step, now)?.map(|events| (events, initial)))
+        })
     }
 
     pub fn record_integration_current_base(
@@ -2711,13 +2719,21 @@ fn publication_ready_head_on(
                WHERE q.common_dir=?1 AND t.pending_edit_id IS NULL
                  AND t.held_reason IS NULL AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
                  AND (?2 IS NULL OR EXISTS (
-                   SELECT 1 FROM integration_steps WHERE id=?2 AND common_dir=?1
-                   AND kind='push_main' AND state='done'
-                   AND sender_armed=0 AND sender_process IS NULL
-                   AND (outcome='published' OR (
-                       outcome='empty_squash' AND observed_oid=new_oid
-                       AND CASE WHEN json_valid(input) THEN json_extract(input,'$.base') END=observed_oid
-                   ))))",
+                   SELECT 1 FROM integration_steps s WHERE s.id=?2 AND s.common_dir=?1
+                   AND s.sender_armed=0 AND s.sender_process IS NULL AND (
+                     (s.kind='push_main' AND s.state='done' AND (s.outcome='published' OR (
+                       s.outcome='empty_squash' AND s.observed_oid=s.new_oid
+                       AND CASE WHEN json_valid(s.input) THEN json_extract(s.input,'$.base') END=s.observed_oid
+                     ))) OR (
+                       s.kind='merge_test' AND s.state='cancelled' AND s.outcome='cancelled'
+                       AND s.sender_started=0 AND s.task_id<>q.task_id AND EXISTS (
+                         SELECT 1 FROM tasks prior WHERE prior.id=s.task_id
+                           AND NOT (prior.status IN ('integrating','queued','review')
+                                    AND COALESCE(prior.queue_ticket,0)>0)
+                       )
+                     )
+                   )
+                 ))",
             publication_queue_heads!("AND p.repo_common_dir=?1")
         )));
     let next = db!(statement
