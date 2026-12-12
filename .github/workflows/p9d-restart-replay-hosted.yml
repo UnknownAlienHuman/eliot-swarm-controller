@@ -1,0 +1,51 @@
+name: P9d hosted restart preparation replay fixture
+on:
+  push:
+    branches: [validation/p9d-restart-preparation-replay-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p9d-restart-preparation-replay-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify stock runner and exact product parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '7058c1b88d359dd78f08edab871efba9fc48d9fc'
+          test "$(git show -s --format=%T HEAD^)" = '23e88f22c75e442db6a004bfc27a9770df1754a3'
+          test "$(git rev-parse HEAD^^)" = '09f208c174645bfc02cb526e7683f3c012f44c3d'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p9d-restart-replay-hosted.yml,.validation/p9d/restart_replay.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exercise Router and migrated SQLite before and after
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p9d-restart.XXXXXX")"
+          cp '.validation/p9d/restart_replay.rs' "$tmp/fixture.rs"
+          product='crates/eliot-daemon/src/router.rs'
+          trap 'git restore -- "$product"; rm -rf -- "$tmp"' EXIT
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          git checkout --detach '09f208c174645bfc02cb526e7683f3c012f44c3d'
+          cat "$tmp/fixture.rs" >> "$product"
+          if cargo test --locked -p eliot-daemon --lib restart_preparation_replay_fixture:: -- --nocapture > "$tmp/before" 2>&1; then
+            cat "$tmp/before"; exit 1
+          fi
+          cat "$tmp/before"
+          grep -F 'cancelled preparation replay must not report applied' "$tmp/before"
+          grep -F 'expired preparation replay must not report applied' "$tmp/before"
+          grep -F '0 passed; 2 failed' "$tmp/before"
+          git restore -- "$product"
+          git checkout --detach '7058c1b88d359dd78f08edab871efba9fc48d9fc'
+          cat "$tmp/fixture.rs" >> "$product"
+          cargo test --locked -p eliot-daemon --lib restart_preparation_replay_fixture:: -- --nocapture | tee "$tmp/after"
+          grep -F '2 passed; 0 failed' "$tmp/after"
