@@ -1,0 +1,45 @@
+name: P7b hosted physical worktree fixture
+on:
+  push:
+    branches: [validation/p7b-physical-20261212]
+permissions:
+  contents: read
+jobs:
+  physical:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p7b-physical-20261212'
+    runs-on: windows-2025
+    timeout-minutes: 29
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact product revision
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not a hosted Windows runner.' }
+          if ((git rev-parse HEAD^) -cne 'd60cf409871edc6a1632d3dc78894a8fff36d622' -or (git show -s --format=%T 'd60cf409871edc6a1632d3dc78894a8fff36d622') -cne '98752e283d99539ee1181ac74547b2e663c31660') { throw 'Unexpected validation parent or tree.' }
+          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if (($changed -join ',') -cne '.github/workflows/p7b-physical-hosted-probe.yml,.validation/p7b/physical_overlay.rs') { throw 'Unexpected overlay files.' }
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Check product and exercise exact directory custody and refusal
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $overlay = [IO.File]::ReadAllText((Resolve-Path -LiteralPath '.validation/p7b/physical_overlay.rs'))
+          git checkout --detach 'd60cf409871edc6a1632d3dc78894a8fff36d622'
+          if ((git rev-parse HEAD) -cne 'd60cf409871edc6a1632d3dc78894a8fff36d622' -or (git show -s --format=%T HEAD) -cne '98752e283d99539ee1181ac74547b2e663c31660') { throw 'Product checkout identity changed.' }
+          $env:CARGO_INCREMENTAL = '0'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'p7b-physical-target'
+          cargo clippy --locked -p eliot-daemon -- -D warnings
+          $product = 'crates/eliot-daemon/src/workspaces.rs'
+          try {
+            [IO.File]::AppendAllText((Resolve-Path -LiteralPath $product), ([Environment]::NewLine + $overlay), [Text.UTF8Encoding]::new($false))
+            cargo test --locked -p eliot-daemon --lib p7b_physical_fixture:: -- --nocapture
+          } finally {
+            git restore -- $product
+          }
