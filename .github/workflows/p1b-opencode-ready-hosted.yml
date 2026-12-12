@@ -1,0 +1,40 @@
+name: P1b hosted OpenCode readiness mailbox fixture
+on:
+  push:
+    branches: [validation/p1b-opencode-ready-dispatch-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p1b-opencode-ready-dispatch-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact product and stock runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '7cddeb21f3329b0c1931b97e88a36c61e79a31ec'
+          test "$(git show -s --format=%T HEAD^)" = 'd092aed718d0c69d9334fe2af8da11bcfe0d310f'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p1b-opencode-ready-hosted.yml,.validation/p1b/opencode_ready.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exercise exact event actor and OpenCode readiness mailbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/p1b-ready.XXXXXX")"
+          cp '.validation/p1b/opencode_ready.rs' "$tmp/fixture.rs"
+          git checkout --detach '7cddeb21f3329b0c1931b97e88a36c61e79a31ec'
+          product='plugins/opencode/src/events.rs'
+          trap 'git restore -- "$product"; rm -f -- "$tmp/fixture.rs" "$tmp/result"; rmdir "$tmp"' EXIT
+          cat "$tmp/fixture.rs" >> "$product"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cargo test --locked -p eliot-plugin-opencode fresh_ready_dispatch_fixture:: -- --nocapture | tee "$tmp/result"
+          grep -F '3 passed; 0 failed' "$tmp/result"
