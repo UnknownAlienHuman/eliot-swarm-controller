@@ -1264,17 +1264,31 @@ impl Store {
             if !scan_scope_is_ready_on(tx, &state, scope, key)? {
                 return Ok(None);
             }
-            // A changed key or a cached pass cannot close this Attempt's scanner.
-            let running: Option<String> = db!(tx.query_row(
-                "SELECT id FROM check_runs
+            // A changed key or cached pass cannot close a scanner. A named
+            // policy check can also be called secret_scan; only its decoded
+            // policy command and derived ID distinguish it from scanner rows.
+            let mut running = db!(tx.prepare_cached(
+                "SELECT id,command FROM check_runs
                  WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
                    AND status='running'
-                 ORDER BY started_at,id LIMIT 1",
-                params![scope.task,scope.rev,scope.r#gen,scope.attempt_id],
-                |row| row.get(0),
-            ).optional());
-            if let Some(id) = running {
-                return Ok(Some(SecretScanWork::Interrupted(id)));
+                 ORDER BY started_at,id"
+            ));
+            let mut rows = db!(running.query(params![
+                scope.task,
+                scope.rev,
+                scope.r#gen,
+                scope.attempt_id
+            ]));
+            while let Some(row) = db!(rows.next()) {
+                let id: String = db!(row.get(0));
+                let command: String = db!(row.get(1));
+                let ordinary = id.ends_with("-secret_scan")
+                    && serde_json::from_str::<ProjectPolicyCheck>(&command).is_ok_and(|check| {
+                        check.argv.first().is_some_and(|arg| !arg.trim().is_empty())
+                    });
+                if !ordinary {
+                    return Ok(Some(SecretScanWork::Interrupted(id)));
+                }
             }
             if clean_secret_scan_receipt_on(tx, key)?.is_some() {
                 return Ok(Some(SecretScanWork::Settled(SecretScanOutcome::Passed)));
