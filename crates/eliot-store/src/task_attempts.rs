@@ -5598,7 +5598,8 @@ mod workspaces {
             && custody.state == "ready"
             && custody.stop_proof.is_some()
             && terminal_status
-            && !unresolved;
+            && !unresolved
+            && !super::super::check_runs::local_scan_retry_custody_open_on(conn, scope)?;
         Ok((custody, archive, quiescent))
     }
 
@@ -5731,6 +5732,9 @@ mod workspaces {
                 return Err(unproven());
             }
             return Ok(None);
+        }
+        if super::super::check_runs::local_scan_retry_custody_open_on(conn, &prior)? {
+            return Err(unproven());
         }
         let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
         let workspace = source.workspace.ok_or_else(unproven)?;
