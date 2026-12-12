@@ -1,0 +1,43 @@
+name: P7b hosted setup source Store fixture
+on:
+  push:
+    branches: [validation/p7b-setup-source-20261212]
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p7b-setup-source-20261212'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify stock runner and exact product parent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$(git rev-parse HEAD^)" = '759dd83136405b44067c5061cfa6dbe9f519f1bb'
+          test "$(git show -s --format=%T '759dd83136405b44067c5061cfa6dbe9f519f1bb')" = '6b8a6be4395ec01d00da8dbf1cde7116840eca88'
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD | paste -sd,)" = '.github/workflows/p7b-setup-source-hosted.yml,.validation/p7b/setup_source_fixture.rs'
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exercise the exact Store transaction without launching any process
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$(mktemp -d "$RUNNER_TEMP/p7b-setup.XXXXXX")"
+          overlay="$probe/overlay.rs"
+          cp '.validation/p7b/setup_source_fixture.rs' "$overlay"
+          git checkout --detach '759dd83136405b44067c5061cfa6dbe9f519f1bb'
+          test "$(git show -s --format=%T HEAD)" = '6b8a6be4395ec01d00da8dbf1cde7116840eca88'
+          product='crates/eliot-store/src/workspace.rs'
+          trap 'git restore -- "$product"; rm -f -- "$overlay" "$probe/output"; rmdir "$probe"' EXIT
+          cat "$overlay" >> "$product"
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          cargo test --locked -p eliot-store --lib p7b_setup_source_fixture:: -- --nocapture | tee "$probe/output"
+          grep -F '3 passed; 0 failed' "$probe/output"
