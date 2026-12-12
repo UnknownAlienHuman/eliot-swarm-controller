@@ -1375,12 +1375,11 @@ pub(super) fn require_workspace_removable(
         ));
     }
     require_no_unsettled_workspace_writer(connection, agent)?;
-    if workspace_has_borrowers(connection, Some(&agent.id), &workspace.worktree_path)? {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "another nonterminal Agent references this worktree or a descendant",
-        ));
-    }
+    super::work_truth::require_workspace_agents_idle(
+        connection,
+        &workspace.worktree_path,
+        Some(parse_agent_id(&agent.id)?),
+    )?;
     if !fresh_refusal && workspace_quiet_until(connection, agent, workspace)? > now {
         return Err(Error::new(
             ErrorCode::Busy,
@@ -3181,6 +3180,26 @@ impl Store {
         if repo_git_write_conflicts_tx(&tx, command_id, &workspace.repo_common_dir)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(WorkspaceGitReservation::Deferred);
+        }
+
+        // Planned cleanup may have already retired tagged caches. This
+        // last-chance no-write veto is for the ordinary removal path.
+        if removal_identity
+            && command.command.args["cleanup_mode"].is_null()
+            && command.command.args["expected_tip"].is_null()
+        {
+            match super::work_truth::require_workspace_agents_idle(
+                &tx,
+                &workspace.worktree_path,
+                Some(agent_num),
+            ) {
+                Ok(()) => {}
+                Err(error) if error.code == ErrorCode::Busy => {
+                    commit_transaction(tx, &self.write_faulted)?;
+                    return Ok(WorkspaceGitReservation::OverlappingAgent);
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let mut reserved = workspace.clone();

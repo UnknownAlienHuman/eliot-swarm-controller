@@ -31,13 +31,21 @@ pub(super) fn delete_agent_tree_git_work_tasks_tx(tx: &Transaction<'_>) -> rusql
     )
 }
 
-pub(super) fn require_workspace_agents_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
-    cleanup::require_cache_workspace_unreserved(tx, workspace)?;
+/// Both Workspace cleanup paths use the existing Agent custody readback.
+/// Ordinary removal checks its exact owner separately.
+pub(super) fn require_workspace_agents_idle(
+    tx: &Connection,
+    workspace: &str,
+    owner: Option<i64>,
+) -> Result<()> {
     let mut statement = tx
-        .prepare("SELECT id, workspace, state FROM agents WHERE workspace IS NOT NULL")
+        .prepare(
+            "SELECT id, workspace, state FROM agents
+             WHERE workspace IS NOT NULL AND (?1 IS NULL OR id <> ?1)",
+        )
         .map_err(sql_error!())?;
     let agents = statement
-        .query_map([], |row| {
+        .query_map([owner], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,

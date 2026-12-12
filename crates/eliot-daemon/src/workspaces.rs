@@ -715,6 +715,9 @@ impl WorkspaceManager {
                                         .await;
                                         continue;
                                     }
+                                    WorkspaceGitReservation::OverlappingAgent => {
+                                        creation_unknown("workspace_git_reservation_mismatch")
+                                    }
                                     WorkspaceGitReservation::MayHaveBegun => {
                                         drop(gate);
                                         if workspace_git_effect_quiescent(&slot) {
@@ -1856,6 +1859,15 @@ impl WorkspaceManager {
                 "git_reservation",
             );
         }
+        if result.code == "workspace_remove_overlapping_agent" {
+            return slot.refuse_removal(
+                &command.id,
+                preparation,
+                "overlapping_agent",
+                "an Agent with an overlapping Workspace may still write there",
+                "git_reservation",
+            );
+        }
         if result.code == "workspace_removal_marker_changed" {
             return removal_unknown(result.code);
         }
@@ -2982,6 +2994,9 @@ impl WorkspaceManager {
             let code = match reservation {
                 Ok(WorkspaceGitReservation::Reserved) => None,
                 Ok(WorkspaceGitReservation::Deferred) => Some("workspace_remove_repository_busy"),
+                Ok(WorkspaceGitReservation::OverlappingAgent) => {
+                    Some("workspace_remove_overlapping_agent")
+                }
                 Ok(WorkspaceGitReservation::MayHaveBegun) | Err(_) => {
                     Some("workspace_removal_marker_changed")
                 }
