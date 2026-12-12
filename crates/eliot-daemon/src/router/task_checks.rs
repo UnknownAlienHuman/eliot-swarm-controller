@@ -11,7 +11,7 @@ use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
 #[cfg(any(windows, target_os = "linux"))]
 use eliot_plugin::sync::LockExt;
-use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
+use eliot_store::{Store, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -186,7 +186,8 @@ impl Router {
                     run: Arc::new(run.clone()),
                 })),
             );
-            let monitor = self.watch_frozen_check(run, shutdown.clone());
+            let monitor = self
+                .watch_check_authority(shutdown.clone(), |store| store.task_check_is_current(run));
             tokio::pin!(execution);
             let result = tokio::select! {
                 result = &mut execution => result,
@@ -354,7 +355,11 @@ impl Router {
         Ok(())
     }
 
-    async fn watch_frozen_check(&self, run: &TaskCheckRun, mut shutdown: watch::Receiver<bool>) {
+    pub(super) async fn watch_check_authority(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        current: impl Fn(&Store) -> Result<bool>,
+    ) {
         let mut events = self.inner.bus.subscribe();
         let mut probes = tokio::time::interval(Duration::from_secs(1));
         probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -368,10 +373,7 @@ impl Router {
                 }
                 _ = probes.tick() => {}
             }
-            if !matches!(
-                self.inner.store.lock().await.task_check_is_current(run),
-                Ok(true)
-            ) {
+            if !matches!(current(&*self.inner.store.lock().await), Ok(true)) {
                 return;
             }
         }

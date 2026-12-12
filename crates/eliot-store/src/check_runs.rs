@@ -444,6 +444,31 @@ impl Store {
         })
     }
 
+    pub fn local_scan_retry_is_current(
+        &self,
+        retry: &LocalSecretScanRetry,
+        key: &SecretScanKey,
+    ) -> Result<bool> {
+        // This is a revocation probe, not dispatch. An unrelated Owner
+        // record awaiting its journal ACK cannot revoke this exact scan.
+        self.ensure_committed_reads()?;
+        let (scope, _, _, _) = local_retry_range(retry)?;
+        let conn = &self.connection;
+        let state = load_task_execution_state_on(conn, &scope.task)?;
+        if !local_secret_scan_hold_on(conn, &state, &retry.reason)?
+            .is_some_and(|(result, input)| result == retry.result && input == retry.input)
+            || !local_scan_retry_ack_current_on(conn, retry, scope)?
+        {
+            return Ok(false);
+        }
+        Ok(db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM check_runs WHERE id=?1 AND task_id=?2
+                AND status='running' AND check_id='secret_scan' AND command=?3)",
+            params![retry.id, scope.task, encode_json(key)?],
+            |row| row.get(0),
+        )))
+    }
+
     pub fn settle_local_secret_scan_retry(
         &mut self,
         retry: &LocalSecretScanRetry,
