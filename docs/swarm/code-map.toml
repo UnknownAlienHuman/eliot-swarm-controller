@@ -1922,15 +1922,6 @@ src = "checked"
 edits = [{ stage = 1, what = "перенести detached process start, daemon process liveness и wait-for-exit primitives в eliot-client; caller operator identity check использует общий client parser", refs = ["crates/eliot-daemon/src/operator.rs:42", "crates/eliot-daemon/src/operator.rs:119", "crates/eliot-daemon/src/operator.rs:507-545"], symbols = ["start_detached_daemon", "client_is_owner", "daemon_alive", "wait_for_daemon_exit"] }, { stage = 6, what = "Keep owner-side stand checks and exact daemon/update process identity. Runtime adoption uses its own authenticated scope and birth proof.", refs = ["crates/eliot-daemon/src/operator.rs:186", "crates/eliot-daemon/src/operator.rs:513", "crates/eliot-daemon/src/operator.rs:523", "crates/eliot-daemon/src/operator.rs:722"] }]
 
 [[entry]]
-path = "crates/eliot-daemon/src/operator/wmi_launch.rs"
-fate = "keep"
-stage = 12
-target = "runtime.md"
-take = "Invoke the existing local Windows WMI launch through one bounded COM worker instead of an interpreter."
-why = "operator is still the process owner; a provider PID is not itself a verified process-birth receipt, and a missing result never authorizes a repeat"
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-daemon/src/platform/custody.rs"
 fate = "keep"
 stage = 6
@@ -2099,6 +2090,15 @@ stage = 6
 target = "runtime.md"
 take = "Authenticated named-pipe attachment, verified Windows breakaway, and exact Runtime process observation."
 why = "Binds a detached Windows Runtime and its authenticated attachment to the existing start and custody identities."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/platform/windows/wmi_launch.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Invoke the existing local Windows WMI launch through one bounded COM worker instead of an interpreter."
+why = "operator is still the process owner; a provider PID is not itself a verified process-birth receipt, and a missing result never authorizes a repeat"
 src = "checked"
 
 [[entry]]

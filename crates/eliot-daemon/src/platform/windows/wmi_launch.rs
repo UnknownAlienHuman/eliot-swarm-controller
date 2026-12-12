@@ -1,6 +1,5 @@
 //! Call the existing local Win32_Process.Create provider without a shell.
 
-use super::{ObservedDetachedProcess, observe_detached_process, windows_launch_filetime};
 use ::windows::{
     Win32::{
         Foundation::RPC_E_TOO_LATE,
@@ -21,13 +20,65 @@ use ::windows::{
     core::{BSTR, IUnknown, Interface, PCWSTR, w},
 };
 use eliot_core::{Error, ErrorCode, Result};
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
+
+pub struct ObservedDetachedProcess {
+    pub pid: u32,
+    pub birth: u64,
+    _process: eliot_client::platform::windows::ProcessHandle,
+}
+
+fn windows_launch_filetime() -> u64 {
+    let mut now = windows_sys::Win32::Foundation::FILETIME::default();
+    // SAFETY: the OS writes one FILETIME to this initialized stack slot.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
+    eliot_client::platform::windows::filetime_ticks(now)
+}
+
+fn observe_detached_process(
+    pid: u32,
+    executable: &str,
+    not_before: u64,
+) -> Result<ObservedDetachedProcess> {
+    use eliot_client::platform::windows::{
+        filetime_ticks, observed_process_state, open_observed_process,
+    };
+
+    let uncertain = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "WMI returned a PID but the launch image and birth could not be confirmed",
+        )
+    };
+    let (process, created, _, _) = open_observed_process(pid).map_err(|_| uncertain())?;
+    let birth = filetime_ticks(created);
+    let image = super::process_image_path(process.raw()).ok_or_else(uncertain)?;
+    let image = eliot_core::display_path(&image);
+    if birth < not_before
+        || birth > windows_launch_filetime()
+        || !eliot_client::identity_data_dirs_equal(Path::new(&image), Path::new(executable))
+        || !matches!(
+            observed_process_state(&process),
+            Ok(eliot_core::ProcessState::Running)
+        )
+    {
+        return Err(uncertain());
+    }
+    Ok(ObservedDetachedProcess {
+        pid,
+        birth,
+        _process: process,
+    })
+}
 
 const WAIT: Duration = Duration::from_secs(15);
 const SYNC: WBEM_GENERIC_FLAG_TYPE = WBEM_GENERIC_FLAG_TYPE(0);
 
-pub(super) async fn start(
+pub(crate) async fn start(
     executable: String,
     line: String,
     directory: String,

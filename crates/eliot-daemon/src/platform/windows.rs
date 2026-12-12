@@ -5,6 +5,7 @@
 
 mod data_acl;
 pub(crate) mod runtime;
+pub(crate) mod wmi_launch;
 
 use super::io_error;
 use super::process_observation::{

@@ -617,60 +617,7 @@ fn write_desktop_record(path: &Path, record: &DesktopRecord) -> Result<()> {
 }
 
 #[cfg(windows)]
-mod wmi_launch;
-
-#[cfg(windows)]
-pub struct ObservedDetachedProcess {
-    pub pid: u32,
-    pub birth: u64,
-    _process: eliot_client::platform::windows::ProcessHandle,
-}
-
-#[cfg(windows)]
-fn windows_launch_filetime() -> u64 {
-    let mut now = windows_sys::Win32::Foundation::FILETIME::default();
-    // SAFETY: the OS writes one FILETIME to this initialized stack slot.
-    unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now) };
-    eliot_client::platform::windows::filetime_ticks(now)
-}
-
-#[cfg(windows)]
-fn observe_detached_process(
-    pid: u32,
-    executable: &str,
-    not_before: u64,
-) -> Result<ObservedDetachedProcess> {
-    use eliot_client::platform::windows::{
-        filetime_ticks, observed_process_state, open_observed_process,
-    };
-
-    let uncertain = || {
-        Error::new(
-            ErrorCode::Unknown,
-            "WMI returned a PID but the launch image and birth could not be confirmed",
-        )
-    };
-    let (process, created, _, _) = open_observed_process(pid).map_err(|_| uncertain())?;
-    let birth = filetime_ticks(created);
-    let image =
-        crate::platform::windows::process_image_path(process.raw()).ok_or_else(uncertain)?;
-    let image = eliot_core::display_path(&image);
-    if birth < not_before
-        || birth > windows_launch_filetime()
-        || !eliot_client::identity_data_dirs_equal(Path::new(&image), Path::new(executable))
-        || !matches!(
-            observed_process_state(&process),
-            Ok(eliot_core::ProcessState::Running)
-        )
-    {
-        return Err(uncertain());
-    }
-    Ok(ObservedDetachedProcess {
-        pid,
-        birth,
-        _process: process,
-    })
-}
+pub use crate::platform::windows::wmi_launch::ObservedDetachedProcess;
 
 #[cfg(windows)]
 pub async fn start_detached_in_directory(
@@ -716,7 +663,7 @@ pub async fn start_detached_in_directory(
             )
         })?
         .to_owned();
-    wmi_launch::start(
+    crate::platform::windows::wmi_launch::start(
         executable,
         line,
         directory,
