@@ -185,7 +185,9 @@ impl DesktopApp {
             9 => self.settings_update(SettingsMsg::DaemonConfirmed(false), context),
             GOAL => self.goal_update(goal_ui::GoalMsg::Closed, context),
             PROJECT => self.assign_update(assignment_ui::AssignMsg::Closed, context),
-            TASK_DECISION => self.task_update(task_ui::TaskMsg::CloseDecision, context),
+            TASK_DECISION => {
+                self.task_update(task_ui::TaskMsg::CloseDecision(self.dialog.epoch), context)
+            }
             _ => {}
         }
     }
