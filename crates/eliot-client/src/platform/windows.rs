@@ -4,6 +4,7 @@
 )]
 
 mod data_acl;
+pub mod owned_scope;
 mod prepared_console;
 mod update_process;
 
@@ -348,15 +349,18 @@ pub fn run_foreground_executable(
 }
 
 fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
-
     // SAFETY: the API lends the borrowed process standard handle.
     let handle = unsafe { GetStdHandle(which) };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Ok(None);
     }
+    duplicate_inheritable_handle(handle).map(Some)
+}
+
+fn duplicate_inheritable_handle(handle: HANDLE) -> Result<OwnedHandle> {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
     let mut duplicate = null_mut();
-    // SAFETY: this duplicates a live standard handle within the current process.
+    // SAFETY: caller supplies a live handle in this process.
     let ok = unsafe {
         let current = GetCurrentProcess();
         DuplicateHandle(
@@ -371,71 +375,78 @@ fn duplicate_standard_handle(which: u32) -> Result<Option<OwnedHandle>> {
     };
     if ok == 0 {
         return Err(io_error(
-            "inherit extension stdio",
+            "duplicate inherited process handle",
             std::io::Error::last_os_error(),
         ));
     }
-    // SAFETY: DuplicateHandle returned a uniquely owned handle on success.
-    Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
+    // SAFETY: DuplicateHandle returns a uniquely owned handle on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
 }
 
 enum ProcessHandleList {
-    ConsoleJob,
-    UpdateStdio,
+    JobList,
+    HandleList,
 }
 
 struct ProcessAttributes<'a> {
     storage: Vec<usize>,
-    _handles: &'a [HANDLE],
+    _handles: std::marker::PhantomData<&'a [HANDLE]>,
 }
 
 impl<'a> ProcessAttributes<'a> {
     fn new(handles: &'a [HANDLE], kind: ProcessHandleList) -> Result<Self> {
-        let (attribute, size_error, init_error, set_error) = match kind {
-            ProcessHandleList::ConsoleJob => (
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                "size console attributes",
-                "initialize console attributes",
-                "set console Job attribute",
-            ),
-            ProcessHandleList::UpdateStdio => (
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                "size update daemon process attributes",
-                "initialize update daemon process attributes",
-                "set update daemon inherited handles",
-            ),
-        };
+        Self::with_lists(&[(kind, handles)])
+    }
+
+    fn with_lists(lists: &[(ProcessHandleList, &'a [HANDLE])]) -> Result<Self> {
+        let count = lists.len() as u32;
         let mut bytes = 0;
-        // SAFETY: a null list requests the required size for one attribute.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut bytes) };
+        // SAFETY: a null list requests the required size.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut bytes) };
         if bytes == 0 {
-            return Err(io_error(size_error, std::io::Error::last_os_error()));
+            return Err(io_error(
+                "size process attributes",
+                std::io::Error::last_os_error(),
+            ));
         }
         let mut storage = vec![0; bytes.div_ceil(size_of::<usize>())];
         let list = storage.as_mut_ptr().cast();
         // SAFETY: the buffer is aligned and has at least the requested size.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut bytes) } == 0 {
-            return Err(io_error(init_error, std::io::Error::last_os_error()));
+        if unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut bytes) } == 0 {
+            return Err(io_error(
+                "initialize process attributes",
+                std::io::Error::last_os_error(),
+            ));
         }
         let attributes = Self {
             storage,
-            _handles: handles,
+            _handles: std::marker::PhantomData,
         };
-        // SAFETY: both attributes take HANDLE arrays. The borrow keeps the
-        // array live while CreateProcessW uses the attribute list.
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                attribute as usize,
-                handles.as_ptr().cast(),
-                size_of_val(handles),
-                null_mut(),
-                null(),
-            )
-        } == 0
-        {
-            return Err(io_error(set_error, std::io::Error::last_os_error()));
+        for (kind, handles) in lists {
+            let (attribute, error) = match kind {
+                ProcessHandleList::JobList => {
+                    (PROC_THREAD_ATTRIBUTE_JOB_LIST, "set process Job attribute")
+                }
+                ProcessHandleList::HandleList => (
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    "set inherited process handles",
+                ),
+            };
+            // SAFETY: both attributes borrow live HANDLE arrays through CreateProcessW.
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    attribute as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(*handles),
+                    null_mut(),
+                    null(),
+                )
+            } == 0
+            {
+                return Err(io_error(error, std::io::Error::last_os_error()));
+            }
         }
         Ok(attributes)
     }
@@ -575,6 +586,64 @@ pub fn private_security_descriptor(directory: bool) -> Result<LocalSecurityDescr
         ));
     }
     Ok(LocalSecurityDescriptor(descriptor))
+}
+
+/// Create a new current-user private file; never truncate an existing name.
+pub fn create_private_file_new(path: &Path) -> std::io::Result<fs::File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+    };
+
+    let descriptor = private_security_descriptor(false)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.raw(),
+        bInheritHandle: 0,
+    };
+    let path_wide = verbatim_file_path(path);
+    // SAFETY: path and security descriptor remain alive through the call. CREATE_NEW
+    // preserves existing-object validation and never opens or truncates an old file.
+    let handle = unsafe {
+        CreateFileW(
+            path_wide.as_ptr(),
+            FILE_ALL_ACCESS,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a uniquely owned handle for the new file.
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// Replace a file with Windows write-through semantics. Caller verifies the
+/// source and target scope and handles sharing contention or unknown outcomes.
+pub fn replace_file_once(source: &Path, target: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let source_wide = verbatim_file_path(source);
+    let target_wide = verbatim_file_path(target);
+    // SAFETY: both paths are NUL-terminated UTF-16 strings for this call.
+    if unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            target_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn validate_private_root(path: &Path) -> Result<()> {

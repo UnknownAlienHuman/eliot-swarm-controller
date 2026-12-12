@@ -172,7 +172,7 @@ fn create_suspended(
         stdin.as_raw_handle(),
         stdout.as_raw_handle(),
     ];
-    let mut attributes = ProcessAttributes::new(&handles, ProcessHandleList::UpdateStdio)?;
+    let mut attributes = ProcessAttributes::new(&handles, ProcessHandleList::HandleList)?;
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: size_of::<STARTUPINFOEXW>() as u32,

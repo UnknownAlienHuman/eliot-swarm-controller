@@ -54,11 +54,10 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -186,35 +185,7 @@ pub(crate) fn create_private_directory(path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) fn create_private_file_new(path: &Path) -> std::io::Result<fs::File> {
-    let descriptor = private_security_descriptor(false)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.raw(),
-        bInheritHandle: 0,
-    };
-    let path_wide = verbatim_file_path(path);
-    // SAFETY: path and security descriptor remain alive through the call. CREATE_NEW
-    // preserves existing-object validation and never opens or truncates an old file.
-    let handle = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            FILE_ALL_ACCESS,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: CreateFileW returned a uniquely owned handle for the new file.
-    Ok(unsafe { fs::File::from_raw_handle(handle) })
-}
-
+pub(crate) use eliot_client::platform::windows::create_private_file_new;
 fn create_private_directories(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -345,24 +316,7 @@ pub(crate) fn replace_file(source: &Path, target: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result<()> {
-    let source_wide = verbatim_file_path(source);
-    let target_wide = verbatim_file_path(target);
-    // SAFETY: both paths are NUL-terminated UTF-16 strings for this call.
-    if unsafe {
-        MoveFileExW(
-            source_wide.as_ptr(),
-            target_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
+pub(crate) use eliot_client::platform::windows::replace_file_once;
 /// Writes the preexisting marker for ordinary Windows process and daemon records.
 pub(crate) fn legacy_host_boot_id() -> &'static str {
     static BOOT_MARKER: OnceLock<String> = OnceLock::new();

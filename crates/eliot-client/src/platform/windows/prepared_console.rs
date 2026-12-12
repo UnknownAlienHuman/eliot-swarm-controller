@@ -147,7 +147,7 @@ pub fn prepare_console(
     let guard = unsafe { OwnedHandle::from_raw_handle(job) };
     set_console_guard(&guard, true)?;
     let mut attributes =
-        ProcessAttributes::new(std::slice::from_ref(&job), ProcessHandleList::ConsoleJob)?;
+        ProcessAttributes::new(std::slice::from_ref(&job), ProcessHandleList::JobList)?;
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: size_of::<STARTUPINFOEXW>() as u32,
