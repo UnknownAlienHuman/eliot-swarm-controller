@@ -229,6 +229,11 @@ pub enum TaskPushAdmission {
 }
 
 pub enum TaskPublicationWork {
+    ApprovedMerge {
+        id: String,
+        common_dir: String,
+        event: Box<Event>,
+    },
     Step {
         id: String,
         common_dir: String,
@@ -249,7 +254,9 @@ impl TaskPublicationWork {
                 recovering,
                 ..
             } => (common_dir, *recovering),
-            Self::Candidate { common_dir, .. } => (common_dir, false),
+            Self::Candidate { common_dir, .. } | Self::ApprovedMerge { common_dir, .. } => {
+                (common_dir, false)
+            }
         }
     }
 }
@@ -259,6 +266,9 @@ pub struct TaskPushTarget<'a> {
     pub old_oid: &'a str,
     pub origin_tree: Option<&'a str>,
     pub hardened_receipt: Option<&'a str>,
+    /// For an immediate Owner approval wake, never substitute a different
+    /// approval or transition to auto mode before the native-effect fence.
+    pub expected_merge_decision: Option<&'a str>,
 }
 
 enum CiReadback {
@@ -444,8 +454,8 @@ impl Store {
         publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
     }
 
-    /// One confirmed publication can free the next committed FIFO head in
-    /// this repository. Unknown, failed and foreign steps never wake it.
+    /// A confirmed main publication or a proven no-op on that same base can
+    /// free the next FIFO head. Unknown, failed and foreign Steps cannot wake it.
     pub fn publication_after_confirmed_push(
         &self,
         repository: &str,
@@ -1031,6 +1041,9 @@ impl Store {
             }
             let task = &step.candidate.author.task;
             let (_, owner_mode) = workflow_asks_owner(tx)?;
+            if qualified.expected_merge_decision.is_some() && !owner_mode {
+                return Err(stale("Triggered merge approval no longer authorizes this Step"));
+            }
             let mut admissions = push_evidence(tx, &step, scan, CiReadback::Fresh { observed_at: ci_observed_at, now }, owner_mode)?;
             let mut events = Vec::new();
             if owner_mode {
@@ -1039,7 +1052,7 @@ impl Store {
                 let Some(origin_tree) = qualified.origin_tree.filter(|oid| core::api::is_git_oid(oid)) else {
                     return Ok(TaskPushAdmission::Waiting(events));
                 };
-                match admit_owner_gate_tx(tx, &step, &admissions, scan, origin_tree, qualified.hardened_receipt, now)? {
+                match admit_owner_gate_tx(tx, &step, &admissions, scan, &qualified, now)? {
                     OwnerGateAdmission::Approved(decision) => admissions["merge_gate"] = decision,
                     OwnerGateAdmission::Waiting(events) => return Ok(TaskPushAdmission::Waiting(events)),
                 }
@@ -2646,8 +2659,12 @@ fn publication_after_confirmed_push_on(
                  AND t.held_reason IS NULL AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
                  AND EXISTS (
                    SELECT 1 FROM integration_steps WHERE id=?2 AND common_dir=?1
-                   AND kind='push_main' AND state='done' AND outcome='published'
-                   AND sender_armed=0 AND sender_process IS NULL)",
+                   AND kind='push_main' AND state='done'
+                   AND sender_armed=0 AND sender_process IS NULL
+                   AND (outcome='published' OR (
+                       outcome='empty_squash' AND observed_oid=new_oid
+                       AND CASE WHEN json_valid(input) THEN json_extract(input,'$.base') END=observed_oid
+                   )))",
             publication_queue_heads!("AND p.repo_common_dir=?1")
         )));
     let next = db!(statement
