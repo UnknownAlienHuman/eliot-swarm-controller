@@ -524,12 +524,14 @@ the command and admission events; retained retries never replace it. It is call
 provenance, not an Agent identity or a credential. Native event payloads cannot
 supply or override it.
 
-For a direct trigger-created Task, Store retains the verified firing ancestry in that
-Task's original admission receipt. Covered daemon completion events (`task.done`
-after review and `task.step_merged` after publication) inherit that ancestry even if
-the create Event has been pruned. A matching trigger on a legacy completion with a
-direct birth receipt but no verifiable ancestry holds at `history_gap`. Task
-completion itself is not blocked. Non-direct creation and other later events do not
+For a Task actually created by a direct or scheduled folder trigger, Store retains
+the verified firing ancestry in that Task's original admission receipt. A later
+scheduled replay of an existing folder brief does not change its birth. The
+authenticated executor's `task.done_submitted`, reviewed `task.done` and published
+`task.step_merged` inherit that ancestry even if the create Event was pruned.
+When a covered event proves a trigger-created birth but lacks verifiable ancestry,
+the matching trigger holds at `history_gap`; the Task itself is not blocked.
+Unmarked historical folder intake, other indirect creation and later events do not
 gain inferred ancestry.
 
 Native families are session/turn/message/tool/request/child/goal/usage/provider/edit.
