@@ -26,7 +26,7 @@ use crate::{
     },
     platform::{OwnedChild, script_file::cleanup::remove_dir_all},
     project_registration::verify_project_registration,
-    workspace_git::{WorkspaceGit, branch_retirement::valid_cleanup_branch},
+    workspace_git::{Repository, WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
 #[cfg(any(windows, unix))]
 use eliot_client::data_dir::validate_private_root;
@@ -76,12 +76,6 @@ pub(crate) struct GitFetchExecution {
     pub state: CommandState,
     pub outcome: Value,
     pub cleanup_view: Option<PathBuf>,
-}
-
-struct RepositoryBinding {
-    checkout: PathBuf,
-    common_dir: PathBuf,
-    git_dir: PathBuf,
 }
 
 pub(crate) struct ProcessResult {
@@ -218,7 +212,7 @@ pub(crate) async fn prepare_fetch(
         repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
     verify_remote_configuration(&git, &current_binding, &definition.remote, &endpoint).await?;
     verify_helper_receipt(&git, &current_binding, helper.as_ref()).await?;
-    if current_binding.checkout != binding.checkout
+    if current_binding.root != binding.root
         || current_binding.common_dir != binding.common_dir
         || current_binding.git_dir != binding.git_dir
     {
@@ -373,7 +367,7 @@ pub(crate) async fn execute(
         Some(GitProcessBinding {
             git_dir: repo.git_dir.clone(),
             common_dir: repo.common_dir.clone(),
-            work_tree: Some(repo.checkout.clone()),
+            work_tree: Some(repo.root.clone()),
             object_directory: Some(object_directory),
         }),
     )
@@ -581,7 +575,7 @@ pub(crate) async fn execute(
     ];
     let update = run_repository_command(
         &registered_process,
-        &repo.checkout,
+        &repo.root,
         &update_args,
         update_input.as_bytes(),
         effect_deadline,
@@ -892,7 +886,7 @@ pub(crate) async fn prove_remote_cleanup_ancestry(
 /// the later CAS never ran; any other readback stays unknown.
 async fn settle_failed_transfer(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     frozen: &FrozenGitFetch,
     view: PathBuf,
 ) -> GitFetchExecution {
@@ -995,46 +989,18 @@ fn native_endpoint_argument(endpoint: &str) -> Result<String> {
     Ok(endpoint.to_owned())
 }
 
-async fn repository_binding(checkout: &str, common_dir: &str) -> Result<RepositoryBinding> {
-    let workspace_git = WorkspaceGit::new()?;
-    let (canonical_checkout, canonical_common) =
-        workspace_git.repository_identity(checkout).await?;
+async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Repository> {
+    let repo = WorkspaceGit::new()?
+        .repository(checkout, Instant::now() + GIT_READ_TIME)
+        .await?;
+    let (canonical_checkout, canonical_common) = repo.checkout_and_common()?;
     if canonical_checkout != checkout || canonical_common != common_dir {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "git.fetch repository identity differs from its registration",
         ));
     }
-    let checkout_path = canonical_root(checkout)?;
-    let common_path = canonical_root(common_dir)?;
-    let git = GitProbe::new()?;
-    let deadline = Instant::now() + GIT_READ_TIME;
-    let git_dir = read_git_line(
-        &git,
-        &checkout_path,
-        &["rev-parse", "--absolute-git-dir"],
-        deadline,
-    )
-    .await?;
-    let git_dir = canonical_root(&git_dir)?;
-    let common_readback = read_git_line(
-        &git,
-        &checkout_path,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        deadline,
-    )
-    .await?;
-    if canonical_root(&common_readback)? != common_path {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "git.fetch common directory changed during repository binding",
-        ));
-    }
-    Ok(RepositoryBinding {
-        checkout: checkout_path,
-        common_dir: common_path,
-        git_dir,
-    })
+    Ok(repo)
 }
 
 async fn read_git_line(
@@ -1073,7 +1039,7 @@ fn one_line(bytes: &[u8]) -> Result<String> {
 
 async fn read_config_values(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     key: &str,
     deadline: Instant,
 ) -> Result<Vec<String>> {
@@ -1083,7 +1049,7 @@ async fn read_config_values(
         common_dir: &repo.common_dir,
     };
     let output = git
-        .workspace_command_bound(&repo.checkout, &args, binding, deadline)
+        .workspace_command_bound(&repo.root, &args, binding, deadline)
         .await?;
     if output.code == 1 && output.stdout.is_empty() {
         return Ok(Vec::new());
@@ -1126,7 +1092,7 @@ fn nul_values(bytes: &[u8]) -> Result<Vec<String>> {
 
 async fn verify_remote_configuration(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     remote: &str,
     approved_endpoint: &str,
 ) -> Result<()> {
@@ -1148,7 +1114,7 @@ async fn verify_remote_configuration(
     };
     let effective = git
         .workspace_command_bound(
-            &repo.checkout,
+            &repo.root,
             &["remote", "get-url", "--all", remote],
             binding,
             deadline,
@@ -1195,7 +1161,7 @@ fn line_records(bytes: &[u8]) -> Result<Vec<String>> {
 
 async fn read_tracking_ref(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     tracking_ref: &str,
 ) -> Result<Option<String>> {
     let deadline = Instant::now() + GIT_READ_TIME;
@@ -1205,7 +1171,7 @@ async fn read_tracking_ref(
     };
     let symbolic = git
         .workspace_command_bound(
-            &repo.checkout,
+            &repo.root,
             &["symbolic-ref", "--quiet", tracking_ref],
             binding,
             deadline,
@@ -1225,7 +1191,7 @@ async fn read_tracking_ref(
     }
     let output = git
         .workspace_command_bound(
-            &repo.checkout,
+            &repo.root,
             &["rev-parse", "--verify", "--quiet", tracking_ref],
             binding,
             deadline,
@@ -1252,7 +1218,7 @@ async fn read_tracking_ref(
 
 async fn verify_tracking_ref_before_effect(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     frozen: &FrozenGitFetch,
 ) -> Result<()> {
     let current = read_tracking_ref(git, repo, &frozen.tracking_ref).await?;
@@ -1265,10 +1231,7 @@ async fn verify_tracking_ref_before_effect(
     Ok(())
 }
 
-async fn resolve_manager_helper(
-    git: &GitProbe,
-    repo: &RepositoryBinding,
-) -> Result<FrozenSetupFile> {
+async fn resolve_manager_helper(git: &GitProbe, repo: &Repository) -> Result<FrozenSetupFile> {
     let toolchain = git_toolchain(git, repo).await?;
     let helper_name = if cfg!(windows) {
         "git-credential-manager.exe"
@@ -1321,7 +1284,7 @@ pub(crate) async fn resolve_publication_helper(
 
 async fn verify_helper_receipt(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     receipt: Option<&FrozenSetupFile>,
 ) -> Result<()> {
     let Some(receipt) = receipt else {
@@ -1387,7 +1350,7 @@ fn operation_deadline(timeout_ms: i64) -> Result<Instant> {
 async fn advertise_ref(
     data_root: &Path,
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     endpoint: &str,
     definition: &GitFetchDefinitionArgs,
     helper: Option<&FrozenSetupFile>,
@@ -1522,7 +1485,7 @@ async fn ensure_transport_view(
     data_root: &Path,
     command_id: &str,
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     frozen: &FrozenGitFetch,
     deadline: Instant,
     cancellation: watch::Receiver<bool>,
@@ -1805,13 +1768,13 @@ fn shared_object_directory(common_dir: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-async fn git_toolchain(git: &GitProbe, repo: &RepositoryBinding) -> Result<GitToolchain> {
+async fn git_toolchain(git: &GitProbe, repo: &Repository) -> Result<GitToolchain> {
     let binding = GitBinding {
         git_dir: &repo.git_dir,
         common_dir: &repo.common_dir,
     };
     let prepared = git
-        .prepare_workspace_command(&repo.checkout, &[], binding, Instant::now() + GIT_READ_TIME)
+        .prepare_workspace_command(&repo.root, &[], binding, Instant::now() + GIT_READ_TIME)
         .await?;
     let program = PathBuf::from(prepared.as_std().get_program());
     if !program.is_absolute() {
@@ -1821,7 +1784,7 @@ async fn git_toolchain(git: &GitProbe, repo: &RepositoryBinding) -> Result<GitTo
         .map_err(|_| unavailable("selected Git executable cannot be resolved"))?;
     let exec_path = git
         .workspace_command_bound(
-            &repo.checkout,
+            &repo.root,
             &["--exec-path"],
             binding,
             Instant::now() + GIT_READ_TIME,
@@ -1836,7 +1799,7 @@ async fn git_toolchain(git: &GitProbe, repo: &RepositoryBinding) -> Result<GitTo
 
 async fn git_process_context(
     git: &GitProbe,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     environment: &TransportEnvironment,
     helper: Option<&FrozenSetupFile>,
     protocol: &str,
@@ -2316,7 +2279,7 @@ fn read_private_ref(view: &Path, reference: &str) -> Result<String> {
 
 async fn verify_registered_object_graph(
     process: &GitProcessContext,
-    repo: &RepositoryBinding,
+    repo: &Repository,
     oid: &str,
     deadline: Instant,
     cancellation: Option<watch::Receiver<bool>>,
@@ -2328,7 +2291,7 @@ async fn verify_registered_object_graph(
         OsString::from("--missing=error"),
         OsString::from(oid),
     ];
-    run_owned_git(process, &repo.checkout, &args, &[], deadline, cancellation).await
+    run_owned_git(process, &repo.root, &args, &[], deadline, cancellation).await
 }
 
 fn valid_cleanup_remote(remote: &str) -> bool {
@@ -2424,8 +2387,8 @@ pub(crate) async fn run_cleanup_transport(
     };
     let process = git_process_context(
         &git,
-        &RepositoryBinding {
-            checkout,
+        &Repository {
+            root: checkout,
             common_dir: binding.common_dir.clone(),
             git_dir: binding.git_dir.clone(),
         },
