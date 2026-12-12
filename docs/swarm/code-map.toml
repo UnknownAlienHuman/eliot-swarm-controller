@@ -2093,6 +2093,15 @@ why = "Binds a detached Windows Runtime and its authenticated attachment to the 
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/windows/wmi_launch.rs"
+fate = "keep"
+stage = 12
+target = "runtime.md"
+take = "Invoke the existing local Windows WMI launch through one bounded COM worker instead of an interpreter."
+why = "operator is still the process owner; a provider PID is not itself a verified process-birth receipt, and a missing result never authorizes a repeat"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/worktree_guard.rs"
 fate = "keep"
 stage = 4

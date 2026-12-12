@@ -698,7 +698,7 @@ async fn run_update(
 
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
-        start_companion(&data_dir, desktop.clone(), &working_directory);
+        start_companion(&data_dir, desktop.clone(), &working_directory).await;
     #[cfg(not(windows))]
     let (desktop_result, desktop_failed) = (None::<Value>, false);
     #[cfg(any(windows, target_os = "linux"))]
@@ -2355,7 +2355,7 @@ fn desktop_binary(
 }
 
 #[cfg(windows)]
-fn start_companion(
+async fn start_companion(
     data_dir: &Path,
     desktop: Option<(PathBuf, String)>,
     working_directory: &Path,
@@ -2371,7 +2371,9 @@ fn start_companion(
         &binary,
         working_directory,
         sha256.clone(),
-    ) {
+    )
+    .await
+    {
         Ok(pid) => (Some(json!({"pid": pid, "sha256": sha256})), false),
         Err(error) => (Some(json!({"reason": error.to_string()})), true),
     }

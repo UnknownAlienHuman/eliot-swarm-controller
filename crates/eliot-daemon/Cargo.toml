@@ -35,6 +35,15 @@ notify.workspace = true
 reqwest.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+windows = { git = "https://github.com/microsoft/windows-rs", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Rpc",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+] }
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
