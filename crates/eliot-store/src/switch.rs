@@ -809,6 +809,53 @@ fn switch_blocker(
     Ok(None)
 }
 
+/// Retire only the settled legacy fence for this exact canonical root.
+/// A completed root-delete receipt proves external cleanup and Store deletion;
+/// missing Agent rows or a surviving predecessor link alone do not.
+fn retire_deleted_root_checkout_fence_tx(
+    tx: &Transaction<'_>,
+    checkout_root: &str,
+    checkout_key: &str,
+) -> Result<()> {
+    if !std::path::Path::new(checkout_root).is_absolute()
+        || core::workspace_path_key(checkout_root) != checkout_key
+    {
+        return Ok(());
+    }
+    let Some((owner, generation, None)) = checkout_fence(tx, checkout_key)? else {
+        return Ok(());
+    };
+    if load_agent_by_num(tx, owner)?.is_some()
+        || agent_custody::custody_blocker_tx(tx, owner, true, None)?.is_some()
+    {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM switch_checkout_owners
+         WHERE checkout_key=?1 AND agent=?2 AND generation=?3 AND switch_command IS NULL
+           AND checkout_root=?5
+           AND NOT EXISTS (
+             SELECT 1 FROM switch_checkout_owners active
+              WHERE active.agent=?2 AND active.switch_command IS NOT NULL)
+           AND EXISTS (
+             SELECT 1 FROM writes
+              WHERE principal='owner' AND method='agent.delete'
+                AND json_extract(result, '$.agent')=?4
+                AND json_type(result, '$.deleted')='true'
+                AND json_type(result, '$.affected')='integer'
+                AND json_extract(result, '$.affected') >= 1)",
+        params![
+            checkout_key,
+            owner,
+            generation,
+            format_agent_id(owner),
+            checkout_root
+        ],
+    )
+    .map_err(sql_error!())?;
+    Ok(())
+}
+
 fn checkout_fence(
     connection: &Connection,
     checkout_key: &str,
@@ -1759,6 +1806,11 @@ impl Store {
             }
             require_switch_caller(&tx, principal, request)?;
             source_tx(&tx, request, self.hierarchy_limits, policy, false)?;
+            if principal == "owner"
+                && let Some((root, key)) = source_checkout
+            {
+                retire_deleted_root_checkout_fence_tx(&tx, root, key)?;
+            }
             let mut change = reserve_switch_tx(
                 &tx,
                 request,
