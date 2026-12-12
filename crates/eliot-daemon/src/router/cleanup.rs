@@ -3928,7 +3928,7 @@ impl Router {
                 ));
             }
         }
-        let profile = frozen_delete_profile(agent, artifact)?;
+        let (profile, frozen_scope) = frozen_delete_profile(agent, artifact)?;
         let sessions = {
             self.inner
                 .store
@@ -3936,6 +3936,10 @@ impl Router {
                 .await
                 .agent_native_sessions(&agent.id)?
         };
+        // One frozen profile is reused for this whole list. A historical
+        // session from another store cannot be addressed by that profile,
+        // and refusal must precede even the first same-store delete.
+        require_delete_session_scopes(frozen_scope.as_deref(), &sessions)?;
         self.check_cleanup_worker_shutdown()?;
         for (scope, reference) in &sessions {
             self.inner
@@ -5162,7 +5166,10 @@ fn native_delete_supported(harness: &str) -> bool {
     eliot_core::api::HarnessCapabilities::of(harness).native_delete
 }
 
-fn frozen_delete_profile(agent: &Agent, artifact: &ArtifactView) -> Result<Value> {
+fn frozen_delete_profile(
+    agent: &Agent,
+    artifact: &ArtifactView,
+) -> Result<(Value, Option<String>)> {
     let reference = native_session_reference(artifact)?;
     let profile = agent.profile_snapshot.clone();
     if !swarm_created_session_agent(agent)
@@ -5205,8 +5212,22 @@ fn frozen_delete_profile(agent: &Agent, artifact: &ArtifactView) -> Result<Value
                 "delete identity differs from the frozen native store",
             ));
         }
+        return Ok((profile, Some(binding.native_scope)));
     }
-    Ok(profile)
+    Ok((profile, None))
+}
+
+fn require_delete_session_scopes(
+    frozen_scope: Option<&str>,
+    sessions: &[(String, String)],
+) -> Result<()> {
+    if frozen_scope.is_some_and(|expected| sessions.iter().any(|(scope, _)| scope != expected)) {
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "native session history spans stores without a retained binding for every store",
+        ));
+    }
+    Ok(())
 }
 
 fn cleanup_tree_root(artifact: &ArtifactView) -> Option<&str> {
@@ -5505,4 +5526,33 @@ fn daemon_lock_owner_alive(dir: &Path) -> bool {
 
 fn daemon_pid_alive(pid: u32) -> bool {
     crate::platform::lock_owner_process_alive(pid)
+}
+
+#[cfg(test)]
+mod frozen_delete_scope_tests {
+    use super::*;
+
+    #[test]
+    fn frozen_delete_refuses_the_whole_mixed_store_list_regardless_of_order() {
+        let current = ("current-store".into(), "current-thread".into());
+        let historical = ("prior-store".into(), "prior-thread".into());
+        for sessions in [
+            [current.clone(), historical.clone()],
+            [historical.clone(), current.clone()],
+        ] {
+            assert_eq!(
+                require_delete_session_scopes(Some("current-store"), &sessions)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::NativeScopeUnverified
+            );
+            // A workspace-bound or ambient adapter retains its own scope checks.
+            require_delete_session_scopes(None, &sessions).unwrap();
+        }
+        require_delete_session_scopes(
+            Some("current-store"),
+            &[current, ("current-store".into(), "another-thread".into())],
+        )
+        .unwrap();
+    }
 }
