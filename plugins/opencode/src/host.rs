@@ -690,13 +690,18 @@ impl OpenCodePlugin {
         if let Some(session) = &self.task {
             return Ok(session.runtime_start_readback(initialized));
         }
-        // The Agent slot is installed only after native readiness is
-        // acknowledged. An uncertain later command does not erase its start
-        // identity, and readback must not settle or retry that command.
+        // Unknown preserves the identity only after a confirmed start.
+        // A fresh slot retained to permit Stop is not an adoption receipt.
         let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id
                 && (session.phase == SessionPhase::Ready
                     || (session.phase == SessionPhase::Unknown
+                        && self.start_response.as_ref().is_some_and(|response| {
+                            response["state"] == "ready"
+                                && response["native_scope"].as_str()
+                                    == Some(session.server.native_scope())
+                                && response["native_ref"].as_str() == session.session_id.as_deref()
+                        })
                         && session.stop_command_id.is_none()
                         && !native_io_blocked(session)))
         }) else {
@@ -3161,15 +3166,32 @@ impl OpenCodePlugin {
         effective: Value,
     ) -> Result<Value> {
         let _timing = crate::native::startup::Step::new("ready_ack");
-        if let Err(error) = session
+        let readiness = session
             .events
-            .ready(
+            .ready_with_dispatch(
                 session.server.native_scope().to_owned(),
                 created.id.clone(),
                 effective.clone(),
             )
-            .await
-        {
+            .await;
+        let failure = match readiness {
+            Ok(Ok(())) => None,
+            Err(error)
+                if error.code == ErrorCode::Unknown
+                    && self.binding.is_some()
+                    && session.session_id.as_deref() == Some(created.id.as_str())
+                    && !created.id.trim().is_empty()
+                    && !session.server.native_scope().trim().is_empty() =>
+            {
+                // The ready control was admitted, but its reply is unknown.
+                // Preserve custody for the exact Stop without opening input.
+                session.phase = SessionPhase::Unknown;
+                self.session = Some(session);
+                return Err(error.with_message("OpenCode session.ready outcome is unknown"));
+            }
+            Ok(Err(error)) | Err(error) => Some(error),
+        };
+        if let Some(error) = failure {
             let message = format!(
                 "OpenCode session.ready was not acknowledged: {}",
                 error.message
