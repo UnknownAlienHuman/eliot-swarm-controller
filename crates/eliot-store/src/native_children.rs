@@ -6,7 +6,7 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, ChildRegistrationAck, native_child_families_for_harness};
 use eliot_core::{NativeChildActivity, NativeChildActivityState};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const NATIVE_CHILD_ATTENTION_PAGE_SIZE: usize = 32;
 
@@ -257,7 +257,156 @@ pub(super) fn native_progress_for_page(
         .map_err(sql_error!())
 }
 
+fn native_delete_family_unknown() -> Error {
+    Error::new(
+        ErrorCode::NativeScopeUnverified,
+        "registered native child cleanup custody is unverified",
+    )
+}
+
 impl Store {
+    /// Read only already-registered collateral artifacts of the frozen
+    /// producer; observation never grants a standalone child delete.
+    pub fn frozen_native_delete_artifacts(
+        &self,
+        producer: &Agent,
+        reserved: bool,
+    ) -> Result<Vec<core::api::CleanupNativeChild>> {
+        self.ensure_committed_reads()?;
+        let scope = producer
+            .native_scope
+            .as_deref()
+            .ok_or_else(native_delete_family_unknown)?;
+        let producer_id = parse_agent_id(&producer.id)?;
+        let current = self
+            .get_agent(&producer.id)?
+            .ok_or_else(native_delete_family_unknown)?;
+        if current.generation != producer.generation
+            || current.root != producer.root
+            || current.harness != producer.harness
+            || current.native_scope != producer.native_scope
+            || current.native_ref != producer.native_ref
+            || !current.state.is_terminal()
+            || current.observe_only
+            || current.origin != core::AgentOrigin::Eliot
+            || self
+                .generation_custody_namespace(&current.id, current.generation)?
+                .as_deref()
+                != Some(self.custody_namespace()?.as_str())
+        {
+            return Err(native_delete_family_unknown());
+        }
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT producer_generation, child, parent, parent_generation, request, ack
+             FROM native_child_registrations
+             WHERE producer=?1
+             ORDER BY producer_generation, child
+             LIMIT ?2",
+            )
+            .map_err(sql_error!())?;
+        let entries = statement
+            .query_map(
+                params![producer_id, core::api::MAX_CLEANUP_ITEMS as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        if entries.len() >= core::api::MAX_CLEANUP_ITEMS {
+            return Err(native_delete_family_unknown());
+        }
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let member_ids: BTreeSet<_> = entries
+            .iter()
+            .map(|(_, child, _, _, _, _)| *child)
+            .collect();
+        let families = native_child_families_for_harness(&producer.harness)
+            .ok_or_else(native_delete_family_unknown)?;
+        let mut artifacts = Vec::new();
+        for (generation, child_id, stored_parent, stored_parent_generation, request, ack) in entries
+        {
+            if generation != producer.generation || child_id == producer_id {
+                return Err(native_delete_family_unknown());
+            }
+            let request: ChildRegistration = decode_typed_json(&request)?;
+            let ack: ChildRegistrationAck = decode_typed_json(&ack)?;
+            request.validate_ack(&ack, &producer.harness, families)?;
+            let parent_id = parse_agent_id(&request.parent_id)?;
+            if request.native_scope != scope
+                || parent_id != stored_parent
+                || request.parent_generation != stored_parent_generation
+                || parse_agent_id(&ack.agent.id)? != child_id
+                || (parent_id != producer_id && !member_ids.contains(&parent_id))
+                || (parent_id == producer_id
+                    && (request.parent_generation != generation
+                        || producer.native_ref.as_deref()
+                            != Some(request.parent_native_ref.as_str())))
+            {
+                return Err(native_delete_family_unknown());
+            }
+            let child = self
+                .get_agent(&ack.agent.id)?
+                .ok_or_else(native_delete_family_unknown)?;
+            require_child_binding(
+                &self.connection,
+                &child,
+                &request,
+                matches!(
+                    child.state,
+                    AgentState::Stopped | AgentState::Failed | AgentState::Lost
+                ),
+            )?;
+            if child.harness != producer.harness
+                || child.project != ack.agent.project
+                || child.root != producer.root
+                || child.depth != ack.agent.depth
+                || archive_blocker(&self.connection, &child)?.is_some()
+            {
+                return Err(native_delete_family_unknown());
+            }
+            let path = format!("native:{scope}:{}", request.native_ref);
+            let mut artifact = self.known_native_session_artifact(&child.id, &path)?;
+            if let Some(artifact) = &mut artifact {
+                let expected_state = if reserved { "unknown" } else { "registered" };
+                if artifact.kind != core::api::ArtifactKind::NativeSession
+                    || artifact.generation != child.generation
+                    || artifact.agent != child.id
+                    || artifact.project != child.project
+                    || artifact.path != path
+                    || artifact.identity != scope
+                    || artifact.purpose != producer.harness
+                    || (artifact.state != expected_state && artifact.state != "removed")
+                    || !self.cleanup_agent_quiescent(artifact)?
+                {
+                    return Err(native_delete_family_unknown());
+                }
+                if artifact.state == expected_state {
+                    artifact.state = "registered".to_owned();
+                }
+            }
+            artifacts.push(core::api::CleanupNativeChild {
+                agent: child.id,
+                generation: child.generation,
+                native_ref: request.native_ref,
+                artifact,
+            });
+        }
+        Ok(artifacts)
+    }
+
     /// Direct registered child of the authenticated parent generation.
     pub fn native_child_generation(
         &self,
@@ -1211,6 +1360,20 @@ fn require_child_identity(
     child: &Agent,
     request: &ChildRegistration,
 ) -> Result<()> {
+    require_child_binding(
+        connection,
+        child,
+        request,
+        child.state == AgentState::Unknown,
+    )
+}
+
+fn require_child_binding(
+    connection: &Connection,
+    child: &Agent,
+    request: &ChildRegistration,
+    state_matches: bool,
+) -> Result<()> {
     let parent =
         load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?.ok_or_else(|| {
             Error::new(
@@ -1228,7 +1391,7 @@ fn require_child_identity(
         || !child.observe_only
         || child.own_identity
         || child.generation != 1
-        || child.state != AgentState::Unknown
+        || !state_matches
         || child.control != AgentControl::Slf
         || child.harness != parent.harness
         || child.native_scope.as_deref() != Some(request.native_scope.as_str())

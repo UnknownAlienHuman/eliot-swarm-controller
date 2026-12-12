@@ -337,6 +337,15 @@ pub struct NativeDeleteParams {
     pub workspace: Option<String>,
 }
 
+/// Witnessed native delete effects. A partial result keeps the root
+/// unsettled while preserving individually confirmed retained references.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDeleteEvidence {
+    pub deleted: bool,
+    pub deleted_native_refs: Vec<String>,
+}
+
 /// Bind an archived-session fact and the subsequent native operations to the
 /// still-owned start attempt. This binding is also the unarchive acknowledgement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

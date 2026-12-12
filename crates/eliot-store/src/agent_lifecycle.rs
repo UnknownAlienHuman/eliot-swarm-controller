@@ -80,8 +80,13 @@ impl From<StoredAgentDeleteReceipt> for AgentDeleteReceipt {
     }
 }
 
-fn agent_delete_payload(agent: &str) -> Value {
-    json!({"agent":agent,"archived":null})
+fn agent_delete_payload(agent: &str, native_subtree_generation: Option<i64>) -> Value {
+    let mut payload = json!({"agent":agent,"archived":null});
+    if let Some(generation) = native_subtree_generation {
+        payload["native_subtree"] = json!(true);
+        payload["native_subtree_generation"] = json!(generation);
+    }
+    payload
 }
 
 fn agent_delete_pending_value() -> Value {
@@ -400,10 +405,11 @@ impl Store {
         &mut self,
         id: &str,
         agent: &str,
+        native_subtree_generation: Option<i64>,
         now: i64,
     ) -> Result<(Option<AgentTreeResponse>, Vec<Agent>)> {
         self.ensure_committed_reads()?;
-        let payload = agent_delete_payload(agent);
+        let payload = agent_delete_payload(agent, native_subtree_generation);
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
             return Ok((Some(agent_delete_replay_result(result)?), Vec::new()));
         }
@@ -422,6 +428,16 @@ impl Store {
             validate_id_age(id, now)?;
             let root = parse_agent_id(agent)?;
             let (members, current) = current_agent_tree_tx(&tx, root, None, true)?;
+            if let Some(generation) = native_subtree_generation
+                && !current
+                    .iter()
+                    .any(|member| member.id == agent && member.generation == generation)
+            {
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "the Agent changed after its native subtree was approved",
+                ));
+            }
             prepare_delete_tree_tx(&tx, &members)?;
             tx.rollback().map_err(sql_error!(@ "ROLLBACK"))?;
             Ok((None, current))
@@ -442,11 +458,12 @@ impl Store {
         &mut self,
         id: &str,
         agent: &str,
+        native_subtree_generation: Option<i64>,
         expected: &[Agent],
         now: i64,
     ) -> Result<()> {
         self.ensure_committed_reads()?;
-        let payload = agent_delete_payload(agent);
+        let payload = agent_delete_payload(agent, native_subtree_generation);
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
             return match result {
                 AgentDeleteReceipt::Pending => Err(Error::new(
@@ -517,11 +534,12 @@ impl Store {
         &mut self,
         id: &str,
         agent: &str,
+        native_subtree_generation: Option<i64>,
         expected: &[Agent],
         now: i64,
     ) -> Result<AgentTreeResponse> {
         self.ensure_committed_reads()?;
-        let payload = agent_delete_payload(agent);
+        let payload = agent_delete_payload(agent, native_subtree_generation);
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
             match result {
                 AgentDeleteReceipt::Pending => {}
@@ -606,9 +624,15 @@ impl Store {
 
     /// Retain a definite cleanup refusal while leaving the Agent tree intact.
     /// An unknown outcome deliberately leaves the reservation unsettled.
-    pub fn fail_agent_delete(&mut self, id: &str, agent: &str, error: &Error) -> Result<()> {
+    pub fn fail_agent_delete(
+        &mut self,
+        id: &str,
+        agent: &str,
+        native_subtree_generation: Option<i64>,
+        error: &Error,
+    ) -> Result<()> {
         self.ensure_committed_reads()?;
-        let payload = agent_delete_payload(agent);
+        let payload = agent_delete_payload(agent, native_subtree_generation);
         let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? else {
             return Err(Error::new(
                 ErrorCode::BadState,

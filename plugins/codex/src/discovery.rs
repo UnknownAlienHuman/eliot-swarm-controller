@@ -31,13 +31,12 @@ use eliot_core::{
 use eliot_plugin::quota::projection::{usage_bound, window_facts};
 use eliot_plugin::{
     DiscoverParams, MAX_EVENT_BYTES,
-    native_cli::BoundedReadLabels,
     retry::{StartupAttempt, StartupFailure, StartupFailureFact, start_read_only_native},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     ffi::OsString,
     path::{Component, Path, PathBuf},
     sync::{
@@ -47,6 +46,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
+    sync::watch,
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
@@ -58,7 +58,7 @@ const MAX_CURSOR_BYTES: usize = 16 * 1024;
 const MAX_NATIVE_CURSOR_BYTES: usize = 8 * 1024;
 const MAX_REFERENCE_BYTES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4096;
-const MAX_DELETE_BYTES: usize = 64 * 1024;
+const MAX_DELETE_NOTICES: usize = 512;
 const DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 const CURSOR_PREFIX: &str = "codex-discover-v2:";
 // Codex rust-v0.173.0, codex-rs/state/src/sqlite.rs, STATE_DB_FILENAME.
@@ -408,6 +408,7 @@ pub(crate) async fn list_models(
             metadata_secrets,
             diagnostic_secrets,
             experimental_api,
+            None,
         )
     })
     .await?;
@@ -565,83 +566,149 @@ pub(crate) async fn archive_thread(
     probe_result
 }
 
-/// Delete one thread through the documented `codex delete --force` CLI,
-/// which removes active and archived sessions alike. A dedicated reader
-/// plugin instance performs the call with no turn and no inference. A
-/// missing thread counts as deleted so cleanup replays stay idempotent.
-/// Raw session files are never touched: the harness owns the store.
+#[derive(Default)]
+struct DeleteEvidence {
+    armed: bool,
+    invalid: bool,
+    ids: BTreeSet<String>,
+}
+
+impl DeleteEvidence {
+    fn record(&mut self, params: &Value) -> bool {
+        if !self.armed || self.invalid {
+            return false;
+        }
+        let id = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .filter(|id| eliot_plugin::turn_readback::is_native_uuid(id));
+        let Some(id) = id else {
+            self.invalid = true;
+            return true;
+        };
+        if self.ids.contains(id) {
+            return false;
+        }
+        if self.ids.len() == MAX_DELETE_NOTICES {
+            self.invalid = true;
+        } else {
+            self.ids.insert(id.to_owned());
+        }
+        true
+    }
+}
+
+fn delete_unknown() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "Codex thread/delete exact outcome is unproved; no replay",
+    )
+}
+
+fn delete_refused(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::NativeDeleteRefused, message)
+}
+
+/// Use the same initialized, pinned connection for store proof, deletion and
+/// notices. A reply alone is not a receipt for any descendant, and an error
+/// after dispatch does not prove that permanent native effects were absent.
 pub(crate) async fn delete_thread(
     launch: NativeLaunch,
     binding: &NativeStoreBinding,
     thread_id: String,
     metadata_secrets: &[String],
-) -> Result<()> {
-    if thread_id.is_empty() || thread_id.len() > 512 || thread_id.chars().any(char::is_control) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Codex thread delete reference is invalid",
-        ));
-    }
+    diagnostic_secrets: &[String],
+) -> Result<eliot_plugin::protocol::NativeDeleteEvidence> {
     if !eliot_plugin::turn_readback::is_native_uuid(&thread_id) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Codex thread delete needs a UUID thread reference",
-        ));
+        return Err(delete_refused("Codex thread delete requires an exact UUID"));
     }
-    verify_archive_scope(binding)?;
-    let policy = SecretPolicy::new(metadata_secrets.iter().cloned());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs the owned Codex thread-delete child."
-    )]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This command deletes one retained Codex thread."
-    )]
-    let mut command = tokio::process::Command::new(&launch.program);
-    command
-        .args(["delete", "--force"])
-        .arg(&thread_id)
-        .envs(launch.environment.iter().map(|(name, value)| (name, value)))
-        .current_dir(&launch.cwd);
-    let outcome = eliot_plugin::native_cli::run_bounded_status(
-        command,
-        MAX_DELETE_BYTES,
-        Instant::now() + DELETE_TIMEOUT,
-        &BoundedReadLabels {
-            start: "Codex thread delete could not start",
-            deadline: "Codex thread delete did not finish before its deadline",
-            unreadable: "Codex thread delete output was unreadable",
-            status: "Codex thread delete did not return a status",
-        },
-        &policy,
-    )
-    .await
-    .map_err(|error| {
-        if error.code == ErrorCode::NativeSpawn
-            && error.message.as_str() != "Codex thread delete could not start"
-        {
-            // Deadline: the delete may have taken effect.
-            Error::new(ErrorCode::Unknown, (*error.message).clone())
-        } else if error.code == ErrorCode::NativeReadback {
-            Error::new(ErrorCode::Unknown, (*error.message).clone())
-        } else {
-            error
+    verify_archive_scope(binding).map_err(|error| delete_refused(*error.message))?;
+    let cwd = launch.cwd.clone();
+    let launch = pinned_launch_for_binding(&launch, binding)
+        .map_err(|error| delete_refused(*error.message))?;
+    let (evidence, mut notices) = watch::channel(DeleteEvidence::default());
+    let (mut probe, drainer, initialized) = start_read_only_native(|| {
+        initialize_reader_attempt(
+            &launch,
+            metadata_secrets,
+            diagnostic_secrets,
+            false,
+            Some(&evidence),
+        )
+    })
+    .await?;
+    let mut retain_partial = false;
+    let result = async {
+        let client = probe.client();
+        let deadline = Instant::now() + DELETE_TIMEOUT;
+        timeout_at(
+            deadline,
+            verify_initialized_store(&client, &initialized, binding, &cwd, metadata_secrets),
+        )
+        .await
+        .map_err(|_| delete_refused("Codex native store verification timed out before delete"))?
+        .map_err(|error| delete_refused(*error.message))?;
+        evidence.send_modify(|state| state.armed = true);
+        drop(evidence); // Only the native drainer owns the sender after arming.
+        retain_partial = true;
+        let response = client
+            .call("thread/delete", json!({"threadId": &thread_id}), deadline)
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::NativeNotDispatched
+                    || error.failure_where.as_deref()
+                        == Some("plugin.codex.native.response.method_not_found")
+                {
+                    retain_partial = false;
+                    delete_refused("Codex thread/delete did not dispatch a supported operation")
+                } else {
+                    // The supported server does not send any delete notices
+                    // with a negative application reply. Contradictory data is not proof.
+                    retain_partial = error.code != ErrorCode::NativeRejected;
+                    delete_unknown()
+                }
+            })?;
+        if !response.as_object().is_some_and(|body| body.is_empty()) {
+            retain_partial = false;
+            return Err(delete_unknown());
         }
-    })?;
-    if outcome.success {
-        return Ok(());
+        // On rust-v0.175.0 the required root notice is sent after its
+        // descendants. Absence from the observed set is never proof.
+        let state = timeout_at(
+            deadline,
+            notices.wait_for(|state| state.invalid || state.ids.contains(&thread_id)),
+        )
+        .await
+        .map_err(|_| delete_unknown())?
+        .map_err(|_| delete_unknown())?;
+        if state.invalid {
+            return Err(delete_unknown());
+        }
+        Ok(())
     }
-    if outcome
-        .stderr
-        .contains("No active or archived session found")
+    .await;
+    let cleanup = finish_reader(&mut probe, Some(drainer)).await;
+    let evidence = notices.borrow();
+    if evidence.invalid
+        || (result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::NativeDeleteRefused)
+            && !evidence.ids.is_empty())
     {
-        return Ok(());
+        return Err(delete_unknown());
     }
-    Err(Error::new(
-        ErrorCode::NativeDeleteFailed,
-        "Codex thread delete did not confirm the session",
-    ))
+    let deleted = result.is_ok() && cleanup.is_ok();
+    if !deleted && (!retain_partial || evidence.ids.is_empty()) {
+        cleanup?;
+        result?;
+        return Err(delete_unknown());
+    }
+    let deleted_native_refs: Vec<_> = evidence.ids.iter().cloned().collect();
+    reject_secrets(&json!(&deleted_native_refs), metadata_secrets).map_err(|_| delete_unknown())?;
+    Ok(eliot_plugin::protocol::NativeDeleteEvidence {
+        deleted,
+        deleted_native_refs,
+    })
 }
 
 fn archive_acknowledgement(response: &Value, metadata_secrets: &[String]) -> Result<()> {
@@ -1361,6 +1428,7 @@ pub(crate) async fn start_initialized_reader_with_experimental_api(
             metadata_secrets,
             diagnostic_secrets,
             experimental_api,
+            None,
         )
     };
     start_read_only_native(attempt).await
@@ -1371,8 +1439,10 @@ async fn initialize_reader_attempt(
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
     experimental_api: bool,
+    delete_evidence: Option<&watch::Sender<DeleteEvidence>>,
 ) -> Result<StartupAttempt<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)>> {
-    let (mut native, drainer, native_frame_seen) = spawn_reader(launch, diagnostic_secrets).await?;
+    let (mut native, drainer, native_frame_seen) =
+        spawn_reader(launch, diagnostic_secrets, delete_evidence.cloned()).await?;
     let client = native.client();
     let mut initialize_response_received = false;
     let mut initialize_request_failed = false;
@@ -1427,6 +1497,7 @@ async fn initialize_reader_attempt(
 async fn spawn_reader(
     launch: &NativeLaunch,
     diagnostic_secrets: &[String],
+    delete_evidence: Option<watch::Sender<DeleteEvidence>>,
 ) -> Result<(NativeProcess, JoinHandle<()>, Arc<AtomicBool>)> {
     let mut native = NativeProcess::spawn(
         NativeLaunch {
@@ -1458,16 +1529,24 @@ async fn spawn_reader(
     let drainer = tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             task_native_frame_seen.store(true, Ordering::Release);
-            if let NativeFrame::Request { id, method, params } = frame {
-                // A reader never services auth refresh, approvals or tool requests.
-                let _ = client
-                    .reject_unsupported_request(
-                        id,
-                        &method,
-                        &params,
-                        Instant::now() + CLEANUP_TIMEOUT,
-                    )
-                    .await;
+            match frame {
+                NativeFrame::Request { id, method, params } => {
+                    // A reader never services auth refresh, approvals or tool requests.
+                    let _ = client
+                        .reject_unsupported_request(
+                            id,
+                            &method,
+                            &params,
+                            Instant::now() + CLEANUP_TIMEOUT,
+                        )
+                        .await;
+                }
+                NativeFrame::Notification { method, params } if method == "thread/deleted" => {
+                    if let Some(evidence) = &delete_evidence {
+                        evidence.send_if_modified(|state| state.record(&params));
+                    }
+                }
+                _ => {}
             }
         }
     });

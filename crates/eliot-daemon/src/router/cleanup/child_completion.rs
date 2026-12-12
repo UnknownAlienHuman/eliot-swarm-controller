@@ -225,6 +225,7 @@ impl Router {
                     plan_id: plan_id.to_owned(),
                     created_at: now_ms(),
                     items: vec![CleanupCandidate {
+                        native_cascade: None,
                         stopped_retirement: None,
                         artifact,
                         bytes: None,

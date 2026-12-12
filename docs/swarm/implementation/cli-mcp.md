@@ -442,7 +442,14 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm detach <AGENT>` — logically detach a retired observer binding from an Agent generation.
 - `swarm stop <AGENT>` — stop an Agent.
 - `swarm archive <AGENT>` — hide an idle or ended (stopped, failed or lost) Agent tree.
-- `swarm delete <AGENT>` — delete stopped or failed Agent tree records after custody drains, preserving files.
+- `swarm delete <AGENT>` — delete stopped or failed Agent tree records after custody drains.
+  When the frozen native store can cascade permanent deletion, the Owner must explicitly use
+  `swarm delete <AGENT> --native-subtree <GENERATION>` (RPC: `native_subtree: true` and
+  `native_subtree_generation: <GENERATION>`). This also authorizes
+  native spawned sessions that were not observed by Swarm. The exact known child artifacts
+  are reserved with the root and only individually confirmed effects are recorded as removed.
+  Manager, automatic, and ordinary artifact cleanup cannot implicitly authorize that cascade.
+  An unknown effect is not retried through another mechanism.
 
 **hierarchy**
 - `swarm reparent --parent <MANAGER> --generation <GENERATION> --parent-generation <PARENT_GENERATION> [AGENT]` — move one Agent subtree, or all children, to another manager (Owner only).

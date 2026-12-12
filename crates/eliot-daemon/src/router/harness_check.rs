@@ -54,7 +54,13 @@ impl HarnessCheckCleanupScan {
     fn page(&mut self, store: &eliot_store::Store, max: usize) -> Result<Option<Vec<String>>> {
         let (page, cursor, more) =
             store.list_harness_check_agents(self.after.as_deref(), CLEANUP_CANDIDATE_PAGE)?;
-        let mut orphans: Vec<_> = page.into_iter().map(|agent| agent.id).collect();
+        let mut orphans: Vec<_> = page
+            .into_iter()
+            // A retained native subtree needs Owner consent, not another
+            // periodic automatic delete attempt or an orphan admission block.
+            .filter(|agent| !super::cleanup::needs_owner_native_subtree(agent))
+            .map(|agent| agent.id)
+            .collect();
         self.found |= !orphans.is_empty();
         if orphans.len() > max {
             orphans.truncate(max);
@@ -1020,6 +1026,8 @@ impl Router {
             }
         }
         let request = eliot_core::api::AgentDeleteRequest {
+            native_subtree: false,
+            native_subtree_generation: None,
             id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
@@ -1050,7 +1058,7 @@ impl Router {
                     )?;
                     self.publish_locked(&closed);
                 }
-                store.inspect_agent_delete(id, agent, now_ms())
+                store.inspect_agent_delete(id, agent, None, now_ms())
             };
             match inspected {
                 Ok(_) => break,

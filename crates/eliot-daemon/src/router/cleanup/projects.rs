@@ -44,6 +44,7 @@ impl Router {
                 Err(error) => ("keep", error.code.as_str().to_owned()),
             };
             items.push(CleanupCandidate {
+                native_cascade: None,
                 stopped_retirement: None,
                 artifact: ArtifactView {
                     reconciliation: None,

@@ -70,18 +70,39 @@ enum CleanupRemoval {
     Removed(u64),
     AlreadyAbsent,
     NativeSessionsDeleted,
+    NativeCascade {
+        confirmed: Vec<String>,
+        complete: bool,
+    },
 }
 
 impl CleanupRemoval {
     fn outcome(self, artifact_id: &str) -> CleanupItemOutcome {
-        let (bytes_reclaimed, reason) = match self {
-            Self::Removed(bytes) => (bytes, None),
-            Self::AlreadyAbsent => (0, Some("already_absent".to_owned())),
-            Self::NativeSessionsDeleted => (0, Some("native_session_deleted".to_owned())),
+        let (bytes_reclaimed, reason, native_effects, complete) = match self {
+            Self::Removed(bytes) => (bytes, None, Vec::new(), true),
+            Self::AlreadyAbsent => (0, Some("already_absent".to_owned()), Vec::new(), true),
+            Self::NativeSessionsDeleted => (
+                0,
+                Some("native_session_deleted".to_owned()),
+                Vec::new(),
+                true,
+            ),
+            Self::NativeCascade {
+                confirmed,
+                complete,
+            } => {
+                let reason = if complete {
+                    "native_session_deleted"
+                } else {
+                    "native_cascade_unproved"
+                };
+                (0, Some(reason.to_owned()), confirmed, complete)
+            }
         };
         CleanupItemOutcome {
+            native_effects,
             artifact_id: artifact_id.to_owned(),
-            outcome: "removed".to_owned(),
+            outcome: if complete { "removed" } else { "unknown" }.to_owned(),
             reason,
             detail: None,
             bytes_reclaimed,
@@ -2216,6 +2237,7 @@ impl Router {
         } else {
             for item in artifacts {
                 let mut candidate = CleanupCandidate {
+                    native_cascade: None,
                     stopped_retirement: None,
                     artifact: item.artifact,
                     bytes: None,
@@ -2454,6 +2476,7 @@ impl Router {
         deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
+            native_cascade: None,
             stopped_retirement: None,
             artifact,
             bytes: None,
@@ -2540,6 +2563,15 @@ impl Router {
                 });
                 if !supported {
                     candidate.reason = "no_native_archive".to_owned();
+                    return Ok(false);
+                }
+                if agent.as_ref().is_some_and(needs_owner_native_subtree) {
+                    candidate.verdict = "failed".to_owned();
+                    candidate.reason = ErrorCode::NativeDeleteRefused.as_str().to_owned();
+                    candidate.detail = Some(
+                        "Use the explicit Owner Agent delete with native subtree authorization."
+                            .to_owned(),
+                    );
                     return Ok(false);
                 }
                 candidate.reason = if agent.is_some_and(|agent| {
@@ -2793,6 +2825,7 @@ impl Router {
                 continue;
             };
             let mut candidate = CleanupCandidate {
+                native_cascade: None,
                 stopped_retirement: None,
                 artifact,
                 bytes: None,
@@ -3809,8 +3842,10 @@ impl Router {
                     .any(|(session, outcome)| {
                         session.artifact.kind == ArtifactKind::NativeSession
                             && (session.verdict == "safe"
-                                || (matches!(mode, CleanupApplyMode::Bulk(_))
-                                    && session.verdict == "failed"))
+                                || (session.verdict == "failed"
+                                    && (matches!(mode, CleanupApplyMode::Bulk(_))
+                                        || session.reason
+                                            == ErrorCode::NativeDeleteRefused.as_str())))
                             && request.selects(&session.artifact.id)
                             && outcome.outcome != "removed"
                             && (matches!(mode, CleanupApplyMode::AgentTree)
@@ -3862,6 +3897,7 @@ impl Router {
             let outcome = match removal {
                 Ok(removal) => removal.outcome(&item.artifact.id),
                 Err(error) => CleanupItemOutcome {
+                    native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: (matches!(
                         item.artifact.kind,
@@ -3914,37 +3950,95 @@ impl Router {
     async fn cleanup_delete_native_sessions(
         &self,
         principal: &str,
-        artifact: &ArtifactView,
+        item: &CleanupCandidate,
         agent: &Agent,
+        automatic: bool,
     ) -> Result<CleanupRemoval> {
-        {
-            let store = self.inner.store.lock().await;
-            if !store.cleanup_authorized(principal, artifact)?
-                || !store.cleanup_agent_quiescent(artifact)?
+        let artifact = &item.artifact;
+        let prepare = async {
             {
-                return Err(Error::new(
-                    ErrorCode::AgentNotQuiescent,
-                    "native session authority changed",
-                ));
+                let store = self.inner.store.lock().await;
+                if !store.cleanup_authorized(principal, artifact)?
+                    || !store.cleanup_agent_quiescent(artifact)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::AgentNotQuiescent,
+                        "native session authority changed",
+                    ));
+                }
             }
-        }
-        let (profile, frozen_scope) = frozen_delete_profile(agent, artifact)?;
-        let sessions = {
-            self.inner
-                .store
-                .lock()
-                .await
-                .agent_native_sessions(&agent.id)?
+            let (profile, frozen_scope) = frozen_delete_profile(agent, artifact)?;
+            let sessions = {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .agent_native_sessions(&agent.id)?
+            };
+            // One frozen profile is reused for this whole list. A historical
+            // session from another store cannot be addressed by that profile,
+            // and refusal must precede even the first same-store delete.
+            require_delete_session_scopes(frozen_scope.as_deref(), &sessions)?;
+            self.check_cleanup_worker_shutdown()?;
+            Ok((profile, frozen_scope, sessions))
         };
-        // One frozen profile is reused for this whole list. A historical
-        // session from another store cannot be addressed by that profile,
-        // and refusal must precede even the first same-store delete.
-        require_delete_session_scopes(frozen_scope.as_deref(), &sessions)?;
-        self.check_cleanup_worker_shutdown()?;
-        delete_session_batch(&sessions, |scope, reference| {
-            self.inner
+        let (profile, frozen_scope, sessions) = prepare
+            .await
+            .map_err(|error| before_native_cascade_dispatch(item, error))?;
+        if let Some(scope) = frozen_scope.as_deref() {
+            let refuse = || {
+                Error::new(
+                    ErrorCode::NativeDeleteRefused,
+                    "permanent frozen-store cleanup requires exact Owner subtree authorization",
+                )
+            };
+            let expected = item
+                .native_cascade
+                .as_deref()
+                .filter(|_| principal == "owner" && !automatic)
+                .ok_or_else(refuse)?;
+            let root = native_session_reference(artifact).map_err(|_| refuse())?;
+            if sessions.as_slice() != [(scope.to_owned(), root.clone())]
+                || self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .frozen_native_delete_artifacts(agent, true)
+                    .map_err(|_| refuse())?
+                    != expected
+            {
+                return Err(refuse());
+            }
+            let evidence = self
+                .inner
                 .plugin_host
-                .delete_native_session(profile.clone(), scope, reference, agent)
+                .delete_native_session(profile, scope, &root, agent)
+                .await
+                .map_err(frozen_native_cascade_dispatch_error)?;
+            let confirmed: Vec<_> = expected
+                .iter()
+                .filter(|child| evidence.deleted_native_refs.contains(&child.native_ref))
+                .map(|child| child.native_ref.clone())
+                .collect();
+            let complete = evidence.deleted
+                && expected
+                    .iter()
+                    .all(|child| child.already_removed() || confirmed.contains(&child.native_ref));
+            return Ok(CleanupRemoval::NativeCascade {
+                complete,
+                confirmed,
+            });
+        }
+        delete_session_batch(&sessions, |scope, reference| {
+            let profile = profile.clone();
+            async move {
+                self.inner
+                    .plugin_host
+                    .delete_native_session(profile, scope, reference, agent)
+                    .await
+                    .map(|_| ())
+            }
         })
         .await?;
         Ok(CleanupRemoval::NativeSessionsDeleted)
@@ -3972,7 +4066,10 @@ impl Router {
                 "retired native store removal requires explicit Owner selection",
             ));
         }
-        let owned_path = self.require_cleanup_ownership(artifact).await?;
+        let owned_path = self
+            .require_cleanup_ownership(artifact)
+            .await
+            .map_err(|error| before_native_cascade_dispatch(item, error))?;
         if artifact.kind == ArtifactKind::Branch {
             let git = artifact
                 .git
@@ -4046,7 +4143,7 @@ impl Router {
                 && native_delete_supported(&agent.harness)
             {
                 return self
-                    .cleanup_delete_native_sessions(principal, artifact, &agent)
+                    .cleanup_delete_native_sessions(principal, item, &agent, automatic)
                     .await;
             }
             if !swarm_created_session_agent(&agent) || !native_archive_supported(&artifact.purpose)
@@ -5139,6 +5236,16 @@ fn swarm_created_session_agent(agent: &Agent) -> bool {
     !agent.observe_only && matches!(agent.origin, eliot_core::AgentOrigin::Eliot)
 }
 
+pub(super) fn needs_owner_native_subtree(agent: &Agent) -> bool {
+    let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
+    swarm_created_session_agent(agent)
+        && agent.state.is_terminal()
+        && agent.native_ref.is_some()
+        && capabilities.native_delete
+        && capabilities.native_archive
+            == Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore)
+}
+
 fn native_archive_supported(harness: &str) -> bool {
     eliot_core::api::HarnessCapabilities::of(harness)
         .native_archive
@@ -5211,6 +5318,25 @@ fn require_delete_session_scopes(
         ));
     }
     Ok(())
+}
+
+fn frozen_native_cascade_dispatch_error(error: Error) -> Error {
+    if error.code == ErrorCode::NativeDeleteRefused {
+        error
+    } else {
+        Error::new(
+            ErrorCode::Unknown,
+            "native subtree delete may have taken effect; no replay",
+        )
+    }
+}
+
+fn before_native_cascade_dispatch(item: &CleanupCandidate, error: Error) -> Error {
+    if item.native_cascade.is_some() {
+        Error::new(ErrorCode::NativeDeleteRefused, *error.message)
+    } else {
+        error
+    }
 }
 
 /// A later pre-effect refusal proves only that call did not delete anything. Earlier
@@ -5325,6 +5451,7 @@ impl Router {
     /// `cleanup_remove` stays as the second gate.
     async fn classify_retirement_artifact(&self, artifact: ArtifactView) -> CleanupCandidate {
         let mut candidate = CleanupCandidate {
+            native_cascade: None,
             stopped_retirement: None,
             artifact,
             bytes: None,
@@ -5471,6 +5598,7 @@ impl Router {
             let outcome = match self.cleanup_remove("owner", item, &apply, false).await {
                 Ok(removal) => removal.outcome(&item.artifact.id),
                 Err(error) => CleanupItemOutcome {
+                    native_effects: Vec::new(),
                     artifact_id: item.artifact.id.clone(),
                     detail: None,
                     outcome: if error.code == ErrorCode::Unknown {

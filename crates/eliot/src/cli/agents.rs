@@ -1596,6 +1596,7 @@ pub(crate) fn swarm_wait_exit_code(response: &SwarmWaitResponse) -> u8 {
 pub(crate) async fn run_tree_change(
     agent: String,
     archived: Option<bool>,
+    native_subtree: Option<i64>,
     data_dir: PathBuf,
     json_output: bool,
     id: Option<String>,
@@ -1609,6 +1610,9 @@ pub(crate) async fn run_tree_change(
     let mut params = json!({"id":id,"agent":agent});
     if let Some(archived) = archived {
         params["archived"] = json!(archived);
+    } else if let Some(generation) = native_subtree {
+        params["native_subtree"] = json!(true);
+        params["native_subtree_generation"] = json!(generation);
     }
     let value: Value = crate::cli::support::call_typed(&data_dir, method, &params)
         .await

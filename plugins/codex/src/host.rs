@@ -2692,11 +2692,8 @@ impl CodexPlugin {
         Ok(json!({"archived": true}))
     }
 
-    /// Delete one thread through the documented `codex delete` CLI. A
-    /// dedicated reader plugin instance performs the call with no turn and
-    /// no inference; raw session files are never touched. A missing thread
-    /// counts as deleted so cleanup replays stay idempotent. Used by Swarm
-    /// cleanup for terminal Swarm-created Codex Agents.
+    /// Delete from the exact frozen store through a dedicated app-server reader.
+    /// It performs no turn or inference and never opens raw session files to delete them.
     async fn native_delete(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
             self.session.is_some() || self.failed_start.is_some(),
@@ -2707,13 +2704,26 @@ impl CodexPlugin {
         let profile = &params.profile;
         ensure_reader_harness(profile, "codex", "Codex", "native.delete")?;
         let environment = params.target_environment.unwrap_or_else(|| json!({}));
-        let (launch, _, metadata_secrets) = self.reader_launch(profile, &environment)?;
+        let (launch, diagnostic_secrets, metadata_secrets) =
+            self.reader_launch(profile, &environment)?;
         let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
             Error::new(ErrorCode::ProfileError, "delete requires a frozen profile")
         })?)?;
-        crate::discovery::delete_thread(launch, &binding, params.native_ref, &metadata_secrets)
-            .await?;
-        Ok(json!({"deleted": true}))
+        if params.native_scope.as_deref() != Some(binding.native_scope.as_str()) {
+            return Err(Error::new(
+                ErrorCode::NativeDeleteRefused,
+                "Codex delete scope differs from the retained native store",
+            ));
+        }
+        let evidence = crate::discovery::delete_thread(
+            launch,
+            &binding,
+            params.native_ref,
+            &metadata_secrets,
+            &diagnostic_secrets,
+        )
+        .await?;
+        Ok(json!(evidence))
     }
 
     fn reader_launch(

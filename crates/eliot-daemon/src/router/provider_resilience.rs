@@ -566,6 +566,7 @@ impl Router {
                         shutdown.clone(),
                     )
                     .await
+                    && error.code != ErrorCode::NativeDeleteRefused
                 {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
@@ -680,6 +681,8 @@ impl Router {
             return Ok(());
         }
         let request = eliot_core::api::AgentDeleteRequest {
+            native_subtree: false,
+            native_subtree_generation: None,
             id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
@@ -721,7 +724,7 @@ impl Router {
                             )?;
                             self.publish_locked(&closed);
                         }
-                        store.inspect_agent_delete(id, agent, now_ms())
+                        store.inspect_agent_delete(id, agent, None, now_ms())
                     })
             };
             match inspected {
