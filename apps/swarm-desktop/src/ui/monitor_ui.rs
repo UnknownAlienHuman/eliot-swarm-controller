@@ -544,26 +544,11 @@ impl DesktopApp {
         if tree.is_some() {
             self.monitor.tree_started_ms = Some(now + (delay_ms + spacing_ms) as i64);
         }
-        let cached = self.monitor.data.detail.as_ref().map(|detail| {
-            (
-                detail.read.agent.agent.id.clone(),
-                detail.read.agent.agent.generation,
-            )
-        });
-        let current = selected.as_ref().and_then(|id| {
-            self.monitor
-                .data
-                .rows
-                .iter()
-                .find(|row| &row.id == id)
-                .map(|row| row.generation)
-        });
-        let detail_full = std::mem::take(&mut self.monitor.detail_due)
-            || selected.as_ref().is_some_and(|id| {
-                cached.as_ref().is_none_or(|(cached_id, generation)| {
-                    cached_id != id || current.is_some_and(|current| current != *generation)
-                })
-            });
+        let detail_due = std::mem::take(&mut self.monitor.detail_due);
+        let cached_detail_generation = self
+            .monitor
+            .data
+            .cached_detail_generation(selected.as_deref(), detail_due);
         let filter = match &tree {
             Some(root) if self.monitor.data.tree.root.as_ref() == Some(root) => {
                 monitor::tree_filter(self.monitor.data.tree.agents())
@@ -574,7 +559,7 @@ impl DesktopApp {
         let plan = monitor::RefreshPlan {
             fleet,
             selected,
-            detail_full,
+            cached_detail_generation,
             stopped: self.monitor.data.wants_stopped(),
             attention_cursor: self.monitor.data.attention_cursor,
             losses: if fleet {
