@@ -1521,6 +1521,12 @@ impl Monitor {
             let key = (report.agent.clone(), report.generation);
             match report.phase.as_str() {
                 "incident" => {
+                    if self.detail.as_ref().is_some_and(|cached| {
+                        let agent = &cached.read.agent.agent;
+                        agent.id == report.agent && agent.generation > report.generation
+                    }) {
+                        continue;
+                    }
                     self.incidents.insert(
                         key,
                         Incident {
@@ -1760,6 +1766,16 @@ impl Monitor {
             }
         };
         let identity = &read.agent.agent;
+        // Positive Agent readback is enough to retire older incident entries;
+        // a missing row, failed read or absent recovery event is not.
+        if self.detail.as_ref().is_none_or(|cached| {
+            let previous = &cached.read.agent.agent;
+            previous.id != identity.id || previous.generation < identity.generation
+        }) {
+            self.incidents.retain(|(id, generation), _| {
+                id != &identity.id || *generation >= identity.generation
+            });
+        }
         // Its samples feed the same history as a fleet row's, so Details ›
         // Activity & resources has them without the Agents page.
         if let ObservationView::Data(data) = &read.agent.observation {
@@ -2263,6 +2279,52 @@ mod monitor_detail_refresh_tests {
             panic!("expected agent detail fixture");
         };
         monitor.take_detail(*detail, at);
+    }
+
+    #[test]
+    fn current_detail_retires_only_older_incidents_for_that_agent() {
+        fn report(agent: &str, generation: i64, phase: &str) -> AttentionReport {
+            AttentionReport {
+                agent: agent.to_owned(),
+                generation,
+                incident_id: format!("{agent}-{generation}"),
+                phase: phase.to_owned(),
+                reason: "fixture".to_owned(),
+                code_progress_at: None,
+            }
+        }
+
+        let mut monitor = Monitor::default();
+        monitor.take_attention(AttentionRead {
+            reports: vec![
+                report("fixture-agent", 7, "incident"),
+                report("fixture-agent", 8, "incident"),
+                report("fixture-agent", 9, "incident"),
+                report("another-agent", 4, "incident"),
+            ],
+            next: 4,
+        });
+        monitor.take_detail(Err("temporary read failure".to_owned()), 5);
+        assert!(monitor.incident_of("fixture-agent", 7).is_some());
+
+        apply_detail(&mut monitor, auxiliary(agent_read(8)), 10);
+        assert!(monitor.incident_of("fixture-agent", 7).is_none());
+        assert!(monitor.incident_of("fixture-agent", 8).is_some());
+        assert!(monitor.incident_of("fixture-agent", 9).is_some());
+        assert!(monitor.incident_of("another-agent", 4).is_some());
+
+        monitor.take_attention(AttentionRead {
+            reports: vec![
+                report("fixture-agent", 7, "incident"),
+                report("fixture-agent", 8, "recovery"),
+            ],
+            next: 6,
+        });
+        assert!(monitor.incident_of("fixture-agent", 7).is_none());
+        assert!(monitor.incident_of("fixture-agent", 8).is_none());
+        assert!(monitor.incident_of("fixture-agent", 9).is_some());
+        assert!(monitor.incident_of("another-agent", 4).is_some());
+        assert_eq!(monitor.attention_cursor, Some(6));
     }
 
     #[tokio::test]
