@@ -908,11 +908,7 @@ impl Store {
             let data = json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,"false_done":transition.state.false_done,
             });
-            let event = if matches!(event_kind, "task.result_change" | "task.result_no_change" | "task.result_report") {
-                super::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, &scope.task, data)?
-            } else {
-                insert_daemon_event(tx, now, event_kind, "task", None, None, data)?
-            };
+            let event = super::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
