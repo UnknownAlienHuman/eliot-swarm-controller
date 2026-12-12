@@ -15,7 +15,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::File,
-    os::windows::{ffi::OsStrExt, io::AsHandle},
+    os::windows::io::AsHandle,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -66,7 +66,6 @@ impl<'a> Lifecycle<'a> {
     }
 
     pub async fn up(&self) -> Result<Start> {
-        require_launch_context()?;
         let previous = self.state.read()?;
         let binding = self.binding()?;
         if let Some(receipt) = previous.as_ref()
@@ -123,7 +122,7 @@ impl<'a> Lifecycle<'a> {
                 self.config.server_config.as_os_str(),
             ],
             &working,
-            &environment,
+            environment,
             [input.as_handle(), log.as_handle(), log.as_handle()],
             || self.state.replace(previous.as_ref(), Some(&receipt)),
         )?;
@@ -132,11 +131,9 @@ impl<'a> Lifecycle<'a> {
             pid: native.pid,
             birth: native.birth_filetime,
         };
-        let bound = receipt.prepared(launch, identity)?;
+        let bound = receipt.bind(launch, identity)?;
         self.state.replace(Some(&receipt), Some(&bound))?;
         let _job = prepared.commit(native)?;
-        let started = bound.started(launch, identity)?;
-        self.state.replace(Some(&bound), Some(&started))?;
         Ok(Start {
             identity,
             log: log_path,
@@ -157,6 +154,8 @@ impl<'a> Lifecycle<'a> {
     }
 
     pub async fn restart(&self) -> Result<Start> {
+        // An inherited Job may reject the new nested assignment. Do not
+        // stop a working server just to probe that replacement capability.
         require_launch_context()?;
         self.down()?;
         self.up().await
@@ -182,9 +181,9 @@ fn open(binding: &Binding, receipt: &Receipt) -> Result<Option<ObservedJob>> {
     })
 }
 
-fn server_environment() -> Result<Vec<u16>> {
-    // Fixed listed variables only, sorted case-insensitively for CreateProcessW.
-    // The actual account profile is for Basalt's cache, not a harness credential.
+fn server_environment() -> Result<Vec<(String, OsString)>> {
+    // Select only runtime variables. The profile is for Basalt's cache,
+    // not a harness credential store.
     let mut entries = [
         "PATH",
         "PATHEXT",
@@ -195,26 +194,11 @@ fn server_environment() -> Result<Vec<u16>> {
         "WINDIR",
     ]
     .into_iter()
-    .filter_map(|key| env::var_os(key).map(|value| (key, value)))
-    .collect::<Vec<(&str, OsString)>>();
-    entries.push(("USERPROFILE", account_profile()?.into_os_string()));
-    entries.sort_unstable_by_key(|(key, _)| *key);
-    let mut output = Vec::new();
-    for (key, value) in entries {
-        let value: Vec<_> = value.encode_wide().collect();
-        if value.contains(&0) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "local model environment contains NUL",
-            ));
-        }
-        output.extend(
-            key.encode_utf16()
-                .chain([u16::from(b'=')])
-                .chain(value)
-                .chain([0]),
-        );
-    }
-    output.push(0);
-    Ok(output)
+    .filter_map(|key| env::var_os(key).map(|value| (key.to_owned(), value)))
+    .collect::<Vec<_>>();
+    entries.push((
+        "USERPROFILE".to_owned(),
+        account_profile()?.into_os_string(),
+    ));
+    Ok(entries)
 }

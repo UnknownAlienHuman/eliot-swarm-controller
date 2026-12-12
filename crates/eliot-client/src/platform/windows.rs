@@ -252,26 +252,16 @@ pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) ->
     ready
 }
 
-/// Start the exact image in the current console and wait for its native status.
-pub fn run_foreground_executable(
-    executable: &Path,
-    arguments: &[OsString],
-    cwd: Option<&Path>,
-    mut environment: Vec<(String, OsString)>,
-) -> Result<i32> {
-    use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, GetExitCodeProcess, INFINITE, STARTF_USESTDHANDLES,
-    };
-
-    let argv: Vec<_> = std::iter::once(executable.as_os_str())
-        .chain(arguments.iter().map(OsString::as_os_str))
-        .collect();
-    let mut command_line = windows_command_line(&argv)?;
-    let application = verbatim_file_path(executable);
-    let directory = cwd.map(verbatim_file_path);
+fn explicit_environment(mut environment: Vec<(String, OsString)>) -> Result<Vec<u16>> {
     environment.sort_by_key(|(name, _)| name.to_ascii_uppercase());
     let mut env_block = Vec::new();
     for (name, value) in environment {
+        if name.contains('\0') || value.encode_wide().any(|unit| unit == 0) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "explicit environment contains NUL",
+            ));
+        }
         env_block.extend(
             name.encode_utf16()
                 .chain([u16::from(b'=')])
@@ -283,6 +273,27 @@ pub fn run_foreground_executable(
         env_block.push(0);
     }
     env_block.push(0);
+    Ok(env_block)
+}
+
+/// Start the exact image in the current console and wait for its native status.
+pub fn run_foreground_executable(
+    executable: &Path,
+    arguments: &[OsString],
+    cwd: Option<&Path>,
+    environment: Vec<(String, OsString)>,
+) -> Result<i32> {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, GetExitCodeProcess, INFINITE, STARTF_USESTDHANDLES,
+    };
+
+    let argv: Vec<_> = std::iter::once(executable.as_os_str())
+        .chain(arguments.iter().map(OsString::as_os_str))
+        .collect();
+    let mut command_line = windows_command_line(&argv)?;
+    let application = verbatim_file_path(executable);
+    let directory = cwd.map(verbatim_file_path);
+    let env_block = explicit_environment(environment)?;
 
     let stdin = duplicate_standard_handle(STD_INPUT_HANDLE)?;
     let stdout = duplicate_standard_handle(STD_OUTPUT_HANDLE)?;

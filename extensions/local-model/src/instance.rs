@@ -20,10 +20,9 @@ pub struct Identity {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Phase {
+enum Phase {
     Intent,
-    Prepared { identity: Identity },
-    Started { identity: Identity },
+    Bound { identity: Identity },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -65,11 +64,7 @@ impl Receipt {
         &self.binding
     }
 
-    pub fn phase(&self) -> Phase {
-        self.phase
-    }
-
-    pub fn prepared(&self, launch: ulid::Ulid, identity: Identity) -> Result<Self> {
+    pub fn bind(&self, launch: ulid::Ulid, identity: Identity) -> Result<Self> {
         if self.launch()? != launch
             || self.phase != Phase::Intent
             || identity.pid == 0
@@ -78,17 +73,7 @@ impl Receipt {
             return Err(mismatch());
         }
         Ok(Self {
-            phase: Phase::Prepared { identity },
-            ..self.clone()
-        })
-    }
-
-    pub fn started(&self, launch: ulid::Ulid, identity: Identity) -> Result<Self> {
-        if self.launch()? != launch || self.phase != (Phase::Prepared { identity }) {
-            return Err(mismatch());
-        }
-        Ok(Self {
-            phase: Phase::Started { identity },
+            phase: Phase::Bound { identity },
             ..self.clone()
         })
     }
@@ -100,9 +85,7 @@ impl Receipt {
             return Err(mismatch());
         }
         match self.phase {
-            Phase::Prepared { identity } | Phase::Started { identity }
-                if identity.pid != 0 && identity.birth != 0 =>
-            {
+            Phase::Bound { identity } if identity.pid != 0 && identity.birth != 0 => {
                 Ok((self.launch()?, identity))
             }
             _ => Err(mismatch()),

@@ -16,8 +16,9 @@ pub struct ProfileSpec<'a> {
     pub output: u64,
     pub efforts: &'a [String],
     pub profile_name: &'a str,
-    pub provider_id: &'a str,
 }
+
+const BASALT_PROVIDER: &str = "basalt";
 
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorCode::Invalid, message)
@@ -34,9 +35,7 @@ fn slug(value: &str, max: usize) -> bool {
 impl ProfileSpec<'_> {
     fn server_root(&self) -> Result<&str> {
         if !slug(self.profile_name, 128)
-            || !slug(self.provider_id, 64)
-            || !self.provider_id.as_bytes()[0].is_ascii_alphanumeric()
-            || self.provider_id.len() + 1 + self.alias.len() > 256
+            || BASALT_PROVIDER.len() + 1 + self.alias.len() > 256
             || self.alias.split('/').any(str::is_empty)
             || self.alias.contains(['{', '}', '\\', '#'])
             || self
@@ -67,9 +66,9 @@ impl ProfileSpec<'_> {
             model["efforts"] = json!(self.efforts);
         }
         Ok(json!({
-            "harness":"opencode","model":format!("{}/{}", self.provider_id, self.alias),
+            "harness":"opencode","model":format!("{}/{}", BASALT_PROVIDER, self.alias),
             "local_provider":{
-                "id":self.provider_id,"package":"@ai-sdk/openai-compatible",
+                "id":BASALT_PROVIDER,"package":"@ai-sdk/openai-compatible",
                 "base_url":format!("{root}/v1"),"models":[model],
             },
         }))
@@ -173,7 +172,7 @@ fn replace_dedicated_profile(
             || existing
                 .pointer("/local_provider/id")
                 .and_then(Value::as_str)
-                != Some(spec.provider_id))
+                != Some(BASALT_PROVIDER))
     {
         return Err(Error::new(
             ErrorCode::Conflict,

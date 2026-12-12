@@ -4,13 +4,13 @@
 //! hold a second Job handle while prepare relies on last-handle close.
 
 use super::{
-    ProcessAttributes, ProcessHandleList, current_process_in_job, duplicate_inheritable_handle,
+    ProcessAttributes, ProcessHandleList, duplicate_inheritable_handle, explicit_environment,
     filetime_ticks, private_security_descriptor, process_times, recorded_process_alive,
     verified_process, windows_command_line,
 };
 use crate::io_error;
 use eliot_core::{Error, ErrorCode, Result};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -127,32 +127,19 @@ impl Prepared {
 
 /// Commit the exact launch intent immediately before process creation.
 /// Earlier validation failures must not strand an unbound intent.
-/// The explicit Windows-ordered UTF-16 environment ends with double NUL.
+/// The supplied environment is explicit, including when empty.
 pub fn prepare(
     launch: ulid::Ulid,
     executable: &Path,
     args: &[&OsStr],
     cwd: &Path,
-    environment: &[u16],
+    environment: Vec<(String, OsString)>,
     stdio: [BorrowedHandle<'_>; 3],
     commit_intent: impl FnOnce() -> Result<()>,
 ) -> Result<Prepared> {
-    if current_process_in_job()? {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "cannot establish a Job outside the creator's Job",
-        ));
-    }
-    if !environment.ends_with(&[0, 0])
-        || environment[..environment.len() - 2]
-            .windows(2)
-            .any(|pair| pair == [0, 0])
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "explicit environment block is malformed",
-        ));
-    }
+    // Let Windows apply its normal inherited supervision. The inner
+    // assignment is exact, not a request to leave an ancestor Job.
+    let environment = explicit_environment(environment)?;
     let app = wide_path(executable)?;
     let cwd = wide_path(cwd)?;
     let argv: Vec<_> = std::iter::once(executable.as_os_str())

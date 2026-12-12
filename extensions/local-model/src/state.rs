@@ -53,22 +53,26 @@ fn read_receipt(path: &Path) -> Result<Option<Receipt>> {
     }
 }
 
+fn owner_scope(owner_root: &Path, config: &Path) -> Result<(PathBuf, String)> {
+    if !owner_root.is_absolute()
+        || !config.is_absolute()
+        || !eliot_client::inherited_local_owner_context()
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "local model ownership requires a local Owner and explicit paths",
+        ));
+    }
+    let root = eliot_client::DataDir::open_existing(owner_root)?.into_path();
+    let exact_config = config
+        .canonicalize()
+        .map_err(|e| io_failure("resolve local model config", e))?;
+    Ok((root, eliot_client::identity_data_scope(&exact_config)))
+}
+
 impl State {
     pub fn lock(owner_root: &Path, config: &Path) -> Result<Self> {
-        if !owner_root.is_absolute()
-            || !config.is_absolute()
-            || !eliot_client::inherited_local_owner_context()
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "local model ownership requires a local Owner and explicit paths",
-            ));
-        }
-        let root = eliot_client::DataDir::open_existing(owner_root)?.into_path();
-        let config = config
-            .canonicalize()
-            .map_err(|e| io_failure("resolve local model config", e))?;
-        let scope = eliot_client::identity_data_scope(&config);
+        let (root, scope) = owner_scope(owner_root, config)?;
         let lock_path = root.join(format!("local-model-{scope}.lock"));
         let file = match private_new(&lock_path) {
             Ok(file) => file,
@@ -157,24 +161,8 @@ pub fn owned_log_tail(
     lines: usize,
 ) -> Result<Option<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    if !root.is_absolute()
-        || !config.is_absolute()
-        || !eliot_client::inherited_local_owner_context()
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "local model log requires the Owner's explicit paths",
-        ));
-    }
-    let root = eliot_client::DataDir::open_existing(root)?;
-    let canonical = config
-        .canonicalize()
-        .map_err(|e| io_failure("resolve local model config", e))?;
-    let name = format!(
-        "local-model-{}.json",
-        eliot_client::identity_data_scope(&canonical)
-    );
-    let receipt = root.path().join(name);
+    let (root, scope) = owner_scope(root, config)?;
+    let receipt = root.join(format!("local-model-{scope}.json"));
     let Some(record) = read_receipt(&receipt)? else {
         return Ok(None);
     };

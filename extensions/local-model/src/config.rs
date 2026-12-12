@@ -113,7 +113,6 @@ pub struct Config {
     output_limit: u64,
     efforts: Vec<String>,
     profile_name: String,
-    provider_id: String,
 }
 
 impl Config {
@@ -154,7 +153,6 @@ impl Config {
             output_limit: file.output_limit,
             efforts: file.efforts,
             profile_name: file.swarm_profile,
-            provider_id: file.backend,
         })
     }
 
@@ -177,7 +175,6 @@ impl Config {
             output: self.output_limit,
             efforts: &self.efforts,
             profile_name: &self.profile_name,
-            provider_id: &self.provider_id,
         })
     }
 }
