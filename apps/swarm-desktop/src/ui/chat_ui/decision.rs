@@ -91,7 +91,7 @@ impl DesktopApp {
             .chat
             .decisions
             .as_ref()
-            .filter(|(read, _, _)| *read == agent)
+            .filter(|(read, _, _)| self.decision_target_is_current(read))
             .map(|(_, items, _)| items.as_slice())
             .unwrap_or_default();
         let mut items: Vec<Decision<'_>> = detail
@@ -152,15 +152,16 @@ impl DesktopApp {
     /// and facts that change during a read are read on its reply. While an
     /// item shows, each detail read checks it again.
     pub(in crate::ui) fn read_decisions(&mut self, context: &ComponentContext<Self>) {
-        let (Some(agent), Some(detail), Ok(data_dir)) = (
-            self.selected_agent_id(),
-            self.chat.detail.as_ref(),
-            self.data_dir.clone(),
-        ) else {
+        let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone()) else {
             return;
         };
+        let target = ConversationTarget {
+            agent: detail.agent.clone(),
+            generation: detail.generation,
+            epoch: self.chat.epoch,
+        };
         let facts = DecisionFacts {
-            agent: agent.clone(),
+            target: target.clone(),
             pending: detail.pending.len(),
             unknown: detail.state == eliot_core::AgentState::Unknown,
             unconfirmed: self
@@ -176,13 +177,8 @@ impl DesktopApp {
             || facts.counts.iter().any(|count| *count > 0);
         if !waiting {
             self.chat.decisions = None;
-            self.chat.decisions_facts = None;
             self.chat.decisions_error = None;
-            // A read still in flight would show its items again: its
-            // reply looks once more and clears them.
-            if self.chat.decisions_reading {
-                self.chat.decisions_again = true;
-            }
+            self.invalidate_decisions();
             return;
         }
         // While the panel shows an item, every detail read checks it again:
@@ -192,12 +188,18 @@ impl DesktopApp {
             .chat
             .decisions
             .as_ref()
-            .is_some_and(|(shown, items, _)| *shown == agent && !items.is_empty());
-        if !showing && self.chat.decisions_facts.as_ref() == Some(&facts) {
+            .is_some_and(|(shown, items, _)| *shown == target && !items.is_empty());
+        let changed = self.chat.decisions_facts.as_ref() != Some(&facts);
+        if self.chat.decisions_reading {
+            if changed {
+                self.invalidate_decisions();
+            } else if showing {
+                // A shown item's revision can change without changing the counts.
+                self.chat.decisions_again = true;
+            }
             return;
         }
-        if self.chat.decisions_reading {
-            self.chat.decisions_again = true;
+        if !showing && !changed {
             return;
         }
         self.chat.decisions_facts = Some(facts);
@@ -206,8 +208,21 @@ impl DesktopApp {
             let read = client::block_on(client::owner_inbox(&data_dir, None))
                 .map(|reply| reply.items)
                 .map_err(|error| error.user_message());
-            Message::Chat(ChatMsg::DecisionsRead(agent, read))
+            Message::Chat(ChatMsg::DecisionsRead(target, read))
         });
+    }
+
+    pub(super) fn decision_target_is_current(&self, target: &ConversationTarget) -> bool {
+        target.is_current(
+            self.nav.selection.agent.as_deref(),
+            self.bound_detail().ok().map(|detail| detail.generation),
+            self.chat.epoch,
+        )
+    }
+
+    pub(super) fn invalidate_decisions(&mut self) {
+        self.chat.decisions_facts = None;
+        self.chat.decisions_again |= self.chat.decisions_reading;
     }
 
     /// Read the open Agent's goal (`goal.get`) into `chat.goal`, which the
@@ -337,7 +352,7 @@ impl DesktopApp {
         }
         // The panel reads the inbox again after any choice: a resolved item
         // leaves, and a refused one (a stale revision) shows its current one.
-        self.chat.decisions_facts = None;
+        self.invalidate_decisions();
         self.queue_reread(
             Invalidation {
                 detail: true,
@@ -727,6 +742,7 @@ impl DesktopApp {
                     .chat
                     .decisions
                     .as_ref()
+                    .filter(|(read, _, _)| self.decision_target_is_current(read))
                     .map(|(_, _, at)| crate::monitor::clock(*at))
                     .map(|at| match &self.chat.decisions_error {
                         // A failed re-read leaves the last answer, and says so.

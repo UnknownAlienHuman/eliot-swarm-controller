@@ -254,7 +254,7 @@ impl DesktopApp {
             .chat
             .decisions
             .as_ref()
-            .filter(|(read, _, _)| read == agent)
+            .filter(|(read, _, _)| read.agent == agent && self.decision_target_is_current(read))
             .and_then(|(_, items, _)| {
                 items.iter().find(|item| {
                     item.kind == eliot_core::api::OwnerInboxKind::BlockedGoal

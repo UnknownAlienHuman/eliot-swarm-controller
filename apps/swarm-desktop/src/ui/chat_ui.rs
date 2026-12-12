@@ -22,6 +22,7 @@ mod transcript;
 use super::move_ui;
 use super::*;
 use crate::chat::InputFailure;
+use crate::state::ConversationTarget;
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
@@ -67,7 +68,10 @@ pub(super) enum ChatMsg {
     /// The open Agent's goal (`goal.get`), for the Agent it was read for.
     GoalRead(String, Fallible<Option<Box<eliot_core::api::GoalView>>>),
     /// The open Agent's inbox items (`owner.inbox`), for the decision panel.
-    DecisionsRead(String, Fallible<Vec<eliot_core::api::OwnerInboxItem>>),
+    DecisionsRead(
+        ConversationTarget,
+        Fallible<Vec<eliot_core::api::OwnerInboxItem>>,
+    ),
     /// The provider holds with their scopes, for the hold strip.
     HoldsRead(String, Fallible<Vec<eliot_core::ProviderHold>>),
     /// Decide an inbox item from the decision panel: its reference, the
@@ -370,7 +374,7 @@ impl DraftAction {
 /// outcome in its history and the daemon's panel counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DecisionFacts {
-    pub(super) agent: String,
+    pub(super) target: ConversationTarget,
     pub(super) pending: usize,
     pub(super) unknown: bool,
     pub(super) unconfirmed: bool,
@@ -477,14 +481,18 @@ pub(super) struct ChatState {
     pub(super) goal_error: Option<(String, String)>,
     /// The open Agent's `owner.inbox` items (requests, unconfirmed
     /// outcomes), for the decision panel.
-    pub(super) decisions: Option<(String, Vec<eliot_core::api::OwnerInboxItem>, i64)>,
+    pub(super) decisions: Option<(
+        ConversationTarget,
+        Vec<eliot_core::api::OwnerInboxItem>,
+        i64,
+    )>,
     /// The facts the decision panel's last `owner.inbox` read was asked
     /// for: a detail refresh with the same facts reads nothing.
     pub(super) decisions_facts: Option<DecisionFacts>,
     /// That read is in flight: another request waits for its reply.
     pub(super) decisions_reading: bool,
-    /// The facts changed while the read was in flight: read again on its
-    /// reply.
+    /// A refresh arrived while the read was in flight: check once more
+    /// after its reply. Missing facts also invalidate the in-flight reply.
     pub(super) decisions_again: bool,
     /// The last `owner.inbox` read for the panel failed: what it shows is
     /// as of `decisions`' time, and it says so.
@@ -1114,12 +1122,15 @@ impl DesktopApp {
                     }
                 }
             }
-            ChatMsg::DecisionsRead(agent, read) => {
+            ChatMsg::DecisionsRead(target, read) => {
                 self.chat.decisions_reading = false;
-                if self.selected_agent_id().as_deref() == Some(agent.as_str()) {
+                // A changed decision context rejects the reply. A compatible
+                // refresh can still ask to check the shown item's revision once more.
+                let again = std::mem::take(&mut self.chat.decisions_again);
+                if self.chat.decisions_facts.is_some() && self.decision_target_is_current(&target) {
                     match read {
                         Ok(items) => {
-                            self.chat.decisions = Some((agent, items, crate::handoff::now_ms()));
+                            self.chat.decisions = Some((target, items, crate::handoff::now_ms()));
                             self.chat.decisions_error = None;
                         }
                         Err(error) => {
@@ -1130,7 +1141,7 @@ impl DesktopApp {
                         }
                     }
                 }
-                if std::mem::take(&mut self.chat.decisions_again) {
+                if again {
                     self.read_decisions(context);
                 }
             }
@@ -1146,7 +1157,7 @@ impl DesktopApp {
             ChatMsg::DecideReason(text) => self.chat.decide_reason = text,
             ChatMsg::DecisionsRecheck => {
                 // Check again reads the inbox whatever the facts.
-                self.chat.decisions_facts = None;
+                self.invalidate_decisions();
                 self.queue_reread(
                     Invalidation {
                         detail: true,
