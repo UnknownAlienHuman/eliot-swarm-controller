@@ -844,7 +844,13 @@ fn retire_deleted_root_checkout_fence_tx(
                 AND json_type(result, '$.deleted')='true'
                 AND json_type(result, '$.affected')='integer'
                 AND json_extract(result, '$.affected') >= 1)",
-        params![checkout_key, owner, generation, format_agent_id(owner), checkout_root],
+        params![
+            checkout_key,
+            owner,
+            generation,
+            format_agent_id(owner),
+            checkout_root
+        ],
     )
     .map_err(sql_error!())?;
     Ok(())
