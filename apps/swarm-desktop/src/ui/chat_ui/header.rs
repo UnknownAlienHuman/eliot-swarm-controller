@@ -246,7 +246,7 @@ impl DesktopApp {
             Some(branch) => format!("{place} \u{b7} {branch}"),
             None => place,
         };
-        let goal_read = self.chat.goal.as_ref().filter(|(read, _)| read == agent);
+        let goal_read = self.shown_goal(agent);
         // A blocked Goal's audit cycles (A10): the last cycle of its
         // `owner.inbox` item's history, of the project policy's
         // `budget.max_audits`.
@@ -264,24 +264,17 @@ impl DesktopApp {
             .and_then(|item| item.audit_history.as_deref())
             .and_then(|history| history.iter().map(|entry| entry.cycle).max())
             .zip(detail.map(|detail| self.settings.max_audits_of(&detail.project)));
-        let goal = goal_read
-            .and_then(|(_, goal)| goal.as_ref())
-            .and_then(|goal| goal_words(goal, audit));
+        let goal = goal_read.flatten().and_then(|goal| goal_words(goal, audit));
         // With no goal set, the first message is the objective (brand book
         // §9.1; `default_goal_objective`, A11), shown on the Goal button.
         let objective = goal_read
-            .filter(|(_, goal)| goal.is_none())
+            .filter(Option::is_none)
             .and(detail)
             .and_then(|detail| detail.default_goal_objective.as_deref())
             .and_then(crate::nav::title);
         // Unknown until a read succeeds: shown as unknown, never as "no goal".
         let goal_unknown = goal_read.is_none().then(|| {
-            if self
-                .chat
-                .goal_error
-                .as_ref()
-                .is_some_and(|(id, _)| id == agent)
-            {
+            if self.shown_goal_error(agent).is_some() {
                 GoalUnknown::Failed
             } else {
                 GoalUnknown::NotRead

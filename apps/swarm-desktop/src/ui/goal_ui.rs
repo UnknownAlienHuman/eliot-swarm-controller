@@ -258,10 +258,8 @@ impl DesktopApp {
         // No goal was ever set (a cleared one is not seeded again): the
         // daemon's default objective, the first linked input.
         let unset = self
-            .chat
-            .goal
-            .as_ref()
-            .is_some_and(|(id, goal)| *id == open.agent && goal.is_none());
+            .shown_goal(&open.agent)
+            .is_some_and(|goal| goal.is_none());
         if unset {
             return Draft {
                 text: self
@@ -279,14 +277,8 @@ impl DesktopApp {
     /// The open dialog's goal: none while it is read, `Some(None)` with no
     /// goal (a cleared one included).
     fn dialog_goal(&self, agent: &str) -> Option<Option<&GoalView>> {
-        self.chat
-            .goal
-            .as_ref()
-            .filter(|(id, _)| id == agent)
-            .map(|(_, goal)| {
-                goal.as_ref()
-                    .filter(|goal| goal.status != GoalStatus::Cleared)
-            })
+        self.shown_goal(agent)
+            .map(|goal| goal.filter(|goal| goal.status != GoalStatus::Cleared))
     }
 
     pub(super) fn goal_update(&mut self, msg: GoalMsg, context: &ComponentContext<Self>) {
@@ -388,11 +380,7 @@ impl DesktopApp {
         // While no daemon answers, no read runs: the goal shown is not
         // confirmed, as after a failed read.
         let read_error = self
-            .chat
-            .goal_error
-            .as_ref()
-            .filter(|(id, _)| *id == open.agent)
-            .map(|(_, error)| error.as_str())
+            .shown_goal_error(&open.agent)
             .or_else(|| self.daemon_down().then_some("Swarm is not running"));
         let context_line = match (goal, read_error) {
             (None, Some(error)) => Some(format!("The goal could not be read: {error}")),
