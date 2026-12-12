@@ -204,18 +204,104 @@ impl TriggerAdmission<'_> {
     }
 }
 
-fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
-    let evidence: Option<(String, Option<String>)> = tx
+enum DirectTaskBirth {
+    Untracked,
+    Unknown,
+    Proven(Box<core::EventCause>),
+}
+
+fn direct_task_birth(tx: &Transaction<'_>, task: &str) -> Result<DirectTaskBirth> {
+    let receipt: Option<String> = tx
         .query_row(
-            "SELECT source, cause FROM events WHERE seq=?1",
+            "SELECT receipt FROM task_admissions
+               WHERE id=?1 AND task_id=?1 AND principal='trigger' AND method='task.create'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some(raw) = receipt else {
+        // Only direct trigger creation is in scope. This does not claim to
+        // know the origin of any other kind of Task.
+        return Ok(DirectTaskBirth::Untracked);
+    };
+    let cause = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|mut receipt| {
+            if receipt["id"].as_str() != Some(task) || receipt["task_id"].as_str() != Some(task) {
+                return None;
+            }
+            serde_json::from_value::<core::EventCause>(receipt.get_mut("_trigger_origin")?.take())
+                .ok()
+        })
+        .filter(|cause| {
+            cause.command_id == task && !cause.trigger_path.is_empty() && cause.validate().is_ok()
+        });
+    Ok(cause.map_or(DirectTaskBirth::Unknown, |cause| {
+        DirectTaskBirth::Proven(Box::new(cause))
+    }))
+}
+
+pub(super) fn insert_task_completion_event(
+    tx: &Transaction<'_>,
+    now: i64,
+    kind: &str,
+    task: &str,
+    data: Value,
+) -> Result<Event> {
+    let mut event = insert_task_event(tx, now, kind, data)?;
+    if let DirectTaskBirth::Proven(cause) = direct_task_birth(tx, task)? {
+        annotate_new_event_cause_tx(tx, &mut event, *cause)?;
+    }
+    Ok(event)
+}
+
+fn completion_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
+    let task = match kind {
+        "task.done" => match (data.get("task_id"), data.pointer("/scope/task")) {
+            (Some(left), Some(right)) if left == right => left.as_str(),
+            (Some(value), None) | (None, Some(value)) => value.as_str(),
+            _ => None,
+        },
+        "task.step_merged" => data["task_id"].as_str(),
+        _ => None,
+    }?;
+    validate_ulid(task).ok().map(|_| task)
+}
+
+fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
+    let evidence: Option<(String, Option<String>, String, String)> = tx
+        .query_row(
+            "SELECT source,cause,kind,
+                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.step_merged') THEN data ELSE '' END
+             FROM events WHERE seq=?1",
             [seq],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sql_error!())?;
     match evidence {
-        Some((_, None)) => Ok(Vec::new()),
-        Some((source, Some(raw))) => {
+        Some((source, None, kind, data)) => {
+            if source == "daemon" && matches!(kind.as_str(), "task.done" | "task.step_merged") {
+                let data: Value = serde_json::from_str(&data).map_err(|_| {
+                    Error::new(ErrorCode::HistoryGap, "unreadable Task completion history")
+                })?;
+                let task = completion_task(&kind, &data).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::HistoryGap,
+                        "Task completion has no exact identity",
+                    )
+                })?;
+                if !matches!(direct_task_birth(tx, task)?, DirectTaskBirth::Untracked) {
+                    return Err(Error::new(
+                        ErrorCode::HistoryGap,
+                        "trigger-created Task completion has no retained causal proof",
+                    ));
+                }
+            }
+            Ok(Vec::new())
+        }
+        Some((source, Some(raw), _, _)) => {
             let cause = serde_json::from_str::<core::EventCause>(&raw)
                 .ok()
                 .filter(|cause| {
@@ -501,4 +587,139 @@ fn hold_tx(
 
 fn wait_subject(trigger_id: &str) -> String {
     format!("trigger:{trigger_id}")
+}
+
+#[cfg(test)]
+mod task_completion_cause_tests {
+    use super::*;
+    use eliot_core::api::{TaskMutationResponse, TaskStatus};
+
+    #[test]
+    fn completion_inherits_only_valid_direct_birth_without_changing_typed_replay() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE task_admissions(id TEXT PRIMARY KEY,principal TEXT,method TEXT,
+                 digest BLOB,task_id TEXT,receipt TEXT,created_at INTEGER);
+             CREATE TABLE commands(id TEXT);
+             CREATE TABLE writes(id TEXT);
+             CREATE TABLE completion_digests(id TEXT);
+             CREATE TABLE events(seq INTEGER PRIMARY KEY,ts INTEGER,kind TEXT,family TEXT,
+                 agent TEXT,generation INTEGER,source TEXT,native_id TEXT,cursor TEXT,
+                 payload_digest BLOB,data TEXT,subject TEXT,cause TEXT);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        let task = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let cause = core::EventCause {
+            command_id: task.into(),
+            rule: None,
+            depth: 0,
+            trigger_path: vec!["trigger-a".into(), "trigger-b".into()],
+            remote_call: None,
+        };
+        let response = TaskMutationResponse {
+            id: task.into(),
+            task_id: task.into(),
+            rev: 1,
+            status: TaskStatus::Queued,
+            held_reason: None,
+            plan_ready: false,
+            edit_disposition: None,
+        };
+        let mut receipt = json!(response);
+        receipt["_trigger_origin"] = json!(cause);
+        let digest = [7_u8];
+        crate::tasks::insert_task_admission_tx(
+            &tx,
+            task,
+            "trigger",
+            "task.create",
+            &digest,
+            task,
+            &receipt,
+            1,
+        )
+        .unwrap();
+        let replayed = crate::tasks::replay::<TaskMutationResponse>(
+            &tx,
+            task,
+            "trigger",
+            "task.create",
+            &digest,
+        )
+        .unwrap();
+        assert_eq!(replayed, Some(response));
+
+        let mut completion_seqs = Vec::new();
+        for (kind, data) in [
+            ("task.done", json!({"scope":{"task":task}})),
+            ("task.step_merged", json!({"task_id":task})),
+        ] {
+            let committed = insert_task_completion_event(&tx, 3, kind, task, data).unwrap();
+            assert_eq!(committed.cause.as_ref(), Some(&cause));
+            completion_seqs.push(committed.seq);
+            let path = event_trigger_path(&tx, committed.seq).unwrap();
+            assert_eq!(path, cause.trigger_path);
+            assert!(!can_follow(&path, "trigger-a"));
+            assert!(can_follow(&path, "different-trigger"));
+        }
+
+        tx.commit().unwrap();
+        let tx = db.transaction().unwrap();
+        for seq in completion_seqs {
+            assert_eq!(event_trigger_path(&tx, seq).unwrap(), cause.trigger_path);
+        }
+
+        tx.execute(
+            "UPDATE task_admissions SET receipt=json_remove(receipt, '$._trigger_origin')",
+            [],
+        )
+        .unwrap();
+        let legacy =
+            insert_task_completion_event(&tx, 4, "task.done", task, json!({"task_id":task}))
+                .unwrap();
+        assert!(legacy.cause.is_none());
+        assert_eq!(
+            event_trigger_path(&tx, legacy.seq).unwrap_err().code,
+            ErrorCode::HistoryGap
+        );
+
+        receipt["_trigger_origin"]["command_id"] = json!("wrong-firing");
+        tx.execute(
+            "UPDATE task_admissions SET receipt=?1",
+            [receipt.to_string()],
+        )
+        .unwrap();
+        let malformed =
+            insert_task_completion_event(&tx, 5, "task.step_merged", task, json!({"task_id":task}))
+                .unwrap();
+        assert!(malformed.cause.is_none());
+        assert_eq!(
+            event_trigger_path(&tx, malformed.seq).unwrap_err().code,
+            ErrorCode::HistoryGap
+        );
+
+        let unrelated = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        let ordinary = insert_task_completion_event(
+            &tx,
+            6,
+            "task.done",
+            unrelated,
+            json!({"task_id":unrelated}),
+        )
+        .unwrap();
+        assert!(ordinary.cause.is_none());
+        assert!(event_trigger_path(&tx, ordinary.seq).unwrap().is_empty());
+        let ambiguous = insert_task_event(
+            &tx,
+            7,
+            "task.done",
+            json!({"task_id":task,"scope":{"task":unrelated}}),
+        )
+        .unwrap();
+        assert_eq!(
+            event_trigger_path(&tx, ambiguous.seq).unwrap_err().code,
+            ErrorCode::HistoryGap
+        );
+    }
 }
