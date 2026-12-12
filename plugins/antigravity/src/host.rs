@@ -728,15 +728,22 @@ impl Plugin {
         let Some(initialized) = &self.initialized else {
             return Ok(Value::Null);
         };
-        let session = self.session.as_ref().or_else(|| {
-            self.task
+        let identity = match &offered.scope {
+            eliot_core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => self
+                .session
+                .as_ref()
+                .filter(|session| &session.agent == agent_id && session.generation == *generation)
+                .and_then(|session| session.runtime_agent_start_identity(&offered.start_op_id)),
+            eliot_core::ExecutionScope::TaskAttempt { .. } => self
+                .task
                 .as_ref()
                 .filter(|task| task.native.is_some())
-                .map(|task| &task.session)
-        });
-        let Some((native_scope, native_ref)) =
-            session.and_then(|session| session.runtime_start_identity(&offered.start_op_id))
-        else {
+                .and_then(|task| task.session.runtime_start_identity(&offered.start_op_id)),
+        };
+        let Some((native_scope, native_ref)) = identity else {
             return Ok(Value::Null);
         };
         Ok(json!({
