@@ -197,7 +197,7 @@ impl Router {
                     let result = match step {
                         Ok(step) if step.transport.common_dir == repository => {
                             router
-                                .advance_scheduled_publication(step, &repository, shutdown)
+                                .advance_scheduled_publication(step, &repository, shutdown.clone())
                                 .await
                         }
                         Ok(_) => Err(Error::new(
@@ -220,11 +220,44 @@ impl Router {
                             &repository,
                             hinted,
                             wake_ticket,
-                            shutdown,
+                            shutdown.clone(),
                         )
                         .await;
                     (task_id, result)
                 }
+            };
+            let result = match result {
+                Ok(Some(settled_step)) if !recovering && !publication_stopping(&shutdown) => {
+                    let next = router
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .publication_after_confirmed_push(&repository, &settled_step);
+                    match next {
+                        Ok(Some((project, candidate, ticket)))
+                            if !publication_stopping(&shutdown) =>
+                        {
+                            // Service only one more head before yielding the repository slot.
+                            let task = candidate.author.task.clone();
+                            router
+                                .start_publication(
+                                    &task,
+                                    &project,
+                                    &repository,
+                                    Some(candidate),
+                                    Some(ticket),
+                                    shutdown,
+                                )
+                                .await
+                                .map(|_| ())
+                        }
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
             };
             if let Err(error) = result {
                 // Keep the repository's journal fence. A failed operation
@@ -245,7 +278,7 @@ impl Router {
         step: TaskIntegrationStep,
         repository: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let ticket = if step.rebuild.is_some() {
             self.inner
                 .store
@@ -256,7 +289,8 @@ impl Router {
         } else {
             None
         };
-        let rebuilt_ready = self.advance_publication(step, shutdown.clone()).await?;
+        let (rebuilt_ready, possibly_settled_push) =
+            self.advance_publication(step, shutdown.clone()).await?;
         if let Some((id, ticket)) = ticket
             && rebuilt_ready
             && !publication_stopping(&shutdown)
@@ -274,18 +308,19 @@ impl Router {
                 // One continuation keeps this repository's running slot. The
                 // ordinary preflight re-verifies the Candidate and that ticket
                 // before writing a new Step.
-                self.start_publication(
-                    &task,
-                    &project,
-                    repository,
-                    Some(candidate),
-                    Some(ticket),
-                    shutdown,
-                )
-                .await?;
+                return self
+                    .start_publication(
+                        &task,
+                        &project,
+                        repository,
+                        Some(candidate),
+                        Some(ticket),
+                        shutdown,
+                    )
+                    .await;
             }
         }
-        Ok(())
+        Ok(possibly_settled_push)
     }
 
     async fn start_publication(
@@ -296,24 +331,27 @@ impl Router {
         hinted: Option<TaskPublicationCandidate>,
         wake_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let candidate = match self.inner.store.lock().await.integration_candidate(task) {
             Ok(candidate) => candidate,
-            Err(error) if publication_preflight_wait(&error) => return Ok(()),
+            Err(error) if publication_preflight_wait(&error) => return Ok(None),
             Err(error) => return Err(error),
         };
         if hinted.is_some_and(|hinted| hinted != candidate) {
-            return Ok(());
+            return Ok(None);
         }
         match self
             .prepare_publication(&candidate, project, repository, wake_ticket, &shutdown)
             .await
         {
-            Ok(Some(step)) => self.advance_publication(step, shutdown).await.map(|_| ()),
-            Ok(None) => Ok(()),
+            Ok(Some(step)) => self
+                .advance_publication(step, shutdown)
+                .await
+                .map(|(_, step)| step),
+            Ok(None) => Ok(None),
             // Only a normally scheduled preflight may record an unadmitted
             // wait; an old queue hint need not still own this queue ticket.
-            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => Ok(()),
+            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => Ok(None),
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
@@ -323,7 +361,8 @@ impl Router {
                     &candidate,
                     publication_wait_reason(&error),
                     now_ms(),
-                ),
+                )
+                .map(|()| None),
             Err(error) => Err(error),
         }
     }
@@ -378,7 +417,7 @@ impl Router {
         &self,
         mut step: TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<String>)> {
         // These are the only two immediate handoffs: merge test -> squash
         // -> planned push. The same repository keeps its running slot.
         for handoffs in 0..=2 {
@@ -390,8 +429,19 @@ impl Router {
                 .await?
             {
                 PublicationProgress::NextStep(id) => id,
-                PublicationProgress::RebuiltReady => return Ok(true),
-                PublicationProgress::Idle => break,
+                PublicationProgress::RebuiltReady => return Ok((true, None)),
+                PublicationProgress::Idle => {
+                    return Ok((
+                        false,
+                        matches!(
+                            step.phase,
+                            IntegrationPhase::PushPlanned
+                                | IntegrationPhase::PushSending
+                                | IntegrationPhase::PushUnknown
+                        )
+                        .then_some(step.id),
+                    ));
+                }
             };
             if handoffs == 2 || publication_stopping(&shutdown) {
                 break;
@@ -423,7 +473,7 @@ impl Router {
             }
             step = next;
         }
-        Ok(false)
+        Ok((false, None))
     }
 
     async fn advance_publication_step(
