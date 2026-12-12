@@ -66,11 +66,9 @@ impl<'a> Lifecycle<'a> {
     }
 
     pub async fn up(&self) -> Result<Start> {
-        let previous = self.state.read()?;
         let binding = self.binding()?;
-        if let Some(receipt) = previous.as_ref()
-            && open(&binding, receipt)?.is_some()
-        {
+        if let Some(receipt) = self.state.read()? {
+            open(&binding, &receipt)?;
             return Err(Error::new(
                 ErrorCode::AlreadyExists,
                 "this local model instance is still owned",
@@ -124,7 +122,7 @@ impl<'a> Lifecycle<'a> {
             &working,
             environment,
             [input.as_handle(), log.as_handle(), log.as_handle()],
-            || self.state.replace(previous.as_ref(), Some(&receipt)),
+            || self.state.replace(None, Some(&receipt)),
         )?;
         let native = prepared.identity();
         let identity = Identity {
@@ -147,9 +145,7 @@ impl<'a> Lifecycle<'a> {
                 "no owned local model instance; external servers are unchanged",
             )
         })?;
-        if let Some(job) = open(&self.binding()?, &receipt)? {
-            job.stop(Instant::now() + Duration::from_secs(15))?;
-        }
+        open(&self.binding()?, &receipt)?.stop(Instant::now() + Duration::from_secs(15))?;
         self.state.replace(Some(&receipt), None)
     }
 
@@ -172,7 +168,7 @@ fn require_launch_context() -> Result<()> {
     Ok(())
 }
 
-fn open(binding: &Binding, receipt: &Receipt) -> Result<Option<ObservedJob>> {
+fn open(binding: &Binding, receipt: &Receipt) -> Result<ObservedJob> {
     let (launch, identity) = receipt.bound_identity(binding)?;
     ObservedJob::open(owned_scope::Identity {
         launch,

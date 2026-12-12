@@ -5,8 +5,8 @@
 
 use super::{
     ProcessAttributes, ProcessHandleList, duplicate_inheritable_handle, explicit_environment,
-    filetime_ticks, private_security_descriptor, process_times, recorded_process_alive,
-    verified_process, windows_command_line,
+    filetime_ticks, private_security_descriptor, process_times, verified_process,
+    windows_command_line,
 };
 use crate::io_error;
 use eliot_core::{Error, ErrorCode, Result};
@@ -17,9 +17,10 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, SetLastError,
+    DuplicateHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -28,8 +29,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,11 +64,9 @@ fn wide_path(path: &Path) -> Result<Vec<u16>> {
     }
     Ok(bytes.into_iter().chain([0]).collect())
 }
-fn set_kill_on_close(job: &OwnedHandle, enabled: bool) -> Result<()> {
+fn arm_kill_on_close(job: &OwnedHandle) -> Result<()> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    if enabled {
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    }
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     // SAFETY: live Job, correctly sized initialized buffer; this module
     // creates the Job and configures no other limits or breakaway.
     if unsafe {
@@ -104,15 +103,31 @@ impl Prepared {
     }
 
     /// The caller must have committed this exact birth/name receipt. If
-    /// disarming or resuming is uncertain, persist Unknown; never retry start.
+    /// retaining the Job or resuming is uncertain, never retry this launch.
     pub fn commit(self, durable: Identity) -> Result<ObservedJob> {
         if self.identity != durable || !is_member(self.process.as_raw_handle(), &self.job)? {
             return Err(unknown("durable birth or process membership changed"));
         }
-        if set_kill_on_close(&self.job, false).is_err() {
-            // SAFETY: held fresh exact Job; never try another process or Job.
+        let mut child_reference = null_mut();
+        // SAFETY: exact held suspended child and its fresh owned Job. A
+        // wait-only, noninheritable handle in the child keeps the temporary
+        // name alive after the caller exits; it confers no Job control.
+        // Before the durable receipt no child handle is retained.
+        let retained = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.job.as_raw_handle(),
+                self.process.as_raw_handle(),
+                &mut child_reference,
+                SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        if retained == 0 || child_reference.is_null() {
+            // SAFETY: stop this fresh owned Job only; never replace a PID.
             let _ = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
-            return Err(unknown("could not disarm preparation Job"));
+            return Err(unknown("could not retain the exact Job in its leader"));
         }
         // SAFETY: this is our primary thread handle; exactly one suspension
         // is expected. Any other result may have started/effected the scope.
@@ -173,7 +188,7 @@ pub fn prepare(
             "an owned process Job already exists for this launch",
         ));
     }
-    set_kill_on_close(&job, true)?;
+    arm_kill_on_close(&job)?;
     let stdio = [
         duplicate_inheritable_handle(stdio[0].as_raw_handle())?,
         duplicate_inheritable_handle(stdio[1].as_raw_handle())?,
@@ -254,21 +269,18 @@ pub struct ObservedJob {
 }
 impl ObservedJob {
     /// Read back a complete durable birth receipt, never an unresolved launch
-    /// intent. Only an explicitly absent Job AND gone exact leader prove exit.
-    pub fn open(receipt: Identity) -> Result<Option<Self>> {
+    /// intent. A vanished name alone cannot prove that descendants drained.
+    pub fn open(receipt: Identity) -> Result<Self> {
         const JOB_QUERY_TERMINATE: u32 = 0x0004 | 0x0008;
         let name = job_name(receipt.launch);
         // SAFETY: terminated name, query and stop rights only.
         let raw = unsafe { OpenJobObjectW(JOB_QUERY_TERMINATE, 0, name.as_ptr()) };
         if raw.is_null() {
             // SAFETY: last error is the current thread's OpenJobObjectW result.
-            if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND
-                && !recorded_process_alive(receipt.pid, receipt.birth_filetime)?
-            {
-                return Ok(None);
-            }
-            return Err(unknown(
-                "recorded named Job or leader exit could not be proven",
+            let code = unsafe { GetLastError() };
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!("recorded Job cannot confirm process custody (Windows error {code})"),
             ));
         }
         // SAFETY: successful OpenJobObjectW yields a new owned handle.
@@ -278,7 +290,7 @@ impl ObservedJob {
         if !is_member(leader.raw(), &job)? {
             return Err(unknown("recorded birth is not a member of the named Job"));
         }
-        Ok(Some(Self { job }))
+        Ok(Self { job })
     }
 
     pub fn is_empty(&self) -> Result<bool> {
