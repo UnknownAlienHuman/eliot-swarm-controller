@@ -2,9 +2,10 @@
 
 use super::super::tasks::{
     InfraRetry, InfraRetryKind, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_FIXED_METHOD,
-    TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY, reset_task_aux_restarts_tx,
-    reset_task_infra_recovery_tx, task_aux_restarts_on, task_infra_custody_open_on,
-    task_infra_probe_deadline_on, task_infra_retry_on, task_result_on, write_task_infra_retry_tx,
+    TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY, TaskAdmissionOutcome, admission_response,
+    reset_task_aux_restarts_tx, reset_task_infra_recovery_tx, task_aux_restarts_on,
+    task_infra_custody_open_on, task_infra_probe_deadline_on, task_infra_retry_on, task_result_on,
+    write_task_infra_retry_tx,
 };
 use super::runtime::decode_runtime_json;
 use super::*;
@@ -169,15 +170,76 @@ impl Store {
                 "Infrastructure recovery requires the Owner",
             ));
         }
-        self.admit_task(
+        let replaying = super::super::tasks::task_control_replay_active(&self.connection)?;
+        self.commit_infra_fixed(principal, request, secrets, now, !replaying)
+    }
+
+    pub(crate) fn replay_secret_scan_infra_fixed(
+        &mut self,
+        request: &TaskInfraFixedRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        request.validate()?;
+        self.commit_infra_fixed("owner", request, secrets, now, true)
+    }
+
+    fn commit_infra_fixed(
+        &mut self,
+        principal: &str,
+        request: &TaskInfraFixedRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+        scan_retry: bool,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let admission = self.task_admission(
             principal,
             &request.id,
             TASK_INFRA_FIXED_METHOD,
             request,
             secrets,
             now,
-            |tx| recover_task_infra_tx(tx, request, None, now),
-        )
+        )?;
+        self.ensure_committed_reads()?;
+        if let Some(response) = admission.replay_on(&self.connection)? {
+            return Ok(Change::without_events(response));
+        }
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, _| {
+                let mut event_kind = TASK_INFRA_FIXED_METHOD;
+                let response = if scan_retry {
+                    let state = load_task_execution_state_on(tx, &request.task_id)?;
+                    if state.held_reason.as_deref() == Some("infra:secret_scan") {
+                        if state.rev != request.expected_rev {
+                            return Err(Error::new(
+                                ErrorCode::StaleRevision,
+                                "Task revision changed before scan retry",
+                            ));
+                        }
+                        super::super::check_runs::reserve_local_secret_scan_retry_tx(
+                            tx,
+                            &state,
+                            "infra:secret_scan",
+                            &request.id,
+                        )?;
+                        event_kind = "task.secret_scan_retry_requested";
+                        task_infra_response(tx, request)?
+                    } else {
+                        recover_task_infra_tx(tx, request, None, now)?
+                    }
+                } else {
+                    recover_task_infra_tx(tx, request, None, now)?
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    receipt: admission_response(&response)?,
+                    response,
+                    event_kind,
+                    events: Vec::new(),
+                    requeue: false,
+                })
+            })
+        })
     }
 
     pub fn due_task_infra_probe(&self, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {

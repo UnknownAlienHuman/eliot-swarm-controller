@@ -31,6 +31,22 @@ const READY_CHECK: &str = "
       AND json_extract(t.result,'$.scope.gen')=t.gen
       AND json_extract(t.result,'$.scope.attempt_id')=a.attempt_id";
 
+const LOCAL_SCAN_RETRY: &str = "
+    FROM check_runs r JOIN tasks t ON t.id=r.task_id
+    JOIN task_admissions a ON a.id=substr(r.id,length('secret-scan-retry-')+1) AND a.task_id=t.id
+    WHERE r.check_id='secret_scan' AND r.id GLOB 'secret-scan-retry-*'
+      AND t.status='held' AND t.held_reason=r.reason AND t.rev=r.rev AND t.gen=r.gen
+      AND t.current_attempt_id=r.attempt_id AND t.pending_edit_id IS NULL
+      AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
+      AND a.principal='owner' AND a.control_seq>0 AND a.control_record IS NULL
+      AND length(a.control_hash)=64 AND a.control_hash NOT GLOB '*[^0-9a-f]*'
+      AND ((a.method='task.resume' AND r.reason='blocked:secret_scan')
+           OR (a.method='task.infra_fixed' AND r.reason='infra:secret_scan'))
+      AND NOT EXISTS (
+          SELECT 1 FROM task_admissions later WHERE later.task_id=t.id AND later.control_seq>a.control_seq
+            AND later.method IN ('task.stop','task.cancel','task.edit')
+      )";
+
 const STALE_CHECK: &str = "
     FROM check_runs r JOIN tasks t ON t.id=r.task_id
     WHERE r.status IN ('queued','running') AND
@@ -128,6 +144,14 @@ pub enum TaskCheckStep {
     Empty,
     Rejected(String),
     Missing(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalSecretScanRetry {
+    pub id: String,
+    pub result: TaskResult,
+    pub input: WorkspacePreparationInput,
+    reason: String,
 }
 
 pub struct TaskCheckWork {
@@ -338,7 +362,8 @@ impl Store {
              UNION SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
-             UNION SELECT t.id {remote_import_work}"
+             UNION SELECT t.id {remote_import_work}
+             UNION SELECT r.task_id {LOCAL_SCAN_RETRY} AND r.status='queued'"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([now], |row| row.get(0)));
@@ -360,11 +385,145 @@ impl Store {
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
              UNION ALL SELECT 1 {remote_import_work} AND t.id=?1)"
         );
-        Ok(db!(self.connection.query_row(
-            &sql,
-            params![task, now],
-            |row| row.get(0)
-        )))
+        let pending: bool = db!(self
+            .connection
+            .query_row(&sql, params![task, now], |row| row.get(0)));
+        Ok(pending || read_local_secret_scan_retry_on(&self.connection, task)?.is_some())
+    }
+
+    pub fn local_secret_scan_retry(&self, task: &str) -> Result<Option<LocalSecretScanRetry>> {
+        self.ensure_task_control_durable()?;
+        read_local_secret_scan_retry_on(&self.connection, task)
+    }
+
+    pub fn begin_local_secret_scan_retry(
+        &mut self,
+        retry: &LocalSecretScanRetry,
+        key: &SecretScanKey,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        let (scope, base, tree, commit) = local_retry_range(retry)?;
+        if (&key.base, &key.tree, &key.tip) != (base, tree, commit) {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "The retry scan key is outside its frozen result",
+            ));
+        }
+        self.task_write(|tx| {
+            let Some(current) = read_local_secret_scan_retry_on(tx, &scope.task)? else {
+                return Ok(false);
+            };
+            if current != *retry {
+                return Ok(false);
+            }
+            let subject = secret_scan_subject_key(key)?;
+            let changed = db!(tx.execute(
+                "UPDATE check_runs SET status='running',started_at=?2,subject_key=?3,command=?4,
+                 attempt_n=(SELECT COALESCE(MAX(old.attempt_n),0)+1 FROM check_runs old WHERE
+                     old.task_id=check_runs.task_id AND old.rev=check_runs.rev AND old.gen=check_runs.gen
+                     AND old.subject_key=?3 AND old.check_id='secret_scan' AND old.id<>?1)
+                 WHERE id=?1 AND status='queued' AND check_id='secret_scan'",
+                params![retry.id,now,subject,encode_json(key)?],
+            ));
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn settle_local_secret_scan_retry(
+        &mut self,
+        retry: &LocalSecretScanRetry,
+        key: Option<&SecretScanKey>,
+        outcome: SecretScanOutcome,
+        diagnostic: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let (scope, base, tree, commit) = local_retry_range(retry)?;
+        let malformed = match key {
+            Some(key) => (&key.base, &key.tree, &key.tip) != (base, tree, commit),
+            None => outcome != SecretScanOutcome::Unavailable || diagnostic.is_none(),
+        };
+        if malformed || (outcome != SecretScanOutcome::Unavailable && diagnostic.is_some()) {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "The retry receipt is outside its frozen result",
+            ));
+        }
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let qualified = local_secret_scan_hold_on(tx, &state, &retry.reason)?
+                .is_some_and(|(result, input)| result == retry.result && input == retry.input)
+                && local_scan_retry_ack_current_on(tx, retry, scope)?;
+            let (expected_status, command) = match key {
+                Some(key) => ("running", encode_json(key)?),
+                None => ("queued", encode_json(&retry.result)?),
+            };
+            let (status, exit, reason) = match (qualified, outcome, diagnostic) {
+                (false, _, _) => ("superseded", None, None),
+                (_, SecretScanOutcome::Passed, _) => ("passed", Some(0), None),
+                (_, SecretScanOutcome::Finding, _) => {
+                    ("failed", Some(42), Some("secret_found".to_owned()))
+                }
+                (_, SecretScanOutcome::Unavailable, detail) => (
+                    "error",
+                    None,
+                    Some(detail.map_or_else(
+                        || "scanner_unavailable".to_owned(),
+                        |(code, reason)| format!("{code}: {reason}"),
+                    )),
+                ),
+            };
+            let changed = db!(tx.execute(
+                "UPDATE check_runs SET status=?8,exit_code=?9,reason=?10,finished_at=?11
+                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND status=?6
+                   AND command=?7 AND check_id='secret_scan'",
+                params![
+                    retry.id,
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    expected_status,
+                    command,
+                    status,
+                    exit,
+                    reason,
+                    now
+                ],
+            ));
+            if changed != 1 || !qualified {
+                return Ok(Vec::new());
+            }
+            let mut events = Vec::new();
+            if let Some(key) = key.filter(|_| outcome == SecretScanOutcome::Passed) {
+                let operation = retry.id.strip_prefix("secret-scan-retry-").ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "The retry has no Owner operation",
+                    )
+                })?;
+                retry_task_checks_tx(tx, &scope.task, operation, now)?;
+                let transition = reduce_task_execution(
+                    &state,
+                    &TaskExecutionEvent::SecretScanRecovered {
+                        scope: scope.clone(),
+                    },
+                )?;
+                events = persist_task_result_transition_tx(tx, &transition, now)?;
+                bind_task_secret_scan_tx(tx, scope, key)?;
+            }
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                "task.secret_scan_retry_settled",
+                "task",
+                None,
+                None,
+                json!({"scope":scope,"check_run_id":retry.id,"status":status,"error":reason}),
+            )?);
+            Ok(events)
+        })
     }
 
     /// Return an authorized, immutable provider result awaiting Candidate
@@ -2069,6 +2228,246 @@ fn read_required_run(
             "Required CheckRuns finished without a Task settlement.".to_owned(),
         ),
     })
+}
+
+/// Reconstruct only a local result-check hold. Analyst and cloud intake
+/// can report the same hold reason but do not own this frozen result.
+pub(crate) fn local_secret_scan_hold_on(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    expected_reason: &str,
+) -> Result<Option<(TaskResult, WorkspacePreparationInput)>> {
+    let event_kind = match expected_reason {
+        "blocked:secret_scan" => "task.secret_scan_finding",
+        "infra:secret_scan" => "task.secret_scan_unavailable",
+        _ => return Ok(None),
+    };
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some(expected_reason)
+        || !state.current_attempt.as_ref().is_some_and(|attempt| {
+            attempt.role == eliot_core::AttemptRole::Executor
+                && matches!(
+                    attempt.status,
+                    AttemptStatus::Parked | AttemptStatus::Stopped
+                )
+        })
+        || super::tasks::task_infra_custody_open_on(conn, &state.task_id)?
+        || super::tasks::task_has_open_integration_tx(conn, &state.task_id)?
+    {
+        return Ok(None);
+    }
+    let Some(result) = super::tasks::task_result_on(conn, &state.task_id)? else {
+        return Ok(None);
+    };
+    let TaskResult::Change {
+        scope,
+        base,
+        tree,
+        commit,
+        check_run_ids: Some(_),
+        ..
+    } = &result
+    else {
+        return Ok(None);
+    };
+    if !scope_is_current(state, scope)
+        || ![base, tree, commit]
+            .into_iter()
+            .all(|oid| core::api::is_git_oid(oid))
+    {
+        return Ok(None);
+    }
+    let repository: Option<String> = db!(conn.query_row(
+        "SELECT p.repo_common_dir FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+         WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.current_attempt_id=?4
+           AND t.done_seq>0 AND t.pending_edit_id IS NULL
+           AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
+           AND EXISTS (
+               SELECT 1 FROM events e WHERE e.kind='task.result_change' AND e.source='daemon'
+                 AND e.family='task' AND e.seq>t.done_seq
+                 AND json_extract(e.data,'$.submission_seq')=t.done_seq
+                 AND json_extract(e.data,'$.scope.task')=t.id
+                 AND json_extract(e.data,'$.scope.rev')=t.rev
+                 AND json_extract(e.data,'$.scope.gen')=t.gen
+                 AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id
+                 AND json_extract(e.data,'$.scope.op_id')=?5
+                 AND (
+                     SELECT h.kind=?6 AND json_extract(h.data,'$.scope.op_id')=?5
+                            AND json_type(h.data,'$.terminal_id') IS NULL
+                     FROM events h
+                     WHERE h.kind IN ('task.secret_scan_finding','task.secret_scan_unavailable')
+                       AND h.seq>e.seq AND h.source='daemon' AND h.family='task'
+                       AND json_extract(h.data,'$.scope.task')=t.id
+                       AND json_extract(h.data,'$.scope.rev')=t.rev
+                       AND json_extract(h.data,'$.scope.gen')=t.gen
+                       AND json_extract(h.data,'$.scope.attempt_id')=t.current_attempt_id
+                     ORDER BY h.seq DESC LIMIT 1
+                 )
+           )",
+        params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,scope.op_id,event_kind],
+        |row| row.get(0),
+    ).optional());
+    let Some(repository) = repository else {
+        return Ok(None);
+    };
+    let input = task_scope_workspace_on(conn, scope)?;
+    if input.base_oid != *base
+        || core::workspace_path_key(&input.repo_common_dir) != core::workspace_path_key(&repository)
+    {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "The secret scan hold Workspace base or registered repository changed",
+        ));
+    }
+    Ok(Some((result, input)))
+}
+
+fn local_retry_range(
+    retry: &LocalSecretScanRetry,
+) -> Result<(&CommandScope, &String, &String, &String)> {
+    match &retry.result {
+        TaskResult::Change {
+            scope,
+            base,
+            tree,
+            commit,
+            ..
+        } => Ok((scope, base, tree, commit)),
+        _ => Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Secret scan has no change result",
+        )),
+    }
+}
+
+fn read_local_secret_scan_retry_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<LocalSecretScanRetry>> {
+    let row: Option<(String, String, String)> = db!(conn
+        .query_row(
+            &format!("SELECT r.id,r.command,r.reason {LOCAL_SCAN_RETRY} AND r.status='queued' AND r.task_id=?1"),
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional());
+    let Some((id, frozen, reason)) = row else {
+        return Ok(None);
+    };
+    let state = load_task_execution_state_on(conn, task)?;
+    let Some((result, input)) = local_secret_scan_hold_on(conn, &state, &reason)? else {
+        return Ok(None);
+    };
+    Ok(
+        (encode_json(&result)? == frozen).then_some(LocalSecretScanRetry {
+            id,
+            result,
+            input,
+            reason,
+        }),
+    )
+}
+
+fn local_scan_retry_ack_current_on(
+    conn: &Connection,
+    retry: &LocalSecretScanRetry,
+    scope: &CommandScope,
+) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 {LOCAL_SCAN_RETRY} AND r.id=?1 AND r.task_id=?2)");
+    Ok(db!(conn.query_row(
+        &sql,
+        params![retry.id, scope.task],
+        |row| row.get(0)
+    )))
+}
+
+/// An Owner admission reserves one existing CheckRun; no hold is cleared
+/// here and no scanner may run before the admission is acknowledged.
+pub(crate) fn reserve_local_secret_scan_retry_tx(
+    tx: &Transaction<'_>,
+    state: &core::TaskExecutionState,
+    reason: &str,
+    owner_operation: &str,
+) -> Result<()> {
+    let Some((result, _)) = local_secret_scan_hold_on(tx, state, reason)? else {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "This hold does not retain a proven local secret scan subject",
+        ));
+    };
+    let TaskResult::Change { scope, .. } = &result else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Secret scan has no change result",
+        ));
+    };
+    let frozen = encode_json(&result)?;
+    let restoring = super::tasks::task_control_replay_active(tx)?;
+    // A later control can invalidate an unstarted reservation without
+    // converting an earlier running scanner into confirmed process exit.
+    db!(tx.execute(
+        "UPDATE check_runs AS stale SET status='superseded'
+         WHERE stale.task_id=?1 AND stale.rev=?2 AND stale.gen=?3 AND stale.attempt_id=?4
+           AND stale.check_id='secret_scan' AND stale.id GLOB 'secret-scan-retry-*'
+           AND stale.status='queued'
+           AND (stale.command<>?5 OR stale.reason<>?6 OR EXISTS (
+               SELECT 1 FROM task_admissions old JOIN task_admissions later
+                  ON later.task_id=old.task_id AND later.control_seq>old.control_seq
+               WHERE old.task_id=stale.task_id AND stale.id='secret-scan-retry-'||old.id
+                 AND later.method IN ('task.stop','task.cancel','task.edit')
+           ))",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            frozen,
+            reason
+        ],
+    ));
+    let unsettled = db!(tx.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4 AND
+             ((check_id='secret_scan' AND status IN ('queued','running')
+                 AND NOT (?5 AND reason IS 'restore_custody_unknown'))
+              OR (local_receipt IS NOT NULL AND (
+                    json_extract(local_receipt,'$.cleanup_pending')=1
+                    OR (json_extract(local_receipt,'$.armed')=1
+                        AND json_type(local_receipt,'$.completed') IS NOT 'object')
+              )))
+         )",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            restoring
+        ],
+        |row| row.get::<_, bool>(0),
+    ));
+    if unsettled {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "A previous CheckRun is still pending or its process custody is unresolved",
+        ));
+    }
+    let subject =
+        core::task_revision_digest(format!("owner-secret-scan-retry/v1\n{frozen}").as_bytes());
+    let run = format!("secret-scan-retry-{owner_operation}");
+    // Replaying an admitted command cannot establish whether its former
+    // scanner started or ended after the restored SQLite image.
+    let (status, recorded_reason) = if restoring {
+        ("running", "restore_custody_unknown")
+    } else {
+        ("queued", reason)
+    };
+    db!(tx.execute(
+        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,reason)
+         SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,?9,?7,?8
+         FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='secret_scan'",
+        params![run,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject,frozen,recorded_reason,status],
+    ));
+    Ok(())
 }
 
 fn same_check(current: &TaskCheckRun, run: &TaskCheckRun) -> bool {

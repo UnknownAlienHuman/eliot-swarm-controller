@@ -13,8 +13,8 @@ use eliot_core::api::{
     TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState, task_plan_section,
 };
 use eliot_store::{
-    SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
-    TaskDoneSubmission, TaskRemoteImportBinding, TaskTurnAdmission,
+    LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckStep, TaskCheckWork,
+    TaskDoneObservation, TaskDoneSubmission, TaskRemoteImportBinding, TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -1225,7 +1225,7 @@ impl Router {
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let (remote, superseded, submission, work) = {
+        let (remote, superseded, submission, work, retry) = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.supersede_stale_task_checks(task_id, now_ms())?;
@@ -1234,6 +1234,7 @@ impl Router {
                 store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id)?,
                 store.task_check_work(task_id)?,
+                store.local_secret_scan_retry(task_id)?,
             )
         };
         if let Some(binding) = remote {
@@ -1264,7 +1265,123 @@ impl Router {
             self.publish_locked(&events);
         } else if let Some(work) = work {
             self.drive_task_check(task_id, work, shutdown).await?;
+        } else if let Some(retry) = retry {
+            self.drive_local_secret_scan_retry(retry, shutdown).await?;
         }
+        Ok(())
+    }
+
+    async fn drive_local_secret_scan_retry(
+        &self,
+        retry: LocalSecretScanRetry,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let TaskResult::Change {
+            scope,
+            base,
+            tree,
+            commit,
+            ..
+        } = &retry.result
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Scanner retry has no frozen change",
+            ));
+        };
+        let lane = self
+            .inner
+            .workspaces
+            .check_lock(&retry.input.repo_common_dir);
+        let _scan = lane.lock().await;
+        if *shutdown.borrow()
+            || !self
+                .inner
+                .store
+                .lock()
+                .await
+                .local_secret_scan_retry(&scope.task)?
+                .is_some_and(|current| current == retry)
+        {
+            return Ok(());
+        }
+        let prepared = match crate::git_integration::prepare_secret_scan_bound(
+            &retry.input.worktree_path,
+            Some(&retry.input.repo_common_dir),
+            base,
+            tree,
+            commit,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let detail = self.safe_task_check_error(&error);
+                let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
+                let events = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .settle_local_secret_scan_retry(
+                        &retry,
+                        None,
+                        SecretScanOutcome::Unavailable,
+                        Some((error.code.as_str(), &detail)),
+                        now_ms(),
+                    )?;
+                self.publish_locked(&events);
+                return Ok(());
+            }
+        };
+        if *shutdown.borrow()
+            || !self
+                .inner
+                .store
+                .lock()
+                .await
+                .begin_local_secret_scan_retry(&retry, &prepared.key, now_ms())?
+        {
+            return Ok(());
+        }
+        let Some(mut outcome) = prepared
+            .run_with_custody(self.secret_policy_snapshot(), shutdown)
+            .await
+        else {
+            return Err(Error::new(
+                ErrorCode::CustodyUnproven,
+                "The secret scanner did not confirm process exit; retry remains held",
+            ));
+        };
+        let diagnostic = if outcome == SecretScanOutcome::Passed
+            && crate::git_integration::secret_scan_repository(
+                &retry.input.worktree_path,
+                Some(&retry.input.repo_common_dir),
+            )
+            .await
+            .is_err()
+        {
+            outcome = SecretScanOutcome::Unavailable;
+            Some((
+                "identity_changed",
+                "The live secret scan Workspace or its repository changed",
+            ))
+        } else {
+            None
+        };
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .settle_local_secret_scan_retry(
+                &retry,
+                Some(&prepared.key),
+                outcome,
+                diagnostic,
+                now_ms(),
+            )?;
+        self.publish_locked(&events);
         Ok(())
     }
 

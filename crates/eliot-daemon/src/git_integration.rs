@@ -83,9 +83,20 @@ impl PreparedSecretScan {
         policy: Arc<SecretPolicy>,
         shutdown: watch::Receiver<bool>,
     ) -> eliot_store::SecretScanOutcome {
+        self.run_with_custody(policy, shutdown)
+            .await
+            .unwrap_or(eliot_store::SecretScanOutcome::Unavailable)
+    }
+
+    /// Absent only when the launched scanner may still own a process.
+    pub(crate) async fn run_with_custody(
+        &self,
+        policy: Arc<SecretPolicy>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Option<eliot_store::SecretScanOutcome> {
         use eliot_store::SecretScanOutcome;
         if ensure_no_scan_ignore(Path::new(&self.source)).is_err() {
-            return SecretScanOutcome::Unavailable;
+            return Some(SecretScanOutcome::Unavailable);
         }
         let mut command = self.environment.command(&self.scanner);
         command
@@ -99,7 +110,7 @@ impl PreparedSecretScan {
             shutdown.clone(),
         )
         .await;
-        let mut outcome = secret_scan_outcome(output);
+        let mut outcome = settled_secret_scan_outcome(output)?;
         if outcome == SecretScanOutcome::Passed
             && let Some(text) = &self.publication_text
         {
@@ -110,7 +121,7 @@ impl PreparedSecretScan {
             let output =
                 run_owned_process(command, text.clone(), SECRET_SCAN_TIMEOUT, policy, shutdown)
                     .await;
-            outcome = secret_scan_outcome(output);
+            outcome = settled_secret_scan_outcome(output)?;
         }
         if outcome != SecretScanOutcome::Unavailable
             && executable_digest(&self.scanner)
@@ -118,11 +129,29 @@ impl PreparedSecretScan {
                 .is_ok_and(|digest| digest == self.scanner_digest)
             && ensure_no_scan_ignore(Path::new(&self.source)).is_ok()
         {
-            outcome
+            Some(outcome)
         } else {
-            SecretScanOutcome::Unavailable
+            Some(SecretScanOutcome::Unavailable)
         }
     }
+}
+
+fn settled_secret_scan_outcome(output: ProcessOutcome) -> Option<eliot_store::SecretScanOutcome> {
+    let closed = match &output {
+        ProcessOutcome::Completed(capture) => capture.custody_proven(),
+        ProcessOutcome::NotSpawned(_) | ProcessOutcome::ProgramUnrunnable(_) => true,
+        ProcessOutcome::Failed {
+            capture: Some(capture),
+            ..
+        } => capture.custody_proven(),
+        ProcessOutcome::Failed {
+            reason: ProcessFailure::InputLimit | ProcessFailure::InvalidTimeout,
+            capture: None,
+        } => true,
+        ProcessOutcome::Failed { capture: None, .. } => false,
+        ProcessOutcome::Unknown { quiescent, .. } => *quiescent,
+    };
+    closed.then(|| secret_scan_outcome(output))
 }
 
 fn secret_scan_outcome(output: ProcessOutcome) -> eliot_store::SecretScanOutcome {
@@ -155,13 +184,41 @@ pub(crate) async fn prepare_secret_scan(
     tree: &str,
     tip: &str,
 ) -> Result<PreparedSecretScan> {
+    prepare_secret_scan_bound(workspace, None, base, tree, tip).await
+}
+
+pub(crate) async fn secret_scan_repository(
+    workspace: &str,
+    expected_common: Option<&str>,
+) -> Result<String> {
+    let (checkout, common_dir) = WorkspaceGit::new()?.repository_identity(workspace).await?;
+    if let Some(expected) = expected_common
+        && (eliot_core::workspace_path_key(&checkout) != eliot_core::workspace_path_key(workspace)
+            || eliot_core::workspace_path_key(&common_dir)
+                != eliot_core::workspace_path_key(expected))
+    {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "The live secret scan Workspace or its repository changed",
+        ));
+    }
+    Ok(common_dir)
+}
+
+pub(crate) async fn prepare_secret_scan_bound(
+    workspace: &str,
+    expected_common: Option<&str>,
+    base: &str,
+    tree: &str,
+    tip: &str,
+) -> Result<PreparedSecretScan> {
     if ![base, tree, tip].into_iter().all(is_git_oid) {
         return Err(unavailable("Secret scan requires full Git object IDs"));
     }
     let mut environment = LocalProcessEnvironment::capture()?;
+    let common_dir = secret_scan_repository(workspace, expected_common).await?;
     let scanner = scan_executable(&environment, SECRET_SCANNER)?;
     let scanner_digest = executable_digest(&scanner).await?;
-    let (_, common_dir) = WorkspaceGit::new()?.repository_identity(workspace).await?;
     let root = Path::new(&common_dir);
     ensure_no_scan_ignore(root)?;
     let source = git_path_argument(root)?;

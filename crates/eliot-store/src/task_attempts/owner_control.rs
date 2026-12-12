@@ -1,4 +1,6 @@
-use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
+use super::super::check_runs::{
+    reserve_local_secret_scan_retry_tx, retry_task_checks_tx, supersede_stale_task_checks_tx,
+};
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
     is_owner_stop, supersede_owner_pauses_tx, task_has_open_integration_tx,
@@ -63,8 +65,31 @@ impl Store {
         request.validate()?;
         let admission =
             self.owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
+        let replaying = super::super::tasks::task_control_replay_active(&self.connection)?;
+        self.commit_resume(admission, request, now, !replaying)
+    }
+
+    pub(crate) fn replay_secret_scan_resume(
+        &mut self,
+        request: &TaskResumeRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskControlResponse>> {
+        request.validate()?;
+        let admission =
+            self.owner_admission("owner", &request.id, "task.resume", request, secrets, now)?;
+        self.commit_resume(admission, request, now, true)
+    }
+
+    fn commit_resume(
+        &mut self,
+        admission: TaskAdmission<'_>,
+        request: &TaskResumeRequest,
+        now: i64,
+        scan_retry: bool,
+    ) -> Result<Change<TaskControlResponse>> {
         self.apply_owner_task_control(admission, |tx| {
-            let outcome = resume_tx(tx, request, now)?;
+            let outcome = resume_tx(tx, request, now, scan_retry)?;
             supersede_owner_pauses_tx(tx, &request.task_id, &request.id)?;
             Ok(outcome)
         })
@@ -190,6 +215,7 @@ fn resume_tx(
     tx: &Transaction<'_>,
     request: &TaskResumeRequest,
     now: i64,
+    scan_retry: bool,
 ) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
     let task = &request.task_id;
     let state = current_control_state(tx, task, request.expected_rev)?;
@@ -198,6 +224,16 @@ fn resume_tx(
     pending.retain(|item| !is_owner_stop(item));
     if pending.len() != count {
         update_task_pending_tx(tx, task, &pending, now)?;
+    }
+    if scan_retry && state.held_reason.as_deref() == Some("blocked:secret_scan") {
+        reserve_local_secret_scan_retry_tx(tx, &state, "blocked:secret_scan", &request.id)?;
+        return outcome(
+            state,
+            &request.id,
+            "task.secret_scan_retry_requested",
+            true,
+            Vec::new(),
+        );
     }
     if state.held_reason.as_deref() == Some("auth_required") {
         if task_infra_custody_open_on(tx, task)? {
