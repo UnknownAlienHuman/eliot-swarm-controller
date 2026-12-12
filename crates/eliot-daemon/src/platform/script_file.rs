@@ -561,6 +561,14 @@ impl Directory {
         Self::open_with_sharing(path, true)
     }
 
+    /// A single directory on the same mount as the pinned parent.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_child(&self, name: &str) -> Result<Self> {
+        plain(name)?;
+        let file = native::open_local_directory(self.handle(), name.as_ref()).map_err(io)?;
+        self.with_child_directory(name, file)
+    }
+
     /// Open a read-only discovery chain that allows concurrent reads, writes,
     /// and deletion. Used by cache previews that must not suspend live builds.
     #[cfg(windows)]
@@ -2741,6 +2749,47 @@ mod native {
         }
         Ok(unsafe { File::from_raw_fd(fd) })
     }
+    /// No fallback on kernels/filesystems that cannot enforce this boundary.
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_local_directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
+        let leaf = name(leaf)?;
+        // SAFETY: open_how contains three integer fields; zero initializes all.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags =
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_BENEATH;
+        // SAFETY: descriptor, leaf and open_how stay live through the syscall.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat2 returned a new owned file descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as std::os::fd::RawFd) })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn unlink_cache_entry(
+        parent: &File,
+        leaf: &OsStr,
+        directory: bool,
+    ) -> io::Result<()> {
+        let leaf = name(leaf)?;
+        let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: the parent descriptor and single-component name remain live.
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), leaf.as_ptr(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub(super) fn links(file: &File) -> io::Result<u64> {
         Ok(file.metadata()?.nlink())
     }

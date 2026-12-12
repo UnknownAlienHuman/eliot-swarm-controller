@@ -129,7 +129,7 @@ pub(super) struct AutomaticCleanupState {
     active_sweep: Option<AutomaticCleanupProgress>,
     last_sweep: Option<eliot_core::api::AutomaticCleanupSweep>,
     owned_scans: HashMap<String, discovery::OwnedRootResume>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) check_cargo_targets:
         Arc<Mutex<crate::git_actions::task_publication::CheckCargoTargets>>,
     #[cfg(windows)]
