@@ -1490,7 +1490,7 @@ impl Store {
                 return Ok(gate_events);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
-            let event = if outcome == Published {
+            let event = if matches!(outcome, Published | Rejected) {
                 let mut data = json!({"task_id":task,"step_id":id});
                 if let Some(detail) = detail {
                     data["detail"] = json!(detail);
