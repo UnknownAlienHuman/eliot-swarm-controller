@@ -211,6 +211,14 @@ fn current_option_value(options: &[ConfigOption], id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Unavailable,
+    Ready,
+    /// The original start was acknowledged, but a later Configure is unresolved.
+    ConfigureUnknown,
+}
+
 pub(crate) struct Session {
     pub agent: String,
     pub generation: i64,
@@ -226,7 +234,7 @@ pub(crate) struct Session {
     hooks: Option<HookServer>,
     hook_config: Option<OwnedHookConfig>,
     mcp_config: Option<crate::mcp::OwnedConfig>,
-    ready: bool,
+    readiness: Readiness,
     steer_inflight: Option<i64>,
     stop: Option<(String, Result<Value>)>,
     /// Advertised `model` option values from the latest session open
@@ -250,12 +258,35 @@ impl Session {
         self.advertised_levels = advertised_option_values(Some(options), "thought_level");
     }
 
-    pub(crate) fn runtime_start_identity(&self, start: &str) -> Option<(&str, &str)> {
+    fn ready_for_dispatch(&self) -> bool {
+        self.readiness == Readiness::Ready
+    }
+
+    fn open_start_identity(&self, start: &str) -> Option<(&str, &str)> {
         (self.start_command == start
-            && self.ready
             && self.stop.is_none()
             && *self.stream.borrow() == StreamState::Open)
             .then_some((self.scope.as_str(), self.conversation.as_str()))
+    }
+
+    pub(crate) fn runtime_start_identity(&self, start: &str) -> Option<(&str, &str)> {
+        if !self.ready_for_dispatch() {
+            return None;
+        }
+        self.open_start_identity(start)
+    }
+
+    pub(crate) fn runtime_agent_start_identity(&self, start: &str) -> Option<(&str, &str)> {
+        if !matches!(
+            self.readiness,
+            Readiness::Ready | Readiness::ConfigureUnknown
+        ) || self.native.transport.process_exit_observed()
+            || self.scope.is_empty()
+            || self.conversation.is_empty()
+        {
+            return None;
+        }
+        self.open_start_identity(start)
     }
 
     pub async fn spawn(
@@ -332,7 +363,7 @@ impl Session {
             hooks: Some(hooks),
             hook_config: hook_config.0.take(),
             mcp_config,
-            ready: false,
+            readiness: Readiness::Unavailable,
             steer_inflight: None,
             stop: None,
             advertised_models: Vec::new(),
@@ -678,7 +709,7 @@ impl Session {
             state.observe_quota_model(&self.current_base);
             state.ready(&self.scope, effective.clone()).await?;
         }
-        self.ready = true;
+        self.readiness = Readiness::Ready;
         Ok(
             json!({"agent_id": self.agent, "generation": self.generation,
             "command_id": self.start_command, "state": "ready", "native_scope": self.scope,
@@ -735,7 +766,7 @@ impl Session {
 
     pub(crate) async fn task_is_idle(&self) -> bool {
         let state = self.state.lock().await;
-        self.ready
+        self.ready_for_dispatch()
             && state.active_turn().is_none()
             && !state.source_unknown
             && !state.batch_unknown
@@ -930,7 +961,7 @@ impl Session {
                 "Antigravity process exited; the configuration was not dispatched",
             ));
         }
-        if !self.ready {
+        if !self.ready_for_dispatch() {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity session readiness is unresolved",
@@ -1000,7 +1031,7 @@ impl Session {
                 }));
             }
             Err(_) => {
-                self.ready = false;
+                self.readiness = Readiness::ConfigureUnknown;
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Antigravity configure could not verify restoration after its model write",
@@ -1020,7 +1051,7 @@ impl Session {
                     "effort_verified": false,
                 }));
             }
-            self.ready = false;
+            self.readiness = Readiness::ConfigureUnknown;
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity configure could not verify restoration after its model readback",
@@ -1044,7 +1075,7 @@ impl Session {
                     catalogue_omits_model,
                 ));
             }
-            self.ready = false;
+            self.readiness = Readiness::ConfigureUnknown;
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity configure could not verify restoration after thought-level preflight",
@@ -1078,7 +1109,7 @@ impl Session {
                     ));
                 }
                 Err(_) => {
-                    self.ready = false;
+                    self.readiness = Readiness::ConfigureUnknown;
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         "Antigravity configure could not verify restoration after its thought-level write",
@@ -1103,7 +1134,7 @@ impl Session {
                         catalogue_omits_model,
                     ));
                 }
-                self.ready = false;
+                self.readiness = Readiness::ConfigureUnknown;
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Antigravity configure could not verify restoration after cohort readback",
@@ -1184,7 +1215,7 @@ impl Session {
             )
             .with_where("plugin.antigravity.send.prepare"));
         }
-        if !self.ready {
+        if !self.ready_for_dispatch() {
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Antigravity session readiness is unresolved",
@@ -1319,7 +1350,7 @@ impl Session {
                 "Antigravity command id belongs to another operation",
             ));
         }
-        if !self.ready || self.native.transport.process_exit_observed() {
+        if !self.ready_for_dispatch() || self.native.transport.process_exit_observed() {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Antigravity steer session readiness is unresolved",
@@ -1418,7 +1449,7 @@ impl Session {
                 return eliot_plugin::session::idle_interrupt_result(
                     op_id,
                     owner_control
-                        && self.ready
+                        && self.ready_for_dispatch()
                         && state.active_turn().is_none()
                         && !state.source_unknown
                         && !state.batch_unknown,
@@ -1546,7 +1577,7 @@ impl Session {
             "stopped"
         } else if state.source_unknown
             || process_exited
-            || !self.ready
+            || !self.ready_for_dispatch()
             || turn.is_some_and(|turn| state.native_unknown_turn_is(turn))
         {
             "unknown"
@@ -1577,7 +1608,7 @@ impl Session {
                 &params.command_id,
                 turn_id,
                 session_selector,
-                self.ready && !state.stopped && !process_exited,
+                self.ready_for_dispatch() && !state.stopped && !process_exited,
                 process_exited && self.task.as_ref().is_none_or(JoinHandle::is_finished),
             )
         });
@@ -1716,7 +1747,7 @@ impl Session {
             let _ = task.await;
         }
         self.state.lock().await.cancel_pending_steer();
-        self.ready = false;
+        self.readiness = Readiness::Unavailable;
         drained
     }
 
@@ -1729,13 +1760,16 @@ impl Session {
     }
 
     async fn terminate_inner(&mut self, force: bool, graceful: bool) -> Result<()> {
+        if self.readiness == Readiness::ConfigureUnknown {
+            self.readiness = Readiness::Unavailable;
+        }
         {
             let mut state = self.state.lock().await;
             state.stopping = true;
             state.cancel_pending_steer();
         }
         let deadline = Instant::now() + TIMEOUT;
-        if self.ready && !self.conversation.is_empty() {
+        if self.ready_for_dispatch() && !self.conversation.is_empty() {
             let _ = self
                 .client
                 .call(
@@ -1773,11 +1807,11 @@ impl Session {
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity event reader failed"))?;
             self.task = None;
         }
-        if self.ready {
+        if self.ready_for_dispatch() {
             let mut state = self.state.lock().await;
             state.ended().await?;
         }
-        self.ready = false;
+        self.readiness = Readiness::Unavailable;
         Ok(())
     }
 }
@@ -2314,5 +2348,84 @@ mod native_exit_config_tests {
         assert!(hooks.is_none() && mcp.is_none());
         assert!(!hook_file.exists() && !mcp_file.exists());
         assert_eq!(fs::read(retained).unwrap(), b"{}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod retained_start_identity_tests {
+    use super::*;
+    use eliot_core::SecretPolicy;
+    use eliot_plugin::{Peer, native_stdio::NativeLaunch};
+
+    #[tokio::test]
+    async fn configure_unknown_keeps_only_the_exact_live_agent_start_identity() {
+        let child = AgyProcess::spawn(
+            NativeLaunch {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "IFS= read -r line && exit 19; exit 0".into()],
+                cwd: std::env::temp_dir(),
+                environment: vec![],
+            },
+            SecretPolicy::new([] as [&str; 0]),
+        )
+        .await
+        .unwrap();
+        let (wire, _host) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(wire);
+        let peer = Peer::from_io(reader, writer);
+        let state = events::State::new(
+            peer.client(),
+            "fixture".into(),
+            "fixture-agent".into(),
+            1,
+            SecretPolicy::new([] as [&str; 0]),
+            "fixture-session".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        let mut session = Session {
+            agent: "fixture-agent".into(),
+            generation: 1,
+            start_command: "fixture-start".into(),
+            scope: "fixture-scope".into(),
+            conversation: "fixture-session".into(),
+            client: child.client(),
+            stream: child.stream_state(),
+            native: child,
+            state: Arc::new(Mutex::new(state)),
+            frames: None,
+            task: None,
+            hooks: None,
+            hook_config: None,
+            mcp_config: None,
+            readiness: Readiness::Unavailable,
+            steer_inflight: None,
+            stop: None,
+            advertised_models: vec![],
+            advertised_levels: vec![],
+            current_base: "fixture-model".into(),
+            current_level: None,
+        };
+
+        let exact = Some(("fixture-scope", "fixture-session"));
+        assert_eq!(session.runtime_agent_start_identity("fixture-start"), None);
+        session.readiness = Readiness::Ready;
+        assert_eq!(session.runtime_start_identity("fixture-start"), exact);
+        session.readiness = Readiness::ConfigureUnknown;
+        assert_eq!(session.runtime_agent_start_identity("fixture-start"), exact);
+        assert_eq!(session.runtime_agent_start_identity("other-start"), None);
+        assert_eq!(session.runtime_start_identity("fixture-start"), None);
+        assert!(!session.ready_for_dispatch());
+        session.stop = Some(("fixture-stop".into(), Ok(Value::Null)));
+        assert_eq!(session.runtime_agent_start_identity("fixture-start"), None);
+        session.stop = None;
+
+        let status = session
+            .native
+            .close_gracefully(Instant::now() + Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert!(session.native.transport.process_exit_observed());
+        assert_eq!(session.runtime_agent_start_identity("fixture-start"), None);
     }
 }
