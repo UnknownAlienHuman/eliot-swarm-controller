@@ -89,6 +89,13 @@ pub struct UiAgent {
 }
 
 impl UiAgent {
+    /// A detail read may update only the exact generation this row represents.
+    pub fn apply_detail_state(&mut self, id: &str, generation: i64, state: eliot_core::AgentState) {
+        if self.id == id && self.generation == generation {
+            self.state = state;
+        }
+    }
+
     pub fn from_summary(summary: &AgentSummary) -> Self {
         Self {
             id: summary.id.clone(),
@@ -1555,5 +1562,26 @@ fn push(
         for child in children {
             push(child, depth + 1, listed, shown, tree, seen, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod detail_state_tests {
+    use super::*;
+    use eliot_core::{Agent, AgentState};
+
+    #[test]
+    fn row_accepts_detail_state_only_for_its_exact_identity_and_generation() {
+        let mut agent = Agent::new("agent", "project", "harness", "profile", 0);
+        agent.generation = 7;
+        agent.state = AgentState::Starting;
+        let mut row = UiAgent::from_read(&agent, None);
+
+        for (id, generation) in [("agent", 6), ("agent", 8), ("other", 7)] {
+            row.apply_detail_state(id, generation, AgentState::Busy);
+            assert_eq!(row.state, AgentState::Starting);
+        }
+        row.apply_detail_state("agent", 7, AgentState::Idle);
+        assert_eq!(row.state, AgentState::Idle);
     }
 }

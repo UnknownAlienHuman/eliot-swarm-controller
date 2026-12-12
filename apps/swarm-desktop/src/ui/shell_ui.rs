@@ -1975,21 +1975,24 @@ impl DesktopApp {
         });
     }
 
-    /// The open Agent's row takes the state its detail just read.
+    /// Copy the open Agent's state only to rows of that generation.
     pub(super) fn sync_open_agent(&mut self) {
         let (Some(id), Some(detail)) = (self.selected_agent_id(), self.chat.detail.as_ref()) else {
             return;
         };
-        let state = detail.state;
-        for agent in self.nav.agents.iter_mut().filter(|agent| agent.id == id) {
-            agent.state = state;
+        if id != detail.agent {
+            return;
         }
-        for branch in self.nav.branches.values_mut() {
-            if let Branch::Loaded { children, .. } = branch {
-                for agent in children.iter_mut().filter(|agent| agent.id == id) {
-                    agent.state = state;
-                }
-            }
+        let children = self
+            .nav
+            .branches
+            .values_mut()
+            .flat_map(|branch| match branch {
+                Branch::Loaded { children, .. } => children.as_mut_slice(),
+                _ => &mut [],
+            });
+        for agent in self.nav.agents.iter_mut().chain(children) {
+            agent.apply_detail_state(&id, detail.generation, detail.state);
         }
     }
 
