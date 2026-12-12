@@ -158,8 +158,46 @@ pub struct CommitSink {
     client: PeerClient,
     credential: String,
     agent_journal: Option<AgentJournalSource>,
+    agent_publication: Option<AgentPublication>,
 }
 
+// The journal is the only batch queue. This watch carries only the prefix
+// available to its sole writer and the caller's one exact synchronous ticket.
+#[derive(Clone, Default)]
+struct AgentOffer {
+    through: u64,
+    wait: Option<([u8; 32], AgentAckExpectation)>,
+}
+
+#[derive(Clone, Default)]
+pub struct AgentPublicationState {
+    receipt: Option<(u64, Result<BatchAck>)>,
+    failure: Option<Error>,
+}
+
+impl AgentPublicationState {
+    pub async fn wait_for_failure(receiver: &mut watch::Receiver<Self>) -> Error {
+        let result = receiver.wait_for(|state| state.failure.is_some()).await;
+        match result {
+            Ok(state) => state.failure.clone().expect("failure matched"),
+            Err(_) => Error::new(ErrorCode::Unknown, "Runtime source publisher closed"),
+        }
+    }
+}
+
+struct AgentPublication {
+    offer: watch::Sender<AgentOffer>,
+    state: watch::Receiver<AgentPublicationState>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AgentPublication {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+#[derive(Clone)]
 struct AgentJournalSource {
     journal: journal::Journal,
     daemon: watch::Receiver<Option<PeerClient>>,
@@ -450,6 +488,7 @@ impl CommitSink {
             client,
             credential: credential.into(),
             agent_journal: None,
+            agent_publication: None,
         }
     }
 
@@ -465,6 +504,192 @@ impl CommitSink {
             daemon,
             policy,
         });
+    }
+
+    /// Enable independent publication for the existing detached Agent source.
+    pub fn start_agent_publication(
+        &mut self,
+        wire_budget: std::time::Duration,
+    ) -> watch::Receiver<AgentPublicationState> {
+        if let Some(publication) = &self.agent_publication {
+            return publication.state.clone();
+        }
+        let source = self.agent_journal.clone().expect("bound Agent journal");
+        let sink = Self::new(self.client.clone(), self.credential.clone());
+        let (offer, offers) = watch::channel(AgentOffer::default());
+        let (state, report) = watch::channel(AgentPublicationState::default());
+        let worker = tokio::spawn(async move {
+            if let Err(error) = sink
+                .publish_agent_fifo(&source, offers, &state, wire_budget)
+                .await
+            {
+                state.send_modify(|state| state.failure = Some(error));
+            }
+        });
+        self.agent_publication = Some(AgentPublication {
+            offer,
+            state: report.clone(),
+            worker,
+        });
+        report
+    }
+
+    /// A well-formed commentary message may be acknowledged later. Other
+    /// batches, including control/terminal frames, must wait for their receipt.
+    pub(crate) async fn retain_agent_commentary(
+        &mut self,
+        mut batch: SourceBatch,
+        deadline: Instant,
+    ) -> Result<bool> {
+        if !is_agent_commentary(&batch) {
+            return Err(Error::new(ErrorCode::Internal, "not a commentary batch"));
+        }
+        let (Some(source), Some(publication)) = (&self.agent_journal, &self.agent_publication)
+        else {
+            return require_no_refused_fields(&self.commit(batch, deadline).await?).map(|()| false);
+        };
+        if let Some(error) = publication.state.borrow().failure.clone() {
+            return Err(error);
+        }
+        self.check_batch_events(&mut batch.events)?;
+        let (frame, _, _) = self.retain_for_publication(source, batch).await?;
+        publication.offer.send_replace(AgentOffer {
+            through: frame,
+            wait: None,
+        });
+        Ok(true)
+    }
+
+    async fn retain_for_publication(
+        &self,
+        source: &AgentJournalSource,
+        batch: SourceBatch,
+    ) -> Result<(u64, [u8; 32], Value)> {
+        let retained = Self::retain_producer_agent_batch(source, batch).await;
+        if let Err(error) = &retained
+            && error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
+            && let Some(peer) = source
+                .daemon
+                .borrow()
+                .clone()
+                .filter(|peer| !peer.is_retired())
+        {
+            let credential = self.credential.clone();
+            tokio::spawn(async move {
+                let _ = peer
+                    .call(
+                        journal::CAPACITY_REPORT,
+                        serde_json::json!({"credential": credential}),
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    )
+                    .await;
+            });
+        }
+        retained
+    }
+
+    async fn publish_agent_fifo(
+        &self,
+        source: &AgentJournalSource,
+        mut offers: watch::Receiver<AgentOffer>,
+        state: &watch::Sender<AgentPublicationState>,
+        wire_budget: std::time::Duration,
+    ) -> Result<()> {
+        loop {
+            let offer = offers.borrow_and_update().clone();
+            for (frame, digest, entry) in source.journal.pending_agent_prefix(offer.through).await?
+            {
+                let batch = match entry {
+                    journal::Batch::Agent { batch, .. } | journal::Batch::Child { batch, .. } => {
+                        batch
+                    }
+                    journal::Batch::Task(_) => {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Runtime Agent journal contains a Task batch",
+                        ));
+                    }
+                };
+                let waiting = frame == offer.through && offer.wait.is_some();
+                let expected = if waiting {
+                    let (expected_digest, expected) = offer
+                        .wait
+                        .clone()
+                        .expect("synchronous frame has an expectation");
+                    if expected_digest != digest {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Runtime source receipt ticket digest changed",
+                        ));
+                    }
+                    expected
+                } else if is_agent_commentary(&batch) {
+                    AgentAckExpectation::from_batch(&batch)
+                } else {
+                    // A prior process did not retain the pre-redaction
+                    // expectation. Do not skip or discharge its control frame.
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Runtime Agent journal has an unsettled control batch without its live receipt waiter",
+                    ));
+                };
+                let params = batch_params(&batch)?;
+                if journal::digest(&params)? != digest {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Runtime Agent journal batch digest changed",
+                    ));
+                }
+                let ack = self
+                    .publish_producer_agent_batch(
+                        source,
+                        frame,
+                        digest,
+                        params,
+                        Instant::now() + wire_budget,
+                    )
+                    .await;
+                match ack {
+                    Ok(ack) => {
+                        let settled = async {
+                            expected.validate(&self.client, &ack)?;
+                            source.journal.ack(frame, digest, &ack).await
+                        }
+                        .await;
+                        if let Err(error) = settled {
+                            if waiting {
+                                state.send_modify(|state| {
+                                    state.receipt = Some((frame, Err(error.clone())))
+                                });
+                            }
+                            return Err(error);
+                        }
+                        if waiting {
+                            state.send_modify(|state| state.receipt = Some((frame, Ok(ack))));
+                        } else {
+                            require_no_refused_fields(&ack)?;
+                        }
+                    }
+                    Err(error)
+                        if waiting
+                            && error.failure_where.as_deref() == Some("plugin.events.put") =>
+                    {
+                        state.send_modify(|state| state.receipt = Some((frame, Err(error))));
+                    }
+                    Err(error) => {
+                        if waiting {
+                            state.send_modify(|state| {
+                                state.receipt = Some((frame, Err(error.clone())))
+                            });
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if offers.changed().await.is_err() {
+                return Ok(());
+            }
+        }
     }
 
     /// Send a live sample independently of native event receipts.
@@ -500,83 +725,57 @@ impl CommitSink {
     /// Commit one complete event batch and validate its acknowledgement.
     pub async fn commit(&mut self, mut batch: SourceBatch, deadline: Instant) -> Result<BatchAck> {
         self.check_batch_events(&mut batch.events)?;
-        let offered_count = batch.events.len();
-        let expected_count = i64::try_from(offered_count)
-            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
-        let offered_diagnostics = batch
-            .events
-            .iter()
-            .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
-            .count() as i64;
-        // Freeze control evidence from the offered batch, before producer
-        // redaction or transport. A control ACK is not just a seq range.
-        let agent_id = batch.agent_id.clone();
-        let generation = batch.generation;
-        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
-            [event] => (
-                (event.kind == "request.opened")
-                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
-                    .flatten(),
-                event.data["turn_id"].as_str().map(str::to_owned),
-                event.kind == "turn.started"
-                    && event.data["native_trigger"].is_string()
-                    && event.data["command_id"].is_null(),
-            ),
-            _ => (None, None, false),
-        };
-        let expected_cursor = batch.cursor.clone();
+        let expected = AgentAckExpectation::from_batch(&batch);
+        if let (Some(source), Some(publication)) = (&self.agent_journal, &self.agent_publication) {
+            let mut state = publication.state.clone();
+            if let Some(error) = state.borrow().failure.clone() {
+                return Err(error);
+            }
+            let (frame, digest, _) = self.retain_for_publication(source, batch).await?;
+            publication.offer.send_replace(AgentOffer {
+                through: frame,
+                wait: Some((digest, expected)),
+            });
+            let state = state
+                .wait_for(|state| {
+                    state
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|(delivered, _)| *delivered == frame)
+                        || state.failure.is_some()
+                })
+                .await
+                .map_err(|_| Error::new(ErrorCode::Unknown, "Runtime source publisher closed"))?;
+            return match &state.receipt {
+                Some((delivered, receipt)) if *delivered == frame => receipt.clone(),
+                _ => Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Runtime Agent source barrier did not receive its own acknowledgement",
+                )),
+            };
+        }
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
-                let (ack, frame, digest) = self
-                    .put_producer_agent_batch(source, batch, deadline)
+                let (frame, digest, params) =
+                    Self::retain_producer_agent_batch(source, batch).await?;
+                let ack = self
+                    .publish_producer_agent_batch(source, frame, digest, params, deadline)
                     .await?;
                 (ack, Some((&source.journal, frame, digest)))
             }
             None => (self.put_batch(batch, deadline).await?, None),
         };
-        let actual_count = match (ack.first_seq, ack.last_seq) {
-            (0, 0) => Some(0),
-            (first, last) if first > 0 && last >= first => last
-                .checked_sub(first)
-                .and_then(|range| range.checked_add(1)),
-            _ => None,
-        };
-        let refused_fields = &ack.refused_native_fields;
-        if !(0..=offered_diagnostics).contains(&ack.dropped_unclassified)
-            || refused_fields
-                .last()
-                .is_some_and(|last| *last >= offered_count)
-            || !refused_fields.windows(2).all(|pair| pair[0] < pair[1])
-            || actual_count != Some(expected_count - ack.dropped_unclassified)
-            || ack.cursor != expected_cursor
-        {
-            return Err(self.client.lost_batch_ack());
-        }
-        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
-            refusal.agent_id != agent_id
-                || refusal.generation != generation
-                || request_id.as_deref() != Some(refusal.request_id.as_str())
-                || turn_id.as_deref() != Some(refusal.turn_id.as_str())
-        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
-            !native_wake || turn_id.as_deref() != Some(cancel.turn_id.as_str())
-        }) {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "native event acknowledgement binding is invalid",
-            ));
-        }
+        expected.validate(&self.client, &ack)?;
         if let Some((journal, frame, digest)) = retained {
             journal.ack(frame, digest, &ack).await?;
         }
         Ok(ack)
     }
 
-    async fn put_producer_agent_batch(
-        &self,
+    async fn retain_producer_agent_batch(
         source: &AgentJournalSource,
         mut batch: SourceBatch,
-        deadline: Instant,
-    ) -> Result<(BatchAck, u64, [u8; 32])> {
+    ) -> Result<(u64, [u8; 32], Value)> {
         let policy = &source.policy;
         if [&batch.agent_id, &batch.batch_id, &batch.source]
             .into_iter()
@@ -600,9 +799,20 @@ impl CommitSink {
             }
             policy.redact_values(&mut event.data);
         }
-        let mut params = batch_params(&batch)?;
+        let params = batch_params(&batch)?;
         let digest = journal::digest(&params)?;
         let frame = source.journal.retain_agent_source(batch, digest).await?;
+        Ok((frame, digest, params))
+    }
+
+    async fn publish_producer_agent_batch(
+        &self,
+        source: &AgentJournalSource,
+        frame: u64,
+        digest: [u8; 32],
+        mut params: Value,
+        deadline: Instant,
+    ) -> Result<BatchAck> {
         params["runtime_source_frame"] = Value::from(frame);
         let mut daemon = source.daemon.clone();
         let wire_budget = deadline.saturating_duration_since(Instant::now());
@@ -626,7 +836,7 @@ impl CommitSink {
                 )
                 .await
             {
-                Ok(ack) => return Ok((ack, frame, digest)),
+                Ok(ack) => return Ok(ack),
                 Err(error) if store_writer_recovering(&error) => {
                     crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
                 }
@@ -741,6 +951,109 @@ impl CommitSink {
             .put_prepared_batch(&self.credential, params, digest, deadline)
             .await
     }
+}
+
+#[derive(Clone)]
+struct AgentAckExpectation {
+    offered_count: usize,
+    offered_diagnostics: i64,
+    agent_id: String,
+    generation: i64,
+    request_id: Option<String>,
+    turn_id: Option<String>,
+    native_wake: bool,
+    expected_cursor: Option<String>,
+}
+
+impl AgentAckExpectation {
+    fn from_batch(batch: &SourceBatch) -> Self {
+        let offered_count = batch.events.len();
+        let offered_diagnostics = batch
+            .events
+            .iter()
+            .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
+            .count() as i64;
+        // Freeze control evidence from the offered batch, before producer
+        // redaction or transport. A control ACK is not just a seq range.
+        let agent_id = batch.agent_id.clone();
+        let generation = batch.generation;
+        let (request_id, turn_id, native_wake) = match batch.events.as_slice() {
+            [event] => (
+                (event.kind == "request.opened")
+                    .then(|| event.data["request_id"].as_str().map(str::to_owned))
+                    .flatten(),
+                event.data["turn_id"].as_str().map(str::to_owned),
+                event.kind == "turn.started"
+                    && event.data["native_trigger"].is_string()
+                    && event.data["command_id"].is_null(),
+            ),
+            _ => (None, None, false),
+        };
+        let expected_cursor = batch.cursor.clone();
+        Self {
+            offered_count,
+            offered_diagnostics,
+            agent_id,
+            generation,
+            request_id,
+            turn_id,
+            native_wake,
+            expected_cursor,
+        }
+    }
+
+    fn validate(&self, client: &PeerClient, ack: &BatchAck) -> Result<()> {
+        let expected_count = i64::try_from(self.offered_count)
+            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
+        let actual_count = match (ack.first_seq, ack.last_seq) {
+            (0, 0) => Some(0),
+            (first, last) if first > 0 && last >= first => last
+                .checked_sub(first)
+                .and_then(|range| range.checked_add(1)),
+            _ => None,
+        };
+        let refused_fields = &ack.refused_native_fields;
+        if !(0..=self.offered_diagnostics).contains(&ack.dropped_unclassified)
+            || refused_fields
+                .last()
+                .is_some_and(|last| *last >= self.offered_count)
+            || !refused_fields.windows(2).all(|pair| pair[0] < pair[1])
+            || actual_count != Some(expected_count - ack.dropped_unclassified)
+            || ack.cursor != self.expected_cursor
+        {
+            return Err(client.lost_batch_ack());
+        }
+        if ack.permission_refusal.as_ref().is_some_and(|refusal| {
+            refusal.agent_id != self.agent_id
+                || refusal.generation != self.generation
+                || self.request_id.as_deref() != Some(refusal.request_id.as_str())
+                || self.turn_id.as_deref() != Some(refusal.turn_id.as_str())
+        }) || ack.native_wake_cancel.as_ref().is_some_and(|cancel| {
+            !self.native_wake || self.turn_id.as_deref() != Some(cancel.turn_id.as_str())
+        }) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "native event acknowledgement binding is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_agent_commentary(batch: &SourceBatch) -> bool {
+    matches!(batch.events.as_slice(), [event]
+        if event.kind == "message.completed" && event.data["phase"].as_str() == Some("commentary"))
+}
+
+fn require_no_refused_fields(ack: &BatchAck) -> Result<()> {
+    if !ack.refused_native_fields.is_empty() {
+        return Err(Error::new(
+            ErrorCode::SecretInPayload,
+            "Store refused an unbindable native event field",
+        )
+        .with_where("plugin.events.put"));
+    }
+    Ok(())
 }
 
 impl PeerClient {

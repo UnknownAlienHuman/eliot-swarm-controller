@@ -403,6 +403,7 @@ struct EventProcessor {
     host: PeerClient,
     preview: eliot_plugin::turn_preview::PreviewSender,
     sink: CommitSink,
+    publication: Option<watch::Receiver<eliot_plugin::peer::AgentPublicationState>>,
     credential: String,
     agent_id: String,
     generation: i64,
@@ -693,14 +694,17 @@ impl EventHandle {
 impl EventProcessor {
     fn new(native: NativeClient, mut host: PeerClient, config: EventConfig) -> Self {
         let mut sink = CommitSink::new(host.clone(), config.credential.clone());
-        if let Some((journal, attachment)) = config.runtime_source {
+        let publication = if let Some((journal, attachment)) = config.runtime_source {
             sink.bind_agent_journal(
                 journal,
                 attachment.clone(),
                 SecretPolicy::new(config.secrets.iter()),
             );
             host = host.following(attachment);
-        }
+            Some(sink.start_agent_publication(EVENT_DEADLINE))
+        } else {
+            None
+        };
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),
@@ -712,6 +716,7 @@ impl EventProcessor {
             host,
             preview,
             sink,
+            publication,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
@@ -2504,6 +2509,12 @@ impl EventProcessor {
             item_id,
             "message.completed",
         )?;
+        if phase == Some("commentary") && self.publication.is_some() {
+            return self
+                .stream_source()
+                .retain_commentary(native_id, data)
+                .await;
+        }
         let is_final = matches!(phase, Some("final_answer") | None);
         let commit = self.stream_source().commit_message(native_id, data).await?;
         // A blank reply is no message, so it never overwrites the terminal text.
@@ -3473,6 +3484,18 @@ async fn run(
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
+            error = async {
+                match processor.publication.as_mut() {
+                    Some(publication) => eliot_plugin::peer::AgentPublicationState::wait_for_failure(publication).await,
+                    None => std::future::pending::<Error>().await,
+                }
+            } => {
+                processor.publication = None;
+                processor.writes_blocked = true;
+                processor.status.source_unknown = true;
+                processor.status.batch_unknown |= error.failure_where.as_deref() != Some("plugin.events.put");
+                processor.status.failure.get_or_insert_with(|| (*error.message).clone());
+            }
             changed = stream.changed(), if accept_frames => {
                 let current = match changed {
                     Ok(()) => *stream.borrow_and_update(),
