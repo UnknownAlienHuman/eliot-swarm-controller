@@ -527,8 +527,10 @@ impl CommitSink {
         let expected_cursor = batch.cursor.clone();
         let (ack, retained) = match &self.agent_journal {
             Some(source) => {
-                let (ack, frame, digest) = self
-                    .put_producer_agent_batch(source, batch, deadline)
+                let (frame, digest, params) =
+                    Self::retain_producer_agent_batch(source, batch).await?;
+                let ack = self
+                    .publish_producer_agent_batch(source, frame, digest, params, deadline)
                     .await?;
                 (ack, Some((&source.journal, frame, digest)))
             }
@@ -571,12 +573,10 @@ impl CommitSink {
         Ok(ack)
     }
 
-    async fn put_producer_agent_batch(
-        &self,
+    async fn retain_producer_agent_batch(
         source: &AgentJournalSource,
         mut batch: SourceBatch,
-        deadline: Instant,
-    ) -> Result<(BatchAck, u64, [u8; 32])> {
+    ) -> Result<(u64, [u8; 32], Value)> {
         let policy = &source.policy;
         if [&batch.agent_id, &batch.batch_id, &batch.source]
             .into_iter()
@@ -600,9 +600,20 @@ impl CommitSink {
             }
             policy.redact_values(&mut event.data);
         }
-        let mut params = batch_params(&batch)?;
+        let params = batch_params(&batch)?;
         let digest = journal::digest(&params)?;
         let frame = source.journal.retain_agent_source(batch, digest).await?;
+        Ok((frame, digest, params))
+    }
+
+    async fn publish_producer_agent_batch(
+        &self,
+        source: &AgentJournalSource,
+        frame: u64,
+        digest: [u8; 32],
+        mut params: Value,
+        deadline: Instant,
+    ) -> Result<BatchAck> {
         params["runtime_source_frame"] = Value::from(frame);
         let mut daemon = source.daemon.clone();
         let wire_budget = deadline.saturating_duration_since(Instant::now());
@@ -626,7 +637,7 @@ impl CommitSink {
                 )
                 .await
             {
-                Ok(ack) => return Ok((ack, frame, digest)),
+                Ok(ack) => return Ok(ack),
                 Err(error) if store_writer_recovering(&error) => {
                     crate::retry::wait_until(Some(Instant::now() + STORE_RECOVERY_RETRY)).await;
                 }
