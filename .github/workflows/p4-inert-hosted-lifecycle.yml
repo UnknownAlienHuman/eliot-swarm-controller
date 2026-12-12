@@ -1,0 +1,59 @@
+name: P4 hosted inert Windows lifecycle
+on:
+  push:
+    branches: [validation/p4-inert-local-lifecycle-20261212]
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    if: github.event.created && github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p4-inert-local-lifecycle-20261212'
+    runs-on: windows-2025
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact draft and runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Not a hosted Windows runner.' }
+          if ((git rev-parse HEAD^) -cne 'bb798eae738405fca4a6e4c0e9ba655f476e3a59' -or (git show -s --format=%T 'bb798eae738405fca4a6e4c0e9ba655f476e3a59') -cne '3909171a8a80819a1ca5df7bdf26403408a6931d') { throw 'Unexpected parent or product tree.' }
+          $changed = @(git diff-tree --no-commit-id --name-only -r HEAD)
+          if (($changed -join ',') -cne '.github/workflows/p4-inert-hosted-lifecycle.yml,.validation/p4/driver.rs,.validation/p4/inert.rs') { throw 'Unexpected fixture files.' }
+      - name: Install repository-pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal -c clippy
+      - name: Check and run the exact extension with two inert loopback instances
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $driver = [IO.File]::ReadAllText((Resolve-Path -LiteralPath '.validation/p4/driver.rs'))
+          $inert = [IO.File]::ReadAllText((Resolve-Path -LiteralPath '.validation/p4/inert.rs'))
+          git checkout --detach 'bb798eae738405fca4a6e4c0e9ba655f476e3a59'
+          if ((git rev-parse HEAD) -cne 'bb798eae738405fca4a6e4c0e9ba655f476e3a59' -or (git show -s --format=%T HEAD) -cne '3909171a8a80819a1ca5df7bdf26403408a6931d') { throw 'Product checkout identity changed.' }
+          $bin = 'extensions/local-model/src/bin'
+          if (Test-Path -LiteralPath $bin) { throw 'Overlay path already exists.' }
+          New-Item -Path $bin -ItemType Directory | Out-Null
+          $root = Join-Path $env:RUNNER_TEMP ('p4 private fixture ' + [guid]::NewGuid().ToString('N'))
+          try {
+            $enc = [Text.UTF8Encoding]::new($false)
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $bin) 'p4-windows-driver.rs'), $driver, $enc)
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $bin) 'p4-inert-basalt.rs'), $inert, $enc)
+            $env:CARGO_INCREMENTAL = '0'
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'p4-local-target'
+            cargo clippy --locked -p swarm-local-model --bins -- -D warnings
+            cargo build --locked -p swarm-local-model --bins
+            New-Item -Path $root -ItemType Directory | Out-Null
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})")
+            Set-Acl -LiteralPath $root -AclObject $acl
+            $target = Join-Path $env:CARGO_TARGET_DIR 'debug'
+            & (Join-Path $target 'p4-windows-driver.exe') $root (Join-Path $target 'swarm-local-model.exe') (Join-Path $target 'p4-inert-basalt.exe')
+            Remove-Item -LiteralPath $root -Recurse
+          } finally {
+            Remove-Item -LiteralPath $bin -Recurse
+          }
