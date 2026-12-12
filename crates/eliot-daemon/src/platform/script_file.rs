@@ -1935,7 +1935,7 @@ impl CleanupTree {
 }
 
 #[cfg(windows)]
-fn creation_identity(directory: &File, identity: &str) -> Result<String> {
+pub(super) fn creation_identity(directory: &File, identity: &str) -> Result<String> {
     let created = directory
         .metadata()
         .map_err(io)?
