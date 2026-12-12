@@ -922,7 +922,12 @@ impl PluginHost {
                 .await
         })
         .await
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "quota.read ended without a process closure receipt",
+            )
+        })?
     }
 
     async fn read_quota(

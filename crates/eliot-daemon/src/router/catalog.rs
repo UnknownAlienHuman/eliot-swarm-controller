@@ -1709,7 +1709,6 @@ impl Router {
                 &route.environment,
             )
         };
-        let route_verified = cache_scope.is_some();
         let cache_key = if let Some(scope) = cache_scope {
             let discovered = capabilities.reader_executable_discovery;
             let selected = capabilities
@@ -1741,10 +1740,11 @@ impl Router {
             if discovered && executable.is_none() {
                 return Err(quota_source_changed());
             }
-            Some(QuotaCacheKey { scope, executable })
+            quota_cache_key(scope, discovered || selected, executable)
         } else {
             None
         };
+        let route_verified = cache_key.is_some();
         if let Some(key) = &cache_key
             && key.executable.is_none()
         {
@@ -1784,13 +1784,6 @@ impl Router {
                             .plugin_host
                             .quota(profile, route.environment, Some(source), deadline.into())
                             .await;
-                        // Do not reclassify a local admission refusal or unconfirmed custody
-                        // as a cacheable provider response.
-                        if let Err(error) = &raw
-                            && matches!(error.code, ErrorCode::Busy | ErrorCode::Unknown)
-                        {
-                            return Err(error.clone());
-                        }
                         response.fetched_at_ms = now_ms();
                         router
                             .project_quota_result(&mut response, raw.map(Some), false)
@@ -1822,12 +1815,14 @@ impl Router {
         self.project_quota_result(&mut response, raw, retained_quota.is_some())
             .await?;
         request.validate_response(&response)?;
-        if let Some(key) = cache_key {
-            self.inner.catalog_cache.lock_recover().insert_quota(
-                key,
-                response.clone(),
-                auth_revision,
-            )?;
+        // A current login is required even if the ordinary source was
+        // read without a verified executable and therefore cannot be cached.
+        if retained_quota.is_none() {
+            let mut cache = self.inner.catalog_cache.lock_recover();
+            cache.require_quota_auth_revision(auth_revision)?;
+            if let Some(key) = cache_key {
+                cache.insert_quota(key, response.clone(), auth_revision)?;
+            }
         }
         Ok(catalog::ScopedQuota {
             response,
@@ -1882,9 +1877,9 @@ impl Router {
                     );
                 }
             }
-            // A local reader-capacity refusal says nothing about the provider:
-            // return it uncached so the next read tries again.
-            Err(error) if !retained && error.code == ErrorCode::Busy => {
+            // Reader capacity and unresolved native custody say nothing
+            // about provider quota. Neither is a cacheable observation.
+            Err(error) if !retained && ordinary_quota_unsettled(&error.code) => {
                 return Err(error);
             }
             Err(error) => {
@@ -2647,6 +2642,20 @@ fn catalog_source_changed() -> Error {
         ErrorCode::Unavailable,
         "model catalogue source changed during refresh",
     )
+}
+
+fn ordinary_quota_unsettled(code: &ErrorCode) -> bool {
+    matches!(code, ErrorCode::Busy | ErrorCode::Unknown)
+}
+
+fn quota_cache_key(
+    scope: ModelSourceIdentity,
+    requires_executable: bool,
+    executable: Option<crate::adhoc::VersionKey>,
+) -> Option<QuotaCacheKey> {
+    // Credential identity alone does not prove the native source when the
+    // read actually executes a profile command.
+    (!requires_executable || executable.is_some()).then_some(QuotaCacheKey { scope, executable })
 }
 
 fn quota_profile_command_candidate(program: &str) -> bool {
