@@ -176,7 +176,7 @@ impl DesktopApp {
                         .draft
                         .as_ref()
                         .filter(|draft| {
-                            draft.action.choice == action.choice && draft.field == field
+                            draft.item == item && draft.action == action && draft.field == field
                         })
                         .map(|draft| draft.text.clone())
                         .or_else(|| {
@@ -508,7 +508,7 @@ impl DesktopApp {
             "Reason"
         };
         let note = if !self.task_has_choice(&draft.item, &draft.action) {
-            "This action changed. Close this dialog and choose from the current Task to use your draft."
+            "This action changed. Close this dialog and choose again from the current Task."
         } else if let Some(confirmation) = &draft.action.confirmation {
             confirmation
         } else if draft.field == "goal" {
