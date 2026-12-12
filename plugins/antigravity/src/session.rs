@@ -1694,6 +1694,11 @@ impl Session {
     /// Native EOF already settles fenced prompt/load and hook waiters. Drain
     /// that task before retiring; `ended` is reserved for actual native End.
     pub async fn retire_native_exit(&mut self) -> Result<()> {
+        release_exited_config(
+            self.native.transport.process_exit_observed(),
+            &mut self.hook_config,
+            &mut self.mcp_config,
+        );
         let drained =
             eliot_plugin::native_lifecycle::drain_native_exit(&mut self.native.transport, async {
                 if let Some(task) = self.task.as_mut() {
@@ -1711,10 +1716,6 @@ impl Session {
             let _ = task.await;
         }
         self.state.lock().await.cancel_pending_steer();
-        self.mcp_config.take();
-        if let Some(config) = self.hook_config.take() {
-            remove_hook_config(&config);
-        }
         self.ready = false;
         drained
     }
@@ -1749,6 +1750,13 @@ impl Session {
         } else {
             self.native.terminate(force, deadline).await
         };
+        // Output drain can fail after the owned child has exited. Release only
+        // the staged files; the event task still owns its callbacks and receipts.
+        release_exited_config(
+            self.native.transport.process_exit_observed(),
+            &mut self.hook_config,
+            &mut self.mcp_config,
+        );
         process_exit.map_err(|error| {
             self.client
                 .diagnostic_error(error.with_code(ErrorCode::Unknown))
@@ -1765,10 +1773,6 @@ impl Session {
                 .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity event reader failed"))?;
             self.task = None;
         }
-        if let Some(config) = self.hook_config.take() {
-            remove_hook_config(&config);
-        }
-        self.mcp_config.take();
         if self.ready {
             let mut state = self.state.lock().await;
             state.ended().await?;
@@ -2185,6 +2189,19 @@ fn hook_command(helper: &Path) -> Result<String> {
     Ok(format!("{executable} plugin antigravity-hook"))
 }
 
+fn release_exited_config(
+    process_exit_observed: bool,
+    hooks: &mut Option<OwnedHookConfig>,
+    mcp: &mut Option<crate::mcp::OwnedConfig>,
+) {
+    if process_exit_observed {
+        if let Some(config) = hooks.take() {
+            remove_hook_config(&config);
+        }
+        mcp.take();
+    }
+}
+
 fn remove_hook_config(config: &OwnedHookConfig) {
     for file in &config.skill_files {
         let _ = fs::remove_file(file);
@@ -2239,5 +2256,63 @@ mod owner_rules_extension_tests {
             owner_rules_session_meta(&init, Some("fixture rules")).unwrap(),
             Some(json!({"antigravity":{"systemPrompt":{"append":"fixture rules"}}})),
         );
+    }
+}
+
+#[cfg(test)]
+mod native_exit_config_tests {
+    use super::*;
+
+    #[test]
+    fn owned_configs_follow_confirmed_exit_without_touching_retained_content() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                for leaf in [
+                    "hooks/hook.json",
+                    "mcp/config/mcp_config.json",
+                    "mcp/retained.json",
+                ] {
+                    let _ = fs::remove_file(self.0.join(leaf));
+                }
+                for dir in ["hooks", "mcp/config", "mcp"] {
+                    let _ = fs::remove_dir(self.0.join(dir));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("swarm-exit-config-{}", ulid::Ulid::generate()));
+        fs::create_dir(&path).unwrap();
+        let root = Scratch(path);
+        let hooks_root = root.0.join("hooks");
+        let mcp_root = root.0.join("mcp");
+        let hook_file = hooks_root.join("hook.json");
+        let mcp_dir = mcp_root.join("config");
+        let mcp_file = mcp_dir.join(crate::mcp::MCP_CONFIG_FILE);
+        let retained = mcp_root.join("retained.json");
+        fs::create_dir(&hooks_root).unwrap();
+        fs::create_dir_all(&mcp_dir).unwrap();
+        for path in [&hook_file, &mcp_file, &retained] {
+            fs::write(path, b"{}").unwrap();
+        }
+        let mut hooks = Some(OwnedHookConfig {
+            path: hook_file.clone(),
+            root: hooks_root,
+            remove_agents_dir: false,
+            remove_root: true,
+            skill_files: vec![],
+            skill_dirs: vec![],
+        });
+        let mut mcp = Some(crate::mcp::owned_config_fixture(mcp_root));
+
+        release_exited_config(false, &mut hooks, &mut mcp);
+        assert!(hooks.is_some() && mcp.is_some());
+        assert!(hook_file.is_file() && mcp_file.is_file());
+        release_exited_config(true, &mut hooks, &mut mcp);
+        assert!(hooks.is_none() && mcp.is_none());
+        assert!(!hook_file.exists() && !mcp_file.exists());
+        assert_eq!(fs::read(retained).unwrap(), b"{}");
     }
 }

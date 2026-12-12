@@ -12,6 +12,11 @@ use crate::{profile::Plan, session::without_verbatim_prefix};
 
 pub(crate) struct OwnedConfig(PathBuf);
 
+#[cfg(test)]
+pub(super) fn owned_config_fixture(root: PathBuf) -> OwnedConfig {
+    OwnedConfig(root)
+}
+
 impl Drop for OwnedConfig {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0.join("config").join(MCP_CONFIG_FILE));
