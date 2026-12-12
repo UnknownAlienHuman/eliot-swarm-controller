@@ -38,6 +38,7 @@ pub(crate) use cleanup::task_cleanup_gate_on;
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
 const ORIGIN_RECOVERY_BACKOFF_MS: i64 = 30_000;
+const PR_SENDER_CUSTODY: &str = "integration_lease_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPublicationCandidate {
@@ -61,6 +62,8 @@ pub struct TaskIntegrationStep {
     pub sender_armed: bool,
     pub sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
+    /// Older PRs used a generic process and did not prove step-owned custody.
+    pub pr_sender_leased: bool,
     pub origin_wait_expired: bool,
     pub access_unknown: bool,
     pub forge: Option<TaskForgeIntent>,
@@ -1306,7 +1309,7 @@ impl Store {
         id: &str,
         outcome: TaskForgeOutcome,
         now: i64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, Option<String>)> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| settle_forge(tx, &read_step(tx, id)?, outcome, now))
     }
@@ -1319,10 +1322,13 @@ impl Store {
             // Each effect is proven before the next arms, and a crash leaves
             // the sender open, which reconcile treats as unsettled.
             let count = db!(tx.execute(
-                "UPDATE integration_steps SET sender_armed=1,sender_started=1 WHERE id=?1
-                   AND kind IN ('push_main','push_branch','pr','cleanup')
-                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0",
-                [id],
+                "UPDATE integration_steps SET sender_armed=1,sender_started=1,
+                   admissions=CASE WHEN kind='pr' THEN json_set(admissions,'$.sender_custody',?2)
+                                   ELSE admissions END
+                 WHERE id=?1 AND kind IN ('push_main','push_branch','pr','cleanup')
+                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0
+                   AND (kind<>'pr' OR json_type(admissions)='object')",
+                params![id, PR_SENDER_CUSTODY],
             ));
             require_sender_write(count)
         })
@@ -1351,6 +1357,26 @@ impl Store {
                 [id],
             ));
             require_sender_write(count)
+        })
+    }
+
+    /// A reconciler observed this exact retained sender closed. A current
+    /// different sender or receipt may not inherit that observation.
+    pub fn close_observed_pr_sender(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            let process = process.map(encode_json).transpose()?;
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET sender_armed=0,sender_process=NULL
+                 WHERE id=?1 AND kind='pr' AND state IN ('sending','unknown')
+                   AND sender_armed=1 AND sender_boot=?2 AND sender_process IS ?3
+                   AND json_extract(admissions,'$.sender_custody')=?4",
+                params![id, boot, process, PR_SENDER_CUSTODY],
+            )) == 1)
         })
     }
 
@@ -1859,7 +1885,7 @@ fn settle_forge(
     step: &TaskIntegrationStep,
     outcome: TaskForgeOutcome,
     now: i64,
-) -> Result<Vec<Event>> {
+) -> Result<(Vec<Event>, Option<String>)> {
     use IntegrationPhase::*;
     use TaskForgeOutcome::*;
     let kind = match step.phase {
@@ -1883,10 +1909,10 @@ fn settle_forge(
     if let Some(reason) = unknown_reason {
         if !step.phase.effect_pending() {
             if let Some(events) = cancel_preparation_tx(tx, step, now)? {
-                return Ok(events);
+                return Ok((events, None));
             }
             sync_task_wait_tx(tx, task, Some(reason), now)?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         if matches!(step.phase, BranchSending | PrSending) {
             db!(tx.execute(
@@ -1905,20 +1931,23 @@ fn settle_forge(
                 now,
             )?;
             sync_task_wait_tx(tx, task, Some(reason), now)?;
-            return Ok(vec![integration_event(
-                tx,
-                task,
-                &step.id,
-                "task.step_unknown",
-                now,
-            )?]);
+            return Ok((
+                vec![integration_event(
+                    tx,
+                    task,
+                    &step.id,
+                    "task.step_unknown",
+                    now,
+                )?],
+                None,
+            ));
         }
         db!(tx.execute(
             "UPDATE integration_steps SET outcome=?2,updated_at=?3 WHERE id=?1",
             params![step.id, reason, now]
         ));
         sync_task_wait_tx(tx, task, Some(reason), now)?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
 
     let mut admission: Option<ForgeAdmission> = db!(tx.query_row(
@@ -1941,7 +1970,10 @@ fn settle_forge(
             )
         }
         (PrPublished(receipt), Some(TaskForgeIntent::PullRequest { intent, .. }))
-            if pr_receipt_matches(receipt, intent) =>
+            if (step.pr_sender_leased || !step.sender_started)
+                && !step.sender_armed
+                && step.sender_process.is_none()
+                && pr_receipt_matches(receipt, intent) =>
         {
             if let Some(admission) = admission.as_mut() {
                 admission.pr_receipt = Some(receipt.clone());
@@ -2002,6 +2034,7 @@ fn settle_forge(
         set_publication_result_tx(tx, task, ticket, None)?;
     }
     let mut events = vec![integration_event(tx, task, &step.id, event_kind, now)?];
+    let mut successor = None;
     if integration_control_pending(tx, task)? {
         events.extend(finish_cancelled_preparation(tx, step, now)?);
     } else if name == "published" || retry {
@@ -2028,20 +2061,30 @@ fn settle_forge(
                     )?;
                     apply_task_execution_state_tx(tx, &transition.state, now)?;
                     sync_task_wait_tx(tx, task, Some("integration_target_configuration"), now)?;
-                    return Ok(events);
+                    return Ok((events, None));
                 }
                 Err(error) => return Err(error),
             }
         };
+        let next_id = ulid::Ulid::generate().to_string();
         insert_step(
             tx,
-            &ulid::Ulid::generate().to_string(),
+            &next_id,
             next,
             &step.candidate,
             &step.transport,
             step.new_oid.as_deref(),
             now,
         )?;
+        // Only a confirmed effect with closed sender custody makes the next
+        // stage immediately eligible. A retry stays on the existing backoff.
+        if !retry
+            && !step.sender_armed
+            && step.sender_process.is_none()
+            && (kind != "pr" || step.pr_sender_leased)
+        {
+            successor = Some(next_id);
+        }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {
         let transition = reduce_task_execution(
@@ -2053,7 +2096,7 @@ fn settle_forge(
         apply_task_execution_state_tx(tx, &transition.state, now)?;
         sync_task_wait_tx(tx, task, Some("integration_forge_failed"), now)?;
     }
-    Ok(events)
+    Ok((events, successor))
 }
 
 fn integration_control_pending(conn: &Connection, task: &str) -> Result<bool> {
@@ -2760,7 +2803,7 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         }
         _ => (None, Vec::new()),
     };
-    let forge = match phase {
+    let (forge, pr_sender_leased) = match phase {
         IntegrationPhase::BranchSending
         | IntegrationPhase::BranchUnknown
         | IntegrationPhase::PrSending
@@ -2770,9 +2813,15 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
                     .as_deref()
                     .ok_or_else(|| stale("Forge publication is missing its committed intent"))?,
             )?;
-            Some(admission.forge)
+            let leased = matches!(admission.forge, TaskForgeIntent::PullRequest { .. })
+                && admission
+                    .evidence
+                    .get("sender_custody")
+                    .and_then(Value::as_str)
+                    == Some(PR_SENDER_CUSTODY);
+            (Some(admission.forge), leased)
         }
-        _ => None,
+        _ => (None, false),
     };
     Ok(TaskIntegrationStep {
         id: id.to_owned(),
@@ -2786,6 +2835,7 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         sender_armed: row.6,
         sender_process: row.7.as_deref().map(decode_step).transpose()?,
         sender_started: row.8,
+        pr_sender_leased,
         updated_at: row.10,
         origin_wait_expired: row.11,
         access_unknown: row.12,
