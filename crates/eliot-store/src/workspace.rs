@@ -1156,19 +1156,31 @@ pub(super) fn workspace_paths_overlap(first: &str, second: &str) -> bool {
 
 pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) -> Result<()> {
     cleanup::require_cache_workspace_unreserved(connection, path)?;
-    // Check every containing root, including a non-ready parent of a nested checkout.
-    // Stream only path/status candidates; never load frozen setup payloads here.
+    // During unresolved removal an Agent rooted above the worktree can
+    // still write into it. Other preparation phases gate only descendants.
     let mut statement = connection
         .prepare(
-            "SELECT worktree_path FROM workspaces
-         WHERE phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1",
+            "SELECT worktree_path, CASE WHEN phase = 'removing'
+                     OR (phase = 'unknown' AND json_extract(outcome, '$.stage') = 'removal')
+                     THEN 1 ELSE 0 END
+             FROM workspaces
+             WHERE phase <> 'ready' OR json_extract(outcome, '$.cancel_requested') = 1",
         )
         .map_err(sql_error!())?;
     let roots = statement
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })
         .map_err(sql_error!())?;
     for root in roots {
-        if managed_path_contains(&root.map_err(sql_error!())?, path) {
+        let (root, removing) = root.map_err(sql_error!())?;
+        if removing && managed_path_contains(path, &root) {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "workspace overlaps a worktree whose removal is unresolved",
+            ));
+        }
+        if managed_path_contains(&root, path) {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "containing managed workspace is not ready or was removed",
@@ -1659,7 +1671,7 @@ fn set_workspace_git_effect_marker(
     Ok(())
 }
 
-fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
+pub(super) fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
     let prior = previous
         .and_then(|value| value.get("worktree_identity"))
         .and_then(Value::as_str)
@@ -1745,6 +1757,7 @@ fn removal_marker(
             last_available_git_observation(tx, agent, workspace)?;
     }
     preserve_native_git_write_marker(previous, &mut marker);
+    preserve_worktree_creation_identity(previous, &mut marker);
     preserve_workspace_stop_id(previous, &mut marker);
     Ok(marker)
 }
