@@ -204,25 +204,64 @@ impl TriggerAdmission<'_> {
     }
 }
 
-enum TaskTriggerBirth {
+pub(super) enum TaskTriggerBirth {
     Untracked,
     Unknown,
     Proven(Box<core::EventCause>),
 }
 
-fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBirth> {
-    let birth: Option<(String,String)> = tx
-        .query_row(
-            "SELECT principal,receipt FROM task_admissions
-               WHERE id=?1 AND task_id=?1 AND principal IN ('trigger','folder') AND method='task.create'",
-            [task],
-            |row| Ok((row.get(0)?,row.get(1)?)),
+pub(super) const PLAN_CHILD_TRIGGER_PRINCIPAL: &str = "internal:task-plan-child";
+pub(super) const PLAN_CHILD_TRIGGER_METHOD: &str = "task.plan.child_birth";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PlanChildTriggerBirth {
+    pub child: String,
+    pub parent: String,
+    pub plan: String,
+    pub slot: usize,
+    pub origin: Option<core::EventCause>,
+}
+
+pub(super) fn plan_child_trigger_birth_id(child: &str) -> String {
+    format!("task-plan-child-birth/{child}")
+}
+
+pub(super) fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBirth> {
+    let companion = plan_child_trigger_birth_id(task);
+    let mut query = tx
+        .prepare_cached(
+            "SELECT id,task_id,principal,method,digest,receipt FROM task_admissions
+           WHERE id IN (?1,?2) AND (id=?2 OR
+              (task_id=?1 AND principal IN ('trigger','folder') AND method='task.create'))",
         )
-        .optional()
         .map_err(sql_error!())?;
-    let Some((principal, raw)) = birth else {
+    let mut rows = query
+        .query(params![task, companion])
+        .map_err(sql_error!())?;
+    let Some(row) = rows.next().map_err(sql_error!())? else {
         return Ok(TaskTriggerBirth::Untracked);
     };
+    let (id, bound_task, principal, method, digest, raw) = (
+        row.get::<_, String>(0).map_err(sql_error!())?,
+        row.get::<_, String>(1).map_err(sql_error!())?,
+        row.get::<_, String>(2).map_err(sql_error!())?,
+        row.get::<_, String>(3).map_err(sql_error!())?,
+        row.get::<_, Vec<u8>>(4).map_err(sql_error!())?,
+        row.get::<_, String>(5).map_err(sql_error!())?,
+    );
+    if rows.next().map_err(sql_error!())?.is_some() {
+        return Ok(TaskTriggerBirth::Unknown);
+    }
+    if id == companion {
+        if bound_task != task
+            || principal != PLAN_CHILD_TRIGGER_PRINCIPAL
+            || method != PLAN_CHILD_TRIGGER_METHOD
+        {
+            return Ok(TaskTriggerBirth::Unknown);
+        }
+        return planned_child_trigger_origin(tx, task, &digest, &raw);
+    }
     let Ok(mut receipt) = serde_json::from_str::<Value>(&raw) else {
         return Ok(TaskTriggerBirth::Unknown);
     };
@@ -264,6 +303,78 @@ fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBir
     })
 }
 
+fn planned_child_trigger_origin(
+    tx: &Transaction<'_>,
+    child: &str,
+    digest: &[u8],
+    raw: &str,
+) -> Result<TaskTriggerBirth> {
+    use eliot_core::api::{TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus};
+
+    let Ok(proof) = serde_json::from_str::<PlanChildTriggerBirth>(raw) else {
+        return Ok(TaskTriggerBirth::Unknown);
+    };
+    if proof.child != child
+        || proof.parent == child
+        || validate_ulid(&proof.parent).is_err()
+        || validate_ulid(&proof.plan).is_err()
+        || canonical::digest_serializable(&proof)?.as_slice() != digest
+    {
+        return Ok(TaskTriggerBirth::Unknown);
+    }
+    let evidence: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT digest,receipt FROM task_admissions
+             WHERE id=?1 AND task_id=?2 AND method='task.plan'",
+            params![proof.plan, proof.parent],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error!())?;
+    let Some((request_digest, raw_plan)) = evidence else {
+        return Ok(TaskTriggerBirth::Unknown);
+    };
+    #[derive(serde::Deserialize)]
+    struct AppliedPlanReceipt {
+        request: TaskPlanRequest,
+        receipt: TaskPlanResponse,
+    }
+    let Ok(applied) = serde_json::from_str::<AppliedPlanReceipt>(&raw_plan) else {
+        return Ok(TaskTriggerBirth::Unknown);
+    };
+    let request = &applied.request;
+    let reply = &applied.receipt;
+    if request.id != proof.plan
+        || request.task_id != proof.parent
+        || canonical::digest_serializable(request)?.as_slice() != request_digest
+        || reply.status != TaskPlanStatus::AppliedRevision
+        || request.validate_response(reply).is_err()
+        || reply.child_ids.get(proof.slot).map(String::as_str) != Some(child)
+        || !matches!(
+            request.full_next_child_set.0.get(proof.slot),
+            Some(TaskPlanChild::New { .. })
+        )
+        || request
+            .full_next_child_set
+            .0
+            .iter()
+            .zip(&reply.child_ids)
+            .any(|(slot, id)| matches!(slot,TaskPlanChild::Retained {task_id,..} if task_id != id))
+    {
+        return Ok(TaskTriggerBirth::Unknown);
+    }
+    Ok(match proof.origin {
+        Some(cause)
+            if !cause.trigger_path.is_empty()
+                && cause.command_id != child
+                && cause.validate().is_ok() =>
+        {
+            TaskTriggerBirth::Proven(Box::new(cause))
+        }
+        _ => TaskTriggerBirth::Unknown,
+    })
+}
+
 pub(super) fn insert_task_lineage_event(
     tx: &Transaction<'_>,
     now: i64,
@@ -289,7 +400,7 @@ fn lineage_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
             (Some(value), None) | (None, Some(value)) => value.as_str(),
             _ => None,
         },
-        "task.step_merged" => data["task_id"].as_str(),
+        "task.step_merged" | "task.created" => data["task_id"].as_str(),
         _ => None,
     }?;
     validate_ulid(task).ok().map(|_| task)
@@ -299,7 +410,7 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
     let evidence: Option<(String, Option<String>, String, String)> = tx
         .query_row(
             "SELECT source,cause,kind,
-                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged','task.result_change','task.result_no_change','task.result_report') THEN data ELSE '' END
+                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged','task.created','task.result_change','task.result_no_change','task.result_report') THEN data ELSE '' END
              FROM events WHERE seq=?1",
             [seq],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -314,6 +425,7 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
                     "task.done"
                         | "task.done_submitted"
                         | "task.step_merged"
+                        | "task.created"
                         | "task.result_change"
                         | "task.result_no_change"
                         | "task.result_report"

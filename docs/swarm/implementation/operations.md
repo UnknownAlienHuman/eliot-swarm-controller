@@ -38,9 +38,16 @@ across edits. Cron starts a new path. An unreadable cause or a missing
 selected Event holds at the existing history-gap fence; a transient
 admission retry keeps its firing ID and checks the old receipt first. Older
 unmarked events have no recorded path; Store does not reconstruct ancestry
-from their sequence, event kind, or present trigger definitions. The direct
-admission guard does not imply ancestry for later Task terminal or other
-downstream events; that part of P9b remains open.
+from their sequence, event kind, or present trigger definitions.
+
+Для точного происхождения Store продолжает ту же цепочку на событиях
+подтверждённой подачи результата, прямого результата и завершения. Новый
+ребёнок применённого автоматического плана получает происхождение родителя
+на момент создания. Оно связано с принятой квитанцией и позицией создания
+в этом плане, а не с текущим родителем; повторное включение в план не меняет
+его. Известная, но неподтверждённая цепочка приостанавливает зависимый
+триггер. Исторический ребёнок без сохранённого доказательства рождения
+и другие косвенные пути остаются за пределами этой гарантии.
 
 The legacy cutover checks configured owner and project automation and retained
 Rule, timer and Run outcomes before starting trigger dispatch. Resolve a
