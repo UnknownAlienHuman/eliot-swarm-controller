@@ -224,14 +224,9 @@ pub struct InitializeResult {
 }
 
 impl InitializeResult {
-    /// ACP v1 uses `loadSession`; session-capability revisions use `load`.
+    /// ACP v1 advertises session/load only through the top-level boolean.
     pub fn supports_load(&self) -> bool {
         self.agent_capabilities.get("loadSession") == Some(&Value::Bool(true))
-            || self
-                .agent_capabilities
-                .get("sessionCapabilities")
-                .and_then(|capabilities| capabilities.get("load"))
-                .is_some_and(Value::is_object)
     }
 
     /// ACP advertises session resume with an empty capability object.
@@ -384,4 +379,38 @@ fn dispatch_error(method: &str, error: Error) -> Error {
 /// Encode one ACP value using the same bounded native framing as its writer.
 pub fn encode<T: Serialize>(server: &'static str, message: &T) -> Result<String> {
     encode_frame(server, message)
+}
+
+#[cfg(test)]
+mod initialize_capability_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn acp_v1_load_requires_the_top_level_boolean_without_affecting_resume() {
+        for (capabilities, load, resume) in [
+            (json!({}), false, false),
+            (json!({"sessionCapabilities":{"load":{}}}), false, false),
+            (
+                json!({"loadSession":false,"sessionCapabilities":{"load":{}}}),
+                false,
+                false,
+            ),
+            (json!({"loadSession":"true"}), false, false),
+            (json!({"loadSession":true}), true, false),
+            (json!({"sessionCapabilities":{"resume":{}}}), false, true),
+            (
+                json!({"loadSession":true,"sessionCapabilities":{"resume":{}}}),
+                true,
+                true,
+            ),
+        ] {
+            let init: InitializeResult = serde_json::from_value(json!({
+                "protocolVersion":1, "agentCapabilities":capabilities,
+            }))
+            .unwrap();
+            assert_eq!(init.supports_load(), load, "{capabilities}");
+            assert_eq!(init.supports_resume(), resume, "{capabilities}");
+        }
+    }
 }
