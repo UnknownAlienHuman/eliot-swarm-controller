@@ -342,13 +342,13 @@ impl Store {
         .collect()
     }
 
-    /// Fresh committed publication hints can wake only their exact ready
-    /// FIFO head. The caller may cheaply exclude busy repositories.
+    /// A committed hint can wake only its exact ready FIFO head. Report its
+    /// verified repository before checking the head so a busy slot can coalesce it.
     pub fn publication_wake_work(
         &self,
         event: &Event,
         repository_idle: impl FnOnce(&str) -> bool,
-    ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, Option<i64>)>> {
+    ) -> Result<Option<(TaskPublicationWork, TaskPublicationCandidate, i64)>> {
         if !matches!(
             event.kind.as_str(),
             "task.review_accepted" | "task.checks_green" | "task.owner_resumed"
@@ -381,14 +381,14 @@ impl Store {
         };
         let (task, rev, r#gen) = wake.coordinates();
         let wake_ticket = (!matches!(wake, PublicationWake::Review(_))).then_some(event.seq);
-        let repository: Option<String> = db!(tx.query_row(
-            "SELECT p.repo_common_dir FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+        let repository: Option<(String, i64)> = db!(tx.query_row(
+            "SELECT p.repo_common_dir,t.queue_ticket FROM tasks t JOIN project_registrations p ON p.id=t.project_id
              WHERE t.id=?1 AND t.rev=?2 AND (?3 IS NULL OR t.gen=?3) AND t.status='queued' AND t.queue_ticket>0
                AND (?4 IS NULL OR t.queue_ticket=?4)",
             params![task, rev, r#gen, wake_ticket],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional());
-        let Some(repository) = repository.filter(|repository| repository_idle(repository)) else {
+        let Some((repository, ticket)) = repository else {
             return Ok(None);
         };
         let candidate = match current_candidate(&tx, task) {
@@ -398,7 +398,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        if !wake.matches_candidate(&tx, &candidate)? {
+        if !wake.matches_candidate(&tx, &candidate)? || !repository_idle(&repository) {
             return Ok(None);
         }
 
@@ -417,7 +417,7 @@ impl Store {
                     common_dir: repository,
                 },
                 candidate,
-                wake_ticket,
+                ticket,
             )
         }))
     }
@@ -465,7 +465,17 @@ impl Store {
         step: &str,
     ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
         self.ensure_committed_reads()?;
-        publication_after_confirmed_push_on(&self.connection, repository, step)
+        publication_ready_head_on(&self.connection, repository, Some(step))
+    }
+
+    /// Re-read an exact repository only after a busy slot observed a committed
+    /// wake and its candidate worker exited without planning a Step.
+    pub fn publication_after_unadmitted_wake(
+        &self,
+        repository: &str,
+    ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
+        self.ensure_committed_reads()?;
+        publication_ready_head_on(&self.connection, repository, None)
     }
 
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
@@ -2689,10 +2699,10 @@ fn publication_after_rebuild_on(
         .then_some((project, candidate)))
 }
 
-fn publication_after_confirmed_push_on(
+fn publication_ready_head_on(
     conn: &Connection,
     repository: &str,
-    step: &str,
+    settled_step: Option<&str>,
 ) -> Result<Option<(String, TaskPublicationCandidate, i64)>> {
     let tx = conn.unchecked_transaction().map_err(sql_error!())?;
     let mut statement = db!(tx.prepare_cached(&format!(
@@ -2700,18 +2710,18 @@ fn publication_after_confirmed_push_on(
                JOIN tasks t ON t.id=q.task_id
                WHERE q.common_dir=?1 AND t.pending_edit_id IS NULL
                  AND t.held_reason IS NULL AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
-                 AND EXISTS (
+                 AND (?2 IS NULL OR EXISTS (
                    SELECT 1 FROM integration_steps WHERE id=?2 AND common_dir=?1
                    AND kind='push_main' AND state='done'
                    AND sender_armed=0 AND sender_process IS NULL
                    AND (outcome='published' OR (
                        outcome='empty_squash' AND observed_oid=new_oid
                        AND CASE WHEN json_valid(input) THEN json_extract(input,'$.base') END=observed_oid
-                   )))",
+                   ))))",
             publication_queue_heads!("AND p.repo_common_dir=?1")
         )));
     let next = db!(statement
-        .query_row(params![repository, step], |row| Ok((
+        .query_row(params![repository, settled_step], |row| Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?,

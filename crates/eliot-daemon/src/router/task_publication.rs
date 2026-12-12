@@ -59,10 +59,26 @@ enum PublicationProgress {
     RebuiltReady,
 }
 
+enum PublicationExit {
+    NoProof,
+    Unadmitted,
+    Push(String),
+}
+
+impl PublicationExit {
+    fn after_step(push: Option<String>) -> Self {
+        push.map_or(Self::NoProof, Self::Push)
+    }
+}
+
 struct PublicationSlot {
     recovering: bool,
     approved_merge_wake: Option<Box<eliot_core::Event>>,
+    fifo_wake: bool,
+    allow_unprompted_fifo: bool,
 }
+
+type PublicationHint = (TaskPublicationCandidate, i64);
 
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
@@ -72,7 +88,7 @@ impl Router {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut workers = JoinSet::new();
-        let mut running = HashMap::new();
+        let mut running: HashMap<String, PublicationSlot> = HashMap::new();
         let mut last_repository = None;
         let mut last_recovery_repository = None;
         let mut next_check = Instant::now();
@@ -94,34 +110,80 @@ impl Router {
                     }
                 }
                 Some(joined) = workers.join_next(), if !workers.is_empty() => {
-                    let repository = joined.map_err(|_| {
+                    let (repository, exit) = joined.map_err(|_| {
                         Error::new(ErrorCode::WorkerPanicked, "Task publication worker exited")
                     })?;
-                    let deferred = running.remove(&repository)
-                        .and_then(|slot: PublicationSlot| slot.approved_merge_wake);
-                    if let Some(event) = deferred
-                        && !publication_stopping(&shutdown)
+                    let Some(slot) = running.remove(&repository) else {
+                        continue;
+                    };
+                    if publication_stopping(&shutdown) {
+                        continue;
+                    }
+                    if let Some(event) = slot.approved_merge_wake
                         && let Ok(Some(work)) = self.approved_merge_work(event).await
                         && work.repository_and_recovery().0 == repository
                         && !publication_stopping(&shutdown)
                     {
-                        self.spawn_publication_work(work, None, None, &shutdown, &mut workers, &mut running);
+                        self.spawn_publication_work(work, None, true, &shutdown, &mut workers, &mut running);
+                        continue;
+                    }
+                    if slot.recovering {
+                        continue;
+                    }
+                    let push = match exit {
+                        PublicationExit::Push(step) if slot.allow_unprompted_fifo || slot.fifo_wake => Some(step),
+                        PublicationExit::Unadmitted if slot.fifo_wake => None,
+                        _ => continue,
+                    };
+                    let next = {
+                        let store = self.inner.store.lock().await;
+                        match push {
+                            Some(step) => store.publication_after_confirmed_push(&repository, &step),
+                            None => store.publication_after_unadmitted_wake(&repository),
+                        }
+                    };
+                    match next {
+                        Ok(Some((project_id, candidate, ticket))) if !publication_stopping(&shutdown) => {
+                            let work = TaskPublicationWork::Candidate {
+                                task_id: candidate.author.task.clone(),
+                                project_id,
+                                common_dir: repository,
+                            };
+                            // A second head needs a new committed hint, not just another join.
+                            self.spawn_publication_work(work, Some((candidate, ticket)), false,
+                                &shutdown, &mut workers, &mut running);
+                        }
+                        Err(error) => crate::logging::record(
+                            &self.secret_policy_snapshot(),
+                            "task.publication_failed",
+                            &[("operation", &repository)],
+                            Some(&error),
+                        ),
+                        _ => {}
                     }
                 }
                 received = events.recv(), if events_open => match received {
-                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green" | "task.owner_resumed") && event.source == "daemon"
-                        && running.len() < MAX_REPOSITORIES
-                        && !*shutdown.borrow()
-                        && (0..RECHECK_INTERVAL.as_millis() as i64).contains(&now_ms().saturating_sub(event.ts)) =>
+                    Ok(event) if matches!(event.kind.as_str(), "task.review_accepted" | "task.checks_green" | "task.owner_resumed")
+                        && event.source == "daemon"
+                        && !publication_stopping(&shutdown) =>
                     {
+                        let free = running.len() < MAX_REPOSITORIES;
                         let work = self.inner.store.lock().await.publication_wake_work(
-                            &event, |common_dir| !running.contains_key(common_dir),
+                            &event, |common_dir| {
+                                if let Some(slot) = running.get_mut(common_dir) {
+                                    slot.fifo_wake = true;
+                                    false
+                                } else {
+                                    free
+                                }
+                            },
                         );
                         // Hints do not replace the scheduled recovery path.
-                        if let Ok(Some((work, hinted, wake_ticket))) = work
-                            && !*shutdown.borrow()
+                        if let Ok(Some((work, candidate, ticket))) = work
+                            && !publication_stopping(&shutdown)
                         {
-                            self.spawn_publication_work(work, Some(hinted), wake_ticket, &shutdown, &mut workers, &mut running);
+                            self.spawn_publication_work(work, Some((candidate, ticket)), true,
+                                &shutdown, &mut workers, &mut running);
                         }
                     }
                     Ok(event) if event.kind == "task.gate_approved" && event.source == "daemon"
@@ -136,7 +198,7 @@ impl Router {
                                     slot.approved_merge_wake = Some(event);
                                 }
                             } else if running.len() < MAX_REPOSITORIES {
-                                self.spawn_publication_work(work, None, None,
+                                self.spawn_publication_work(work, None, true,
                                     &shutdown, &mut workers, &mut running);
                             }
                         }
@@ -180,7 +242,7 @@ impl Router {
     async fn schedule_publication(
         &self,
         shutdown: &watch::Receiver<bool>,
-        workers: &mut JoinSet<String>,
+        workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
         last_repository: &mut Option<String>,
         last_recovery_repository: &mut Option<String>,
@@ -220,7 +282,7 @@ impl Router {
             if !recovering {
                 *last_repository = Some(repository.to_owned());
             }
-            self.spawn_publication_work(work, None, None, shutdown, workers, running);
+            self.spawn_publication_work(work, None, true, shutdown, workers, running);
         }
         Ok(())
     }
@@ -228,10 +290,10 @@ impl Router {
     fn spawn_publication_work(
         &self,
         work: TaskPublicationWork,
-        hinted: Option<TaskPublicationCandidate>,
-        wake_ticket: Option<i64>,
+        hint: Option<PublicationHint>,
+        allow_unprompted_fifo: bool,
         shutdown: &watch::Receiver<bool>,
-        workers: &mut JoinSet<String>,
+        workers: &mut JoinSet<(String, PublicationExit)>,
         running: &mut HashMap<String, PublicationSlot>,
     ) {
         let (repository, recovering) = work.repository_and_recovery();
@@ -241,6 +303,8 @@ impl Router {
             PublicationSlot {
                 recovering,
                 approved_merge_wake: None,
+                fifo_wake: false,
+                allow_unprompted_fifo,
             },
         );
         let router = self.clone();
@@ -251,7 +315,7 @@ impl Router {
                     let result = router
                         .resume_approved_merge(&id, &repository, &event, shutdown.clone())
                         .await;
-                    (id, result)
+                    (id, result.map(PublicationExit::after_step))
                 }
                 TaskPublicationWork::Step { id, .. } => {
                     let step = router.inner.store.lock().await.integration_step(&id);
@@ -274,6 +338,9 @@ impl Router {
                     project_id,
                     ..
                 } => {
+                    let (hinted, wake_ticket) = hint.map_or((None, None), |(candidate, ticket)| {
+                        (Some(candidate), Some(ticket))
+                    });
                     let result = router
                         .start_publication(
                             &task_id,
@@ -287,50 +354,21 @@ impl Router {
                     (task_id, result)
                 }
             };
-            let result = match result {
-                Ok(Some(settled_step)) if !recovering && !publication_stopping(&shutdown) => {
-                    let next = router
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .publication_after_confirmed_push(&repository, &settled_step);
-                    match next {
-                        Ok(Some((project, candidate, ticket)))
-                            if !publication_stopping(&shutdown) =>
-                        {
-                            // Service only one more head before yielding the repository slot.
-                            let task = candidate.author.task.clone();
-                            router
-                                .start_publication(
-                                    &task,
-                                    &project,
-                                    &repository,
-                                    Some(candidate),
-                                    Some(ticket),
-                                    shutdown,
-                                )
-                                .await
-                                .map(|_| ())
-                        }
-                        Ok(_) => Ok(()),
-                        Err(error) => Err(error),
-                    }
+            let exit = match result {
+                Ok(exit) => exit,
+                Err(error) => {
+                    // Keep the repository's journal fence. A failed operation
+                    // must not drop publication workers for other repositories.
+                    crate::logging::record(
+                        &router.secret_policy_snapshot(),
+                        "task.publication_failed",
+                        &[("operation", &id)],
+                        Some(&error),
+                    );
+                    PublicationExit::NoProof
                 }
-                Ok(_) => Ok(()),
-                Err(error) => Err(error),
             };
-            if let Err(error) = result {
-                // Keep the repository's journal fence. A failed operation
-                // must not drop publication workers for other repositories.
-                crate::logging::record(
-                    &router.secret_policy_snapshot(),
-                    "task.publication_failed",
-                    &[("operation", &id)],
-                    Some(&error),
-                );
-            }
-            repository
+            (repository, exit)
         });
     }
 
@@ -371,7 +409,7 @@ impl Router {
         step: TaskIntegrationStep,
         repository: &str,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<PublicationExit> {
         let ticket = if step.rebuild.is_some() {
             self.inner
                 .store
@@ -413,7 +451,7 @@ impl Router {
                     .await;
             }
         }
-        Ok(possibly_settled_push)
+        Ok(PublicationExit::after_step(possibly_settled_push))
     }
 
     async fn start_publication(
@@ -424,14 +462,16 @@ impl Router {
         hinted: Option<TaskPublicationCandidate>,
         wake_ticket: Option<i64>,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<PublicationExit> {
         let candidate = match self.inner.store.lock().await.integration_candidate(task) {
             Ok(candidate) => candidate,
-            Err(error) if publication_preflight_wait(&error) => return Ok(None),
+            Err(error) if publication_preflight_wait(&error) => {
+                return Ok(PublicationExit::Unadmitted);
+            }
             Err(error) => return Err(error),
         };
         if hinted.is_some_and(|hinted| hinted != candidate) {
-            return Ok(None);
+            return Ok(PublicationExit::Unadmitted);
         }
         match self
             .prepare_publication(&candidate, project, repository, wake_ticket, &shutdown)
@@ -440,11 +480,13 @@ impl Router {
             Ok(Some(step)) => self
                 .advance_publication(step, shutdown)
                 .await
-                .map(|(_, step)| step),
-            Ok(None) => Ok(None),
-            // Only a normally scheduled preflight may record an unadmitted
-            // wait; an old queue hint need not still own this queue ticket.
-            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => Ok(None),
+                .map(|(_, step)| PublicationExit::after_step(step)),
+            Ok(None) => Ok(PublicationExit::Unadmitted),
+            // An old hint cannot record a wait. An error may also have come
+            // from decoding a Step after commit, so it is not no-effect proof.
+            Err(error) if wake_ticket.is_some() && publication_preflight_wait(&error) => {
+                Ok(PublicationExit::NoProof)
+            }
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
@@ -455,7 +497,7 @@ impl Router {
                     publication_wait_reason(&error),
                     now_ms(),
                 )
-                .map(|()| None),
+                .map(|()| PublicationExit::NoProof),
             Err(error) => Err(error),
         }
     }
