@@ -763,7 +763,7 @@ impl<'a> TaskAdmission<'a> {
         let TaskAdmissionOutcome {
             response: value,
             task_id,
-            receipt,
+            mut receipt,
             event_kind,
             mut events,
             requeue,
@@ -772,6 +772,16 @@ impl<'a> TaskAdmission<'a> {
             && matches!(method, "task.stop" | "task.resume")
         {
             *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
+        }
+        if let Some((_, cause)) = &trigger
+            && principal == "trigger"
+            && method == "task.create"
+            && event_kind == "task.created"
+            && task_id == id
+        {
+            // Exact replay returned before creation; this private metadata
+            // neither changes the typed response nor its request digest.
+            receipt["_trigger_origin"] = json!(cause);
         }
         insert_write_tx(tx, id, receipt_principal, method, &digest, "null", now)?;
         insert_task_admission_tx(

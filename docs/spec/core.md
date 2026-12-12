@@ -524,6 +524,14 @@ the command and admission events; retained retries never replace it. It is call
 provenance, not an Agent identity or a credential. Native event payloads cannot
 supply or override it.
 
+For a direct trigger-created Task, Store retains the verified firing ancestry in that
+Task's original admission receipt. Covered daemon completion events (`task.done`
+after review and `task.step_merged` after publication) inherit that ancestry even if
+the create Event has been pruned. A matching trigger on a legacy completion with a
+direct birth receipt but no verifiable ancestry holds at `history_gap`. Task
+completion itself is not blocked. Non-direct creation and other later events do not
+gain inferred ancestry.
+
 Native families are session/turn/message/tool/request/child/goal/usage/provider/edit.
 Exactly one source owns each implemented family per Agent generation. Daemon-owned
 Agent/command/mail/rule/Git/process facts and `agent.lost` cannot be supplied as
