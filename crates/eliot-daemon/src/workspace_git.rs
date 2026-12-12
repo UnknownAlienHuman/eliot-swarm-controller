@@ -262,13 +262,17 @@ pub(crate) struct WorkspaceGit {
     git: GitProbe,
 }
 
-struct Repository {
-    root: PathBuf,
-    git_dir: PathBuf,
-    common_dir: PathBuf,
+pub(crate) struct Repository {
+    pub(crate) root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
 }
 
 impl Repository {
+    pub(crate) fn checkout_and_common(&self) -> Result<(String, String)> {
+        Ok((path_text(&self.root)?, path_text(&self.common_dir)?))
+    }
+
     fn same_identity(&self, other: &Self) -> bool {
         git_path_matches(&self.root, &other.root)
             && git_path_matches(&self.git_dir, &other.git_dir)
@@ -553,11 +557,9 @@ impl WorkspaceGit {
     /// Read the exact canonical checkout and repository common-directory identity.
     /// This is a bounded, read-only Git preflight and performs no Store work.
     pub(crate) async fn repository_identity(&self, path: &str) -> Result<(String, String)> {
-        let repository = self.repository(path, Instant::now() + READ_TIME).await?;
-        Ok((
-            path_text(&repository.root)?,
-            path_text(&repository.common_dir)?,
-        ))
+        self.repository(path, Instant::now() + READ_TIME)
+            .await?
+            .checkout_and_common()
     }
 
     /// The repository name of `common_dir`'s `origin` remote
@@ -3489,7 +3491,8 @@ impl WorkspaceGit {
         Ok(source)
     }
 
-    async fn repository(&self, path: &str, deadline: Instant) -> Result<Repository> {
+    /// Observe one canonical layout of an exact checkout, without mutating it.
+    pub(crate) async fn repository(&self, path: &str, deadline: Instant) -> Result<Repository> {
         self.workspace_repository(path, true, deadline).await
     }
 
