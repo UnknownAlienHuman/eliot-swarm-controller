@@ -86,3 +86,107 @@ fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
     }
     decoded
 }
+
+/// Do not treat a checkout, credential store or nested daemon as disposable cache.
+#[cfg(target_os = "linux")]
+pub(super) fn check_cache_name(name: &std::ffi::OsStr) -> std::io::Result<()> {
+    let safe = name.to_str().is_some_and(|name| {
+        ["HEAD", "daemon.lock", "owner.token", super::STAND_MARKER]
+            .into_iter()
+            .all(|protected| !name.eq_ignore_ascii_case(protected))
+            && !super::protected_cleanup_name(name)
+    });
+    if !safe {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "protected cache entry",
+        ));
+    }
+    Ok(())
+}
+
+/// Only for an already-qualified cache with no retained writer. A partial
+/// removal is safe for cache contents, but is not recorded as complete.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_check_cache(
+    parent: &Directory,
+    key: &str,
+    identity: &str,
+    deadline: std::time::Instant,
+) -> eliot_core::Result<()> {
+    let root = parent.local_child(key)?;
+    if root.identity()? != identity {
+        return Err(eliot_core::Error::new(
+            eliot_core::ErrorCode::IdentityChanged,
+            "Cargo check target changed before cleanup",
+        ));
+    }
+    let mut remaining = super::measurement::CLEANUP_PREVIEW_ENTRIES;
+    remove_cache_children(root.handle(), deadline, &mut remaining, 0).map_err(super::io)?;
+    unlink_cache_directory(parent.handle(), key.as_ref(), root.handle(), deadline)
+        .map_err(super::io)
+}
+
+#[cfg(target_os = "linux")]
+fn within_cache_budget(deadline: std::time::Instant) -> std::io::Result<()> {
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unlink_cache_directory(
+    parent: &std::fs::File,
+    leaf: &std::ffi::OsStr,
+    opened: &std::fs::File,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use super::native;
+    within_cache_budget(deadline)?;
+    let current = native::open_local_directory(parent, leaf)?;
+    if !native::same(&current, opened)? {
+        return Err(std::io::Error::other("Cargo check cache directory changed"));
+    }
+    native::unlink_cache_entry(parent, leaf, true)
+}
+
+#[cfg(target_os = "linux")]
+fn remove_cache_children(
+    parent: &std::fs::File,
+    deadline: std::time::Instant,
+    remaining: &mut usize,
+    depth: usize,
+) -> std::io::Result<()> {
+    use super::native;
+    use std::os::fd::AsRawFd;
+    within_cache_budget(deadline)?;
+    if depth >= super::measurement::MAX_SCAN_DEPTH {
+        return Err(std::io::Error::other(
+            "Cargo check cache exceeds depth bound",
+        ));
+    }
+    for item in std::fs::read_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))? {
+        within_cache_budget(deadline)?;
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| std::io::Error::other("Cargo check cache exceeds entry bound"))?;
+        let item = item?;
+        let name = item.file_name();
+        check_cache_name(&name)?;
+        let kind = item.file_type()?;
+        if kind.is_dir() {
+            let child = native::open_local_directory(parent, &name)?;
+            remove_cache_children(&child, deadline, remaining, depth + 1)?;
+            unlink_cache_directory(parent, &name, &child, deadline)?;
+        } else if kind.is_file() || kind.is_symlink() {
+            native::unlink_cache_entry(parent, &name, false)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unsupported Cargo check cache entry",
+            ));
+        }
+    }
+    Ok(())
+}

@@ -9,7 +9,7 @@ use crate::scripts::process::{
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use eliot_plugin::sync::LockExt;
 use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
@@ -271,7 +271,7 @@ impl Router {
 
     /// Explicit Owner maintenance only. A busy or uncertain writer is not a
     /// candidate; the normal runner and cleanup share the same target lock.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) async fn maintain_check_cargo_targets(
         &self,
         deadline: tokio::time::Instant,

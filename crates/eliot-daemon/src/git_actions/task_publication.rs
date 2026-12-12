@@ -6,12 +6,17 @@ use super::*;
 use crate::common::MANAGED_LAUNCH_DEFAULT_GOAL;
 use crate::git_integration::IntegrationLease;
 use crate::git_monitor::endpoint::validate_approved_endpoint;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::platform::script_file::cleanup::CLEANUP_PLAN_MAX_PREFLIGHT;
 #[cfg(windows)]
 use crate::platform::script_file::{
-    CleanupTree, cleanup::CLEANUP_PLAN_MAX_PREFLIGHT, directory_identity,
-    measurement::disk_directory_bytes,
+    CleanupTree, directory_identity, measurement::disk_directory_bytes,
 };
 use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
+#[cfg(target_os = "linux")]
+use crate::platform::script_file::{
+    cleanup::remove_check_cache, measurement::check_cache_directory_bytes,
+};
 use crate::scripts::process::{
     LocalProcessEnvironment, ProcessFailure, ProcessOutcome, local_process_command,
     run_integration_process, run_owned_process,
@@ -31,7 +36,7 @@ use std::{
 const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
 
@@ -232,13 +237,13 @@ pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
 
 /// Resume direct-entry discovery for explicit maintenance. This cursor is
 /// advisory only; every mutation reopens and qualifies its root independently.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
 pub(crate) struct CheckCargoTargets {
     cursor: Option<(String, fs::ReadDir)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl CheckCargoTargets {
     pub(crate) fn next(
         &mut self,
@@ -255,7 +260,10 @@ impl CheckCargoTargets {
             Err(_) => return Err(unavailable("Cargo check cache root is unavailable")),
             Ok(_) => validate_private_root(&root)?,
         }
-        let root = Directory::open_shared(&root)?;
+        #[cfg(windows)]
+        let root = Directory::open_for_measurement(&root)?;
+        #[cfg(target_os = "linux")]
+        let root = open_linux_check_cargo_root(&root)?;
         let identity = root.identity()?;
         if self
             .cursor
@@ -293,8 +301,14 @@ pub(crate) fn prepare_check_cargo_target(path: &Path) -> Result<()> {
     ensure_private_root(path)
 }
 
+#[cfg(target_os = "linux")]
+fn open_linux_check_cargo_root(root: &Path) -> Result<Directory> {
+    let parent = root.parent().expect("cache root has its data directory");
+    Directory::open(parent)?.local_child("task-check-target")
+}
+
 /// Called under exclusive cache custody, with no unsettled CheckRun writer.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn maintain_check_cargo_target(
     path: &Path,
     expected_root: &str,
@@ -314,6 +328,9 @@ pub(crate) fn maintain_check_cargo_target(
             validate_private_root(path)?;
         }
     }
+    #[cfg(target_os = "linux")]
+    let parent = open_linux_check_cargo_root(parent)?;
+    #[cfg(windows)]
     let parent = Directory::open(parent)?;
     if parent.identity()? != expected_root {
         return Err(Error::new(
@@ -321,15 +338,31 @@ pub(crate) fn maintain_check_cargo_target(
             "Cargo check cache root changed",
         ));
     }
+    #[cfg(target_os = "linux")]
+    let key = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|key| eliot_core::is_lowercase_hex(key, 64))
+        .ok_or_else(|| not_allowed("Cargo check target key is invalid"))?;
+    #[cfg(windows)]
     let path = parent.direct_child_path(path).map_err(|_| {
         Error::new(
             ErrorCode::NotAllowed,
             "Cargo check target is outside its owned root",
         )
     })?;
+    #[cfg(windows)]
     let identity = directory_identity(&path)?;
+    #[cfg(target_os = "linux")]
+    let cache = parent.local_child(key)?;
+    #[cfg(target_os = "linux")]
+    let identity = cache.identity()?;
     let deadline = deadline.min(std::time::Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT);
-    let bytes = disk_directory_bytes(&path, &identity, deadline).map_err(|reason| {
+    #[cfg(windows)]
+    let measured = disk_directory_bytes(&path, &identity, deadline);
+    #[cfg(target_os = "linux")]
+    let measured = check_cache_directory_bytes(cache, &identity, deadline);
+    let bytes = measured.map_err(|reason| {
         Error::new(
             ErrorCode::Unavailable,
             format!("Cargo check target size is unavailable: {reason}"),
@@ -338,15 +371,20 @@ pub(crate) fn maintain_check_cargo_target(
     if bytes <= CHECK_CARGO_TARGET_CAP {
         return Ok(());
     }
-    let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
-    if tree.identity != identity || tree.contains_daemon_lock {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "Cargo check target custody changed before cleanup",
-        ));
+    #[cfg(windows)]
+    {
+        let tree = CleanupTree::open(Arc::new(parent), &path, deadline, true)?;
+        if tree.identity != identity || tree.contains_daemon_lock {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Cargo check target custody changed before cleanup",
+            ));
+        }
+        tree.remove(|| std::time::Instant::now() >= deadline)?;
+        Ok(())
     }
-    tree.remove(|| std::time::Instant::now() >= deadline)?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    remove_check_cache(&parent, key, &identity, deadline)
 }
 
 pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {

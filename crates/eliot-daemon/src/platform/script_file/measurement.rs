@@ -12,8 +12,8 @@ use std::{
     time::Instant,
 };
 
-const MAX_SCAN_DEPTH: usize = 128;
-const CLEANUP_PREVIEW_ENTRIES: usize = 500_000;
+pub(super) const MAX_SCAN_DEPTH: usize = 128;
+pub(super) const CLEANUP_PREVIEW_ENTRIES: usize = 500_000;
 
 pub(crate) fn disk_directory_bytes(
     path: &Path,
@@ -25,6 +25,22 @@ pub(crate) fn disk_directory_bytes(
             Some(expected_identity),
             Some(deadline),
             CLEANUP_PREVIEW_ENTRIES,
+        )?
+        .ok_or("busy")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_cache_directory_bytes(
+    directory: Directory,
+    identity: &str,
+    deadline: Instant,
+) -> Result<u64, &'static str> {
+    DirectoryWalk::new(directory.path.clone())
+        .advance_inner(
+            Some(identity),
+            Some(deadline),
+            CLEANUP_PREVIEW_ENTRIES,
+            Some(directory),
         )?
         .ok_or("busy")
 }
@@ -64,10 +80,25 @@ impl DirectoryWalk {
         &mut self,
         expected_identity: Option<&str>,
         deadline: Option<Instant>,
-        mut remaining: usize,
+        remaining: usize,
     ) -> Result<Option<u64>, &'static str> {
+        self.advance_inner(expected_identity, deadline, remaining, None)
+    }
+
+    fn advance_inner(
+        &mut self,
+        expected_identity: Option<&str>,
+        deadline: Option<Instant>,
+        mut remaining: usize,
+        pinned_cache: Option<Directory>,
+    ) -> Result<Option<u64>, &'static str> {
+        let check_cache = pinned_cache.is_some();
         if self.cursors.is_empty() {
-            match fs::symlink_metadata(&self.path) {
+            let metadata = match &pinned_cache {
+                Some(directory) => directory.handle().metadata(),
+                None => fs::symlink_metadata(&self.path),
+            };
+            match metadata {
                 Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
                     return Err("unsafe_path");
                 }
@@ -89,10 +120,10 @@ impl DirectoryWalk {
                 Err(_) => return Err("unavailable"),
             }
         }
-        let mut directory = if deadline.is_none() {
-            Directory::open_for_measurement(&self.path)
-        } else {
-            Directory::open(&self.path)
+        let mut directory = match pinned_cache {
+            Some(directory) => Ok(directory),
+            None if deadline.is_none() => Directory::open_for_measurement(&self.path),
+            None => Directory::open(&self.path),
         }
         .map_err(|_| "unavailable")?;
         if self.cursors.is_empty() {
@@ -131,6 +162,11 @@ impl DirectoryWalk {
                 continue;
             };
             remaining -= 1;
+            #[cfg(target_os = "linux")]
+            if check_cache {
+                super::cleanup::check_cache_name(&entry.file_name())
+                    .map_err(|_| "protected_content")?;
+            }
             let metadata = directory
                 .entry_metadata(&entry)
                 .map_err(|_| "unavailable")?;
@@ -138,14 +174,25 @@ impl DirectoryWalk {
             {
                 use std::os::unix::fs::MetadataExt;
                 if Some(metadata.dev()) != self.root_device {
+                    if check_cache {
+                        return Err("mount_boundary");
+                    }
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                if check_cache
+                    && !(metadata.is_dir() || metadata.is_file() || metadata.is_symlink())
+                {
+                    return Err("protected_content");
                 }
             }
             if metadata.is_dir()
                 && !metadata.file_type().is_symlink()
                 && !is_reparse_point(&metadata)
             {
-                if expected_identity.is_none() && self.cursors.len() >= MAX_SCAN_DEPTH {
+                if (expected_identity.is_none() || check_cache)
+                    && self.cursors.len() >= MAX_SCAN_DEPTH
+                {
                     return Err("depth_limit");
                 }
                 #[cfg(windows)]
@@ -154,6 +201,17 @@ impl DirectoryWalk {
                 } else {
                     directory.push_entry_directory(&entry)
                 };
+                #[cfg(target_os = "linux")]
+                if check_cache {
+                    let name = entry.file_name();
+                    let file = super::native::open_local_directory(directory.handle(), &name)
+                        .map_err(|_| "unsafe_path")?;
+                    directory.chain.push(file);
+                    directory.path.push(name);
+                    self.cursors
+                        .push(directory.entries().map_err(|_| "unavailable")?);
+                    continue;
+                }
                 #[cfg(not(windows))]
                 let opened = directory.push_entry_directory(&entry);
                 opened.map_err(|_| "unavailable")?;
