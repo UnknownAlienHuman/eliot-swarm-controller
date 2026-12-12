@@ -523,6 +523,24 @@ impl EventHandle {
             .await?
     }
 
+    /// An outer Unknown means the ready control was admitted and its reply
+    /// was lost. The inner result remains the processor's exact verdict.
+    pub(crate) async fn ready_with_dispatch(
+        &self,
+        native_scope: String,
+        session_id: String,
+        effective: Value,
+    ) -> Result<Result<()>> {
+        self.actor
+            .call_with_dispatch(|reply| Control::Ready {
+                native_scope,
+                session_id,
+                effective,
+                reply,
+            })
+            .await
+    }
+
     pub async fn associate_inbox(
         &self,
         command_id: String,
