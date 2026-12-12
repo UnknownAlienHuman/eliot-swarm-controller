@@ -204,45 +204,67 @@ impl TriggerAdmission<'_> {
     }
 }
 
-enum DirectTaskBirth {
+enum TaskTriggerBirth {
     Untracked,
     Unknown,
     Proven(Box<core::EventCause>),
 }
 
-fn direct_task_birth(tx: &Transaction<'_>, task: &str) -> Result<DirectTaskBirth> {
-    let receipt: Option<String> = tx
+fn task_trigger_birth(tx: &Transaction<'_>, task: &str) -> Result<TaskTriggerBirth> {
+    let birth: Option<(String,String)> = tx
         .query_row(
-            "SELECT receipt FROM task_admissions
-               WHERE id=?1 AND task_id=?1 AND principal='trigger' AND method='task.create'",
+            "SELECT principal,receipt FROM task_admissions
+               WHERE id=?1 AND task_id=?1 AND principal IN ('trigger','folder') AND method='task.create'",
             [task],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    let Some(raw) = receipt else {
-        // Only direct trigger creation is in scope. This does not claim to
-        // know the origin of any other kind of Task.
-        return Ok(DirectTaskBirth::Untracked);
+    let Some((principal, raw)) = birth else {
+        return Ok(TaskTriggerBirth::Untracked);
     };
-    let cause = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|mut receipt| {
-            if receipt["id"].as_str() != Some(task) || receipt["task_id"].as_str() != Some(task) {
-                return None;
-            }
-            serde_json::from_value::<core::EventCause>(receipt.get_mut("_trigger_origin")?.take())
-                .ok()
-        })
-        .filter(|cause| {
-            cause.command_id == task && !cause.trigger_path.is_empty() && cause.validate().is_ok()
+    let Ok(mut receipt) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(TaskTriggerBirth::Unknown);
+    };
+    let Some(marker) = receipt
+        .as_object_mut()
+        .and_then(|record| record.remove("_trigger_origin"))
+    else {
+        return Ok(if principal == "folder" {
+            // An unmarked folder Task may be manual or historical.
+            TaskTriggerBirth::Untracked
+        } else {
+            TaskTriggerBirth::Unknown
         });
-    Ok(cause.map_or(DirectTaskBirth::Unknown, |cause| {
-        DirectTaskBirth::Proven(Box::new(cause))
-    }))
+    };
+    if receipt["id"].as_str() != Some(task) || receipt["task_id"].as_str() != Some(task) {
+        return Ok(TaskTriggerBirth::Unknown);
+    }
+    let Ok(cause) = serde_json::from_value::<core::EventCause>(marker) else {
+        return Ok(TaskTriggerBirth::Unknown);
+    };
+    if cause.trigger_path.is_empty() || cause.validate().is_err() {
+        return Ok(TaskTriggerBirth::Unknown);
+    }
+    let verified = if principal == "trigger" {
+        cause.command_id == task
+    } else {
+        cause.command_id != task && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_admissions
+                 WHERE id=?1 AND task_id=?2 AND principal='trigger' AND method='triggers.folder_intake'
+                   AND json_extract(receipt,'$.task_id')=?2 AND json_extract(receipt,'$.id')=?2)",
+            params![cause.command_id,task],
+            |row| row.get::<_,bool>(0),
+        ).map_err(sql_error!())?
+    };
+    Ok(if verified {
+        TaskTriggerBirth::Proven(Box::new(cause))
+    } else {
+        TaskTriggerBirth::Unknown
+    })
 }
 
-pub(super) fn insert_task_completion_event(
+pub(super) fn insert_task_lineage_event(
     tx: &Transaction<'_>,
     now: i64,
     kind: &str,
@@ -250,19 +272,21 @@ pub(super) fn insert_task_completion_event(
     data: Value,
 ) -> Result<Event> {
     let mut event = insert_task_event(tx, now, kind, data)?;
-    if let DirectTaskBirth::Proven(cause) = direct_task_birth(tx, task)? {
+    if let TaskTriggerBirth::Proven(cause) = task_trigger_birth(tx, task)? {
         annotate_new_event_cause_tx(tx, &mut event, *cause)?;
     }
     Ok(event)
 }
 
-fn completion_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
+fn lineage_task<'a>(kind: &str, data: &'a Value) -> Option<&'a str> {
     let task = match kind {
-        "task.done" => match (data.get("task_id"), data.pointer("/scope/task")) {
-            (Some(left), Some(right)) if left == right => left.as_str(),
-            (Some(value), None) | (None, Some(value)) => value.as_str(),
-            _ => None,
-        },
+        "task.done" | "task.done_submitted" => {
+            match (data.get("task_id"), data.pointer("/scope/task")) {
+                (Some(left), Some(right)) if left == right => left.as_str(),
+                (Some(value), None) | (None, Some(value)) => value.as_str(),
+                _ => None,
+            }
+        }
         "task.step_merged" => data["task_id"].as_str(),
         _ => None,
     }?;
@@ -273,7 +297,7 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
     let evidence: Option<(String, Option<String>, String, String)> = tx
         .query_row(
             "SELECT source,cause,kind,
-                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.step_merged') THEN data ELSE '' END
+                    CASE WHEN cause IS NULL AND kind IN ('task.done','task.done_submitted','task.step_merged') THEN data ELSE '' END
              FROM events WHERE seq=?1",
             [seq],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -282,20 +306,22 @@ fn event_trigger_path(tx: &Transaction<'_>, seq: i64) -> Result<Vec<String>> {
         .map_err(sql_error!())?;
     match evidence {
         Some((source, None, kind, data)) => {
-            if source == "daemon" && matches!(kind.as_str(), "task.done" | "task.step_merged") {
+            if source == "daemon"
+                && matches!(
+                    kind.as_str(),
+                    "task.done" | "task.done_submitted" | "task.step_merged"
+                )
+            {
                 let data: Value = serde_json::from_str(&data).map_err(|_| {
-                    Error::new(ErrorCode::HistoryGap, "unreadable Task completion history")
+                    Error::new(ErrorCode::HistoryGap, "unreadable Task event ancestry")
                 })?;
-                let task = completion_task(&kind, &data).ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::HistoryGap,
-                        "Task completion has no exact identity",
-                    )
+                let task = lineage_task(&kind, &data).ok_or_else(|| {
+                    Error::new(ErrorCode::HistoryGap, "Task event has no exact identity")
                 })?;
-                if !matches!(direct_task_birth(tx, task)?, DirectTaskBirth::Untracked) {
+                if !matches!(task_trigger_birth(tx, task)?, TaskTriggerBirth::Untracked) {
                     return Err(Error::new(
                         ErrorCode::HistoryGap,
-                        "trigger-created Task completion has no retained causal proof",
+                        "trigger-created Task event has no retained causal proof",
                     ));
                 }
             }
@@ -652,10 +678,14 @@ mod task_completion_cause_tests {
 
         let mut completion_seqs = Vec::new();
         for (kind, data) in [
+            (
+                "task.done_submitted",
+                json!({"task_id":task,"scope":{"task":task}}),
+            ),
             ("task.done", json!({"scope":{"task":task}})),
             ("task.step_merged", json!({"task_id":task})),
         ] {
-            let committed = insert_task_completion_event(&tx, 3, kind, task, data).unwrap();
+            let committed = insert_task_lineage_event(&tx, 3, kind, task, data).unwrap();
             assert_eq!(committed.cause.as_ref(), Some(&cause));
             completion_seqs.push(committed.seq);
             let path = event_trigger_path(&tx, committed.seq).unwrap();
@@ -676,8 +706,7 @@ mod task_completion_cause_tests {
         )
         .unwrap();
         let legacy =
-            insert_task_completion_event(&tx, 4, "task.done", task, json!({"task_id":task}))
-                .unwrap();
+            insert_task_lineage_event(&tx, 4, "task.done", task, json!({"task_id":task})).unwrap();
         assert!(legacy.cause.is_none());
         assert_eq!(
             event_trigger_path(&tx, legacy.seq).unwrap_err().code,
@@ -691,7 +720,7 @@ mod task_completion_cause_tests {
         )
         .unwrap();
         let malformed =
-            insert_task_completion_event(&tx, 5, "task.step_merged", task, json!({"task_id":task}))
+            insert_task_lineage_event(&tx, 5, "task.step_merged", task, json!({"task_id":task}))
                 .unwrap();
         assert!(malformed.cause.is_none());
         assert_eq!(
@@ -700,14 +729,9 @@ mod task_completion_cause_tests {
         );
 
         let unrelated = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-        let ordinary = insert_task_completion_event(
-            &tx,
-            6,
-            "task.done",
-            unrelated,
-            json!({"task_id":unrelated}),
-        )
-        .unwrap();
+        let ordinary =
+            insert_task_lineage_event(&tx, 6, "task.done", unrelated, json!({"task_id":unrelated}))
+                .unwrap();
         assert!(ordinary.cause.is_none());
         assert!(event_trigger_path(&tx, ordinary.seq).unwrap().is_empty());
         let ambiguous = insert_task_event(

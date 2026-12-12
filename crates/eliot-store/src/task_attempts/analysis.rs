@@ -307,7 +307,7 @@ impl Store {
                 events.push(insert_task_event(tx,now,"task.review_accepted",json!({"scope":scope,"verdict_id":request.id,"subject":request.subject,"decided_by":"auto"}))?);
             }
             if transition.state.status == TaskStatus::Done {
-                events.push(crate::trigger_checkpoints::insert_task_completion_event(tx,now,"task.done",&scope.task,json!({"scope":scope,"verdict_id":request.id,"subject":request.subject}))?);
+                events.push(crate::trigger_checkpoints::insert_task_lineage_event(tx,now,"task.done",&scope.task,json!({"scope":scope,"verdict_id":request.id,"subject":request.subject}))?);
             }
             if let Some(gate) = verdict.gate.as_deref() {
                 events.push(insert_task_event(tx,now,"task.verdict_gate",json!({"scope":scope,"gate":gate,"verdict_id":request.id,"subject":request.subject}))?);
@@ -1228,7 +1228,7 @@ pub(crate) fn apply_review_gate_tx(
         }
         events.push(event);
         if transition.state.status == TaskStatus::Done {
-            events.push(crate::trigger_checkpoints::insert_task_completion_event(
+            events.push(crate::trigger_checkpoints::insert_task_lineage_event(
                 tx,
                 now,
                 "task.done",

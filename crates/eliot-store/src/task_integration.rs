@@ -1487,7 +1487,7 @@ impl Store {
                 if let Some(detail) = detail {
                     data["detail"] = json!(detail);
                 }
-                crate::trigger_checkpoints::insert_task_completion_event(tx, now, event_kind, task, data)?
+                crate::trigger_checkpoints::insert_task_lineage_event(tx, now, event_kind, task, data)?
             } else if let Some(detail) = detail {
                 insert_task_event(tx, now, event_kind, json!({"task_id":task,"step_id":id,"detail":detail}))?
             } else {

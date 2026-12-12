@@ -777,13 +777,19 @@ impl<'a> TaskAdmission<'a> {
         }
         if let Some((_, cause)) = &trigger
             && principal == "trigger"
-            && method == "task.create"
-            && event_kind == "task.created"
-            && task_id == id
         {
-            // Exact replay returned before creation; this private metadata
-            // neither changes the typed response nor its request digest.
-            receipt["_trigger_origin"] = json!(cause);
+            match (method, event_kind) {
+                ("task.create", "task.created") if task_id == id => {
+                    // Exact replay returned before creation.
+                    receipt["_trigger_origin"] = json!(cause);
+                }
+                ("triggers.folder_intake", "trigger.folder_intake") => {
+                    // A scheduled replay of an existing brief has a
+                    // different event kind and never rewrites its birth.
+                    record_triggered_folder_birth_tx(tx, &task_id, cause)?;
+                }
+                _ => {}
+            }
         }
         insert_write_tx(tx, id, receipt_principal, method, &digest, "null", now)?;
         insert_task_admission_tx(
@@ -894,6 +900,36 @@ pub(super) fn create_task_definition_tx(
 }
 
 /// The folder timer owner commits the source, timer receipt and Task together.
+/// Attach a scheduled folder firing only to the Task it actually created,
+/// without making source-dedupe replays retroactive owners.
+fn record_triggered_folder_birth_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    cause: &core::EventCause,
+) -> Result<()> {
+    if cause.trigger_path.is_empty() || cause.validate().is_err() || cause.command_id == task {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid folder Task birth cause",
+        ));
+    }
+    let changed = tx
+        .execute(
+            "UPDATE task_admissions SET receipt=json_set(receipt,'$._trigger_origin',json(?2))
+         WHERE id=?1 AND task_id=?1 AND principal='folder' AND method='task.create'
+           AND json_type(receipt,'$._trigger_origin') IS NULL",
+            params![task, encode_json(cause)?],
+        )
+        .map_err(sql_error!())?;
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "The new folder Task has no unique birth receipt",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn create_folder_task_tx(
     tx: &Transaction<'_>,
     request: &TaskCreateRequest,

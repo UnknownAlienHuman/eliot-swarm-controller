@@ -8767,12 +8767,14 @@ impl Store {
             };
             // Earlier daemons deserialize the nested request with a strict DTO.
             let event_request = TaskFactRequest { rev: None, ..request.clone() };
-            let event = insert_task_event(
-                tx,
-                now,
-                kind.event(),
-                json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev}),
-            )?;
+            let data = json!({"task_id": scope.task, "scope": receipt_scope, "request": event_request, "executor_rev": scope.rev});
+            let event = if kind == TaskFactKind::Done {
+                super::trigger_checkpoints::insert_task_lineage_event(
+                    tx, now, kind.event(), &scope.task, data,
+                )?
+            } else {
+                insert_task_event(tx, now, kind.event(), data)?
+            };
             let value = TaskFactReceipt {
                 scope: receipt_scope,
                 seq: event.seq,
