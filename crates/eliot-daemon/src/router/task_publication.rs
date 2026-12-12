@@ -31,6 +31,32 @@ enum ExternalCiPreflight {
     Ready(i64),
 }
 
+fn publication_stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+fn committed_rebuild_for(
+    event: &eliot_core::Event,
+    step: &str,
+    task: &str,
+    rebuild: &IntegrationRebuildInput,
+) -> bool {
+    event.kind == "task.step_rebased"
+        && event.source == "daemon"
+        && event.data["review_required"].as_bool() == Some(false)
+        && event.data["step_id"].as_str() == Some(step)
+        && event.data["task_id"].as_str() == Some(task)
+        && event.data["base"].as_str() == Some(rebuild.base.as_str())
+        && event.data["tree"].as_str() == Some(rebuild.tree.as_str())
+        && event.data["commit"].as_str() == Some(rebuild.commit.as_str())
+}
+
+enum PublicationProgress {
+    Idle,
+    NextStep(String),
+    RebuiltReady,
+}
+
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
 
@@ -170,7 +196,9 @@ impl Router {
                     let step = router.inner.store.lock().await.integration_step(&id);
                     let result = match step {
                         Ok(step) if step.transport.common_dir == repository => {
-                            router.advance_publication(step, shutdown).await
+                            router
+                                .advance_scheduled_publication(step, &repository, shutdown)
+                                .await
                         }
                         Ok(_) => Err(Error::new(
                             ErrorCode::SourceIntegrity,
@@ -212,6 +240,54 @@ impl Router {
         });
     }
 
+    async fn advance_scheduled_publication(
+        &self,
+        step: TaskIntegrationStep,
+        repository: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let ticket = if step.rebuild.is_some() {
+            self.inner
+                .store
+                .lock()
+                .await
+                .integration_rebuild_ticket(&step)?
+                .map(|ticket| (step.id.clone(), ticket))
+        } else {
+            None
+        };
+        let rebuilt_ready = self.advance_publication(step, shutdown.clone()).await?;
+        if let Some((id, ticket)) = ticket
+            && rebuilt_ready
+            && !publication_stopping(&shutdown)
+        {
+            let next = self
+                .inner
+                .store
+                .lock()
+                .await
+                .publication_after_rebuild(&id, repository, ticket)?;
+            if let Some((project, candidate)) = next
+                && !publication_stopping(&shutdown)
+            {
+                let task = candidate.author.task.clone();
+                // One continuation keeps this repository's running slot. The
+                // ordinary preflight re-verifies the Candidate and that ticket
+                // before writing a new Step.
+                self.start_publication(
+                    &task,
+                    &project,
+                    repository,
+                    Some(candidate),
+                    Some(ticket),
+                    shutdown,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn start_publication(
         &self,
         task: &str,
@@ -230,10 +306,10 @@ impl Router {
             return Ok(());
         }
         match self
-            .prepare_publication(&candidate, project, repository, wake_ticket)
+            .prepare_publication(&candidate, project, repository, wake_ticket, &shutdown)
             .await
         {
-            Ok(Some(step)) => self.advance_publication(step, shutdown).await,
+            Ok(Some(step)) => self.advance_publication(step, shutdown).await.map(|_| ()),
             Ok(None) => Ok(()),
             // Only a normally scheduled preflight may record an unadmitted
             // wait; an old queue hint need not still own this queue ticket.
@@ -258,6 +334,7 @@ impl Router {
         project: &str,
         repository: &str,
         wake_ticket: Option<i64>,
+        shutdown: &watch::Receiver<bool>,
     ) -> Result<Option<TaskIntegrationStep>> {
         let registration = {
             let store = self.inner.store.lock().await;
@@ -285,6 +362,9 @@ impl Router {
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
+        if publication_stopping(shutdown) {
+            return Ok(None);
+        }
         let Some(event) =
             store.plan_task_integration(&id, candidate, &transport, wake_ticket, now_ms())?
         else {
@@ -298,20 +378,22 @@ impl Router {
         &self,
         mut step: TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // These are the only two immediate handoffs: merge test -> squash
         // -> planned push. The same repository keeps its running slot.
         for handoffs in 0..=2 {
-            if handoffs != 0 && (*shutdown.borrow() || shutdown.has_changed().is_err()) {
+            if handoffs != 0 && publication_stopping(&shutdown) {
                 break;
             }
-            let Some(id) = self
+            let id = match self
                 .advance_publication_step(&step, shutdown.clone())
                 .await?
-            else {
-                break;
+            {
+                PublicationProgress::NextStep(id) => id,
+                PublicationProgress::RebuiltReady => return Ok(true),
+                PublicationProgress::Idle => break,
             };
-            if handoffs == 2 || *shutdown.borrow() || shutdown.has_changed().is_err() {
+            if handoffs == 2 || publication_stopping(&shutdown) {
                 break;
             }
             let next = match self.inner.store.lock().await.integration_step(&id) {
@@ -341,14 +423,14 @@ impl Router {
             }
             step = next;
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn advance_publication_step(
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<PublicationProgress> {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
             let events = self
@@ -360,7 +442,7 @@ impl Router {
             if let Some(events) = events {
                 self.publish_locked(&events);
                 self.cleanup_publication_view(&step.id);
-                return Ok(None);
+                return Ok(PublicationProgress::Idle);
             }
         }
         if step.origin_wait_expired {
@@ -374,7 +456,7 @@ impl Router {
                 return self
                     .defer_unsent_publication(step, error, &shutdown)
                     .await
-                    .map(|()| None);
+                    .map(|()| PublicationProgress::Idle);
             }
             let probe = async {
                 let mut git =
@@ -399,7 +481,7 @@ impl Router {
                         .await?;
                 }
             }
-            return Ok(None);
+            return Ok(PublicationProgress::Idle);
         }
         match step.phase {
             MergeTestPlanned | MergeTestSending => {
@@ -416,7 +498,7 @@ impl Router {
                     return self
                         .defer_unsent_publication(step, error, &shutdown)
                         .await
-                        .map(|()| None);
+                        .map(|()| PublicationProgress::Idle);
                 }
                 let result = async {
                     let (goal, checks) = self
@@ -442,7 +524,8 @@ impl Router {
                             .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
-                        return Ok(successor);
+                        return Ok(successor
+                            .map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
                     }
                     Err(error) => {
                         self.defer_unsent_publication(step, error, &shutdown)
@@ -457,20 +540,20 @@ impl Router {
             }
             PrPlanned | PrSending | PrUnknown => self.drive_pr_publication(step, shutdown).await?,
         }
-        Ok(None)
+        Ok(PublicationProgress::Idle)
     }
 
     async fn drive_merge_test(
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<PublicationProgress> {
         match self.prepare_or_check_rebuild(step, shutdown.clone()).await {
             Ok(successor) => Ok(successor),
             Err(error) => self
                 .defer_unsent_publication(step, error, &shutdown)
                 .await
-                .map(|()| None),
+                .map(|()| PublicationProgress::Idle),
         }
     }
 
@@ -478,10 +561,15 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<PublicationProgress> {
         if let Some(rebuild) = &step.rebuild {
-            self.drive_rebuild_checks(step, rebuild, shutdown).await?;
-            return Ok(None);
+            return Ok(
+                if self.drive_rebuild_checks(step, rebuild, shutdown).await? {
+                    PublicationProgress::RebuiltReady
+                } else {
+                    PublicationProgress::Idle
+                },
+            );
         }
         if let Some(detail) = self
             .disk_reserve_blocker(Some(std::path::Path::new(
@@ -513,12 +601,12 @@ impl Router {
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
             self.cleanup_publication_view(&step.id);
-            return Ok(successor);
+            return Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
         }
         let Some(rebuild) = git.rebuild(step, &base).await? else {
             self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
                 .await?;
-            return Ok(None);
+            return Ok(PublicationProgress::Idle);
         };
         let (definition, frozen_check_inputs) = {
             let store = self.inner.store.lock().await;
@@ -547,7 +635,7 @@ impl Router {
         {
             self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
                 .await?;
-            return Ok(None);
+            return Ok(PublicationProgress::Idle);
         }
         let events = self.inner.store.lock().await.record_integration_rebuild(
             &step.id,
@@ -555,7 +643,7 @@ impl Router {
             now_ms(),
         )?;
         self.publish_locked(&events);
-        Ok(None)
+        Ok(PublicationProgress::Idle)
     }
 
     async fn drive_rebuild_checks(
@@ -563,7 +651,7 @@ impl Router {
         step: &TaskIntegrationStep,
         rebuild: &IntegrationRebuildInput,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let work = self
             .inner
             .store
@@ -582,7 +670,7 @@ impl Router {
                 )?;
                 self.publish_locked(&events);
             }
-            return Ok(());
+            return Ok(false);
         }
         // A retained CheckRun is reconciled first. Starting further work still
         // requires the selected target and publication admissions to be current.
@@ -603,10 +691,11 @@ impl Router {
             .await?
         else {
             return if *shutdown.borrow() {
-                Ok(())
+                Ok(false)
             } else {
                 self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
                     .await
+                    .map(|()| false)
             };
         };
         match work {
@@ -626,7 +715,7 @@ impl Router {
                     )
                     .await?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let events = self.inner.store.lock().await.settle_integration_check(
                     &step.id,
@@ -642,8 +731,12 @@ impl Router {
                     &scan,
                     now_ms(),
                 )?;
+                let rebuilt_ready = events.iter().any(|event| {
+                    committed_rebuild_for(event, &step.id, &step.candidate.author.task, rebuild)
+                });
                 self.publish_locked(&events);
                 self.cleanup_publication_view(&step.id);
+                return Ok(rebuilt_ready);
             }
             TaskCheckStep::Rejected(_) => {
                 self.finish_publication(
@@ -667,7 +760,7 @@ impl Router {
                 self.cleanup_publication_view(&step.id);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn send_publication(
@@ -1619,5 +1712,67 @@ fn publication_wait_reason(error: &Error) -> &'static str {
         _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
         _ if error.code == ErrorCode::Unavailable => "integration_origin_unreadable",
         _ => "integration_preflight",
+    }
+}
+
+#[cfg(test)]
+mod rebuild_continuation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn continuation_requires_the_exact_committed_no_review_rebuild() {
+        let rebuild = IntegrationRebuildInput {
+            base: "base".into(),
+            tree: "tree".into(),
+            commit: "commit".into(),
+            original_patch: None,
+            rebuilt_patch: None,
+        };
+        let event = eliot_core::Event {
+            seq: 1,
+            ts: 1,
+            kind: "task.step_rebased".into(),
+            agent: None,
+            subject: None,
+            generation: None,
+            source: "daemon".into(),
+            native_id: None,
+            cause: None,
+            data: json!({
+                "review_required": false, "step_id": "step", "task_id": "task",
+                "base": "base", "tree": "tree", "commit": "commit"
+            }),
+        };
+        let matches =
+            |event: &eliot_core::Event| committed_rebuild_for(event, "step", "task", &rebuild);
+        assert!(matches(&event));
+        for (field, value) in [
+            ("review_required", json!(true)),
+            ("review_required", json!(null)),
+            ("step_id", json!("other-step")),
+            ("task_id", json!("other-task")),
+            ("base", json!("other-base")),
+            ("tree", json!("other-tree")),
+            ("commit", json!("other-commit")),
+        ] {
+            let mut stale = event.clone();
+            stale.data[field] = value;
+            assert!(!matches(&stale));
+        }
+        let mut untrusted = event;
+        untrusted.source = "fixture".into();
+        assert!(!matches(&untrusted));
+    }
+
+    #[test]
+    fn continuation_stops_on_shutdown_value_or_closed_sender() {
+        let (tx, rx) = watch::channel(false);
+        assert!(!publication_stopping(&rx));
+        tx.send(true).unwrap();
+        assert!(publication_stopping(&rx));
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        assert!(publication_stopping(&rx));
     }
 }

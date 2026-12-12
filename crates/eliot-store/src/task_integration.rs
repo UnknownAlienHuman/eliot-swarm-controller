@@ -409,6 +409,41 @@ impl Store {
         }))
     }
 
+    /// Snapshot the ticket before driving an already-prepared local rebuild.
+    pub fn integration_rebuild_ticket(&self, step: &TaskIntegrationStep) -> Result<Option<i64>> {
+        if step.phase != IntegrationPhase::MergeTestSending
+            || step.rebuild.is_none()
+            || step.origin_wait_expired
+            || step.access_unknown
+        {
+            return Ok(None);
+        }
+        self.ensure_committed_reads()?;
+        let scope = &step.candidate.author;
+        Ok(db!(self
+            .connection
+            .query_row(
+                "SELECT queue_ticket FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3
+               AND current_attempt_id=?4 AND status='integrating' AND queue_ticket>0",
+                params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            )
+            .optional()))
+    }
+
+    /// Continue only the exact locally rebuilt FIFO head with its original
+    /// ticket. Another repository, a review reservation or an open Step
+    /// still goes through the ordinary scheduler.
+    pub fn publication_after_rebuild(
+        &self,
+        step_id: &str,
+        repository: &str,
+        ticket: i64,
+    ) -> Result<Option<(String, TaskPublicationCandidate)>> {
+        self.ensure_committed_reads()?;
+        publication_after_rebuild_on(&self.connection, step_id, repository, ticket)
+    }
+
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
         self.ensure_committed_reads()?;
         current_candidate(&self.connection, task)
@@ -2529,6 +2564,59 @@ fn publication_review_on(
     Ok(Some(evidence))
 }
 
+fn publication_after_rebuild_on(
+    conn: &Connection,
+    step_id: &str,
+    repository: &str,
+    ticket: i64,
+) -> Result<Option<(String, TaskPublicationCandidate)>> {
+    let tx = conn.unchecked_transaction().map_err(sql_error!())?;
+    let mut statement = db!(tx.prepare_cached(&format!(
+        "{} SELECT q.task_id,q.project_id,s.input,s.admissions,s.new_oid
+             FROM queued_publications q JOIN integration_steps s ON s.task_id=q.task_id
+             JOIN tasks t ON t.id=q.task_id AND t.rev=s.rev AND t.gen=s.gen
+             WHERE s.id=?2 AND q.queue_ticket=?3 AND s.common_dir=q.common_dir
+               AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'
+               AND s.admissions IS NOT NULL AND s.new_oid IS NOT NULL
+               AND t.held_reason IS NULL AND t.pending_edit_id IS NULL
+               AND json_type(t.pending)='array' AND json_array_length(t.pending)=0",
+        publication_queue_heads!("AND p.repo_common_dir=?1")
+    )));
+    let proof = db!(statement
+        .query_row(params![repository, step_id, ticket], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .optional());
+    let Some((task, project, original, proof, oid)) = proof else {
+        return Ok(None);
+    };
+    let original: TaskPublicationCandidate = decode_step(&original)?;
+    let receipt: RebuildAdmission = decode_step(&proof)?;
+    let candidate = match current_candidate(&tx, &task) {
+        Ok(candidate) => candidate,
+        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::StaleSubject) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut author = original.author;
+    author.op_id = step_id.to_owned();
+    Ok((candidate.author == author
+        && candidate.workflow_rev == original.workflow_rev
+        && candidate.commit == oid
+        && candidate.commit == receipt.rebuild.commit
+        && candidate.base == receipt.rebuild.base
+        && candidate.tree == receipt.rebuild.tree
+        && candidate.check_runs == receipt.check_runs)
+        .then_some((project, candidate)))
+}
+
 fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCandidate> {
     let state = load_task_execution_state_on(conn, task)?;
     let publishing = matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
@@ -3501,5 +3589,126 @@ mod cleanup {
             ErrorCode::SourceIntegrity,
             "Cleanup IntegrationStep does not match its retained Workspace",
         )
+    }
+}
+
+#[cfg(test)]
+mod rebuild_fifo_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_requires_original_fifo_head_and_exact_rebuilt_candidate() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE project_registrations(id TEXT, repo_common_dir TEXT);
+             INSERT INTO project_registrations VALUES ('project','repo');
+             CREATE TABLE tasks(id TEXT, project_id TEXT, rev INTEGER, gen INTEGER, status TEXT,
+                 queue_ticket INTEGER, result TEXT, counters TEXT, current_attempt_id TEXT,
+                 held_reason TEXT, pending_edit_id TEXT, pending TEXT);
+             CREATE TABLE task_attempts(task_id TEXT, attempt_id TEXT, gen INTEGER,
+                 authorized_rev INTEGER, role TEXT, n INTEGER, status TEXT, budget_charge TEXT,
+                 native_work TEXT, deadline_ms INTEGER, route_binding_json TEXT, independence TEXT);
+             CREATE TABLE integration_steps(id TEXT, task_id TEXT, rev INTEGER, gen INTEGER,
+                 common_dir TEXT, kind TEXT, state TEXT, outcome TEXT, input TEXT, admissions TEXT,
+                 new_oid TEXT);",
+        )
+        .unwrap();
+
+        let author = CommandScope {
+            op_id: "original-op".into(),
+            task: "task".into(),
+            rev: 1,
+            r#gen: 1,
+            attempt_id: "attempt".into(),
+        };
+        let original = TaskPublicationCandidate {
+            author: author.clone(),
+            base: "old-base".into(),
+            tree: "old-tree".into(),
+            commit: "old-commit".into(),
+            workflow_rev: 1,
+            check_runs: vec![],
+        };
+        let admission = RebuildAdmission {
+            rebuild: IntegrationRebuildInput {
+                base: "rebuilt-base".into(),
+                tree: "rebuilt-tree".into(),
+                commit: "rebuilt".into(),
+                original_patch: None,
+                rebuilt_patch: None,
+            },
+            check_runs: vec!["check".into()],
+            carried_review: None,
+        };
+        let mut author = author;
+        author.op_id = "step".into();
+        let outcome = TaskResult::Change {
+            scope: author.clone(),
+            base: admission.rebuild.base.clone(),
+            tree: admission.rebuild.tree.clone(),
+            commit: admission.rebuild.commit.clone(),
+            workflow_rev: 1,
+            check_run_ids: Some(admission.check_runs.clone()),
+            check_run_id: None,
+            secret_scan: None,
+        };
+        db.execute(
+            "INSERT INTO tasks VALUES ('task','project',1,1,'queued',7,?1,
+                 '{\"launch_failures\":0,\"false_done\":0}', 'attempt',NULL,NULL,'[]')",
+            [encode_json(&outcome).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_attempts VALUES
+             ('task','attempt',1,1,'executor',1,'parked','spent','observed',0,?1,NULL)",
+            [json!({"route_id":"route","routes_rev":1,"harness":"fixture","verified_version":"1",
+                "model":"model","account_id":"account","process_profile_id":"profile",
+                "process_profile_rev":"revision"}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO integration_steps VALUES
+             ('step','task',1,1,'repo','merge_test','done','rebased',?1,?2,'rebuilt')",
+            params![
+                encode_json(&original).unwrap(),
+                encode_json(&admission).unwrap()
+            ],
+        )
+        .unwrap();
+
+        let select =
+            |step, repo, ticket| publication_after_rebuild_on(&db, step, repo, ticket).unwrap();
+        let (project, rebuilt) = select("step", "repo", 7).unwrap();
+        assert_eq!(project, "project");
+        assert_eq!(rebuilt.author, author);
+        assert_eq!(rebuilt.commit, "rebuilt");
+        assert!(select("step", "repo", 8).is_none());
+        assert!(select("step", "other-repo", 7).is_none());
+        assert!(select("other-step", "repo", 7).is_none());
+
+        db.execute_batch(
+            "INSERT INTO tasks VALUES ('earlier','project',1,1,'review',6,
+                 '{\"kind\":\"change\"}','{}',NULL,NULL,NULL,'[]');",
+        )
+        .unwrap();
+        assert!(select("step", "repo", 7).is_none());
+        db.execute_batch(
+            "DELETE FROM tasks WHERE id='earlier';
+             UPDATE tasks SET pending_edit_id='pending-edit';",
+        )
+        .unwrap();
+        assert!(select("step", "repo", 7).is_none());
+        db.execute_batch(
+            "UPDATE tasks SET pending_edit_id=NULL;
+             UPDATE integration_steps SET new_oid='another-commit';",
+        )
+        .unwrap();
+        assert!(select("step", "repo", 7).is_none());
+        db.execute_batch(
+            "UPDATE integration_steps SET new_oid='rebuilt';
+             INSERT INTO integration_steps VALUES
+                ('open','other',1,1,'repo','push_main','unknown',NULL,NULL,NULL,NULL);",
+        )
+        .unwrap();
+        assert!(select("step", "repo", 7).is_none());
     }
 }
