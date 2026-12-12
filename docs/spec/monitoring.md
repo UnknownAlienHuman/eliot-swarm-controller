@@ -1375,7 +1375,7 @@ the `no_progress` window.
 - retires as soon as a write or commit lands (last_code_progress_at advances);
 - reuses the existing attention machinery: a bounded incident per Agent/generation, no new timer service.
 
-The report carries `code_progress_at` (that window's start) and the turn's `tool_calls` and `messages`, so an agent actively using tools but not writing code is clearly distinguished from an idle one. The desktop shows the open report on the Agent's row on the Agents page, its sidebar row and in Details ("Working without writing code for 14m") until the daemon retires it. The sidebar reads the Agents page's reports: the page's refresh reads them while it is shown, the sidebar's refresh runs the same incremental read otherwise, never both.
+The report carries `code_progress_at` (that window's start) and the turn's `tool_calls` and `messages`, so an agent actively using tools but not writing code is clearly distinguished from an idle one. The desktop shows the open report on the Agent's row on the Agents page, its sidebar row and in Details ("Working without writing code for 14m") until the daemon retires it. One bounded incremental read on the app's sidebar cadence serves the Agents page, sidebar and Details, regardless of the current pane. Opening or explicitly refreshing Agents also wakes that same reader. It keeps a fleet-wide cursor separate from the selected Agent's chat feed. Daemon reconnect rejects an older in-flight reply; switching data directories also resets the attention cache and cursor.
 
 ## Restart reconciliation
 

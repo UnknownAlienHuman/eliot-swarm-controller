@@ -89,9 +89,8 @@ pub(super) struct MonitorState {
     pub(super) liveness: Option<Fallible<eliot_core::api::SwarmLiveness>>,
     /// Tags wait-class reads; an older reply is dropped.
     pub(super) liveness_seq: u64,
-    /// The sidebar's read of attention reports is running (only while the
-    /// panel, and so its refresh, is closed).
-    pub(super) sidebar_reading: bool,
+    /// The app-level attention read; separate from the panel refresh.
+    pub(super) attention_task: Option<ComponentTask>,
     pub(super) autonomy: AutonomyState,
     /// The hierarchy root the chain last planned the Agents tab's tree
     /// for (`None`: no tree planned).
@@ -453,6 +452,10 @@ impl DesktopApp {
     /// Close the panel: no refresh, no render work.
     pub(super) fn close_panel(&mut self) {
         self.panel = Panel::Closed;
+        self.stop_monitor_refresh();
+    }
+
+    pub(super) fn stop_monitor_refresh(&mut self) {
         self.monitor.refreshing = false;
         self.monitor.epoch += 1;
         if let Some(task) = self.monitor.task.take() {
@@ -523,6 +526,10 @@ impl DesktopApp {
         // only while its Details show; its usage and diagnosis only when
         // the selection or its generation changed.
         let fleet = self.main == Main::Agents;
+        // Opening or explicitly refreshing the fleet also asks the shared reader now.
+        if fleet && delay_ms == 0 {
+            self.load_attention_reports(context);
+        }
         let selected = self
             .monitor
             .selected
@@ -561,7 +568,6 @@ impl DesktopApp {
             selected,
             cached_detail_generation,
             stopped: self.monitor.data.wants_stopped(),
-            attention_cursor: self.monitor.data.attention_cursor,
             losses: if fleet {
                 self.monitor.data.loss_reads()
             } else {
@@ -957,16 +963,17 @@ impl DesktopApp {
             .collect();
         items.push(KeyedView::new("filters", page_ui::chip_strip(chips)));
 
-        if data.read_at_ms.is_none() && self.monitor.refreshing && data.errors.is_empty() {
+        let errors: Vec<_> = data.read_errors().collect();
+        if data.read_at_ms.is_none() && self.monitor.refreshing && errors.is_empty() {
             items.push(KeyedView::new(
                 "reading",
                 page_ui::quiet("Reading the swarm…"),
             ));
         }
-        if !data.errors.is_empty() {
+        if !errors.is_empty() {
             items.push(KeyedView::new(
                 "errors",
-                page_ui::error_line(format!("Some reads failed: {}", data.errors.join("; "))),
+                page_ui::error_line(format!("Some reads failed: {}", errors.join("; "))),
             ));
         }
         if !data.row_notes.is_empty() {
@@ -1191,8 +1198,8 @@ impl DesktopApp {
         let errors: Vec<_> = data
             .detail_errors
             .iter()
-            .chain(&data.errors)
             .map(String::as_str)
+            .chain(data.read_errors())
             .collect();
         if !errors.is_empty() {
             items.push(KeyedView::new(
