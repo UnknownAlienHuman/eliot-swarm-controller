@@ -1344,10 +1344,21 @@ impl Router {
         {
             return Ok(());
         }
-        let Some(mut outcome) = prepared
-            .run_with_custody(self.secret_policy_snapshot(), shutdown)
-            .await
-        else {
+        let (cancel, cancellation) = tokio::sync::watch::channel(*shutdown.borrow());
+        let execution = prepared.run_with_custody(self.secret_policy_snapshot(), cancellation);
+        tokio::pin!(execution);
+        let outcome = tokio::select! {
+            outcome = &mut execution => outcome,
+            () = self.watch_check_authority(shutdown, |store| {
+                store.local_scan_retry_is_current(&retry, &prepared.key)
+            }) => {
+                cancel.send_replace(true);
+                // The process owner still drains; cancellation alone is
+                // never proof the scanner stopped.
+                execution.await
+            }
+        };
+        let Some(mut outcome) = outcome else {
             return Err(Error::new(
                 ErrorCode::CustodyUnproven,
                 "The secret scanner did not confirm process exit; retry remains held",
@@ -1369,18 +1380,18 @@ impl Router {
         } else {
             None
         };
-        let events = self
-            .inner
-            .store
-            .lock()
-            .await
-            .settle_local_secret_scan_retry(
+        let events = {
+            // A matching Stop can commit before its journal ACK. Drain the
+            // existing control fence before recording the observed exit.
+            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            store.settle_local_secret_scan_retry(
                 &retry,
                 Some(&prepared.key),
                 outcome,
                 diagnostic,
                 now_ms(),
-            )?;
+            )?
+        };
         self.publish_locked(&events);
         Ok(())
     }
