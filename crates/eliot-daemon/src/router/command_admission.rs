@@ -1219,7 +1219,7 @@ impl Router {
                     if let Some(identity) = stand_parent_identity {
                         request.args[eliot_store::STAND_CHAT_PARENT_IDENTITY_ARG] = json!(identity);
                     }
-                    let parent_workspace_shared = {
+                    let parent_workspace = {
                         let store = self.inner.store.lock().await;
                         hierarchy::inherit_launch_project_scope(&store, &mut request)?
                     };
@@ -1229,7 +1229,7 @@ impl Router {
                             principal,
                             &mut request,
                             resolve_project,
-                            parent_workspace_shared,
+                            parent_workspace.as_deref(),
                             routing,
                         )
                         .await?;
@@ -1518,7 +1518,7 @@ impl Router {
         principal: &Principal,
         request: &mut SubmitCommand,
         resolve_project: bool,
-        parent_workspace_shared: bool,
+        parent_workspace: Option<&str>,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<Option<WorkspacePreparationInput>> {
         if matches!(principal, Principal::Agent { .. })
@@ -1544,15 +1544,30 @@ impl Router {
         let profile = LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?;
         self.refresh_model_hold(profile, &request.args["profile_snapshot"])
             .await;
+        self.freeze_launch_workspace(
+            principal,
+            request,
+            launch,
+            resolve_project,
+            parent_workspace,
+            routing,
+        )
+        .await
+    }
+
+    async fn freeze_launch_workspace(
+        &self,
+        principal: &Principal,
+        request: &mut SubmitCommand,
+        launch: LaunchCommandArgs,
+        resolve_project: bool,
+        parent_workspace: Option<&str>,
+        routing: routing::LaunchRouting<'_>,
+    ) -> Result<Option<WorkspacePreparationInput>> {
         // A switch that requests neither a workspace nor a branch keeps its
         // source checkout: reuse was selected before preparation, so no
         // worktree is minted even under the automatic policy.
-        if request
-            .args
-            .as_object_mut()
-            .and_then(|args| args.remove("switch_reuse_source_checkout"))
-            .is_some()
-        {
+        if routing.switch_source.is_some() && routing.switch_reuse_source_checkout {
             self.freeze_project_command_guards(request).await?;
             return Ok(None);
         }
@@ -1581,21 +1596,23 @@ impl Router {
         // A requested branch name always wins, but even an explicit branch
         // lands in the standard directory. A bare `--worktree` (an empty
         // value), a top-level launch in a `worktree`-mode project, or a fresh
-        // Agent child generates the standard branch instead. The child's
-        // inherited workspace is its source, never its destination.
+        // writer child generates the standard branch instead. The retained
+        // parent checkout is the child's base source, never its destination.
         let requested = launch
             .worktree
             .as_deref()
             .filter(|branch| !branch.is_empty());
         // Admission retains the actual preparation, not a synthesized
         // caller argument. Old and new same-ID retries use retained input.
-        let child_worktree = matches!(principal, Principal::Agent { .. });
+        let child_worktree = routing.switch_source.is_none() && launch.parent.is_some();
         if !child_worktree
             && launch.worktree.is_none()
             && request.args.get("auto_worktree").is_none()
             && !self.auto_worktree_for_top_level(principal, request).await?
         {
-            if !parent_workspace_shared
+            let shares_parent =
+                parent_workspace.is_some() && parent_workspace == launch.workspace.as_deref();
+            if !shares_parent
                 && request
                     .args
                     .get("profile_snapshot")
@@ -1625,22 +1642,39 @@ impl Router {
         // When launching or switching from a retained linked worktree of a
         // registered project, resolve the base commit from that worktree while
         // freezing the new worktree against the project's registered checkout.
-        let retained_workspace =
+        let requested_workspace =
             LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?;
+        let base_workspace = if child_worktree {
+            parent_workspace.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "launch parent has no retained checkout",
+                )
+            })?
+        } else {
+            requested_workspace
+        };
         if child_worktree && registered_checkout.is_none() {
-            registered_checkout = self
-                .inner
-                .store
-                .lock()
-                .await
-                .get_workspace_by_path(retained_workspace)?
-                .map(|workspace| workspace.repo_path);
+            registered_checkout = Some(
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .get_workspace_by_path(base_workspace)?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "a new child requires a registered or managed parent Git checkout",
+                        )
+                    })?
+                    .repo_path,
+            );
         }
         let freeze_repo = registered_checkout
             .as_deref()
             .filter(|checkout| !checkout.trim().is_empty())
-            .unwrap_or(retained_workspace);
-        let base_repo = (freeze_repo != retained_workspace).then_some(retained_workspace);
+            .unwrap_or(base_workspace);
+        let base_repo = (freeze_repo != base_workspace).then_some(base_workspace);
         let input = self
             .inner
             .workspaces
@@ -1655,6 +1689,22 @@ impl Router {
                 snapshot,
             )
             .await?;
+        if child_worktree
+            && eliot_core::workspace_path_key(requested_workspace)
+                != eliot_core::workspace_path_key(base_workspace)
+        {
+            let (_, common_dir) = crate::workspace_git::WorkspaceGit::new()?
+                .repository_identity(requested_workspace)
+                .await?;
+            if eliot_core::workspace_path_key(&common_dir)
+                != eliot_core::workspace_path_key(&input.repo_common_dir)
+            {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "child workspace is outside the parent's repository",
+                ));
+            }
+        }
         let metadata = serde_json::to_value(&input)
             .map_err(|_| Error::new(ErrorCode::Internal, "workspace input could not be encoded"))?;
         request
@@ -2963,6 +3013,7 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         "frozen_setup",
         "setup",
         "target_generation",
+        "switch_reuse_source_checkout",
         // Switch-only markers the worker sets after preparation; a launch
         // caller can never carry a verified target revision or a retained
         // blank scope past admission.

@@ -766,6 +766,12 @@ fn admit_launch_tx(
     let parent_link = hierarchy::resolve_launch_parent(tx, principal, &request.args)?;
     if let Some(parent) = parent_link.as_ref() {
         hierarchy::check_child_fanout(tx, parent, limits)?;
+        if !linked_switch_launch && preparation.is_none() {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "a new child needs its own managed worktree",
+            ));
+        }
     }
     use eliot_core::api::LaunchCommandArgs;
     let launch = LaunchCommandArgs::read(&request.args)?;
@@ -888,10 +894,10 @@ fn admit_launch_tx(
             // callers cannot forge it through `reject_launch_derived_keys`.
             // The workspace record keeps the canonical checkout; the project
             // ID travels separately in `registered_project`.
-            let agent_parent = parent_link
+            let worktree_parent = parent_link
                 .as_ref()
-                .filter(|parent| parent.launched_by_agent);
-            let registered = match agent_parent {
+                .filter(|parent| parent.launched_by_agent || !linked_switch_launch);
+            let registered = match worktree_parent {
                 Some(parent) => Some(parent.project.clone()),
                 None => LaunchCommandArgs::optional_text(
                     launch.registered_project.as_deref(),
@@ -912,7 +918,7 @@ fn admit_launch_tx(
                     core::workspace_path_key(&input.project)
                         == core::workspace_path_key(&registered.checkout)
                 });
-            if let Some(parent) = agent_parent {
+            if let Some(parent) = worktree_parent {
                 let managed = parent
                     .workspace
                     .as_deref()

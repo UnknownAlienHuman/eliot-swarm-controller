@@ -1794,7 +1794,7 @@ omit `project`, `parent`, `worktree` and `base`. The daemon freezes the configur
 creates `<chats_root>/<agent-id>-<lowercase-launch-id>` as a private directory
 before native startup. The directory identity is registered for artifact cleanup.
 An existing directory at the resulting path causes launch to refuse.
-The Agent and summaries carry `chat:true` and `project:""`; children inherit this
+The Agent and summaries carry `chat:true` and `project:""`; children that qualify for a managed Git worktree inherit this
 classification. Ordinary project discovery is skipped. The command retains the
 root input, and same-ID retries use its frozen path even after settings change.
 CLI: `swarm launch --chat --harness codex [PROMPT]` (or `--profile P`).
@@ -1907,14 +1907,19 @@ that configured profile now and freezes its snapshot for the child. A `role`
 instead selects ordered candidates intersected with the parent's frozen allow-list
 (including its inherited profile). An unlisted name is rejected before any native effect. An omitted
 `workspace` defaults to the parent's workspace, including for CLI child launches.
-The child keeps the parent's recorded project ID and policy. An explicit `workspace`
-must match the parent's. `worktree` optionally requests a managed checkout in the
-same Git repository. The daemon freezes `base` at the parent's branch tip or at an
-explicit ref that resolves to an ancestor of that tip. An omitted `base` uses the
-parent's `HEAD`. A child request with `base` requires `worktree`. An explicit child
-branch must meet the local name rules of `git.integrate` and be unused for a new
-launch. Admission reserves the name within the repository before any Git write.
-A bare `--worktree` generates a branch.
+The child keeps the parent's recorded project ID and policy. An Agent caller's
+explicit `workspace` must match the parent's. For an Owner launch, a different
+checkout is accepted only from the same verified parent repository and is not
+used as the child's writable checkout. A fresh child gets its own managed worktree
+even when `worktree` is omitted. A parent without a registered or managed Git
+checkout cannot start a writable child in its directory. A standalone private
+chat still needs no Git checkout. The daemon uses the parent's branch tip unless
+`base` explicitly names an ancestor of that tip. A child request with `base`
+requires `worktree`. An explicit branch must meet the local name rules of
+`git.integrate` and be unused; omitting the branch generates a name. Admission
+reserves it before any Git write. A switch that explicitly keeps the same
+checkout and a retry of an already retained launch do not create a new child
+worktree.
 Same-harness children inherit native authority and captured credential bindings
 verbatim. An approved
 same-harness profile can set its model and effort.
@@ -1922,9 +1927,8 @@ An allow-listed different harness is an explicit Owner grant of that
 profile's own native policy and bindings; parent credential/native-store bindings
 are never copied across harnesses. Capacity scopes keep every non-profile scope
 of the parent with the same bounds alongside the child's own scopes; conflicting
-bounds reject. Control is narrowed or equal. Shared-workspace launches use the
-prepared environment. New child worktrees use the ordinary managed preparation and
-cleanup path. Owner child launches can specify a different workspace.
+bounds reject. Control is narrowed or equal. New child worktrees use the ordinary
+managed preparation, environment and cleanup path.
 See [coordination](coordination.md#claims-and-hierarchy).
 
 Removal uses the same command admission and readback path:

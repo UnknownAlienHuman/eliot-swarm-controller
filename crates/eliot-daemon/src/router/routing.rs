@@ -21,6 +21,7 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) owner_automation: bool,
     pub(super) provider_source: Option<&'a Value>,
     pub(super) switch_source: Option<&'a Agent>,
+    pub(super) switch_reuse_source_checkout: bool,
     pub(super) switch_allows_other_profiles: bool,
     // Applies only while settling a retained growth switch.
     pub(super) growth_switch: bool,
