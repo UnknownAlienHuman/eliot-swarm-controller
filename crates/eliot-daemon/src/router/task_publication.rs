@@ -78,6 +78,27 @@ struct PublicationSlot {
     allow_unprompted_fifo: bool,
 }
 
+fn take_saturated_wake(
+    pending: &mut Option<eliot_core::Event>,
+    running: usize,
+    periodic_due: bool,
+) -> Option<eliot_core::Event> {
+    pending.take_if(|_| running < MAX_REPOSITORIES && !periodic_due)
+}
+
+fn candidate_wake_slot(
+    running: &mut HashMap<String, PublicationSlot>,
+    repository: &str,
+    deferred: &mut bool,
+) -> bool {
+    if let Some(slot) = running.get_mut(repository) {
+        slot.fifo_wake = true;
+        return false;
+    }
+    *deferred = running.len() >= MAX_REPOSITORIES;
+    !*deferred
+}
+
 type PublicationHint = (TaskPublicationCandidate, i64);
 
 impl Router {
@@ -94,6 +115,8 @@ impl Router {
         let mut next_check = Instant::now();
         let mut events = self.inner.bus.subscribe();
         let mut events_open = true;
+        // Saturation can defer one durable hint, not cached work or a new queue.
+        let mut saturated_wake = None;
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         let recovered = self
             .inner
@@ -103,6 +126,22 @@ impl Router {
             .recover_held_rebuilds(now_ms())?;
         self.publish_locked(&recovered);
         while !*shutdown.borrow() {
+            // Don't let a steady stream of deferred candidates steal every
+            // vacancy from the periodic scan (including origin recovery).
+            if let Some(event) = take_saturated_wake(
+                &mut saturated_wake,
+                running.len(),
+                Instant::now() >= next_check,
+            ) {
+                self.admit_publication_wake(
+                    event,
+                    &mut saturated_wake,
+                    &shutdown,
+                    &mut workers,
+                    &mut running,
+                )
+                .await;
+            }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -167,24 +206,9 @@ impl Router {
                         && event.source == "daemon"
                         && !publication_stopping(&shutdown) =>
                     {
-                        let free = running.len() < MAX_REPOSITORIES;
-                        let work = self.inner.store.lock().await.publication_wake_work(
-                            &event, |common_dir| {
-                                if let Some(slot) = running.get_mut(common_dir) {
-                                    slot.fifo_wake = true;
-                                    false
-                                } else {
-                                    free
-                                }
-                            },
-                        );
-                        // Hints do not replace the scheduled recovery path.
-                        if let Ok(Some((work, candidate, ticket))) = work
-                            && !publication_stopping(&shutdown)
-                        {
-                            self.spawn_publication_work(work, Some((candidate, ticket)), true,
-                                &shutdown, &mut workers, &mut running);
-                        }
+                        self.admit_publication_wake(
+                            event, &mut saturated_wake, &shutdown, &mut workers, &mut running,
+                        ).await;
                     }
                     Ok(event) if event.kind == "task.gate_approved" && event.source == "daemon"
                         && !publication_stopping(&shutdown) =>
@@ -221,6 +245,45 @@ impl Router {
             })?;
         }
         Ok(())
+    }
+
+    async fn admit_publication_wake(
+        &self,
+        event: eliot_core::Event,
+        saturated_wake: &mut Option<eliot_core::Event>,
+        shutdown: &watch::Receiver<bool>,
+        workers: &mut JoinSet<(String, PublicationExit)>,
+        running: &mut HashMap<String, PublicationSlot>,
+    ) {
+        if publication_stopping(shutdown) {
+            return;
+        }
+        let mut deferred = false;
+        let work = self
+            .inner
+            .store
+            .lock()
+            .await
+            .publication_wake_work(&event, |repository| {
+                candidate_wake_slot(running, repository, &mut deferred)
+            });
+        if deferred {
+            // The existing FIFO proof is re-read on release. Distinct older
+            // hints still have the ordinary scheduled reconciliation.
+            *saturated_wake = Some(event);
+        }
+        if let Ok(Some((work, candidate, ticket))) = work
+            && !publication_stopping(shutdown)
+        {
+            self.spawn_publication_work(
+                work,
+                Some((candidate, ticket)),
+                true,
+                shutdown,
+                workers,
+                running,
+            );
+        }
     }
 
     async fn approved_merge_work(
