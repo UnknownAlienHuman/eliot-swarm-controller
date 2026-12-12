@@ -375,10 +375,71 @@ pub(crate) enum ProcessLease {
 #[derive(Clone)]
 pub(crate) struct CheckProcessLease {
     pub(crate) store: crate::rpc_latency::StoreHandle,
-    pub(crate) run: Arc<eliot_store::TaskCheckRun>,
+    pub(crate) owner: CheckProcessOwner,
+}
+
+#[derive(Clone)]
+pub(crate) enum CheckProcessOwner {
+    Policy(Arc<eliot_store::TaskCheckRun>),
+    LocalScan {
+        retry: Arc<eliot_store::LocalSecretScanRetry>,
+        key: Arc<eliot_core::api::SecretScanKey>,
+        #[cfg(windows)]
+        job_id: String,
+    },
+}
+
+impl CheckProcessOwner {
+    fn policy_output_limit(&self) -> Option<u64> {
+        match self {
+            Self::Policy(run) => Some(run.output_limit),
+            Self::LocalScan { .. } => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn job_id(&self) -> &str {
+        match self {
+            Self::Policy(run) => {
+                &run.local_receipt
+                    .as_ref()
+                    .expect("the runner has committed its CheckRun receipt")
+                    .job_id
+            }
+            Self::LocalScan { job_id, .. } => job_id,
+        }
+    }
+
+    fn arm(&self, store: &mut eliot_store::Store) -> eliot_core::Result<()> {
+        match self {
+            Self::Policy(run) => store.arm_task_check(run),
+            Self::LocalScan { retry, key, .. } => store.arm_local_secret_scan(retry, key),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn record_process(
+        &self,
+        store: &mut eliot_store::Store,
+        process: &eliot_core::ProcessIdentity,
+    ) -> eliot_core::Result<()> {
+        match self {
+            Self::Policy(run) => store.record_task_check_process(run, process),
+            Self::LocalScan { retry, key, .. } => {
+                store.record_local_secret_scan_process(retry, key, process)
+            }
+        }
+    }
 }
 
 impl ProcessLease {
+    fn policy_output_limit(&self) -> Option<u64> {
+        match self {
+            Self::Check(check) => check.owner.policy_output_limit(),
+            Self::Integration(_) => None,
+        }
+    }
+
     #[expect(
         clippy::disallowed_types,
         reason = "Each durable lease transfers a configured child to native custody."
@@ -388,20 +449,14 @@ impl ProcessLease {
             Self::Integration(lease) => lease.spawn(command).await,
             Self::Check(lease) => {
                 let mut store = lease.store.lock().await;
-                store
-                    .arm_task_check(&lease.run)
+                lease
+                    .owner
+                    .arm(&mut store)
                     .map_err(AgentSpawnError::NotSpawned)?;
                 #[cfg(windows)]
-                return OwnedChild::spawn_integration(
-                    command,
-                    &lease
-                        .run
-                        .local_receipt
-                        .as_ref()
-                        .expect("the runner has committed its CheckRun receipt")
-                        .job_id,
-                    |identity| store.record_task_check_process(&lease.run, identity),
-                );
+                return OwnedChild::spawn_integration(command, lease.owner.job_id(), |identity| {
+                    lease.owner.record_process(&mut store, identity)
+                });
                 #[cfg(not(windows))]
                 OwnedChild::spawn_report(command)
             }
@@ -415,11 +470,10 @@ impl ProcessLease {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
-            Self::Check(lease) => lease
-                .store
-                .lock()
-                .await
-                .record_task_check_process(&lease.run, process),
+            Self::Check(lease) => {
+                let mut store = lease.store.lock().await;
+                lease.owner.record_process(&mut store, process)
+            }
         }
     }
 }
@@ -638,7 +692,10 @@ async fn run_owned_process_inner(
     };
     // Read the spawned image while its process handle is still owned and unreaped.
     #[cfg(windows)]
-    let check_executable = matches!(lease.as_ref(), Some(ProcessLease::Check(_)))
+    let check_executable = lease
+        .as_ref()
+        .and_then(ProcessLease::policy_output_limit)
+        .is_some()
         .then(|| child.resolved_executable_path())
         .flatten();
     #[cfg(not(windows))]
@@ -672,26 +729,23 @@ async fn run_owned_process_inner(
         };
     };
 
-    let (stdout_task, stderr_task) = match &lease {
-        Some(ProcessLease::Check(check)) => (
-            tokio::spawn(capture_check_output(
-                stdout_pipe,
-                stderr_pipe,
-                check.run.output_limit,
-            )),
-            None,
-        ),
-        _ => (
-            tokio::spawn(async move {
-                let stdout = capture_bounded(stdout_pipe, MAX_FRAME_BYTES, 8192).await?;
-                Ok(CapturedOutput {
-                    stdout,
-                    check_stderr: None,
-                })
-            }),
-            Some(spawn_stderr(stderr_pipe, policy)),
-        ),
-    };
+    let (stdout_task, stderr_task) =
+        match lease.as_ref().and_then(ProcessLease::policy_output_limit) {
+            Some(limit) => (
+                tokio::spawn(capture_check_output(stdout_pipe, stderr_pipe, limit)),
+                None,
+            ),
+            None => (
+                tokio::spawn(async move {
+                    let stdout = capture_bounded(stdout_pipe, MAX_FRAME_BYTES, 8192).await?;
+                    Ok(CapturedOutput {
+                        stdout,
+                        check_stderr: None,
+                    })
+                }),
+                Some(spawn_stderr(stderr_pipe, policy)),
+            ),
+        };
     let mut io = ProcessIo {
         stdin_task: tokio::spawn(write_stdin(stdin_pipe, stdin)),
         stdin_result: None,

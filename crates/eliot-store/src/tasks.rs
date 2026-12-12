@@ -3001,7 +3001,7 @@ fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord
 }
 
 /// The Store evidence used to recover an owner control journal.
-pub struct TaskControlReader<'a>(&'a Connection);
+pub struct TaskControlReader<'a>(pub(super) &'a Connection);
 
 impl TaskControlReader<'_> {
     pub fn watermark(&self) -> Result<(i64, String)> {
