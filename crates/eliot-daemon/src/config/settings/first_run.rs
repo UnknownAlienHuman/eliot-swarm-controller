@@ -1,7 +1,10 @@
 //! First-use profile and route seeding through the unified settings writer.
 
 use crate::harness_capabilities::HarnessCapabilities;
-use eliot_core::{Result, SecretPolicy, api::SUPPORTED_HARNESSES};
+use eliot_core::{
+    Result, SecretPolicy,
+    api::{SUPPORTED_HARNESSES, SettingsReadResponse, SettingsSection},
+};
 use eliot_store::Store;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -56,13 +59,32 @@ fn ensure_bootstrap_settings(
     data_root: &Path,
     store: &mut Store,
     policy: &SecretPolicy,
-    mut profiles: serde_json::Map<String, Value>,
+    profiles: serde_json::Map<String, Value>,
     snapshot: crate::config::settings::SettingsSnapshot,
 ) -> Result<()> {
     use crate::config::settings::{self, SettingsAuthor};
-    use eliot_core::api::SettingsSection::{Profiles, Routing};
-
     let read = snapshot.into_response(&*store)?;
+    let sections = bootstrap_sections(&read, profiles);
+    if sections.is_empty() {
+        return Ok(());
+    }
+    settings::save_internal(
+        data_root,
+        store,
+        read.revision.as_deref(),
+        &sections,
+        SettingsAuthor::Bootstrap,
+        false,
+        policy,
+    )?;
+    Ok(())
+}
+
+fn bootstrap_sections(
+    read: &SettingsReadResponse,
+    mut profiles: serde_json::Map<String, Value>,
+) -> BTreeMap<SettingsSection, Value> {
+    use SettingsSection::{Profiles, Routing};
     let current_profiles = read
         .sections
         .get(&Profiles)
@@ -81,24 +103,11 @@ fn ensure_bootstrap_settings(
 
     if read.revision.is_none() && profile_names.is_empty() {
         profile_names = profiles.keys().cloned().collect();
-        // Each manager can take the default route, so each one delegates
-        // to the other installed profiles.
-        for manager in bootstrap_managers(&profile_names) {
-            let workers = bootstrap_worker_profiles(&profile_names, &manager);
-            let Some(profile) = profiles.get_mut(&manager) else {
-                continue;
-            };
-            // Keep the legacy seed only for adapters whose default still
-            // denies. Native-default profiles leave this setting omitted.
-            let seeds_native_subagents_deny = profile
-                .get("harness")
-                .and_then(Value::as_str)
-                .and_then(crate::harness_capabilities::native_subagents_policy)
-                .is_some_and(|policy| policy.can_deny && !policy.default_allowed);
-            if seeds_native_subagents_deny {
-                profile["native_subagents"] = json!("deny");
-            }
-            profile["child_profiles"] = json!(workers);
+        profile_names.sort_unstable();
+        // Every installed profile can take the default route. Give each
+        // the other installed profiles in that same ordinary name order.
+        for (manager, profile) in &mut profiles {
+            profile["child_profiles"] = json!(bootstrap_worker_profiles(&profile_names, manager));
             profile["control"] = json!("tree");
         }
         if !profiles.is_empty() {
@@ -119,74 +128,30 @@ fn ensure_bootstrap_settings(
     {
         // Routing walks this list in order, so a manager that cannot take
         // the task (quota used up, provider hold) falls through to the next.
-        let candidates = bootstrap_default_candidates(&profile_names);
-        let workers = bootstrap_worker_profiles(&profile_names, &candidates[0]);
+        let workers = bootstrap_worker_profiles(&profile_names, &profile_names[0]);
         // With only one installed harness the inherited profile still works.
         let workers = if workers.is_empty() {
-            vec![candidates[0].clone()]
+            vec![profile_names[0].clone()]
         } else {
             workers
         };
         let mut routing = current_routing.clone();
-        routing["default"] = json!(candidates);
+        routing["default"] = json!(profile_names);
         if routing.get("worker").is_none() {
             routing["worker"] = json!(workers);
         }
         sections.insert(Routing, routing);
     }
 
-    if sections.is_empty() {
-        return Ok(());
-    }
-    settings::save_internal(
-        data_root,
-        store,
-        read.revision.as_deref(),
-        &sections,
-        SettingsAuthor::Bootstrap,
-        false,
-        policy,
-    )?;
-    Ok(())
+    sections
 }
 
-/// The hot-start managers, in native subagent-denial preference order.
-fn bootstrap_managers(names: &[String]) -> Vec<String> {
-    let mut ranked: Vec<(u8, String)> = names
-        .iter()
-        .filter_map(|name| {
-            let rank = HarnessCapabilities::of(name).manager_preference?;
-            Some((rank, name.clone()))
-        })
-        .collect();
-    ranked.sort_by_key(|(rank, _)| *rank);
-    let managers: Vec<String> = ranked.into_iter().map(|(_, name)| name).collect();
-    if managers.is_empty() {
-        names.first().cloned().into_iter().collect()
-    } else {
-        managers
-    }
-}
-
-/// The default routing role: the managers, then the other installed
-/// profiles in name order. `names` is nonempty, so the list is too.
-fn bootstrap_default_candidates(names: &[String]) -> Vec<String> {
-    let mut candidates = bootstrap_managers(names);
-    let rest: Vec<String> = names
-        .iter()
-        .filter(|name| !candidates.contains(name))
-        .cloned()
-        .collect();
-    candidates.extend(rest);
-    candidates
-}
-
-/// A manager's workers in the default routing order, so the harnesses that
-/// isolate a worker's MCP surface come before Muse and Antigravity.
+/// A manager's workers in ordinary profile name order.
 fn bootstrap_worker_profiles(names: &[String], manager: &str) -> Vec<String> {
-    bootstrap_default_candidates(names)
-        .into_iter()
+    names
+        .iter()
         .filter(|name| name.as_str() != manager)
+        .cloned()
         .collect()
 }
 
@@ -209,4 +174,81 @@ fn installed_default_profiles(deadline: std::time::Instant) -> serde_json::Map<S
         profiles.insert((*harness).to_owned(), Value::Object(profile));
     }
     profiles
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+    use SettingsSection::{Profiles, Routing};
+
+    fn read() -> SettingsReadResponse {
+        SettingsReadResponse {
+            revision: None,
+            sections: BTreeMap::new(),
+            issues: vec![],
+            warnings: vec![],
+            restart_required: vec![],
+            history: vec![],
+        }
+    }
+
+    fn installed(names: &[&str]) -> serde_json::Map<String, Value> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).into(),
+                    json!({
+                        "harness": name, "mcp": "inherit"
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bootstrap_uses_all_installed_profiles_in_name_order_without_deny() {
+        let expected = ["alpha", "bravo", "charlie", "delta", "echo"];
+        let sections = bootstrap_sections(
+            &read(),
+            installed(&["delta", "charlie", "alpha", "echo", "bravo"]),
+        );
+        assert_eq!(sections[&Routing]["default"], json!(expected));
+        assert_eq!(sections[&Routing]["worker"], json!(&expected[1..]));
+        for manager in expected {
+            let profile = &sections[&Profiles][manager];
+            assert_eq!(profile["control"], "tree");
+            assert_eq!(profile["mcp"], "inherit");
+            assert!(profile.get("native_subagents").is_none());
+            let workers: Vec<_> = expected
+                .into_iter()
+                .filter(|name| *name != manager)
+                .collect();
+            assert_eq!(profile["child_profiles"], json!(workers));
+        }
+    }
+
+    #[test]
+    fn bootstrap_keeps_the_single_worker_fallback_and_existing_settings() {
+        assert!(bootstrap_sections(&read(), Default::default()).is_empty());
+        let sections = bootstrap_sections(&read(), installed(&["echo"]));
+        assert_eq!(
+            sections[&Routing],
+            json!({"default":["echo"],"worker":["echo"]})
+        );
+        assert_eq!(sections[&Profiles]["echo"]["child_profiles"], json!([]));
+
+        let mut existing = read();
+        existing.revision = Some("existing-revision".into());
+        existing.sections = sections;
+        existing.sections.get_mut(&Profiles).unwrap()["echo"]["native_subagents"] = json!("deny");
+        assert!(bootstrap_sections(&existing, installed(&["delta"])).is_empty());
+
+        let mut routing_only = read();
+        routing_only
+            .sections
+            .insert(Routing, json!({"default":[],"worker":["owner-choice"]}));
+        let filled = bootstrap_sections(&routing_only, installed(&["echo"]));
+        assert_eq!(filled[&Routing]["worker"], json!(["owner-choice"]));
+    }
 }

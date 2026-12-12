@@ -245,19 +245,12 @@ omitted, a launch uses that harness's normal native executable discovery, shared
 with its ad-hoc launch. An explicit `cmd` is an Owner-selected native executable
 pin. First use writes visible, editable native-default profiles for installed
 harnesses through the settings writer as `bootstrap`, leaving `cmd` unset. On a
-fresh root,
-the managers are the installed ones of `codex`, `claude` and `opencode` in that
-order (the harnesses that can disable native subagents per session), otherwise the
-first installed profile in name order. Each manager has `control = "tree"` and
-`child_profiles` listing the other installed bootstrap profiles. Bootstrap leaves
-`native_subagents` omitted for Codex and Claude; it still writes `"deny"` for
-OpenCode. A Muse or Antigravity fallback preserves its native policy. The `default`
-routing role lists the managers followed by the other installed profiles in name
-order, so routing passes over one whose quota is used up or whose provider is on
-hold and starts the task on the next. The `worker` routing role and each manager's
-`child_profiles` list the other profiles in that same order (the `worker` role names
-the first default when it is the only installed harness). This makes Swarm delegation available on first use; existing
-profiles and routing choices are preserved. An omitted model
+fresh root each installed bootstrap profile has `control = "tree"` and
+`child_profiles` listing the other installed profiles in name order. Bootstrap
+does not set `native_subagents`. The `default` route uses the same name order, so
+it can pass over a profile whose quota is exhausted or whose provider is on
+hold. The `worker` route lists the other profiles in that order, or the sole
+default when only one profile is installed. Existing profiles and routing choices are preserved. An omitted model
 in these profiles requests the native default and retains requested/effective
 readback separately, as for an ad-hoc launch. There is no builtin fake profile.
 Bootstrap detects the installed harnesses and writes profiles with `cmd` omitted.
@@ -571,8 +564,8 @@ A profile selects its harness-native subagent surface in `native_subagents`:
 `deny` asks the harness plugin to disable its native subagent tool for the
 session so delegation goes through Swarm (`launch` with `role` or an allowed
 profile, claims, mail, `wait`/`digest`). When omitted, a newly resolved Codex,
-Claude, Muse or Antigravity profile preserves native behavior (`allow`);
-OpenCode still defaults to `deny`, independently of `child_profiles`.
+Claude, OpenCode, Muse or Antigravity profile preserves native behavior
+(`allow`), independently of `child_profiles`.
 `allow` does not force-enable a feature disabled by the native harness.
 The effective setting is frozen with the launch snapshot and reported in
 effective settings, the desktop Profiles view and `swarm why`.
