@@ -1705,7 +1705,14 @@ impl OpenCodePlugin {
                     .cloned(),
                 swarm_executable: parsed.swarm_executable.clone(),
                 swarm_data_dir: parsed.swarm_data_dir.clone(),
-                swarm_environment: parsed.swarm_mcp_environment.clone(),
+                swarm_environment: render_managed_mcp_environment(
+                    parsed.remote_mcp.is_none()
+                        && !parsed.goal_audit_read_only
+                        && parsed.params.pass_agent_identity_to_shell == Some(true)
+                        && parsed.params.mcp_environment.is_some(),
+                    &parsed.environment,
+                    &parsed.swarm_mcp_environment,
+                ),
                 remote_mcp: parsed.remote_mcp.clone(),
                 native_subagents: parsed.native_subagents.clone(),
                 goal_audit_read_only: parsed.goal_audit_read_only,
@@ -4601,6 +4608,31 @@ fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>) -> Result<()> {
     Ok(())
 }
 
+/// Change only the generated local MCP document. Use a reference only
+/// when the exact canonical token is already in the owned serve environment.
+/// Keep ParsedStart's resolved values for the unchanged runtime transport proof.
+fn render_managed_mcp_environment(
+    can_reference: bool,
+    serving: &[(OsString, OsString)],
+    mcp: &[(OsString, OsString)],
+) -> Vec<(OsString, OsString)> {
+    let mut rendered = mcp.to_vec();
+    let token_name = "ELIOT_AGENT_TOKEN";
+    let unique = eliot_plugin::native_cli::unique_environment_value;
+    if can_reference
+        && serving.iter().any(|(name, _)| name == token_name)
+        && let Some(token) = unique(serving, token_name)
+        && unique(mcp, token_name) == Some(token)
+        && token.to_str().is_some_and(|value| {
+            !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        && let Some((_, output)) = rendered.iter_mut().find(|(name, _)| name == token_name)
+    {
+        *output = OsString::from(RemoteAgentMcp::TOKEN_REFERENCE);
+    }
+    rendered
+}
+
 /// The managed Agent-scoped MCP transport the plugin generated: the exact
 /// local stdio command argv for `SWARM_MCP_SERVER_NAME`, rebuilt from the
 /// frozen start admission (the same values rendered into the per-Agent
@@ -5341,4 +5373,52 @@ fn opencode_manifest() -> PluginManifest {
         )]),
         "none",
     )
+}
+
+#[cfg(test)]
+mod local_mcp_environment_tests {
+    use super::*;
+
+    #[test]
+    fn config_reference_requires_the_exact_existing_serving_token() {
+        fn entry(name: &str, value: &str) -> (OsString, OsString) {
+            (OsString::from(name), OsString::from(value))
+        }
+
+        let token = "ELIOT_AGENT_TOKEN";
+        let original = [
+            entry(token, "SyntheticAlpha123"),
+            entry("OTHER", "unchanged"),
+        ];
+        let matching = [entry(token, "SyntheticAlpha123")];
+        let reference = render_managed_mcp_environment(true, &matching, &original);
+        assert_eq!(
+            reference,
+            [
+                entry(token, RemoteAgentMcp::TOKEN_REFERENCE),
+                original[1].clone()
+            ]
+        );
+        assert_eq!(original[0], matching[0]);
+
+        for (allowed, serving) in [
+            (false, matching.to_vec()),
+            (true, vec![]),
+            (true, vec![entry(token, "WrongToken456")]),
+            (true, vec![matching[0].clone(), matching[0].clone()]),
+            (true, vec![entry("eliot_agent_token", "SyntheticAlpha123")]),
+        ] {
+            assert_eq!(
+                render_managed_mcp_environment(allowed, &serving, &original),
+                original
+            );
+        }
+        let dirty = [entry(token, r#"needs"escaping"#)];
+        assert_eq!(render_managed_mcp_environment(true, &dirty, &dirty), dirty);
+        let duplicates = [original[0].clone(), original[0].clone()];
+        assert_eq!(
+            render_managed_mcp_environment(true, &matching, &duplicates),
+            duplicates
+        );
+    }
 }
