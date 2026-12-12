@@ -1,0 +1,73 @@
+name: P5a one-shot Windows Scheduler qualification
+
+on:
+  push:
+    branches: [validation/p5a-scheduler-once-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.repository == 'UnknownAlienHuman/eliot-swarm-controller' && github.ref == 'refs/heads/validation/p5a-scheduler-once-20261212'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify isolated Windows runner and source parent
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { throw 'Qualification runner is not an ephemeral hosted Windows VM' }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'CI did not check out the selected qualification commit' }
+          if ((git rev-parse 'HEAD^') -cne 'c97691a0cf30c05c61d636350af9d3e4e2088f3c' -or (git rev-parse 'HEAD^^{tree}') -cne 'b0b555eb21c66f7f7f7485cde185576927def489') { throw 'Fixture did not use the verified production tree' }
+          $changed = @(git diff --name-only 'HEAD^' HEAD | Sort-Object)
+          $allowed = @('.github/workflows/p5a-once.yml','ci/p5a-once/compare-dryrun.ps1','ci/p5a-once/legacy-dryrun-only.ps1','ci/p5a-once/native-probe.rs','ci/p5a-once/run-native.ps1' | Sort-Object)
+          if (Compare-Object $changed $allowed) { throw 'Qualification branch changed more than its fixture files' }
+          git show -s --format='%H %T'
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Git readback failed' }
+      - name: Preserve fixture files and detach to the exact production commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = Join-Path $env:RUNNER_TEMP "swarm-p5a-files-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $fixtures) { throw 'Fixture destination already exists' }
+          Copy-Item -LiteralPath .\ci\p5a-once -Destination $fixtures -Recurse
+          git checkout --detach 'c97691a0cf30c05c61d636350af9d3e4e2088f3c'
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse 'HEAD^{tree}') -cne 'b0b555eb21c66f7f7f7485cde185576927def489' -or (git status --porcelain)) { throw 'Production checkout is not exact and clean' }
+          "P5A_FIXTURES=$fixtures" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install pinned Rust
+        shell: pwsh
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Compare native CLI dry-run with frozen prior implementation (read only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          & (Join-Path $env:P5A_FIXTURES 'compare-dryrun.ps1') -Swarm .\target\debug\swarm.exe -Donor (Join-Path $env:P5A_FIXTURES 'legacy-dryrun-only.ps1')
+      - name: Exercise native Scheduler on two isolated inert test-owned definitions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scheduler = 'crates/eliot/src/cli/autostart/windows/scheduler.rs'
+          if (git status --porcelain) { throw 'Checkout is not clean before overlay' }
+          $overlay = Get-Content -LiteralPath (Join-Path $env:P5A_FIXTURES 'native-probe.rs') -Raw
+          try {
+            [IO.File]::AppendAllText((Join-Path (Get-Location).Path $scheduler), [string][char]10 + $overlay, [Text.UTF8Encoding]::new($false))
+            $messages = @(cargo test --locked -p eliot --bin swarm --no-run --message-format=json)
+            if ($LASTEXITCODE -ne 0) { throw 'Native probe compile failed' }
+            $artifacts = @($messages | ForEach-Object { $_ | ConvertFrom-Json } |
+              Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq 'swarm' -and $_.profile.test -and $_.executable })
+            if ($artifacts.Count -ne 1) { throw 'No exact compiled Scheduler test executable' }
+            & (Join-Path $env:P5A_FIXTURES 'run-native.ps1') -ProbeBinary $artifacts[0].executable -Checkout . -ExpectedTree 'b0b555eb21c66f7f7f7485cde185576927def489'
+          } finally {
+            git restore --worktree -- $scheduler
+            if ($LASTEXITCODE -ne 0 -or (git status --porcelain)) { throw 'Temporary source overlay was not restored' }
+          }
