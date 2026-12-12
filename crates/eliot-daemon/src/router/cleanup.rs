@@ -3941,29 +3941,12 @@ impl Router {
         // and refusal must precede even the first same-store delete.
         require_delete_session_scopes(frozen_scope.as_deref(), &sessions)?;
         self.check_cleanup_worker_shutdown()?;
-        for (scope, reference) in &sessions {
+        delete_session_batch(&sessions, |scope, reference| {
             self.inner
                 .plugin_host
                 .delete_native_session(profile.clone(), scope, reference, agent)
-                .await
-                .map_err(|error| {
-                    if matches!(
-                        error.code.as_str(),
-                        "unavailable"
-                            | "unknown"
-                            | "cancelled"
-                            | "busy"
-                            | "native_readback"
-                            | "source_integrity"
-                    ) {
-                        // Transport, timeout or shutdown: the delete may or
-                        // may not have happened. Never claim a skip.
-                        Error::new(ErrorCode::Unknown, (*error.message).clone())
-                    } else {
-                        error
-                    }
-                })?;
-        }
+        })
+        .await?;
         Ok(CleanupRemoval::NativeSessionsDeleted)
     }
 
@@ -5230,6 +5213,40 @@ fn require_delete_session_scopes(
     Ok(())
 }
 
+/// A later pre-effect refusal proves only that call did not delete anything. Earlier
+/// acknowledgements may already represent permanent effects, so the shared
+/// cleanup item cannot be marked skipped after even one acknowledgement.
+async fn delete_session_batch<'a, F>(
+    sessions: &'a [(String, String)],
+    mut delete: impl FnMut(&'a str, &'a str) -> F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send,
+{
+    for (index, (scope, reference)) in sessions.iter().enumerate() {
+        delete(scope, reference).await.map_err(|error| {
+            if index != 0 {
+                Error::new(
+                    ErrorCode::Unknown,
+                    format!(
+                        "native session cleanup may be partial after an earlier acknowledgement; later result: {}",
+                        error.code.as_str()
+                    ),
+                )
+            } else if matches!(
+                error.code.as_str(),
+                "unavailable" | "unknown" | "cancelled" | "busy" | "native_readback" | "source_integrity"
+            ) {
+                // Transport, timeout or shutdown may have followed dispatch.
+                Error::new(ErrorCode::Unknown, (*error.message).clone())
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn cleanup_tree_root(artifact: &ArtifactView) -> Option<&str> {
     let (agent, _) = artifact.tree.last()?.split_once(':')?;
     Some(agent)
@@ -5554,5 +5571,43 @@ mod frozen_delete_scope_tests {
             &[current, ("current-store".into(), "another-thread".into())],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_delete_batch_preserves_partial_effect_and_stops_after_refusal() {
+        let sessions = ["first", "second", "third"].map(|id| ("store".into(), id.into()));
+        let refused = || Error::new(ErrorCode::NativeDeleteRefused, "fixture refusal");
+        let mut dispatched = Vec::new();
+        let first = delete_session_batch(&sessions, |_, id| {
+            dispatched.push(id.to_owned());
+            std::future::ready(Err(refused()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(first.code, ErrorCode::NativeDeleteRefused);
+        assert_eq!(dispatched, ["first"]);
+
+        dispatched.clear();
+        let later = delete_session_batch(&sessions, |_, id| {
+            dispatched.push(id.to_owned());
+            std::future::ready(if id == "second" {
+                Err(refused())
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(later.code, ErrorCode::Unknown);
+        assert_eq!(dispatched, ["first", "second"]);
+
+        dispatched.clear();
+        delete_session_batch(&sessions, |_, id| {
+            dispatched.push(id.to_owned());
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(dispatched, ["first", "second", "third"]);
     }
 }
