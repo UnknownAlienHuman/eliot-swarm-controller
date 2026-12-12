@@ -238,7 +238,6 @@ fn main() -> ExitCode {
 /// Errors are advisory: a failed hook never turns a successful Git operation
 /// into a failure. Resume requires exact checkout evidence and each detached
 /// commit's old and new OIDs bound to its reflog row.
-#[cfg(windows)]
 fn record_git_head_hook(committed: bool) {
     use std::io::Read;
 
@@ -375,10 +374,6 @@ fn record_git_head_hook(committed: bool) {
     }
 }
 
-#[cfg(not(windows))]
-fn record_git_head_hook(_: bool) {}
-
-#[cfg(windows)]
 #[expect(
     clippy::disallowed_methods,
     reason = "The Git hook reads only the transaction's repository identity and reflog."
@@ -401,7 +396,17 @@ fn git_hook_output(args: &[&str], worktree: Option<&Path>, remove: &[String]) ->
         .success()
         .then(|| String::from_utf8(output.stdout).ok())
         .flatten()
-        .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
+        .map(|mut value| {
+            // Strip Git's line terminator, not bytes belonging to a Unix path.
+            if value.ends_with('\n') {
+                value.pop();
+                #[cfg(windows)]
+                if value.ends_with('\r') {
+                    value.pop();
+                }
+            }
+            value
+        })
 }
 
 #[tokio::main]

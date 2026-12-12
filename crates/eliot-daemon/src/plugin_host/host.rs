@@ -5650,95 +5650,40 @@ fn validate_managed_start_profile(agent: &Agent) -> Result<Map<String, Value>> {
     })
 }
 
+fn checkout_evidence_hook_command(executable: &Path) -> Result<String> {
+    let path = crate::git_monitor::git_path_argument(executable)?;
+    if path.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'.' | b'-' | b'_')
+    }) {
+        return Ok(path);
+    }
+    // Git uses a shell to invoke command strings with metacharacters.
+    // On Unix quote only the exact executable, with no hook script;
+    // Git forwards its phase and stdin unchanged. Windows workspace
+    // sandboxing still requires the direct-invocation path above.
+    #[cfg(windows)]
+    return Err(Error::new(
+        ErrorCode::NativeNotDispatched,
+        "Eliot executable path cannot be invoked directly by the Git checkout hook",
+    ));
+    #[cfg(not(windows))]
+    Ok(format!("'{}'", path.replace(char::from(39), "'\\''")))
+}
+
 fn add_checkout_evidence_environment(
     environment: &mut Map<String, Value>,
     workspace: &str,
     start: &str,
 ) -> Result<()> {
-    // Named hooks extend Git's existing hooks. Git invokes this callback only
-    // inside the harness process tree and supplies the exact committed new ref.
-    #[cfg(not(windows))]
-    const HOOK: &str = r#"sh -c '
-[ "$1" = committed ] || exit 0
-while read -r old new ref; do
-    [ "$ref" = HEAD ] || continue
-    case "$new" in
-        ref:refs/heads/*) destination=${new#ref:refs/heads/}; detached=0 ;;
-        *)
-            case "${#new}:$new" in
-                40:*|64:*) ;;
-                *) continue ;;
-            esac
-            case "$new" in *[!0123456789abcdefABCDEF]*) continue ;; esac
-            destination=
-            detached=1
-            ;;
-    esac
-    if [ "$detached" = 0 ]; then [ -n "$destination" ] || continue; fi
-    dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || exit 0
-    expected=$(unset $(git rev-parse --local-env-vars); git -C "$ELIOT_CHECKOUT_WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) || exit 0
-    [ "$dir" = "$expected" ] || exit 0
-    row=$(git reflog show -1 --date=unix --format="%gs%x09%gD%x09%H" HEAD 2>/dev/null) || exit 0
-    [ -n "$row" ] || exit 0
-    subject=${row%%$(printf '\t')*}
-    tail=${row#*$(printf '\t')}
-    selector=${tail%%$(printf '\t')*}
-    commit=${tail#*$(printf '\t')}
-    [ "$commit" != "$tail" ] || exit 0
-    case "$commit" in *$(printf '\t')*) exit 0 ;; esac
-    case "$subject" in
-        "checkout: moving from "*)
-            if [ -z "$destination" ]; then
-                case "$subject" in *" to "*) destination=${subject##* to } ;; *) exit 0 ;; esac
-                if [ "$destination" = HEAD ]; then
-                    [ "$commit" = "$new" ] || exit 0
-                    destination=$new
-                else
-                    [ "${#destination}" -ge 7 ] && [ "${#destination}" -le 64 ] || exit 0
-                    case "$destination" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
-                    [ "${new#"$destination"}" != "$new" ] && [ "$commit" = "$new" ] || exit 0
-                fi
-            fi
-            ;;
-        "commit: "*)
-            [ "$detached" = 1 ] && [ "${#old}" = "${#new}" ] || exit 0
-            case "$old" in *[!0123456789abcdefABCDEF]*) exit 0 ;; esac
-            [ "$commit" = "$new" ] || exit 0
-            destination="commit:$old:$new"
-            ;;
-        *) exit 0 ;;
-    esac
-    path="$dir/swarm-checkouts-$ELIOT_CHECKOUT_START"
-    [ ! -L "$path" ] || exit 0
-    if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge 65536 ]; then exit 0; fi
-    printf "%s\t%s\n" "$destination" "$row" >> "$path"
-done
-exit 0' --"#;
-    // Git runs a simple executable path directly, but invokes sh.exe for
-    // whitespace or shell metacharacters. Codex's Windows workspace sandbox
-    // refuses sh.exe, so fail before native start when direct invocation is
-    // unavailable. Bind the exact daemon image, including staged updates.
-    #[cfg(windows)]
-    let hook = {
-        let executable = std::env::current_exe().map_err(|error| {
-            Error::new(
-                ErrorCode::NativeNotDispatched,
-                format!("locate Eliot executable for Git checkout hook: {error}"),
-            )
-        })?;
-        let path = crate::git_monitor::git_path_argument(&executable)?;
-        if !path.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'/' | b'.' | b'-' | b'_')
-        }) {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Eliot executable path cannot be invoked directly by the Git checkout hook",
-            ));
-        }
-        path
-    };
-    #[cfg(not(windows))]
-    let hook = HOOK.to_owned();
+    // Bind the daemon image, including staged updates. The existing named
+    // hook lets Git pass its phase and transaction stdin to the Rust entrypoint.
+    let executable = std::env::current_exe().map_err(|error| {
+        Error::new(
+            ErrorCode::NativeNotDispatched,
+            format!("locate Eliot executable for Git checkout hook: {error}"),
+        )
+    })?;
+    let hook = checkout_evidence_hook_command(&executable)?;
     let count = environment
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("GIT_CONFIG_COUNT"));
