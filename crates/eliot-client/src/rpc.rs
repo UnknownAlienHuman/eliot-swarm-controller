@@ -175,19 +175,6 @@ pub async fn client_call_with_explicit_agent_mcp_tool(
     .await
 }
 
-/// Verify an exact Agent HTTP request credential against the live daemon.
-pub async fn verify_explicit_agent_identity(
-    path: &Path,
-    agent_id: &str,
-    generation: i64,
-    token: &str,
-) -> Result<()> {
-    let identity = explicit_agent_identity(agent_id, generation, token)?;
-    client_call_with_identity(path, "api.identity", json!({}), identity)
-        .await
-        .map(|_| ())
-}
-
 /// Build the Agent identity carried by one MCP request, rejecting blank or
 /// non-positive fields before any daemon contact.
 fn explicit_agent_identity(agent_id: &str, generation: i64, token: &str) -> Result<ClientIdentity> {

@@ -207,43 +207,26 @@ impl AgentMcpBridge {
                 .with_allowed_origins(vec![format!("http://{address}")])
                 .with_cancellation_token(cancel),
         );
-        let state = AgentHttpState {
-            service,
-            data_dir: self.data_dir,
-        };
         let app = Router::new()
             .route(MCP_HTTP_PATH, post(serve_agent_mcp))
-            .with_state(state);
+            .with_state(service);
         axum::serve(self.listener, app)
             .await
             .map_err(|error| format!("Agent MCP bridge stopped: {error}"))
     }
 }
 
-#[derive(Clone)]
-struct AgentHttpState {
-    service: AgentHttpService,
-    data_dir: PathBuf,
-}
-
 async fn serve_agent_mcp(
-    State(state): State<AgentHttpState>,
+    State(mut service): State<AgentHttpService>,
     mut request: Request<axum::body::Body>,
 ) -> Response<axum::body::Body> {
     use axum::http::header::HeaderName;
     let Some(identity) = agent_http_identity(request.headers()) else {
         return rejected(axum::http::StatusCode::UNAUTHORIZED);
     };
-    if let Err(error) = eliot_client::verify_explicit_agent_identity(
-        &state.data_dir,
-        &identity.agent_id,
-        identity.generation,
-        &identity.token,
-    )
-    .await
-    {
-        return rejected(agent_identity_refusal(&error));
-    }
+    // Only carry the declared request identity. Discovery of the three
+    // generic tools is static; each actual tool call authenticates and
+    // authorizes through the ordinary Router using these exact credentials.
     request
         .headers_mut()
         .remove(HeaderName::from_static("x-eliot-agent-id"));
@@ -255,7 +238,6 @@ async fn serve_agent_mcp(
         .remove(axum::http::header::AUTHORIZATION);
     request.extensions_mut().insert(identity);
     use tower_service::Service as _;
-    let mut service = state.service;
     if std::future::poll_fn(|cx| {
         <AgentHttpService as tower_service::Service<Request<axum::body::Body>>>::poll_ready(
             &mut service,
@@ -270,19 +252,6 @@ async fn serve_agent_mcp(
     match service.call(request).await {
         Ok(response) => response.map(axum::body::Body::new),
         Err(error) => match error {},
-    }
-}
-
-/// Keep refusals uniform; report only a proven local no-send outage.
-fn agent_identity_refusal(error: &eliot_core::Error) -> axum::http::StatusCode {
-    use axum::http::StatusCode;
-    if error.code == eliot_core::ErrorCode::Unavailable
-        && error.failure_where.as_deref() == Some("client.rpc.before_send")
-        && error.received_rpc_code().is_none()
-    {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::UNAUTHORIZED
     }
 }
 

@@ -433,9 +433,12 @@ requests and is never persisted. Claude uses this bridge only when its effective
 environment has no nonempty `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`; otherwise
 it retains the per-session stdio MCP server. Each POST requires exact
 `x-eliot-agent-id`, `x-eliot-agent-generation`, and `Authorization: Bearer`
-headers. The bridge verifies them through Agent-authenticated `api.identity`
-before rmcp dispatch and uses the same exact identity for every tool call. It
-has literal loopback Host/Origin guards, no Owner credential path, no session
+headers. The bridge checks their form and carries the exact credentials to
+the ordinary Router on every tool call, including `api.methods` during tool
+search. `initialize` and `tools/list` return static metadata without contacting
+the daemon; they do not authenticate an Agent. An unavailable daemon remains
+a tool-call error rather than an HTTP credential refusal. The bridge has
+literal loopback Host/Origin guards, no Owner credential path, no session
 state, and no persistent registry; Store's generation token remains the
 authority for admission and retirement.
 

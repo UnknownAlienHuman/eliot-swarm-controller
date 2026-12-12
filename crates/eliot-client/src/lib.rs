@@ -34,9 +34,8 @@ pub use rpc::{
     client_call_typed, client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
     client_call_with_owner_credential, client_call_with_remote_context, edit_triggers,
     extension_launch_profile, folder_intake, get_triggers, harness_ui, is_read_only,
-    require_agent_identity, retryable_wait_read, unreadable_daemon_result,
-    verify_explicit_agent_identity, wait_command, wait_pause, wait_read, wait_retry_jitter,
-    wait_slices, wait_turn_binding,
+    require_agent_identity, retryable_wait_read, unreadable_daemon_result, wait_command,
+    wait_pause, wait_read, wait_retry_jitter, wait_slices, wait_turn_binding,
 };
 
 fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {
