@@ -548,13 +548,6 @@ impl Router {
                 launch.args["worktree"] = json!("");
             }
             let scope = source.project_scope().to_owned();
-            // A switch that requests neither a workspace nor a branch keeps
-            // the source checkout: reuse is selected before any preparation.
-            // A targeted continue never reuses the source checkout: B always
-            // runs from the target project through ordinary preparation.
-            if target.is_none() && reuse_source_checkout(&request.launch) {
-                launch.args["switch_reuse_source_checkout"] = json!(true);
-            }
             if let Some(registration) = &target {
                 let git = crate::workspace_git::WorkspaceGit::new()?;
                 let (checkout, common_dir) = git.repository_identity(workspace.as_str()).await?;
@@ -577,6 +570,9 @@ impl Router {
                             || profile_authority.is_some())
                         .then_some(&source.profile_snapshot),
                         switch_source: Some(&source),
+                        // A targeted continuation always prepares a new worktree.
+                        switch_reuse_source_checkout: target.is_none()
+                            && reuse_source_checkout(&request.launch),
                         switch_allows_other_profiles: requested_by.is_none()
                             && provider_route.is_none()
                             && profile_authority.is_none()

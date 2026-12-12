@@ -288,7 +288,7 @@ impl Router {
                 launch.args["auto_worktree"] =
                     json!({"project": logical, "task": "manager"});
                 let input = self
-                    .freeze_launch_admission(principal, &mut launch, false, false, routing::LaunchRouting::default())
+                    .freeze_launch_admission(principal, &mut launch, false, None, routing::LaunchRouting::default())
                     .await?;
                 Some(input.ok_or_else(|| {
                     Error::new(ErrorCode::Internal, "manager worktree was not frozen")

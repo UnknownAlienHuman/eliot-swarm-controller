@@ -462,20 +462,20 @@ pub(super) fn default_child_workspace(store: &Store, request: &mut SubmitCommand
 }
 
 /// A child keeps its parent's project identity and authorization namespace.
-/// Return whether it is borrowing the parent's workspace.
+/// Return the retained parent checkout for managed child preparation.
 pub(super) fn inherit_launch_project_scope(
     store: &Store,
     request: &mut SubmitCommand,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let Some(parent) = request.args.get("parent").and_then(Value::as_str) else {
-        return Ok(false);
+        return Ok(None);
     };
     let parent_agent = store
         .get_agent(parent)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {parent} was not found")))?;
     request.args["project"] = Value::String(parent_agent.project_scope().to_owned());
     request.args["registered_project"] = Value::String(parent_agent.project.clone());
-    Ok(parent_agent.workspace.as_deref() == request.args["workspace"].as_str())
+    Ok(parent_agent.workspace)
 }
 
 /// Fresh child ids of a newly admitted selector parent, from its retained
